@@ -19,7 +19,7 @@ use tofu_execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
 use tofu_execution_host::{
-    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
+    AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role,
     StartRequest, TaskIdentity, ToolCall,
 };
 use tofu_front_host::routes::execution::{
@@ -884,57 +884,19 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             .get("tool_call_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let reasoning_blocks = match object.get("reasoning_blocks") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(blocks)) => blocks
-                .iter()
-                .map(|block| {
-                    let block = block.as_object().ok_or_else(|| {
-                        invalid(
-                            "messages",
-                            &format!("message {index} reasoning block must be an object"),
-                        )
-                    })?;
-                    Ok(ReasoningBlock {
-                        text: block.get("text").and_then(Value::as_str).map(str::to_owned),
-                        signature: block
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        redacted_data: block
-                            .get("redacted_data")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        provider_hint: block
-                            .get("provider_hint")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    })
-                })
-                .collect::<Result<Vec<_>, TaskExecutionFailure>>()?,
-            Some(_) => {
-                return Err(invalid(
-                    "messages",
-                    &format!("message {index} reasoning_blocks must be an array"),
-                ))
-            }
-        };
-        let cache_breakpoint = object
-            .get("cache_breakpoint")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let is_meta = object
-            .get("is_meta")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        if !matches!(object.get("reasoning_blocks"), None | Some(Value::Null))
+            && !object["reasoning_blocks"].as_array().is_some_and(Vec::is_empty)
+            || ["cache_breakpoint", "is_meta"].iter().any(|field| {
+                !matches!(object.get(*field), None | Some(Value::Null | Value::Bool(false)))
+            })
+        {
+            return Err(invalid("messages", "This engine does not support message reasoning metadata."));
+        }
         messages.push(Message {
             role,
             content,
             tool_calls,
             tool_call_id,
-            reasoning_blocks,
-            cache_breakpoint,
-            is_meta,
         });
     }
     Ok(messages)
@@ -1361,6 +1323,16 @@ mod tests {
         assert_eq!(failure.status, StatusCode::NOT_FOUND);
         let failure = execution.abort_task(0, "missing").unwrap_err();
         assert_eq!(failure.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn native_message_ingress_rejects_unavailable_reasoning_metadata() {
+        assert!(parse_messages(&json!({"messages":[{"role":"user","content":"hello","reasoning_blocks":[]}]})).is_ok());
+        for extra in [json!({"reasoning_blocks":[{"signature":"must-survive"}]}), json!({"cache_breakpoint":true}), json!({"is_meta":true})] {
+            let mut message = json!({"role":"user","content":"hello"});
+            message.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(parse_messages(&json!({"messages":[message]})).is_err());
+        }
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub mod native_execution;
 pub mod server;
 pub mod storage;
 
+mod browser_bridge;
+
 pub use composition::{compose, BootReport, Composition};
 pub use config::{ConfigError, ServerConfig, StorageConfig};
 pub use engine::{

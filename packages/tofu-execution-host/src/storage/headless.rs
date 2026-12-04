@@ -43,12 +43,7 @@ impl NativeEnginePortsFactory {
             field: "tools",
             detail,
         })?;
-        Ok(EnginePorts {
-            provider: self.provider(&routed)?,
-            tools: Arc::new(tools),
-            store: Arc::new(store),
-            redactor: self.redactor(),
-        })
+        Ok(self.headless_engine_ports(self.provider(&routed)?, Arc::new(tools), Arc::new(store)))
     }
 
     pub(super) fn owner_wire_targets(

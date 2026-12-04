@@ -5,11 +5,11 @@ This domain lets an authenticated owner use one connected Chromium extension for
 
 | Concern | Owner |
 |---|---|
-| Server poll/result bridge | `routes/browser.py`, `lib/browser/queue/` |
+| Server poll/result bridge | `packages/tofu-browser/src/bridge.rs`, `packages/tofu-front-rs/host/src/routes/browser.rs` |
 | Worker transport, receipts and command lifecycle | `browser_extension/worker/`, composed by `background.js` |
 | Authenticated browser-to-server file transfer | `lib/browser/file_transfer.py`, bridge transfer routes, extension `fetch_file_to_server` |
-| Protocol and capability contract | `lib/browser/protocol.py`, extension manifest/background |
-| High-level page API and leases | `lib/browser/page.py`, `leases.py` |
+| Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, extension manifest/background |
+| Native page commands and tool dispatch | `packages/tofu-browser/src/page.rs`, `packages/tofu-core-rs/src/engine/tools/browser.rs` |
 | Read-deny and write-grant policy | `lib/browser/access.py`, Sidecar browser operations |
 | Browser diagnostics and bounded logs | `lib/browser/log_safety.py`, durable-sink `lib/logging_pkg/log_record_values.py` |
 | Content target/receipt authority | `lib/browser/content_contract.py`, `lib/browser/content.py` |
@@ -407,13 +407,29 @@ OpenCLI's useful browser mechanisms are internalized here, not invoked through a
 
 ### Bridge owner across the API/execution split
 
-Problem: the managed personal composition runs an `api` host (terminates extension polls) and a resident `execution` host (runs tools and context composition). The queue/registry in `lib/browser/queue/_state.py` is process-local, so the execution host always saw zero clients: the model was told no extension was connected while Settings showed it connected, and commands would have been queued where no extension polls.
+An extension poll reaches the authenticated Rust HTTP front. The queue lives
+with the tool executor in `tofu-browser::bridge`. Standalone composition shares
+that instance between the HTTP front and native engine. Managed API processes
+forward `browser_poll` and `browser_status` to the active execution incarnation
+over [command control](../../contracts/command_control_v1.json). That
+incarnation registers devices, claims commands and accepts results. A failed
+relay reports unavailability. This keeps process-local browser state with the
+live tool and avoids a second private listener or a durable device store.
 
-Decision: the API host remains the single bridge owner. At background-service start it publishes a private loopback relay (`lib/browser/bridge_relay.py` over the shared transport `lib/runtime/loopback_relay.py`, record `<project>/data/browser-bridge-relay.json`, mode 0600, per-incarnation bearer token, removed on stop); the execution host selects it, and the worker-facing verbs in `lib/browser/queue/_owner.py` (`get_connected_clients`, `is_extension_connected`, `client_owner_user_id`, `get_credit_hub_quota`, `wait_for_connected_clients`, `send_browser_command`) plus `protocol.client_protocol` forward to it. Role `all` keeps the in-process owner. One connection per call; caller EOF cancels the owner-side wait, withdrawing the queued command exactly like a local Stop. A missing or unreachable owner yields `browser_extension_status_unknown` evidence and a command error, never a replay.
+Each accepted poll binds an authenticated owner, client ID and profile.
+The result ID is a single-use claim. Cancelling or timing out a queued command
+withdraws consent to hand it out. If the browser already claimed it, a timeout
+reports an unknown outcome and the server does not dispatch it again.
+Superseding a poll on the same device wakes the preceding waiter.
+The extension holds one poll for up to eight seconds when there is no work.
 
-Alternatives considered: moving the registry into the execution host would require the API to forward every poll and every panel read the other way; a durable shared registry would turn transient liveness into stored state.
-
-Verification: `tests/browser/test_browser_bridge_relay.py` drives a real separate owner process (availability, owner scoping, protocol snapshot, command round trip), token refusal, missing owner, cancellation withdrawal and role selection. The desktop bridge uses the same transport (`lib/runtime/loopback_relay.py`) through its own relay ([remote execution](remote_execution.md#bridge-owner-across-the-apiexecution-split)).
+The native agent attaches browser tools when a permitted interactive Turn
+has a connected browser. The Turn's nominated device is authoritative, and
+a device-neutral Turn can choose among its owner's devices. A read or write
+resolves Chrome's document identity and verifies the parent and selected
+frame against live policy before dispatch. Click and fill require an exact
+domain, device and profile write grant. The default snapshot is compact.
+The browser settings endpoints read the same owner-scoped device registry.
 
 ### Task Stop at the browser queue
 

@@ -7583,6 +7583,18 @@ retries only `{projectPath, batchId}`. A null read cannot prove no in-flight
 write. All batch endpoints require the owning human principal with `chat` scope.
 The current-request delegation tool above has a separate internal admission port.
 
+The Rust retry planner in `tofu-project/src/dispatch_retry.rs` validates the
+existing grant using authenticated owner and tenant identity, the live binding,
+owned conversations, the exact human Turn, Stop receipts and versioned
+dependency evidence. It verifies the immutable batch manifest and membership
+before planning independent children. An existing execution is evidence of
+the original admission. A new draft carries the grant identity, assignment
+record version, source Turn witness and target conversation revision for a
+fenced commit. Delegated and steered sources require their specialized
+authority checks. The public retry routes still require a native executor
+that enforces the frozen model, tool profile and budget and commits the exact
+Turn association before launching.
+
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns
 under the original policy; standing renewal is not implied. Alternatives rejected:

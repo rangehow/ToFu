@@ -161,7 +161,7 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "event.list" => {
                 let tid = payload["task_id"].as_str().unwrap_or("");
-                let after = payload["after_sequence"].as_i64().unwrap_or(-1);
+                let after = payload.get("after_sequence").and_then(Value::as_i64).unwrap_or(-1);
                 let guard = self.task_events.lock().unwrap();
                 let items: Vec<Value> = guard.get(tid).into_iter().flatten()
                     .filter(|row| row["sequence"].as_i64().unwrap_or(-1) > after)
@@ -365,6 +365,21 @@ impl CredentialValidator for MapValidator {
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
         Ok(self.tokens.get(token).cloned())
     }
+}
+
+#[test]
+fn event_fixture_accepts_an_omitted_after_sequence() {
+    let store = Wave8MockStore::new();
+    let events = vec![json!({"sequence":1,"event":{"type":"done"}})];
+    store
+        .task_events
+        .lock()
+        .unwrap()
+        .insert("task".into(), events.clone());
+    let mut payload = Map::from_iter([("task_id".to_owned(), json!("task"))]);
+    assert_eq!(store.query("event.list", &payload).unwrap(), json!(events));
+    payload.insert("after_sequence".to_owned(), json!(1));
+    assert_eq!(store.query("event.list", &payload).unwrap(), json!([]));
 }
 
 fn make_principal(user_id: i64, key_id: &str, scopes: &[&str]) -> AuthContext {

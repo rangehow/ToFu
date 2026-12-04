@@ -693,7 +693,7 @@ pub(crate) async fn handle(
                 let is_connected = |cid: &str, profile: &str| live_clients.iter().any(|client|
                     client["client_id"] == cid && client["profile"] == profile);
                 if let Some(ref grant) = grant {
-                    let domain = normalize_domain(&value_to_string(grant.get("domain")));
+                    let domain = normalize_domain(&value_to_string(grant.get("domain").or_else(|| grant.get("host"))));
                     let cid = value_to_string(grant.get("client_id").or_else(|| grant.get("clientId")));
                     let profile = value_to_string(grant.get("profile"));
                     if domain.is_empty() || !is_connected(&cid, &profile) {

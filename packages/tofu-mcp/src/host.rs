@@ -83,7 +83,8 @@ impl Hooks for HostHooks {
 
 struct Host {
     /// Host-to-binding calls (`callback.rs`), shared with every owner that needs them.
-    binding: Arc<CallbackChannel>,
+    binding: Arc<dyn crate::callback::BindingCalls>,
+    bound_owner: Option<u64>,
     settings: Arc<RwLock<Settings>>,
     bridges: Mutex<BTreeMap<Option<u64>, Arc<Bridge>>>,
     calls: Mutex<BTreeMap<String, CancellationToken>>,
@@ -115,6 +116,19 @@ fn owner_param(params: &Value) -> Result<Option<u64>, CallError> {
 }
 
 impl Host {
+    fn owner(&self, params: &Value) -> Result<Option<u64>, CallError> {
+        let requested = owner_param(params)?;
+        if let Some(bound_owner) = self.bound_owner {
+            if requested.is_some_and(|owner| owner != bound_owner) {
+                return Err(CallError::Invalid(
+                    "MCP request belongs to a different owner".into(),
+                ));
+            }
+            return Ok(Some(bound_owner));
+        }
+        Ok(requested)
+    }
+
     fn bridge(self: &Arc<Self>, owner: Option<u64>) -> Arc<Bridge> {
         let mut bridges = self.bridges.lock().unwrap_or_else(|p| p.into_inner());
         bridges
@@ -158,6 +172,9 @@ impl Host {
         method: &str,
         params: &Value,
     ) -> Result<Value, CallError> {
+        if self.bound_owner.is_some() {
+            self.owner(params)?;
+        }
         match method {
             "configure" => {
                 let mut settings = self.settings.write().unwrap_or_else(|p| p.into_inner());
@@ -205,7 +222,7 @@ impl Host {
                 Ok(Value::Null)
             }
             "connect_server" => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 let config = params.get("config").cloned().unwrap_or(json!({}));
                 bridge
                     .connect_server(str_param(params, "name")?, config)
@@ -214,7 +231,7 @@ impl Host {
                     .map_err(CallError::Error)
             }
             "configure_server" => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 bridge.configure(
                     str_param(params, "name")?,
                     params.get("config").cloned().unwrap_or(json!({})),
@@ -230,12 +247,12 @@ impl Host {
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .set_disabled_tools(str_param(params, "name")?, &tools);
                 Ok(Value::Null)
             }
             "call_tool" | "call_tool_document" => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 let cancel = CancellationToken::new();
                 self.calls
                     .lock()
@@ -289,33 +306,33 @@ impl Host {
                 }
                 Ok(Value::Null)
             }
-            "catalog" => Ok(self.bridge(owner_param(params)?).catalog_mirror(
+            "catalog" => Ok(self.bridge(self.owner(params)?).catalog_mirror(
                 params
                     .get("known")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             )),
             "list_servers" => Ok(Value::Array(
-                self.bridge(owner_param(params)?).list_servers(),
+                self.bridge(self.owner(params)?).list_servers(),
             )),
             "tool_index_rows" => Ok(Value::Array(
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .tool_index_rows()
                     .into_iter()
                     .map(|(n, i, d)| json!([n, i, d]))
                     .collect(),
             )),
             "openai_tool_defs" => Ok(Value::Array(
-                self.bridge(owner_param(params)?).get_openai_tool_defs(),
+                self.bridge(self.owner(params)?).get_openai_tool_defs(),
             )),
             "park" => {
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .park(str_param(params, "name")?)
                     .await;
                 Ok(Value::Null)
             }
             "disconnect_all" => {
-                self.bridge(owner_param(params)?).disconnect_all().await;
+                self.bridge(self.owner(params)?).disconnect_all().await;
                 Ok(Value::Null)
             }
             "relay_start" => {
@@ -423,7 +440,7 @@ impl Host {
                         != Some(&Value::Bool(false)),
                 };
                 let config = params.get("config").cloned().unwrap_or(Value::Null);
-                build_stdio_environment(&config, owner_param(params)?, &ctx)
+                build_stdio_environment(&config, self.owner(params)?, &ctx)
                     .map(|env| json!(env))
                     .map_err(CallError::Invalid)
             }
@@ -463,13 +480,13 @@ impl Host {
                 params.get("tool").unwrap_or(&Value::Null)
             ))),
             "tool_safety" => Ok(Value::Object(
-                self.bridge(owner_param(params)?).get_tool_safety(),
+                self.bridge(self.owner(params)?).get_tool_safety(),
             )),
             "tool_catalog_generation" => Ok(json!(self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .tool_catalog_generation())),
             "server_config" => Ok(self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .server_config(str_param(params, "name")?)),
             "relay_active_calls" => Ok(json!(self
                 .relay
@@ -506,7 +523,7 @@ impl Host {
                 .await
             }
             m if m.starts_with("updates.") => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 crate::updates::host_call(
                     &m["updates.".len()..],
                     params,
@@ -517,29 +534,29 @@ impl Host {
             }
             "network_get" => crate::network::host_get(self.binding.clone(), params).await,
             m if m.starts_with("credentials.") => {
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .credentials_host_call(&m["credentials.".len()..], params)
                     .await
             }
             "sweep_once" => {
-                self.bridge(owner_param(params)?).sweep_once().await;
+                self.bridge(self.owner(params)?).sweep_once().await;
                 Ok(Value::Null)
             }
             "breaker_state" => Ok(self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .get_breaker_state(str_param(params, "name")?)
                 .unwrap_or(Value::Null)),
             "retry_failed_first_connect" => {
                 let config = params.get("config").cloned().unwrap_or(Value::Null);
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .retry_failed_first_connect(str_param(params, "name")?, &config);
                 Ok(Value::Null)
             }
             "lifecycle_state" => Ok(self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .lifecycle_state(str_param(params, "name")?)),
             "advance_clock" => {
-                self.bridge(owner_param(params)?).advance_clock(
+                self.bridge(self.owner(params)?).advance_clock(
                     params
                         .get("seconds")
                         .and_then(Value::as_f64)
@@ -548,18 +565,18 @@ impl Host {
                 Ok(Value::Null)
             }
             "park_idle" => Ok(json!(
-                self.bridge(owner_param(params)?)
+                self.bridge(self.owner(params)?)
                     .park_idle_stdio_server(str_param(params, "name")?)
                     .await
             )),
             "reconnect_server" => self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .reconnect_server(str_param(params, "name")?)
                 .await
                 .map(|()| Value::Null)
                 .map_err(CallError::Error),
             "disconnect_server" => self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .disconnect_one(
                     str_param(params, "name")?,
                     params.get("forget") == Some(&Value::Bool(true)),
@@ -569,7 +586,7 @@ impl Host {
                 .map(|closed| json!(closed))
                 .map_err(CallError::Invalid),
             "connect_all" => self
-                .bridge(owner_param(params)?)
+                .bridge(self.owner(params)?)
                 .connect_all()
                 .await
                 .map(Value::Object),
@@ -583,16 +600,16 @@ impl Host {
             m if m.starts_with("tool_search.") => {
                 let bridge = match params.get("owner_user_id") {
                     None => None,
-                    Some(_) => Some(self.bridge(owner_param(params)?)),
+                    Some(_) => Some(self.bridge(self.owner(params)?)),
                 };
                 crate::tool_search::host_call(&*self.binding, bridge, m, params).await
             }
             m if m.starts_with("progressive.") => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 crate::progressive::host_call(&bridge, m, params).await
             }
             m if m.starts_with("catalog.") => {
-                let bridge = self.bridge(owner_param(params)?);
+                let bridge = self.bridge(self.owner(params)?);
                 bridge.catalog_host_call(m, params).await
             }
             m if m.starts_with("connector_guidance.") => {
@@ -602,12 +619,14 @@ impl Host {
                 crate::registry::host_call(&*self.binding, m, params).await
             }
             "ask_binding" => {
-                use crate::callback::BindingCalls;
+                let callback = str_param(params, "method")?;
+                if self.bound_owner.is_some() && callback.starts_with("network.") {
+                    return Err(CallError::Invalid(
+                        "Native network callbacks belong to the transport".into(),
+                    ));
+                }
                 self.binding
-                    .ask(
-                        str_param(params, "method")?,
-                        params.get("params").cloned().unwrap_or(json!({})),
-                    )
+                    .ask(callback, params.get("params").cloned().unwrap_or(json!({})))
                     .await
             }
             _ => Err(CallError::Invalid(format!("unknown host method {method}"))),
@@ -617,6 +636,66 @@ impl Host {
 
 /// Run the host on stdin/stdout until stdin closes.
 pub async fn run() -> std::io::Result<()> {
+    run_with_binding(None, |binding| HostCallbacks {
+        binding,
+        close: None,
+    })
+    .await
+}
+
+struct HostCallbacks {
+    binding: Arc<dyn crate::callback::BindingCalls>,
+    close: Option<Box<dyn FnOnce()>>,
+}
+
+/// Run the child bound to the resident's authenticated owner and Settings root.
+#[cfg(feature = "native-network")]
+pub async fn run_native(owner_id: u64, config_dir: std::path::PathBuf) -> std::io::Result<()> {
+    use crate::network::native::{NativeNetworkBinding, NativeNetworkOptions};
+    use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
+
+    if owner_id == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing native network owner",
+        ));
+    }
+    let mut report_key = [0; 32];
+    getrandom::fill(&mut report_key)
+        .map_err(|_| std::io::Error::other("cannot create native network report key"))?;
+    run_with_binding(Some(owner_id), |pipe| {
+        let native = NativeNetworkBinding::new(
+            NativeNetworkOptions {
+                owner_id,
+                config_dir,
+                environment: ProxyEnvironment::capture(),
+                direct_hosts: Vec::new(),
+                report_key,
+                backoff_jitter: native_backoff_jitter,
+            },
+            tokio::runtime::Handle::current(),
+            Some(pipe),
+        );
+        let close = native.clone();
+        HostCallbacks {
+            binding: native,
+            close: Some(Box::new(move || close.close())),
+        }
+    })
+    .await
+}
+
+#[cfg(feature = "native-network")]
+fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {
+    // The shared network owner jitters circuit backoff by 0.8–1.2.
+    let factor = getrandom::u64().map_or(1.0, |value| 0.8 + 0.4 * (value as f64 / u64::MAX as f64));
+    delay.mul_f64(factor)
+}
+
+async fn run_with_binding(
+    owner: Option<u64>,
+    wrap: impl FnOnce(Arc<CallbackChannel>) -> HostCallbacks,
+) -> std::io::Result<()> {
     let (out, mut receiver) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -631,8 +710,11 @@ pub async fn run() -> std::io::Result<()> {
             }
         }
     });
+    let pipe = Arc::new(CallbackChannel::new(out.clone()));
+    let callbacks = wrap(pipe.clone());
     let host = Arc::new(Host {
-        binding: Arc::new(CallbackChannel::new(out.clone())),
+        binding: callbacks.binding,
+        bound_owner: owner,
         settings: Arc::new(RwLock::new(Settings::default())),
         bridges: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(BTreeMap::new()),
@@ -650,7 +732,7 @@ pub async fn run() -> std::io::Result<()> {
             }
         };
         if message.get("reply").is_some() {
-            host.binding.resolve(&message);
+            pipe.resolve(&message);
             continue;
         }
         let host = host.clone();
@@ -667,7 +749,10 @@ pub async fn run() -> std::io::Result<()> {
         }));
         tasks.retain(|task| !task.is_finished());
     }
-    host.binding.close();
+    if let Some(close) = callbacks.close {
+        close();
+    }
+    pipe.close();
     crate::launcher::shutdown().await;
     if let Some(server) = host.relay.lock().await.take() {
         server.close().await;

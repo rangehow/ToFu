@@ -2852,7 +2852,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     };
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
-        .map(McpHostClient::new);
+        .map(|binary| {
+            McpHostClient::with_native_network(binary, authority.owner_user_id, config_dir.clone())
+        });
     let search_cli_bin = SearchCliClient::discover_binary(config.search_cli_bin.as_deref(), None);
     let search_cli = search_cli_bin.clone().map(SearchCliClient::new);
     let web_config = WebToolConfig {

@@ -344,7 +344,7 @@
         .unwrap();
         assert_eq!(
             execute(&mut database, &put, 2_040).unwrap_err().code(),
-            "database_forbidden"
+            "authority_scope_mismatch"
         );
         assert_eq!(
             desktop_wait_registration_rows(&mut database, &pointer),

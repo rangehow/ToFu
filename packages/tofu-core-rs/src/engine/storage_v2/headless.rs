@@ -8,11 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use tofu_storage_client::StorageV2Client;
 
+use super::WorkerClaim;
 use crate::engine::ports::{DurableStore, StoreError};
 
 pub struct HeadlessTaskStore {
     client: Arc<StorageV2Client>,
     task_id: String,
+    worker_claim: Option<WorkerClaim>,
     state: Mutex<HeadlessState>,
 }
 
@@ -46,6 +48,7 @@ impl HeadlessTaskStore {
         Ok(Self {
             client,
             task_id: task_id.to_owned(),
+            worker_claim: None,
             state: Mutex::new(HeadlessState {
                 record,
                 version,
@@ -53,6 +56,25 @@ impl HeadlessTaskStore {
                 terminal_at: None,
             }),
         })
+    }
+
+    /// Attach the resident's storage claim and the next durable replay sequence.
+    pub fn with_worker_claim(
+        mut self,
+        claim: WorkerClaim,
+        next_sequence: u64,
+    ) -> Result<Self, StoreError> {
+        if next_sequence < 2 {
+            return Err(protocol(
+                "A claimed headless task requires its accepted start event.",
+            ));
+        }
+        self.worker_claim = Some(claim);
+        self.state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .next_sequence = next_sequence;
+        Ok(self)
     }
 
     fn event(&self, event: &Value, sequence: u64) -> Value {
@@ -72,6 +94,9 @@ impl HeadlessTaskStore {
             "key": self.task_id, "user_id": self.client.owner_id(), "expected_version": state.version,
             "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": record,
         });
+        if let Some(claim) = &self.worker_claim {
+            payload["worker_claim"] = claim.to_json();
+        }
         if let Some(event) = event {
             payload["headless_event"] = event;
         }
@@ -136,10 +161,14 @@ impl DurableStore for HeadlessTaskStore {
         let start = state.next_sequence;
         let rows: Vec<_> = events.iter().enumerate().map(|(offset, event)| {
             let sequence = start + offset as u64;
-            json!({
+            let mut row = json!({
                 "task_id": self.task_id, "user_id": self.client.owner_id(), "sequence": sequence,
                 "event": self.event(event, sequence),
-            })
+            });
+            if let Some(claim) = &self.worker_claim {
+                row["worker_claim"] = claim.to_json();
+            }
+            row
         }).collect();
         let reply = self.command("event.append_batch", &json!({"events": rows}), None)?;
         let confirmed = reply["results"].as_array().is_some_and(|items| {

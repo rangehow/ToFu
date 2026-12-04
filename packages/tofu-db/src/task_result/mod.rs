@@ -668,6 +668,7 @@ pub(crate) fn write_indexes(
     }
     if matches!(header.status.as_str(), "pending" | "running")
         && !crate::worker_job::owns_conversation_task(&header.task_id)
+        && !crate::orchestration::text_role::is_task_id(&header.task_id)
     {
         database.entity_put(
             transaction,
@@ -777,7 +778,44 @@ pub(crate) fn checkpoint(
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
 ) -> io::Result<Vec<u8>> {
     if crate::orchestration::text_role::is_task_id(task_id) {
-        return Err(invalid_input("orchestration role checkpoints require the role authority"));
+        let incoming: Value = serde_json::from_slice(&value_json)
+            .map_err(|_| invalid_input("invalid orchestration role checkpoint"))?;
+        let status = incoming["status"].as_str().unwrap_or_default();
+        let terminal = matches!(status, "done" | "error" | "aborted");
+        if (!terminal && status != "running")
+            || incoming["conv_id"] != ""
+            || guard.is_none_or(|guard| {
+                guard.require_parent
+                    || guard.tool_effect_intent.is_some()
+                    || guard.cache_settings_requested()
+            })
+        {
+            return Err(invalid_input("invalid orchestration role checkpoint"));
+        }
+        let metadata = crate::worker_job::require_orchestration_role_claim(
+            database,
+            transaction,
+            task_id,
+            worker_claim,
+            terminal,
+        )?;
+        if incoming["metadata"]["model"] != metadata["model"]
+            || incoming["metadata"]["orchestrationTextRole"] != metadata["orchestrationTextRole"]
+        {
+            return Err(invalid_input(
+                "orchestration role checkpoint identity changed",
+            ));
+        }
+        return checkpoint_inner(
+            database,
+            transaction,
+            task_id,
+            value_json,
+            expected_version,
+            updated_at_ms,
+            guard,
+            false,
+        );
     }
     let worker_root = worker_root_for_task(database, transaction, task_id)?;
     let intent = guard.and_then(|guard| guard.tool_effect_intent.as_deref());
@@ -818,6 +856,24 @@ pub(crate) fn checkpoint(
         guard,
         false,
     )
+}
+
+pub(crate) fn orchestration_role_metadata(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    owner: u64,
+) -> io::Result<Option<Value>> {
+    let Some(header) = read_header(database, tx, task_id)? else {
+        return Ok(None);
+    };
+    if header.owner_user_id != owner || header.status != "running" {
+        return Ok(None);
+    }
+    let metadata = read_replay_projection(database, tx, task_id)?.metadata;
+    Ok(metadata["orchestrationTextRole"]
+        .is_object()
+        .then_some(metadata))
 }
 
 /// Initial headless result owned by the same transaction that admits its run and job.
@@ -1348,7 +1404,7 @@ pub(crate) fn abort(
     source: &str,
     requested_at_ms: u64,
 ) -> io::Result<Vec<u8>> {
-    if requested_user_id != transaction.owner_user_id() {
+    if requested_user_id != transaction.owner_user_id() || crate::orchestration::text_role::is_task_id(task_id) {
         return encode(
             &json!({"signaled": false, "changed": false}),
             "abort response failed",
@@ -1495,7 +1551,9 @@ pub(crate) fn recover_running(
             // Older versions indexed every live task. Retire only this
             // derived restart entry; the claim/domain retains durable state.
             last_task_id = task_id.to_owned();
-            if crate::worker_job::owns_conversation_task(task_id) {
+            if crate::worker_job::owns_conversation_task(task_id)
+                || crate::orchestration::text_role::is_task_id(task_id)
+            {
                 database.entity_delete(transaction, live_key(transaction, task_id)?)?;
                 continue;
             }

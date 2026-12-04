@@ -1122,7 +1122,7 @@ fn parse_message_page(
     Ok((start, total))
 }
 
-async fn get_document(
+pub(super) async fn get_document(
     routes: &NativeRoutes,
     conv_id: &str,
     user_id: i64,

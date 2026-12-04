@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 
 const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
+mod debug_messages;
 mod stop;
 mod turn_submit;
 
@@ -164,7 +165,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    _query: Option<&str>,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
@@ -373,7 +374,9 @@ pub(crate) async fn handle(
                     Ok(o) => o,
                     Err(r) => return Some(r),
                 };
-            let doc = match load_conversation_meta(routes, owner, &conv_id, true).await {
+            let mut doc = match super::conversations::get_document(routes, &conv_id, owner, 0, None)
+                .await
+            {
                 Ok(Some(d)) => d,
                 Ok(None) => {
                     return Some(v4_not_found(
@@ -385,28 +388,23 @@ pub(crate) async fn handle(
                 }
                 Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
             };
-            let msgs = doc
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if msgs.is_empty() {
-                return Some(v4_conditional_read_response(
+            let Some(Value::Array(messages)) = doc.remove("messages") else {
+                return Some(v4_internal_error(
                     method,
-                    headers,
-                    &json!({
-                        "messages": [],
-                        "count": 0,
-                        "approx": true,
-                        "contextManifest": {
-                            "totalMessages": 0,
-                            "includedMessages": 0,
-                        },
-                    }),
+                    "Conversation messages are malformed",
+                    path,
                     request_id,
                 ));
-            }
-            None
+            };
+            let system_prompt = super::query_param(query, "systemPrompt").unwrap_or_default();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                debug_messages::reconstruct(&messages, owner, &system_prompt)
+            })
+            .await;
+            Some(match snapshot {
+                Ok(value) => v4_conditional_read_response(method, headers, &value, request_id),
+                Err(_) => v4_internal_error(method, "Diagnostic snapshot failed", path, request_id),
+            })
         }
         ConvExtRoute::GenerateTitle(conv_id) => {
             let owner =

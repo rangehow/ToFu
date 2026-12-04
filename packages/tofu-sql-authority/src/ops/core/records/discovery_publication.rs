@@ -28,11 +28,21 @@ pub(super) fn verify(session: &Session<'_>, user: u64, task: &str, terminal: &Va
     let Some((claim, 1)) = lock(session, OWNERS, &key)? else {
         return rejected();
     };
+    check_exited(&claim)?;
+    if evidence.has_review_transition() {
+        let Some(mut review) = evidence.review_journal(user, task, key, &run, &budget, &claim, hash) else {
+            return rejected();
+        };
+        let prefix = review.key_prefix().to_owned();
+        read_journal(session, &prefix, |row| review.observe(row))?;
+        if !review.fully_settled(evidence.total_tokens) {
+            return rejected();
+        }
+        return Ok(());
+    }
     let Some(mut journal) = evidence.journal(user, task, key, &run, &budget, &claim, hash) else {
         return rejected();
     };
-    check_exited(&claim)?;
-
     let prefix = journal.key_prefix().to_owned();
     read_journal(session, &prefix, |row| journal.observe(row))?;
     if journal.finish(&evidence) {

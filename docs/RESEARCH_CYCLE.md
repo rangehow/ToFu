@@ -1145,8 +1145,15 @@ reserving the next physical ordinal against the same budget. Each batch adds
 one retained response and two physical journal rows. A fixture with 26 papers
 charges 178 tokens for the first 25 and 94 tokens for the remaining paper.
 A lost usage receipt leaves its intent pending and prevents advancing to the
-next batch. Multi-batch reduction and synthesis, as well as evidence
-verification, still need native recovery paths.
+next batch. When all map batches are acknowledged and the ordered summaries
+exceed the existing hierarchy bound, resume can dispatch the first reduce
+group. The resident uses the Rust hierarchy planner, retains the original
+paper IDs deterministically, and settles the response with the original
+producer and budget. A fixture covering 151 papers settles seven maps for
+1,246 tokens before the first reduce group of four summaries adds 94 tokens.
+The group adds one retained response and two physical journal rows. An
+unconfirmed request is held without replay. Later groups, additional reduction
+levels, multi-batch synthesis, and evidence verification remain open.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

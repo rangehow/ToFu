@@ -496,7 +496,8 @@ Writing the destination tree in place was rejected because interruption could
 make a partially populated tree available under a switched binding. The
 persistent layout is one resource-change record per review, one zero-byte
 lease inode per migrated binding, and the files the operator chose to copy.
-The version stores counts and one SHA-256 digest for the tree. Only an
+The route fixture measured 845 JSON bytes for its settled move. The version
+stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
 leave a private `.tofu-migration-*` directory beside the target.

@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 // batch.assignmentIds.maxItems in contracts/project_dispatch_v1.schema.json.
-const MAX_BATCH_ASSIGNMENTS: usize = 8;
+pub const MAX_BATCH_ASSIGNMENTS: usize = 8;
 
 use serde_json::{json, Value};
 

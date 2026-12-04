@@ -401,6 +401,7 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 #[derive(Clone, Debug)]
 pub struct AttemptDispatchWorkerRequest {
     pub attempt_id: String,
+    pub project_assignment: Option<String>,
     pub user_id: u64,
     pub principal: Value,
     pub tenant_label: String,
@@ -5807,6 +5808,7 @@ pub(crate) fn create_pair(
             &AttemptDispatchWorkerRequest {
                 attempt_id: request.output_attempt_id.clone(),
                 user_id: owner,
+                project_assignment: None,
                 principal: json!({
                     "kind": "user", "subject_id": format!("user:{owner}"),
                     "owner_user_id": owner, "tenant_id": null, "scopes": [],
@@ -11954,6 +11956,12 @@ pub(crate) fn attempt_dispatch_worker(
     else {
         return encode_response(&Value::Null);
     };
+    if let Some(assignment_id) = &request.project_assignment {
+        project_birth::check_queue_association(
+            database, transaction, &loaded.document, &loaded.conversation_id,
+            assignment_id, &request.principal["tenant_id"],
+        )?;
+    }
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
     let job_payload = json!({
         "contract": "tofu.conversation-attempt-job/v1",

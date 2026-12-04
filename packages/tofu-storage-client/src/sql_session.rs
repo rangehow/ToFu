@@ -344,13 +344,13 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if operation == "knowledge.document.patch"
             && payload.get("expected_sha256").is_some_and(Value::is_string)
-            && matches!((
-                payload.get("expected_scope").and_then(Value::as_str),
-                payload.get("updates").and_then(|updates| updates.get("scope")).and_then(Value::as_str),
-            ) {
-                (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment")) => true,
-                _ => false,
-            }
+            && matches!(
+                (
+                    payload.get("expected_scope").and_then(Value::as_str),
+                    payload.get("updates").and_then(|updates| updates.get("scope")).and_then(Value::as_str),
+                ),
+                (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment"))
+            )
         {
             Some("command")
         } else if role_operation.is_some() {

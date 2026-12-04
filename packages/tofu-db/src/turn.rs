@@ -336,7 +336,7 @@ pub(crate) struct BranchDeleteRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct AttendedRegenerateDispatch {
+pub struct AttendedAttemptDispatch {
     pub principal: Value,
     pub tenant_label: String,
     pub conversation_revision: u64,
@@ -345,7 +345,7 @@ pub struct AttendedRegenerateDispatch {
 
 #[derive(Clone, Debug)]
 pub struct AttemptCreateRequest {
-    pub attended_dispatch: Option<AttendedRegenerateDispatch>,
+    pub attended_dispatch: Option<AttendedAttemptDispatch>,
     pub conversation_id: String,
     pub turn_id: String,
     pub attempt_id: String,
@@ -397,7 +397,7 @@ fn attended_discard_review(
     request: &AttemptCreateRequest,
     target: &Value,
     rows: &BTreeMap<String, DeleteTurnRow>,
-    dispatch: &AttendedRegenerateDispatch,
+    dispatch: &AttendedAttemptDispatch,
 ) -> io::Result<Option<Value>> {
     let acknowledged = request.discard_later_turn_ids.as_ref();
     if rows.is_empty() && acknowledged.is_none_or(BTreeSet::is_empty) {
@@ -13681,6 +13681,63 @@ fn attempt_resume_anchor(
     Ok(anchor)
 }
 
+fn attended_continue_checkpoint(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &AttemptCreateRequest,
+    turn: &Value,
+    anchor: &Map<String, Value>,
+    source: Option<&Value>,
+) -> io::Result<String> {
+    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for Continue");
+    let source = source.ok_or_else(unavailable)?;
+    let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
+    let task_id = format!("conversation-attempt:{source_id}");
+    if turn["status"] != "interrupted" || source["status"] != "interrupted"
+        || source["taskId"] != task_id || source["operation"] != "generate"
+        || !(anchor.is_empty() || anchor.get("type") == Some(&json!("replay_only")))
+        || json_truthy(&turn["projection"]["content"])
+        || turn["projection"]["usageComplete"] == false
+        || json_truthy(&turn["settlement"]["error"]["unknownEffects"])
+        || json_truthy(&turn["projection"]["error"]["unknownEffects"])
+    {
+        return Err(unavailable());
+    }
+    let source_document = read_attempt_document(database, transaction, source_id)?.ok_or_else(unavailable)?;
+    let source_config = source_document.get("_config").ok_or_else(unavailable)?;
+    let source_identity = &source_config["_conversationExecutionIdentity"];
+    let principal = &request.attended_dispatch.as_ref().ok_or_else(unavailable)?.principal;
+    if source_identity["attended"] != true
+        || source_identity["principal"]["kind"] != "user"
+        || source_identity["principal"]["owner_user_id"] != principal["owner_user_id"]
+        || source_identity["principal"]["tenant_id"] != principal["tenant_id"]
+        || source_config.get("_projectDispatchAdmission").is_some()
+    {
+        return Err(unavailable());
+    }
+    let archive_id = format!("ckpt-{source_id}");
+    let bytes = crate::compaction_archive::get(database, transaction, &crate::compaction_archive::GetRequest {
+        conversation_id: request.conversation_id.clone(),
+        archive_id: archive_id.clone(),
+        archive_scope: String::new(),
+        include_messages: false,
+        include_post_messages: false,
+    })?.ok_or_else(unavailable)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid_data("Could not decode the Continue checkpoint"))?;
+    let archive = &value["archive"];
+    let receipt = &archive["receipt"];
+    if archive["resultStatus"] != "completed" || archive["taskId"] != task_id
+        || receipt["attemptId"] != source_id || receipt["turnId"] != request.turn_id
+        || receipt["implementation"] != "suspended_working_context" || receipt["trigger"] != "checkpoint"
+        || receipt["resumeWitness"]["version"] != 1 || receipt["resumeWitness"]["turnId"] != request.turn_id
+        || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
+    {
+        return Err(unavailable());
+    }
+    Ok(archive_id)
+}
+
 fn attempt_later_turns(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -13778,7 +13835,7 @@ pub(crate) fn attempt_create(
             .map_err(|_| invalid_data("attempt replay response is malformed"))?;
         if request.attended_dispatch.is_some()
             && (attempt["turnId"] != request.turn_id
-                || attempt["operation"] != "regenerate"
+                || attempt["operation"] != request.operation
                 || attempt["taskId"] != format!("conversation-attempt:{existing_attempt_id}"))
         {
             return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
@@ -13822,17 +13879,14 @@ pub(crate) fn attempt_create(
         }
         response.insert(
             "deletedTurnIds".to_owned(),
-            Value::Array(
-                tombstones_at(
-                    database,
-                    transaction,
-                    &request.conversation_id,
-                    attempt_created_at,
-                )?
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-            ),
+            if request.attended_dispatch.is_some() && request.operation == "continue" {
+                Value::Array(Vec::new())
+            } else {
+                Value::Array(
+                    tombstones_at(database, transaction, &request.conversation_id, attempt_created_at)?
+                        .into_iter().map(Value::String).collect(),
+                )
+            },
         );
         return encode_response(&Value::Object(response));
     }
@@ -13889,6 +13943,13 @@ pub(crate) fn attempt_create(
         attempt_source(database, transaction, &public, current_revision)?;
     let anchor =
         attempt_resume_anchor(&public, &request.operation, request.resume_anchor.as_ref())?;
+    let checkpoint = if request.attended_dispatch.is_some() && request.operation == "continue" {
+        Some(attended_continue_checkpoint(
+            database, transaction, request, &public, &anchor, current_attempt.as_ref(),
+        )?)
+    } else {
+        None
+    };
     let later_rows = attempt_later_turns(database, transaction, &request.conversation_id, &public)?;
     let discarded_rows = if request.operation == "regenerate" {
         later_rows
@@ -14210,7 +14271,7 @@ pub(crate) fn attempt_create(
         &request.turn_id,
         &request.attempt_id,
     );
-    if request.attended_dispatch.is_some() {
+    if request.attended_dispatch.is_some() && request.operation == "regenerate" {
         // The resident worker rebuilds the prompt from the parent of a fresh reply.
         accepted_config.remove("_resumeSource");
     } else {
@@ -14221,6 +14282,12 @@ pub(crate) fn attempt_create(
             "status": current_attempt.as_ref().and_then(|value| value.get("status")).and_then(Value::as_str).unwrap_or(""),
             "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
         }));
+    }
+    accepted_config.remove("_attendedCheckpointContinue");
+    if let Some(archive_id) = checkpoint {
+        accepted_config.insert("_attendedCheckpointContinue".to_owned(), Value::Bool(true));
+        accepted_config.remove("checkpointArchiveId");
+        accepted_config.insert("_checkpointArchiveId".to_owned(), Value::String(archive_id));
     }
     let attempt_document = Map::from_iter([
         (

@@ -30,7 +30,7 @@ const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
 mod debug_messages;
 mod stop;
-mod turn_regenerate;
+mod turn_attempt;
 mod turn_submit;
 
 enum ConvExtRoute {
@@ -448,11 +448,11 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            if parsed.get("operation").and_then(Value::as_str) == Some("regenerate") {
+            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue")) {
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                return Some(turn_regenerate::submit(
+                return Some(turn_attempt::submit(
                     routes, method, path, request_id, principal, owner, &conv_id, &turn_id, parsed,
                     request_started_at_ms,
                 ).await);

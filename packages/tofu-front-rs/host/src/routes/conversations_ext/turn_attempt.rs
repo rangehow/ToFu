@@ -1,4 +1,4 @@
-//! Route ordinary human reply regeneration to the atomic Attempt admission.
+//! Admit an ordinary human reply Attempt with its durable worker job.
 
 use tofu_conversation_sync::command_policy::{
     validate_create_attempt_request, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
@@ -27,7 +27,7 @@ pub(super) async fn submit(
             method,
             StatusCode::NOT_IMPLEMENTED,
             "execution_operation_unsupported",
-            "This Turn requires its declared regeneration owner",
+            "This Turn requires its declared execution owner",
             path,
             request_id,
         )
@@ -37,6 +37,13 @@ pub(super) async fn submit(
         Ok(value) => value,
         Err((_, message)) => return bad_request(&message),
     };
+    let operation = normalized["operation"]
+        .as_str()
+        .expect("validated operation");
+    let regenerate = operation == "regenerate";
+    if !regenerate && !parsed.get("resumeAnchor").is_some_and(Value::is_object) {
+        return bad_request("Continue requires the advertised resumeAnchor");
+    }
     let Some(command) = normalized["commandId"]
         .as_str()
         .filter(|id| !id.is_empty() && id.trim() == *id && id.chars().count() <= 256)
@@ -55,6 +62,13 @@ pub(super) async fn submit(
     let acknowledged = normalized
         .get("discardLaterTurnIds")
         .filter(|ids| !ids.is_null());
+    if !regenerate
+        && acknowledged
+            .and_then(Value::as_array)
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        return bad_request("Continue preserves later Turns");
+    }
     let review_revision = config
         .get("discardLaterTurnsReviewRevision")
         .and_then(Value::as_u64);
@@ -67,6 +81,24 @@ pub(super) async fn submit(
     }
     let input = match parsed.get("inputUpdate") {
         None | Some(Value::Null) => None,
+        Some(Value::Object(input)) if !regenerate => {
+            if input.len() != 1
+                || !input.get("contextSnapshot").is_some_and(|context| {
+                    context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
+                })
+            {
+                return bad_request("Continue accepts only a contextSnapshot refresh");
+            }
+            let Some(revision) = parsed
+                .get("expectedInputProjectionRevision")
+                .and_then(Value::as_u64)
+            else {
+                return bad_request(
+                    "expectedInputProjectionRevision is required for a context refresh",
+                );
+            };
+            Some((Value::Object(input.clone()), revision))
+        }
         Some(Value::Object(input)) => {
             if [
                 "images",
@@ -183,8 +215,8 @@ pub(super) async fn submit(
         "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,
         "expected_conversation_revision":conversation_revision,
         "expected_projection_revision":projection_revision,
-        "operation":"regenerate", "dispatch_mode":"conversation_executor",
-        "target_actor":"assistant", "target_kind":"reply",
+        "operation":operation, "dispatch_mode":"conversation_executor",
+        "target_actor":regenerate.then_some("assistant"), "target_kind":regenerate.then_some("reply"),
         "resume_anchor":parsed.get("resumeAnchor"),
         "input_update":input.as_ref().map(|(projection, _)| projection),
         "expected_input_projection_revision":input.as_ref().map(|(_, revision)| revision),
@@ -192,13 +224,16 @@ pub(super) async fn submit(
         "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
     });
     let receipt_id = format!(
-        "conversation-regenerate:{}",
+        "conversation-{operation}:{}",
         sha256_hex(format!("{conversation_id}\n{turn_id}\n{command}").as_bytes())
     );
     match routes
         .command(
             "turn.attempt.create",
-            payload.as_object().expect("regenerate payload").clone(),
+            payload
+                .as_object()
+                .expect("attended attempt payload")
+                .clone(),
             Some(receipt_id),
         )
         .await
@@ -228,7 +263,7 @@ pub(super) async fn submit(
             method,
             StatusCode::CONFLICT,
             &error.code,
-            "Conversation Turn changed before regeneration",
+            "Conversation Turn changed before the Attempt could start",
             path,
             request_id,
         ),

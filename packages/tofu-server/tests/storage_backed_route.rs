@@ -2177,3 +2177,6 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool) {
         .iter()
         .any(|m| m["_isCompactionSummary"] == true));
 }
+
+#[path = "support/checkpoint_continue.rs"]
+mod checkpoint_continue;

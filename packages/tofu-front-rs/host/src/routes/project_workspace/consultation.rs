@@ -8,7 +8,7 @@ use tofu_contracts::project_dispatch::{
     result_revision, text_references, DependencyScope, TextDependency, TextDependencyGraph,
 };
 use tofu_project::dispatch_repo_core::{
-    svc_build_view, svc_project_result, svc_validate_bound_exec,
+    repo_record_review_apply, svc_build_view, svc_project_result, svc_validate_bound_exec,
 };
 use tofu_project::dispatch_retry::{
     plan_assignment_retry, plan_batch_retry, AssignmentRetry, OwnedConversation, RetryEvidence,
@@ -414,10 +414,10 @@ impl Dispatch<'_> {
         Ok(("accepted", view))
     }
 
-    async fn assignment_view(&self, row: &Value) -> Result<Value, Error> {
+    async fn execution(&self, row: &Value, include_config: bool) -> Result<Option<(Value, Value)>, Error> {
         let association = &row["execution"];
         if association.is_null() {
-            return Ok(assignment_view(row, &Value::Null));
+            return Ok(None);
         }
         let recipient = row["request"]["recipientId"]
             .as_str()
@@ -428,6 +428,7 @@ impl Dispatch<'_> {
                 "turn.attempt.get",
                 object(json!({
                     "user_id":self.principal.owner,"attempt_id":association["attemptId"],
+                    "include_execution_config":include_config,
                 })),
             )
             .await?;
@@ -435,18 +436,75 @@ impl Dispatch<'_> {
             "user_id":self.principal.owner,"conversation_id":recipient,"turn_id":association["turnId"],
         }))).await?;
         if attempt.is_null() || turn.is_null() {
-            return Ok(assignment_view(row, &Value::Null));
+            return Ok(None);
         }
         svc_validate_bound_exec(&turn, &attempt, association, recipient)
             .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
-        let revision = result_revision(&turn);
-        let execution = json!({
-            "turnId":association["turnId"],"attemptId":association["attemptId"],
-            "taskId":attempt["taskId"].as_str().unwrap_or(""),
-            "status":cont_execution_status(&attempt, &turn, "lead_hold"),
-            "resultRevision":revision,"result":svc_project_result(&turn["projection"], false, None),
-        });
-        Ok(assignment_view(row, &execution))
+        Ok(Some((attempt, turn)))
+    }
+
+    async fn assignment_view(&self, row: &Value) -> Result<Value, Error> {
+        let Some((attempt, turn)) = self.execution(row, false).await? else {
+            return Ok(assignment_view(row, &Value::Null));
+        };
+        Ok(assignment_view(row, &execution_view(&attempt, &turn)))
+    }
+
+    async fn review(&self, id: &str, input: &Map<String, Value>) -> Result<Value, Error> {
+        let positive = |field| input[field].as_i64().filter(|revision| *revision > 0)
+            .ok_or(Error::InvalidInput);
+        let expected_revision = positive("expectedRevision")?;
+        let result_revision = positive("resultRevision")?;
+        let decision = input["decision"].as_str()
+            .filter(|decision| matches!(*decision, "accept" | "reject" | "rework"))
+            .ok_or(Error::InvalidInput)?;
+        let note = input["note"].as_str().filter(|note| note.chars().count() <= 2048)
+            .ok_or(Error::InvalidInput)?;
+        let envelope = self.document("assignments", id).await?;
+        let row = &envelope["value"];
+        self.require_owner(row)?;
+        if row["grant"]["revoked"] != false {
+            return Err(Error::Refused(RetryRefusal::Revoked));
+        }
+        if row["grant"]["revision"] != expected_revision {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        let Some((attempt, turn)) = self.execution(row, true).await? else {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        };
+        if !supported(row, true) || !attempt["config"]["_projectConsultationV1"].is_string() {
+            return Err(Error::Unsupported);
+        }
+        let execution = execution_view(&attempt, &turn);
+        tofu_project::deep_retire_part4::pd_svc_check_review_precheck(
+            &execution, &json!(result_revision),
+        ).map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
+        if turn["currentAttemptId"] != attempt["attemptId"] {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        let updated = repo_record_review_apply(row, decision, note, result_revision, expected_revision)
+            .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))?;
+        if &updated != row {
+            let version = envelope["version"].as_u64()
+                .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+            let payload = json!({
+                "user_id":self.principal.owner,"project_path":self.project,
+                "turn_witnesses":[{
+                    "conversation_id":turn["conversationId"],"turn_id":turn["turnId"],
+                    "attempt_id":turn["currentAttemptId"],"projection_revision":turn["projectionRevision"],
+                    "status":turn["status"],
+                }],
+                "changes":[{"collection":"assignments","id":id,"expected_version":version,"value":updated}],
+            });
+            let digest = Sha256::digest(payload.to_string().as_bytes());
+            let receipt = self.routes.command(
+                "project.dispatch.commit", object(payload), Some(format!("project-review:{digest:x}")),
+            ).await?;
+            if receipt["version"].as_u64() != version.checked_add(1) {
+                return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+        }
+        Ok(assignment_view(&updated, &execution))
     }
 
     async fn assignment(&self, id: &str) -> Result<Value, Error> {
@@ -547,6 +605,56 @@ fn assignment_view(row: &Value, execution: &Value) -> Value {
     svc_build_view(row, execution, &Value::Null, None, None, false, false)
 }
 
+fn execution_view(attempt: &Value, turn: &Value) -> Value {
+    json!({
+        "turnId":turn["turnId"],"attemptId":attempt["attemptId"],
+        "taskId":attempt["taskId"].as_str().unwrap_or(""),
+        "status":cont_execution_status(attempt, turn, "lead_hold"),
+        "resultRevision":result_revision(turn),"result":svc_project_result(&turn["projection"], false, None),
+    })
+}
+
+fn context<'a>(
+    routes: &'a NativeRoutes,
+    auth: &'a AuthContext,
+    input: &Map<String, Value>,
+    text_dependencies: bool,
+) -> Result<Dispatch<'a>, Error> {
+    let raw_path = input["projectPath"].as_str()
+        .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
+        .ok_or(Error::InvalidInput)?;
+    Ok(Dispatch {
+        routes,
+        project: expand_user_abs(raw_path).to_string_lossy().into_owned(),
+        principal: RetryPrincipal {
+            owner: auth.owner_user_id.ok_or(Error::Refused(RetryRefusal::Forbidden))?,
+            tenant: auth.tenant_id.as_deref(),
+            human: true,
+            chat_scope: auth.has_scope("chat"),
+        },
+        now: now_seconds(),
+        text_dependencies,
+    })
+}
+
+pub(super) async fn review(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    input: &Map<String, Value>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let result = async {
+        let id = identity(&input["assignmentId"])?;
+        context(routes, auth, input, false)?.review(id, input).await
+    }.await;
+    match result {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(error) => error.problem(method, path, request_id),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch(
     routes: &NativeRoutes,
@@ -560,30 +668,13 @@ pub(super) async fn dispatch(
 ) -> Response<BoxBody> {
     let result = async {
         let id = identity(&input[id_field])?;
-        let raw_path = input["projectPath"]
-            .as_str()
-            .filter(|text| !text.trim().is_empty() && !text.contains('\0'))
-            .ok_or(Error::InvalidInput)?;
         let capability = routes.query("system.schema_version", Map::new()).await?;
         if capability["projectConsultationDispatch"] != 1
             || (capability["projectConsultationOwnerOnly"] == true && auth.tenant_id.is_some())
         {
             return Err(Error::Unsupported);
         }
-        let context = Dispatch {
-            routes,
-            project: expand_user_abs(raw_path).to_string_lossy().into_owned(),
-            principal: RetryPrincipal {
-                owner: auth
-                    .owner_user_id
-                    .ok_or(Error::Refused(RetryRefusal::Forbidden))?,
-                tenant: auth.tenant_id.as_deref(),
-                human: true,
-                chat_scope: auth.has_scope("chat"),
-            },
-            now: now_seconds(),
-            text_dependencies: capability["projectConsultationTextDependencies"] == 1,
-        };
+        let context = context(routes, auth, input, capability["projectConsultationTextDependencies"] == 1)?;
         if batch {
             context.batch(id).await
         } else {

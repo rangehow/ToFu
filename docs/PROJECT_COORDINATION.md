@@ -8255,6 +8255,9 @@ result changes can defer an unborn assignment without revoking evidence a
 born worker already consumed. A predecessor Stop or revoked grant still
 fences a born descendant. The shared contract uses owned Turn metadata
 and settled model receipts, so these checks do not load prior result text.
+The public consultation review endpoint writes the immutable decision against
+the exact completed result. It commits the assignment version and the Turn
+witness together, and an exact retry reads back the existing review.
 
 Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.

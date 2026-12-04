@@ -4791,7 +4791,23 @@ fn exercise_fenced_project_consultation(
             }]
         }).as_object(), Some(nonce), None).unwrap();
     };
-    review("consult", "accept", revision, "review-prerequisite");
+    if let Some(http) = &http {
+        let review_request = json!({
+            "projectPath":project,"assignmentId":"consult","expectedRevision":2,
+            "decision":"accept","note":"","resultRevision":revision,
+        });
+        let endpoint = "/api/v4/project/coordination/assignments/review";
+        let mut stale = review_request.clone();
+        stale["resultRevision"] = json!(revision + 1);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(stale), 409);
+        let accepted = http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request.clone()), 200);
+        assert_eq!(accepted["data"]["review"]["decision"], "accept");
+        let version = read_assignment(&client, "consult")["version"].clone();
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
+        assert_eq!(read_assignment(&client, "consult")["version"], version);
+    } else {
+        review("consult", "accept", revision, "review-prerequisite");
+    }
     let dependent_attempt = if let Some(http) = &http {
         let accepted = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
         assert_eq!(accepted["data"]["dispatch"], "accepted", "{accepted}");

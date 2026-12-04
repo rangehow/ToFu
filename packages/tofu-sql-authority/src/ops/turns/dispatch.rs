@@ -294,7 +294,13 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let now = integer(payload, "now_ms", None, Some(0), Some(MAX_CLOCK_MS))?;
+    let project_assignment = payload.get("project_assignment").map(|_| required_text(payload, "project_assignment", 128)).transpose()?;
+    let now = if project_assignment.is_some() {
+        if payload.contains_key("now_ms") { return fail("database_protocol_error", "Project queue admission uses authority time"); }
+        now_ms()
+    } else {
+        integer(payload, "now_ms", None, Some(0), Some(MAX_CLOCK_MS))?
+    };
     let priority = integer(payload, "priority", Some(100), Some(0), Some(1000))?;
     let task_id = format!("conversation-attempt:{attempt_id}");
     session.lock_key("attempt_dispatch", &attempt_id);
@@ -313,6 +319,12 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
         return Ok(Value::Null);
     };
     let principal = dispatch_principal(payload, user_id)?;
+    if let Some(assignment) = project_assignment {
+        if column_text(turn.get("current_attempt_id")) != attempt_id {
+            return fail("database_conflict", "Project Attempt is no longer current");
+        }
+        super::project_birth::check_queue_association(session, user_id, &attempt, &assignment, principal.tenant_id.as_deref())?;
+    }
     let job_payload = json!({
         "contract": JOB_CONTRACT,
         "conversationId": column_str(attempt.get("conversation_id")),

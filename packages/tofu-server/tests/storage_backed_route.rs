@@ -1150,7 +1150,7 @@ esac
 
 #[test]
 fn compact_detects_empty_conversation_from_real_storage_metadata() {
-    use tofu_storage_client::{ClientConfig, StorageV2Client};
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
     let directory = scratch("empty-compaction");
     let database = Arc::new(Mutex::new(
@@ -1165,6 +1165,7 @@ fn compact_detects_empty_conversation_from_real_storage_metadata() {
         Some(1),
     ))
     .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let conversation = "empty-compact-conversation";
     let create = json!({"conv_id":conversation, "title":"Empty compaction fixture"});
     client

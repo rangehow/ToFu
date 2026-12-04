@@ -4,6 +4,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 
+#[path = "research_discovery_resident.rs"]
+mod resident_review;
+
 fn digest(value: &Value) -> String {
     let mut value = value.clone();
     value.sort_all_objects();
@@ -95,6 +98,29 @@ enum Scenario {
     OldPaidEvaluation,
     ReviewDispatch,
     ReviewPublish,
+    ResidentReview,
+    ResidentUnknownUsage,
+    ResidentFirstReview,
+}
+
+impl Scenario {
+    fn is_review(self) -> bool {
+        matches!(
+            self,
+            Self::ReviewDispatch
+                | Self::ReviewPublish
+                | Self::ResidentReview
+                | Self::ResidentUnknownUsage
+                | Self::ResidentFirstReview
+        )
+    }
+
+    fn runs_worker(self) -> bool {
+        matches!(
+            self,
+            Self::ResidentReview | Self::ResidentUnknownUsage | Self::ResidentFirstReview
+        )
+    }
 }
 
 fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
@@ -118,7 +144,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     std::fs::write(&config, connection.to_string()).unwrap();
     let storage = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
     storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    let server = start_server_at_connection(root, connection, |_, command| {
+    let server = start_server_at_connection(root.clone(), connection, |_, command| {
         command
             .env("TOFU_PROCESS_ROLE", "api")
             .env_remove("TOFU_PROJECT_PATH");
@@ -145,9 +171,10 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     let run_key = format!("1:{task}");
     let identity = json!({"created_at":10,"direction":"Synthetic corpus comparison","lang":"en",
         "request":{"model":"fixture"},"task_id":task});
+    let max_tokens = if scenario.runs_worker() { 10_000 } else { 100 };
     let budget = json!({"schema_version":1,"owner_user_id":1,"task_id":task,
         "source_identity_sha256":digest(&identity),
-        "execution_limits":{"max_tokens":100,"max_tool_calls":null,"deadline":null}});
+        "execution_limits":{"max_tokens":max_tokens,"max_tool_calls":null,"deadline":null}});
     let binding_digest = digest(&budget);
     let key_tail = format!("{:x}", Sha256::digest(task.as_bytes()));
     let budget_key = format!("1:{key_tail}");
@@ -156,11 +183,16 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     record["status"] = json!("running");
     record["updated_at"] = json!(11);
     record["checkpoint"] = json!({"version":1,"stages":{}});
-    if matches!(scenario, Scenario::ReviewDispatch | Scenario::ReviewPublish) {
+    if scenario.is_review() {
         record["research_progress"] = json!({"schema_version":1,"run_id":task,
             "stage":"ideate","activity":"stage_done"});
+        let judges = if scenario == Scenario::ResidentFirstReview {
+            1
+        } else {
+            2
+        };
         record["checkpoint"]["evaluation_plan_v1"] = json!({
-            "model":"fixture","primary_judges":2,"budget_binding_digest":binding_digest,
+            "model":"fixture","primary_judges":judges,"budget_binding_digest":binding_digest,
             "previous_attempt_ordinal":3
         });
     }
@@ -192,7 +224,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     ] {
         if scenario == Scenario::Publish || name != "evaluate" {
             let mut artifact = artifact;
-            if scenario == Scenario::ReviewPublish && name == "ideate" {
+            if (scenario == Scenario::ReviewPublish || scenario.runs_worker()) && name == "ideate" {
                 artifact["accepted"] = json!([{"idea":"Compare both controlled methods"}]);
             }
             record["checkpoint"]["stages"][name] = json!({"ok":true,"checkpoint_version":version,
@@ -231,7 +263,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     let mut consumed = 0;
     let mut final_receipt = None;
     for (ordinal, tokens) in [(1, 7), (2, 8), (3, 5), (4, 3)] {
-        if ordinal == 4 && matches!(scenario, Scenario::ReviewDispatch | Scenario::ReviewPublish) {
+        if ordinal == 4 && scenario.is_review() {
             break;
         }
         for phase in ["dispatch_intent", "settled"] {
@@ -257,6 +289,21 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
     let path = format!("/api/v4/research/records/{task}/resume");
     let resume = || request_with_body(server.address, "POST", &path, None, "{}");
     let before = get("research.runs.v1", &run_key);
+    if scenario.runs_worker() {
+        old.kill().unwrap();
+        old.wait().unwrap();
+        resident_review::verify(
+            &root,
+            &server,
+            &config,
+            &storage,
+            &before,
+            &binding_digest,
+            task,
+            scenario == Scenario::ResidentUnknownUsage,
+        );
+        return;
+    }
     if scenario == Scenario::ReviewPublish {
         use tofu_research::research::evaluation_resume::{
             FrozenReviewPolicy, InitialReview, JudgeEvidence, JudgeReceipt, ReviewProgress,

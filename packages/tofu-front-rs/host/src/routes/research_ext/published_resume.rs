@@ -10,12 +10,10 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::research_review_dispatch::{ReviewState, STATE as REVIEW_STATE};
-use tofu_research::research::evaluation_resume::{
-    FrozenReviewPolicy, InitialReview, JudgeEvidence, JudgeReceipt, ReviewProgress,
-};
+use tofu_contracts::research_review_dispatch::{review_job_id, JOB_KIND};
+use tofu_research::research::evaluation_resume::{retained_review_progress, ReviewProgress};
 use tofu_research::research::published_resume::{
-    prepare_atomic_publication, published_discovery_result, PublishedResumeError,
+    prepare_atomic_publication, publication_write, published_discovery_result, PublishedResumeError,
 };
 
 const INDEX_NAMESPACE: &str = "research.run_index.v1";
@@ -54,47 +52,6 @@ fn acknowledged(row: &Value, task: &str) -> bool {
     row["value"]["task_id"] == task
         && row["value"]["published_resume_v1"] == true
         && matches!(row["value"]["status"].as_str(), Some("done" | "degraded"))
-}
-
-fn completed_review(record: &Value) -> Option<Value> {
-    let state: ReviewState =
-        serde_json::from_value(record["checkpoint"][REVIEW_STATE].clone()).ok()?;
-    if state.pending.is_some() {
-        return None;
-    }
-    let retained = state
-        .settled
-        .into_iter()
-        .map(|entry| {
-            let receipt = entry.receipt;
-            let response = match receipt.response {
-                Value::String(text) => serde_json::from_str(&text).ok()?,
-                response => response,
-            };
-            Some(JudgeEvidence::Settled(JudgeReceipt {
-                slot: receipt.slot,
-                request_digest: receipt.request_digest,
-                attempt_ordinal: receipt.attempt_ordinal,
-                model: receipt.model,
-                usage: receipt.usage,
-                response,
-            }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let policy = FrozenReviewPolicy {
-        model: state.policy.model,
-        primary_judges: state.policy.primary_judges,
-        budget_binding_digest: state.policy.budget_binding_digest,
-        previous_attempt_ordinal: state.policy.previous_attempt_ordinal,
-    };
-    match InitialReview::prepare(record, policy)
-        .ok()?
-        .progress(&retained)
-        .ok()?
-    {
-        ReviewProgress::Checkpoint(checkpoint) => Some(checkpoint),
-        _ => None,
-    }
 }
 
 pub(super) async fn resume(
@@ -161,8 +118,115 @@ pub(super) async fn resume(
         return unsupported(method, path, request_id);
     }
     if budgeted && record["checkpoint"]["stages"]["evaluate"].is_null() {
-        if let Some(checkpoint) = completed_review(&record) {
-            record["checkpoint"]["stages"]["evaluate"] = checkpoint;
+        match retained_review_progress(&record) {
+            Ok(ReviewProgress::Checkpoint(checkpoint)) => {
+                record["checkpoint"]["stages"]["evaluate"] = checkpoint;
+            }
+            Ok(progress @ (ReviewProgress::Invoke(_) | ReviewProgress::AwaitingSettlement))
+                if routes
+                    .task_execution()
+                    .is_some_and(|port| port.supports_durable_research_review(owner)) =>
+            {
+                let queued = |deduped| {
+                    v4_json_response(
+                        method,
+                        StatusCode::ACCEPTED,
+                        &json!({"task_id":task,"queued":true,"deduped":deduped}),
+                        request_id,
+                    )
+                };
+                let lookup = Map::from_iter([
+                    ("user_id".into(), json!(owner)),
+                    ("task_kinds".into(), json!([JOB_KIND])),
+                ]);
+                let active = match routes.query("worker_job.active.list", lookup).await {
+                    Ok(active) => active,
+                    Err(error) => {
+                        return v4_storage_problem(method, &error, path, request_id, false)
+                    }
+                };
+                if active.as_array().is_some_and(|jobs| {
+                    jobs.iter().any(|job| {
+                        job["userId"] == owner
+                            && job["taskKind"] == JOB_KIND
+                            && job["taskId"].as_str().is_some_and(|id| {
+                                id.rsplit_once(':')
+                                    .and_then(|(_, version)| version.parse::<u64>().ok())
+                                    .is_some_and(|version| {
+                                        version > 0
+                                            && id == review_job_id(owner as u64, task, version)
+                                    })
+                            })
+                    })
+                }) {
+                    return queued(true);
+                }
+                if progress == ReviewProgress::AwaitingSettlement {
+                    if routes
+                        .query("record.get", record_lookup())
+                        .await
+                        .is_ok_and(|row| acknowledged(&row, task))
+                    {
+                        return success(true);
+                    }
+                    return conflict(
+                        method,
+                        path,
+                        request_id,
+                        "The Research review has an intent with unconfirmed usage",
+                    );
+                }
+                let job_id = review_job_id(owner as u64, task, version);
+                let payload = json!({
+                    "task_id":job_id,"user_id":owner,"task_kind":JOB_KIND,"idempotency_key":job_id,
+                    "now_ms":now_millis(),"payload":{"researchTaskId":task,"recordVersion":version}
+                });
+                let command = match random_hex(16) {
+                    Ok(nonce) => format!("research-review-enqueue:{nonce}"),
+                    Err(_) => {
+                        return v4_internal_error(
+                            method,
+                            "Cannot identify Research review dispatch",
+                            path,
+                            request_id,
+                        )
+                    }
+                };
+                return match routes
+                    .command(
+                        "worker_job.enqueue",
+                        payload.as_object().cloned().expect("job payload"),
+                        Some(command),
+                    )
+                    .await
+                {
+                    Ok(receipt)
+                        if receipt["job"]["taskId"] == job_id
+                            && matches!(
+                                receipt["job"]["status"].as_str(),
+                                Some("queued" | "running")
+                            ) =>
+                    {
+                        queued(receipt["created"] == false)
+                    }
+                    Ok(_)
+                        if routes
+                            .query("record.get", record_lookup())
+                            .await
+                            .is_ok_and(|row| acknowledged(&row, task)) =>
+                    {
+                        success(true)
+                    }
+                    Ok(_) => conflict(
+                        method,
+                        path,
+                        request_id,
+                        "The resident Research review has no active job or published receipt",
+                    ),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                };
+            }
+            _ => {}
         }
     }
     let mutation_time = now_millis();
@@ -238,42 +302,25 @@ pub(super) async fn resume(
             )
         }
     };
-    let status = if result["degraded"] == true {
-        "degraded"
-    } else {
-        "done"
-    };
-    record["status"] = json!(status);
-    record["result"] = result;
-    record["updated_at"] = json!(mutation_time.max(record["updated_at"].as_i64().unwrap_or(0)));
-    record["published_resume_v1"] = json!(true);
-    if let Some(fields) = record.as_object_mut() {
-        fields.remove("error");
-        fields.remove("failed_stage");
-        fields.remove("execution_limit_reason");
-    }
     let publishes_artifacts = publication.is_some();
-    let mut payload = Map::from_iter([
-        ("namespace".into(), json!(RUNS_NAMESPACE)),
-        ("key".into(), json!(key)),
-        ("user_id".into(), json!(owner)),
-        (
-            "expected_version".into(),
-            json!(if budgeted {
-                tofu_contracts::research_discovery::publication_protocol()
-            } else if publishes_artifacts {
-                "research-published-resume/v2"
-            } else {
-                "research-published-resume/v1"
-            }),
-        ),
-        ("research_resume_record_version".into(), json!(version)),
-        ("research_resume_index_version".into(), json!(index_version)),
-        ("value".into(), record),
-    ]);
-    if let Some(pair) = publication {
-        payload.insert("publication_pair".into(), pair);
-    }
+    let protocol = if budgeted {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if publishes_artifacts {
+        "research-published-resume/v2"
+    } else {
+        "research-published-resume/v1"
+    };
+    let payload = publication_write(
+        record,
+        result,
+        publication,
+        &key,
+        owner as u64,
+        version,
+        index_version,
+        protocol,
+        mutation_time,
+    );
     match routes
         .command("record.put", payload, Some(command_id))
         .await

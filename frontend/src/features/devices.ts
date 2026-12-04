@@ -74,7 +74,10 @@ export function _mountDevicesPage(): void {
         route(`devices/changes/${id}`);
       });
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
-      entry.close = openResourceChange(store, rest[0]!, closed);
+      entry.close = openResourceChange(store, rest[0]!, closed, allocationId => {
+        goToWorkspace('chat');
+        prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
+      });
     } else {
       entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
         {

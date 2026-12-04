@@ -2578,7 +2578,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        let builtins = super::tools::builtin_tool_schemas().into_keys().collect();
+        let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
+        builtins.extend(ProductionToolPort::resource_specs().into_iter()
+            .chain([ProductionToolPort::resource_execute_spec()])
+            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
         match super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
@@ -2594,6 +2597,18 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
+    let colab_config = ctx.data_root.join("config");
+    let colab_host = (resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config)
+        && colab_config.join("colab-oauth.json").is_file())
+        .then(|| ctx.mcp_client.clone()).flatten();
+    if resource_tools_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            ProductionToolPort::advertise_resources(specs, colab_host.is_some());
+        }
+    }
     let web_search_enabled =
         consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
@@ -2719,6 +2734,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if resource_tools_allowed {
+        tools = tools.with_resource_tools();
+        if let Some(host) = colab_host {
+            tools = tools.with_resource_execution(colab_config, host);
+        }
+    }
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {

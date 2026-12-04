@@ -14,7 +14,8 @@ fn semver_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)").expect("valid semver regex"))
 }
 
-pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+/// Read the numeric release version from a version string or Git tag.
+pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     let caps = semver_re().captures(tag.trim())?;
     let major = caps.get(1)?.as_str().parse::<u64>().ok()?;
     let minor = caps.get(2)?.as_str().parse::<u64>().ok()?;

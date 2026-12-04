@@ -203,7 +203,7 @@ fn existing_document(row: Option<Row>, missing: &str) -> OpResult<Value> {
     }
 }
 
-fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let row = session.fetch_one(
@@ -289,13 +289,20 @@ fn worker_job_active_list(session: &Session<'_>, payload: &Payload) -> OpResult<
 
 /// Generic producers cannot bypass automation's atomic job owners.
 fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if reserved_task_kinds().contains(&required_text(payload, "task_kind", 128)?) {
+    use crate::ops::workflows::text_role;
+    let kind = required_text(payload, "task_kind", 128)?;
+    if kind == text_role::TASK_KIND
+        || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
+    {
+        return fail("database_protocol_error", "Orchestration role jobs require their workflow authority");
+    }
+    if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
     }
     worker_job_enqueue_owned(session, payload)
 }
 
-fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let tenant_id = optional_text(payload, "tenant_id", 256)?;

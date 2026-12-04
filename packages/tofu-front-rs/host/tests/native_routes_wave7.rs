@@ -158,11 +158,17 @@ impl ApiStoragePort for Wave7MockStore {
                     .to_owned();
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let mut guard = self.records.lock().unwrap();
-                let next_ver = guard
+                let current = guard
                     .get(&(ns.clone(), key.clone()))
-                    .map_or(1, |(_, v)| v + 1);
-                guard.insert((ns, key), (val.clone(), next_ver));
-                Ok(json!({ "ok": true, "version": next_ver, "value": val }))
+                    .map_or(0, |(_, version)| *version);
+                if payload["expected_version"].as_i64().is_some_and(|expected| expected != current) {
+                    return Err(RouteStorageError::new(
+                        "database_conflict", "Storage record version conflict", false, None, None,
+                    ));
+                }
+                let next_ver = current + 1;
+                guard.insert((ns, key.clone()), (val.clone(), next_ver));
+                Ok(json!({ "key": key, "ok": true, "version": next_ver, "value": val }))
             }
             "record.delete" => {
                 let ns = payload

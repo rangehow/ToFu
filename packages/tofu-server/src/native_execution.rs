@@ -12,6 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -673,6 +674,18 @@ impl TaskExecutionPort for NativeExecution {
         let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else { return false };
         CommandControlClient::call(&endpoint, "channel_outbox_wake", "", owner, json!({}), None)
             .is_ok_and(|response| response["woken"] == true)
+    }
+
+    fn abort_conversation_before(
+        &self,
+        owner_user_id: i64,
+        conversation_id: &str,
+        stop_at: SystemTime,
+    ) -> usize {
+        let Ok(owner_user_id) = u64::try_from(owner_user_id) else {
+            return 0;
+        };
+        self.host.abort_conversation_before(owner_user_id, conversation_id, stop_at)
     }
 
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {

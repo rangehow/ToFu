@@ -293,21 +293,9 @@ pub(crate) async fn handle(
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
-        McpMediaExtRoute::MediaUpload => {
-            let parts = match parse_multipart(headers, body) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Some(v4_bad_request(method, "No file provided", path, request_id))
-                }
-            };
-            let has_file = parts.iter().any(|p| {
-                p.name == "file" && p.filename.as_deref().is_some_and(|f| !f.trim().is_empty())
-            });
-            if !has_file {
-                return Some(v4_bad_request(method, "No file provided", path, request_id));
-            }
-            None
-        }
+        McpMediaExtRoute::MediaUpload => Some(
+            super::media_document_upload::upload(routes, owner, method, path, headers, body, request_id).await,
+        ),
         McpMediaExtRoute::DesktopBuild => {
             let parsed = match parse_json_body(body, headers, true, false, None) {
                 Ok(m) => m,

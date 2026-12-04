@@ -3,6 +3,9 @@
 use super::*;
 use crate::generated_project_dispatch_storage as contract;
 use crate::versioned_document::{self, PutRequest};
+use tofu_contracts::project_dispatch::{
+    dependency_states_permit, DependencyScope, TextDependency, TextDependencyGraph,
+};
 
 pub(crate) const MODE: &str = "project_dispatch_birth_v1";
 const BINDINGS: &str = "project.coordination.binding.v1";
@@ -136,22 +139,123 @@ fn assigned_path(
     transaction: &mut AuthorityTransaction,
     id: &str,
     project: &str,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let value =
-        crate::conversation_header::get(database, transaction, id, false, 0, None, &mut || false)?
-            .ok_or_else(|| conflict("Project participant conversation disappeared"))?;
+        crate::conversation_header::get(database, transaction, id, false, 0, None, &mut || false)?;
+    let Some(value) = value else { return Ok(false) };
     let conversation: Value = serde_json::from_slice(&value)
         .map_err(|_| invalid_data("malformed project participant"))?;
     let metadata = &conversation["metadata"];
     let settings = &metadata["settings"];
-    if settings["projectPath"] != project
-        || [metadata, settings]
+    Ok(settings["projectPath"] == project
+        && ![metadata, settings]
             .iter()
-            .any(|row| row["archived"] == true || row["readOnly"] == true)
-    {
-        return Err(conflict("Project participant conversation changed"));
+            .any(|row| row["archived"] == true || row["readOnly"] == true))
+}
+
+fn participant_evidence(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    participants: [&str; 2],
+    project: &str,
+    created: f64,
+) -> io::Result<(bool, bool)> {
+    let owner = transaction.owner_user_id();
+    let mut valid = true;
+    let mut stopped = false;
+    for participant in participants {
+        valid &= assigned_path(database, transaction, participant, project)?;
+        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
+        for namespace in STOP_RECORDS {
+            if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
+                if stop["owner"] != owner
+                    || stop["conversationId"] != participant
+                    || stop["occurredAt"].as_f64().is_none_or(|time| time >= created || time < 0.0)
+                {
+                    stopped = true;
+                }
+            }
+        }
     }
-    Ok(())
+    Ok((valid, stopped))
+}
+
+fn check_participants(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    participants: [&str; 2],
+    project: &str,
+    created: f64,
+) -> io::Result<()> {
+    match participant_evidence(database, transaction, participants, project, created)? {
+        (_, true) => Err(conflict("Project participant stopped after grant")),
+        (false, false) => Err(conflict("Project participant conversation changed")),
+        (true, false) => Ok(()),
+    }
+}
+
+fn check_dependencies(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    row: &Value,
+    project_key: &str,
+    born: bool,
+) -> io::Result<()> {
+    let unready = || conflict("Project consultation prerequisite is no longer ready");
+    let request = &row["request"];
+    let mut graph = TextDependencyGraph::new(row).ok_or_else(unready)?;
+    if request["dependencies"].is_null() || request["dependencies"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    let binding = record(database, transaction, BINDINGS, project_key)?
+        .ok_or_else(unready)?.0;
+    let scope = DependencyScope {
+        owner: transaction.owner_user_id(),
+        tenant: &row["grant"]["tenant"],
+        project: request["projectPath"].as_str().ok_or_else(unready)?,
+    };
+    while let Some(id) = graph.next_assignment() {
+        let key = format!("{project_key}:assignments:{id}");
+        let Some((assignment, _)) = record(database, transaction, contract::DOCUMENTS, &key)? else {
+            continue;
+        };
+        let mut node = TextDependency { assignment, ..Default::default() };
+        let assignment = &node.assignment;
+        if let (Some(recipient), Some(coordinator), Some(created)) = (
+            assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
+            assignment["grant"]["createdAt"].as_f64().filter(|date| *date >= 0.0),
+        ) {
+            (node.participants_valid, node.stopped) = participant_evidence(
+                database, transaction, [coordinator, recipient], scope.project, created,
+            )?;
+            if !born && node.participants_valid && !node.stopped {
+                let receipt_key = format!("{project_key}:birth_receipts:{id}");
+                let receipt = record(database, transaction, contract::DOCUMENTS, &receipt_key)?;
+                let execution = receipt.as_ref().map_or(&Value::Null, |(receipt, _)| &receipt["execution"]);
+                if let (Some(attempt), Some(turn)) = (
+                    execution["attemptId"].as_str(), execution["turnId"].as_str(),
+                ) {
+                    if *execution != assignment["execution"] {
+                        graph.add(id, node, &scope);
+                        continue;
+                    }
+                    if let Some(bytes) = attempt_get_with_config(database, transaction, attempt, true)? {
+                        let document: Value = serde_json::from_slice(&bytes)
+                            .map_err(|_| invalid_data("Malformed prerequisite Attempt"))?;
+                        if document["config"][CONSULTATION] == request_fingerprint(&assignment["request"]) {
+                            node.attempt = document;
+                        }
+                    }
+                    if let Some(bytes) = get_with_projection(database, transaction, recipient, turn, false, None)? {
+                        node.turn = serde_json::from_slice(&bytes).map_err(|_| invalid_data("Malformed prerequisite Turn"))?;
+                    }
+                }
+            }
+        }
+        graph.add(id, node, &scope);
+    }
+    dependency_states_permit(&graph.states(&scope, &binding), born)
+        .then_some(()).ok_or_else(unready)
 }
 
 pub(super) fn create_pair(
@@ -231,7 +335,7 @@ pub(super) fn create_pair(
         || ["profile", "delegation", "coordinatorWake"]
             .iter()
             .any(|field| !frozen[*field].is_null())
-        || ["dependencies", "attachments", "acceptance"]
+        || ["attachments", "acceptance"]
             .iter()
             .any(|field| {
                 frozen
@@ -253,22 +357,8 @@ pub(super) fn create_pair(
     {
         return Err(conflict("Project coordination binding changed"));
     }
-    for participant in [coordinator, &request.conversation_id] {
-        assigned_path(database, transaction, participant, &birth.project)?;
-        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
-        for namespace in STOP_RECORDS {
-            if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
-                if stop["owner"] != owner
-                    || stop["conversationId"] != participant
-                    || stop["occurredAt"]
-                        .as_f64()
-                        .is_none_or(|time| time >= created || time < 0.0)
-                {
-                    return Err(conflict("Project participant stopped after grant"));
-                }
-            }
-        }
-    }
+    check_participants(database, transaction, [coordinator, &request.conversation_id], &birth.project, created)?;
+    check_dependencies(database, transaction, &row, &project_key, false)?;
     let source_id = source["turnId"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -436,22 +526,8 @@ pub(super) fn reserve_model(
     {
         return Err(conflict("Project coordination binding changed"));
     }
-    for participant in [coordinator, conversation_id] {
-        assigned_path(database, transaction, participant, project)?;
-        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
-        for namespace in STOP_RECORDS {
-            if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
-                if stop["owner"] != owner
-                    || stop["conversationId"] != participant
-                    || stop["occurredAt"]
-                        .as_f64()
-                        .is_none_or(|time| time >= created || time < 0.0)
-                {
-                    return Err(conflict("Project participant stopped after grant"));
-                }
-            }
-        }
-    }
+    check_participants(database, transaction, [coordinator, conversation_id], project, created)?;
+    check_dependencies(database, transaction, &row, &project_key, true)?;
     let source = &request["authorizationSource"];
     let source_id = source["turnId"]
         .as_str()
@@ -528,5 +604,5 @@ pub(super) fn check_queue_association(
     {
         return Err(refusal());
     }
-    Ok(())
+    check_dependencies(database, transaction, &row, &key, true)
 }

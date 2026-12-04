@@ -18,6 +18,7 @@ name = "tofu-project-cli"
 path = "src/bin/tofu_project_cli.rs"
 
 [dependencies]
+tofu-contracts = { path = "../tofu-contracts" }
 base64 = "0.22"
 hex = "0.4"
 fs2 = "0.4"

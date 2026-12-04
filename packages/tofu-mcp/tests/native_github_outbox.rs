@@ -95,7 +95,7 @@ impl Drop for Storage {
     }
 }
 
-fn https_fixture(directory: &Path) -> (Process, u64) {
+fn https_fixture(directory: &Path, probe: bool) -> (Process, u64) {
     let key = directory.join("tls-key.pem");
     let cert = directory.join("tls-cert.pem");
     let ca = directory.join("tls-ca.pem");
@@ -153,7 +153,48 @@ fn https_fixture(directory: &Path) -> (Process, u64) {
         .arg(&cert)
         .arg("-extfile")
         .arg(&extensions));
-    let program = r#"
+    let program = if probe {
+        r#"import https from 'node:https';
+import {readFileSync} from 'node:fs';
+const requests = [];
+const server = https.createServer({
+  key: readFileSync(process.argv[1]), cert: readFileSync(process.argv[2]),
+}, (req, res) => {
+  const token = req.headers.authorization;
+  requests.push(req.url);
+  if (req.method !== 'GET' || req.headers['x-github-api-version'] !== '2022-11-28') {
+    process.exitCode = 2;
+    return res.writeHead(403).end();
+  }
+  if (token === 'Bearer fixture-invalid-token') return res.writeHead(401).end();
+  if (token === 'Bearer fixture-redirect-token') {
+    return res.writeHead(302, {location: 'https://localhost:' + server.address().port + '/unexpected'}).end();
+  }
+  if (token !== 'Bearer fixture-probe-token') {
+    process.exitCode = 3;
+    return res.writeHead(401).end();
+  }
+  if (req.url === '/user') {
+    return res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({
+      id:19, login:'local-owner', name:'Local Owner',
+    }));
+  }
+  if (req.url === '/notifications?per_page=1') {
+    return res.writeHead(200, {'x-poll-interval':'30'}).end('[]');
+  }
+  process.exitCode = 4;
+  return res.writeHead(404).end();
+});
+server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:server.address().port}) + '\n'));
+process.stdin.once('end', () => {
+  if (JSON.stringify(requests) !== '["/user","/notifications?per_page=1","/user","/user"]') process.exitCode = 5;
+  server.close();
+});
+process.stdin.resume();
+"#
+    } else {
+        r#"
+
 import https from 'node:https';
 import {readFileSync} from 'node:fs';
 let posted = 0;
@@ -185,7 +226,8 @@ const server = https.createServer({
 server.listen(0,'127.0.0.1', () => process.stdout.write(JSON.stringify({port:server.address().port}) + '\n'));
 process.stdin.once('end', () => { if (posted !== 1) process.exitCode = 4; server.close(); });
 process.stdin.resume();
-"#;
+"#
+    };
     let mut process = Process(
         Command::new("node")
             .args(["--input-type=module", "--eval", program])
@@ -210,7 +252,7 @@ process.stdin.resume();
 fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_receipt() {
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path();
-    let (mut github, port) = https_fixture(config);
+    let (mut github, port) = https_fixture(config, false);
     let storage = Storage::start(config);
     std::fs::write(config.join("server_config.json"), "{}").unwrap();
     std::fs::write(
@@ -312,6 +354,80 @@ fn approved_outbox_item_is_posted_once_by_the_resident_child_and_keeps_its_recei
     }
     assert!(storage.get(&old_key).is_null());
     send_wake(4, &mut input, &mut replies);
+    drop(input);
+    assert!(host.0.wait().unwrap().success());
+    github.0.stdin.take();
+    assert!(github.0.wait().unwrap().success());
+}
+
+#[test]
+fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path();
+    let (mut github, port) = https_fixture(config, true);
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    let mut host = Process(
+        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
+            .args(["--native-network-owner", "7", "--native-network-config"])
+            .arg(config)
+            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTPS_PROXY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = host.0.stdin.take().unwrap();
+    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
+    let mut probe = |id, owner, token: &str| {
+        let plan = json!({
+            "current":{}, "update":{"enabled":true, "apiBaseUrl":null}, "has_credential":true,
+            "credential":{"name":"channel.u7.github.token.0123456789abcdef01234567","managed":true},
+            "api_base":format!("https://127.0.0.1:{port}"), "moment_ms":123000,
+        });
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "id":id, "method":"channel_github_account_probe",
+                "params":{"owner_user_id":owner,"plan":plan,"token":token}
+            })
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let mut response = String::new();
+        replies.read_line(&mut response).unwrap();
+        assert!(!response.contains(token));
+        serde_json::from_str::<Value>(&response).unwrap()
+    };
+    let verified = probe(1, OWNER, "fixture-probe-token");
+    let account = &verified["result"]["account"];
+    assert_eq!(account["enabled"], true);
+    assert_eq!(account["status"]["state"], "starting");
+    assert_eq!(
+        account["identity"],
+        json!({"uid":"19","mis":"local-owner","name":"Local Owner"})
+    );
+    assert_eq!(account["poll"]["intervalS"], 30);
+    assert_eq!(
+        account["credential"]["verifiedFingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        probe(2, OWNER, "fixture-invalid-token")["result"]["error"],
+        "auth_failed"
+    );
+    assert_eq!(
+        probe(3, OWNER, "fixture-redirect-token")["result"]["error"],
+        "github_unavailable"
+    );
+    assert!(probe(4, OWNER + 1, "fixture-probe-token")["error"].is_object());
     drop(input);
     assert!(host.0.wait().unwrap().success());
     github.0.stdin.take();

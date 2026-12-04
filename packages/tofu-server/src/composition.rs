@@ -152,7 +152,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
     };
 
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
-        config.data_dir.clone(), Arc::clone(&push_hub), model_factory,
+        config.data_dir.clone(), Arc::clone(&push_hub), model_factory, storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
     let front_config = FrontConfig {

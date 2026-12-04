@@ -12,6 +12,8 @@ use crate::payload::Payload;
 use crate::session::Session;
 
 pub(super) const MODE: &str = "project_dispatch_birth_v1";
+pub(super) const CONSULTATION: &str = "_projectConsultationV1";
+const ADMISSION: &str = "_projectDispatchAdmission";
 const DOCUMENTS: &str = "project.dispatch.documents.v2";
 const BINDINGS: &str = "project.coordination.binding.v1";
 const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pending_abort.v1"];
@@ -130,7 +132,60 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     {
         return fail("database_conflict", "Project grant does not admit a new tool-free consultation");
     }
-    let binding = record(session, BINDINGS, &project_key)?;
+    validate_live(session, owner, recipient.as_str(), project, coordinator, grant, source, created, &project_key)?;
+    let pair = json!({
+        "user_id":owner,"conversation_id":recipient,"command_id":command,
+        "expected_conversation_revision":conversation_revision,"input_actor":"virtual_user",
+        "require_lane_idle":true,"reject_if_human_queued":true,
+        "input_projection":{
+            "role":"user","content":brief,"_initiator":"brain",
+            "_projectAssignmentId":id,"_projectAuthorizationSource":source,
+        },
+        "config":{
+            (ADMISSION):{
+                "version":1,"owner":owner,"tenant":tenant,"projectPath":project,
+                "assignmentId":id,"revision":grant["revision"],"recipientId":recipient,
+            },
+            (CONSULTATION): (requests == 1).then(|| request_fingerprint(frozen)),
+            "model":model,"executionLimits":{
+                "max_tokens":tokens,"max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
+            }
+        },
+    });
+    let mut response = super::write::create_pair(session, pair.as_object().unwrap())?;
+    if response["aborted"] == true {
+        return fail("database_conflict", "Project participant stopped after grant");
+    }
+    let (Some(turn_id), Some(attempt_id)) =
+        (response["turn"]["turnId"].as_str(), response["attempt"]["attemptId"].as_str())
+    else {
+        return fail("database_protocol_error", "Missing project Turn birth association");
+    };
+    if response["idempotentReplay"] == true {
+        return fail("database_conflict", "Project Turn command has a different birth association");
+    }
+    let execution = json!({"turnId":turn_id,"attemptId":attempt_id});
+    row["execution"] = execution.clone();
+    record_put(session, DOCUMENTS, &assignment_key, version, &row)?;
+    record_put(session, DOCUMENTS, &receipt_key, 0, &json!({"request":identity,"execution":execution}))?;
+    response["projectExecution"] = execution;
+    response["_needsStart"] = json!(false);
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_live(
+    session: &Session<'_>,
+    owner: i64,
+    recipient: &str,
+    project: &str,
+    coordinator: &str,
+    grant: &Value,
+    source: &Value,
+    created: f64,
+    project_key: &str,
+) -> OpResult<()> {
+    let binding = record(session, BINDINGS, project_key)?;
     let binding = &binding["value"];
     if binding["projectPath"] != project
         || binding["conversationId"] != coordinator
@@ -140,7 +195,7 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     {
         return fail("database_conflict", "Project coordination binding changed");
     }
-    let mut participants = [coordinator, recipient.as_str()];
+    let mut participants = [coordinator, recipient];
     participants.sort_unstable();
     for participant in participants {
         let Some(conversation) = session.fetch_one_for_update(
@@ -177,44 +232,150 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         "SELECT actor, projection_revision FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
         &params![coordinator, owner, source_id],
     )?;
-    if !actual.is_some_and(|row| row.text("actor") == "human" && row.int("projection_revision").ok() == Some(source_rev)) {
+    if !actual
+        .is_some_and(|row| row.text("actor") == "human" && row.int("projection_revision").ok() == Some(source_rev))
+    {
         return fail("database_conflict", "Project human source Turn changed");
     }
-    let pair = json!({
-        "user_id":owner,"conversation_id":recipient,"command_id":command,
-        "expected_conversation_revision":conversation_revision,"input_actor":"virtual_user",
-        "require_lane_idle":true,"reject_if_human_queued":true,
-        "input_projection":{
-            "role":"user","content":brief,"_initiator":"brain",
-            "_projectAssignmentId":id,"_projectAuthorizationSource":source,
-        },
-        "config":{
-            "_projectDispatchAdmission":{
-                "version":1,"owner":owner,"tenant":tenant,"projectPath":project,
-                "assignmentId":id,"revision":grant["revision"],"recipientId":recipient,
-            },
-            "model":model,"executionLimits":{
-                "max_tokens":tokens,"max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
-            }
-        },
-    });
-    let mut response = super::write::create_pair(session, pair.as_object().unwrap())?;
-    if response["aborted"] == true {
-        return fail("database_conflict", "Project participant stopped after grant");
-    }
-    let (Some(turn_id), Some(attempt_id)) =
-        (response["turn"]["turnId"].as_str(), response["attempt"]["attemptId"].as_str())
-    else {
-        return fail("database_protocol_error", "Missing project Turn birth association");
+    Ok(())
+}
+
+fn request_fingerprint(request: &Value) -> String {
+    format!("{:x}", Sha256::digest(crate::json::dumps_sorted(request)))
+}
+
+struct AssociatedGrant {
+    key: String,
+    project_key: String,
+    version: i64,
+    row: Value,
+}
+
+/// Read the current segmented grant and its immutable attempt birth receipt
+/// under the same writer transaction as queue admission or model entry.
+fn associated_grant(
+    session: &Session<'_>,
+    owner: i64,
+    attempt: &crate::session::Row,
+    config: &Value,
+    expected_assignment: &str,
+    tenant: &Value,
+) -> OpResult<AssociatedGrant> {
+    let admission = &config[ADMISSION];
+    let Some(project) = admission["projectPath"].as_str() else {
+        return fail("database_conflict", "Missing project consultation identity");
     };
-    if response["idempotentReplay"] == true {
-        return fail("database_conflict", "Project Turn command has a different birth association");
+    let conversation = attempt.text("conversation_id");
+    if admission["assignmentId"] != expected_assignment
+        || admission["owner"] != owner
+        || admission["tenant"] != *tenant
+        || admission["recipientId"] != conversation
+        || !config[CONSULTATION].is_string()
+    {
+        return fail("database_conflict", "Project consultation is no longer the staged association");
     }
-    let execution = json!({"turnId":turn_id,"attemptId":attempt_id});
-    row["execution"] = execution.clone();
-    record_put(session, DOCUMENTS, &assignment_key, version, &row)?;
-    record_put(session, DOCUMENTS, &receipt_key, 0, &json!({"request":identity,"execution":execution}))?;
-    response["projectExecution"] = execution;
-    response["_needsStart"] = json!(false);
-    Ok(response)
+    let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    let key = format!("{project_key}:assignments:{expected_assignment}");
+    let receipt_key = format!("{project_key}:birth_receipts:{expected_assignment}");
+    // Keep record order aligned with birth.
+    let receipt = record(session, DOCUMENTS, &receipt_key)?;
+    let assignment = record(session, DOCUMENTS, &key)?;
+    let row = &assignment["value"];
+    let execution = json!({"turnId":attempt.text("turn_id"),"attemptId":attempt.text("attempt_id")});
+    if receipt["value"]["execution"] != execution
+        || row["execution"] != execution
+        || row["id"] != expected_assignment
+        || row["grant"]["owner"] != owner
+        || row["grant"]["tenant"] != *tenant
+        || row["grant"]["revision"] != admission["revision"]
+        || row["grant"]["revoked"] != false
+        || row["request"]["projectPath"] != project
+        || row["request"]["recipientId"] != conversation
+        || config[CONSULTATION] != request_fingerprint(&row["request"])
+    {
+        return fail("database_conflict", "Project consultation is no longer the staged association");
+    }
+    let Some(version) = assignment["version"].as_i64() else {
+        return fail("database_integrity", "Project consultation version is unavailable");
+    };
+    Ok(AssociatedGrant { key, project_key, version, row: row.clone() })
+}
+
+pub(super) fn check_queue_association(
+    session: &Session<'_>,
+    owner: i64,
+    attempt: &crate::session::Row,
+    assignment: &str,
+    tenant: Option<&str>,
+) -> OpResult<()> {
+    let config = load(attempt.get("config_json"))?;
+    associated_grant(session, owner, attempt, &config, assignment, &json!(tenant))?;
+    Ok(())
+}
+
+/// Reserve the single paid occurrence in the same transaction as worker entry.
+pub(super) fn reserve_model(
+    session: &Session<'_>,
+    owner: i64,
+    attempt: &crate::session::Row,
+    config: &Value,
+    task_id: &str,
+    now: i64,
+) -> OpResult<Value> {
+    let admission = &config[ADMISSION];
+    let Some(id) = admission["assignmentId"].as_str() else {
+        return fail("database_conflict", "Missing project consultation identity");
+    };
+    let AssociatedGrant { key, project_key, version, mut row } =
+        associated_grant(session, owner, attempt, config, id, &admission["tenant"])?;
+    let grant = &row["grant"];
+    let request = &row["request"];
+    let budget = &request["budget"];
+    let Some(created) = grant["createdAt"].as_f64().filter(|n| *n > 0.0) else {
+        return fail("database_conflict", "Project consultation grant date changed");
+    };
+    let Some(deadline) = budget["deadline"].as_f64().filter(|n| *n > now as f64 / 1000.0) else {
+        return fail("database_conflict", "Project consultation grant expired");
+    };
+    let Some(tokens) = budget["maxTokens"].as_u64().filter(|n| (1..=i32::MAX as u64).contains(n)) else {
+        return fail("database_conflict", "Project consultation token allowance changed");
+    };
+    let (Some(project), Some(coordinator), Some(brief)) = (
+        request["projectPath"].as_str(),
+        request["coordinatorId"].as_str(),
+        request["brief"].as_str().filter(|text| !text.trim().is_empty()),
+    ) else {
+        return fail("database_conflict", "Missing project consultation evidence");
+    };
+    if budget["maxModelRequests"] != 1
+        || request["model"] != config["model"]
+        || config["executionLimits"]
+            != json!({
+                "max_tokens":tokens, "max_model_requests":1, "max_tool_calls":0, "deadline":deadline,
+            })
+        || row.get("modelAttempts").is_some_and(|events| !events.as_array().is_some_and(Vec::is_empty))
+    {
+        return fail("database_conflict", "Project consultation authorization changed or was consumed");
+    }
+    validate_live(
+        session,
+        owner,
+        &attempt.text("conversation_id"),
+        project,
+        coordinator,
+        grant,
+        &request["authorizationSource"],
+        created,
+        &project_key,
+    )?;
+    let nonce = format!("{:x}", Sha256::digest(task_id.as_bytes()));
+    let event = json!({
+        "root_task_id":task_id,"attempt_task_id":task_id,"attempt_ordinal":1,
+        "reserved_tokens":tokens,"phase":"dispatch_intent","reported_tokens":0,
+        "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
+    });
+    let result = json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens});
+    row["modelAttempts"] = json!([event]);
+    record_put(session, DOCUMENTS, &key, version, &row)?;
+    Ok(result)
 }

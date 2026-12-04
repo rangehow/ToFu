@@ -2285,6 +2285,14 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         }
         return Ok(json!({"entryRefused": "conversation_stop"}));
     }
+    let reservation = if config.get(super::project_birth::CONSULTATION).is_some_and(Value::is_string) {
+        if get(payload, "worker_claim").is_null() {
+            return fail("database_conflict", "Project model entry requires its durable worker fence");
+        }
+        Some(super::project_birth::reserve_model(session, user_id, &attempt, &Value::Object(config.clone()), &task_id, now)?)
+    } else {
+        None
+    };
     if let Some(witness) = witness {
         config.insert(WORKER_EXECUTION_CONFIG_KEY.into(), witness);
     }
@@ -2333,6 +2341,9 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
             started_at_ms: row.int("started_at")?,
         };
         enqueue_task_started(session, user_id, context, &start, now)?;
+    }
+    if let Some(reservation) = reservation {
+        result["projectModelReservation"] = reservation;
     }
     result["_conversationSyncAttemptEvents"] = json!([appended["event"].clone()]);
     Ok(result)

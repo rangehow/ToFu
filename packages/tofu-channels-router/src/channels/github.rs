@@ -31,6 +31,37 @@ fn github_cfg() -> &'static Value {
     &channels_contract()["x-github"]
 }
 
+pub fn api_version() -> &'static str {
+    github_cfg()["apiVersion"]
+        .as_str()
+        .expect("GitHub API version")
+}
+
+pub fn account_probe_request_timeout_ms() -> u64 {
+    github_cfg()["accountProbeRequestTimeoutMs"]
+        .as_u64()
+        .expect("GitHub account probe timeout")
+}
+
+pub fn token_fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+pub fn is_managed_credential(owner: u64, name: &str) -> bool {
+    let base = format!("channel.u{owner}.github.token");
+    name == base
+        || name
+            .strip_prefix(&base)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|version| {
+                version.len() == 24
+                    && version
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
 pub fn default_api_base_url() -> &'static str {
     github_cfg()["defaultApiBaseUrl"]
         .as_str()
@@ -630,7 +661,7 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
             .get("intervalS")
             .and_then(Value::as_i64)
             .filter(|&s| s != 0)
-            .map(|s| json!(moment + s * 1000))
+            .map(|s| json!(moment.saturating_add(s.saturating_mul(1000))))
             .unwrap_or(Value::Null);
         poll.insert("nextAtMs".into(), next_at);
         value.insert("poll".into(), Value::Object(poll));

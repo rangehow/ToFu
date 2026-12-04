@@ -632,6 +632,38 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
+    fn prepare_github_account(
+        &self,
+        owner: i64,
+        token: &str,
+        plan: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "github_unavailable",
+                "GitHub unavailable",
+                "The resident GitHub account probe is unavailable.",
+            )
+        };
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(unavailable)?;
+        let path = self.resident_control.as_ref().ok_or_else(unavailable)?;
+        let endpoint =
+            ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+        CommandControlClient::call(
+            &endpoint,
+            "channel_github_account_probe",
+            "",
+            owner,
+            json!({"token": token, "plan": plan}),
+            None,
+        )
+        .map_err(|_| unavailable())
+    }
+
     fn wake_channel_outbox(&self, owner: i64) -> bool {
         let Ok(owner) = u64::try_from(owner) else { return false };
         if owner == 0 {

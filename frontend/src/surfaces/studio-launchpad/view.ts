@@ -1,9 +1,4 @@
-/**
- * Responsibility: pure declarative lit-html view for the Welcome Screen Studio
- * Launchpad (4 flagship quick-start cards + Studio Edition status bar).
- * Entry points: renderStudioLaunchpad, StudioLaunchpadState, StudioLaunchpadViewPorts.
- * Dependencies: ../runtime (lit-html), ../../application-shell/studio-launchpad.
- */
+/** Localized quick actions for the empty conversation, rendered by the lazy Studio surface. */
 import { html, type TemplateResult } from '../runtime';
 import {
   STUDIO_LAUNCHPAD_CARDS,
@@ -17,7 +12,6 @@ export interface StudioLaunchpadState {
 export interface StudioLaunchpadViewPorts {
   t(key: string): string;
   onLaunchCard(cardId: StudioCardId): void;
-  onOpenEdition(): void;
 }
 
 function cardIcon(icon: 'users' | 'file' | 'slides' | 'layers'): TemplateResult {
@@ -58,49 +52,24 @@ function cardIcon(icon: 'users' | 'file' | 'slides' | 'layers'): TemplateResult 
   `;
 }
 
-const iconArrowRight = () => html`
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
-  </svg>
-`;
-
 export function renderStudioLaunchpad(
   _state: StudioLaunchpadState,
   ports: StudioLaunchpadViewPorts,
 ): TemplateResult {
-  const { t } = ports;
   return html`
-    <div class="welcome-studio-wrap" data-part="wrap">
-      <div class="welcome-studio-grid" id="welcomeStudioLaunchpad" role="group" data-part="grid">
-        ${STUDIO_LAUNCHPAD_CARDS.map(card => html`
-          <button
-            type="button"
-            class="welcome-studio-card"
-            data-part="card"
-            data-studio-card=${card.id}
-            @click=${() => ports.onLaunchCard(card.id)}
-          >
-            <span class="welcome-studio-card__icon" aria-hidden="true">${cardIcon(card.icon)}</span>
-            <span class="welcome-studio-card__body">
-              <span class="welcome-studio-card__eyebrow">${card.code}</span>
-              <strong class="welcome-studio-card__title" data-i18n=${card.titleKey}>${t(card.titleKey)}</strong>
-              <span class="welcome-studio-card__desc" data-i18n=${card.descKey}>${t(card.descKey)}</span>
-            </span>
-            <span class="welcome-studio-card__arrow" aria-hidden="true">${iconArrowRight()}</span>
-          </button>
-        `)}
-      </div>
-      <div class="welcome-studio-edition-bar" data-part="edition-bar">
-        <span data-i18n="welcome.studio.editionBarNote">${t('welcome.studio.editionBarNote')}</span>
+    <div class="welcome-studio-grid" id="welcomeStudioLaunchpad" data-part="grid">
+      ${STUDIO_LAUNCHPAD_CARDS.map(card => html`
         <button
           type="button"
-          class="welcome-studio-edition-link"
-          data-i18n="welcome.studio.editionBarAction"
-          @click=${() => ports.onOpenEdition()}
+          class="welcome-studio-card"
+          data-part="card"
+          data-studio-card=${card.id}
+          @click=${() => ports.onLaunchCard(card.id)}
         >
-          ${t('welcome.studio.editionBarAction')}
+          <span class="welcome-studio-card__icon" aria-hidden="true">${cardIcon(card.icon)}</span>
+          <span>${ports.t(card.titleKey)}</span>
         </button>
-      </div>
+      `)}
     </div>
   `;
 }

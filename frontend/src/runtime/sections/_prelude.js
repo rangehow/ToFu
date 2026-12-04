@@ -42,7 +42,7 @@ import { createPaperPreviewChanges } from '../features/paper/preview-changes';
 import { featureRegistry } from '../feature-registry';
 /* Generated once during the classic-to-ESM migration. Vite owns this module. */
 import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18n';
-import { iconHtml, statusDotIconHtml, welcomePillsHtml } from '../icons';
+import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
 import { recoverFeatureLoad } from '../core/feature-load-recovery';
@@ -1024,7 +1024,6 @@ const IconDot = statusDotIconHtml;
 // Temporary short alias consumed by retained presentation helpers. The
 // escaping policy itself remains module-private and typed.
 const _esc = escapeHtml;
-const _welcomePillsHtml = () => welcomePillsHtml(t);
 const moduleTranslate = t;
 const errorEnvelopePresentation = createErrorEnvelopePresentation({
   translate: t,

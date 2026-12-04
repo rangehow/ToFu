@@ -166,7 +166,7 @@
   background: var(--surface-control);
   color: var(--text-primary);
   border: var(--control-edge-inset) solid var(--border);
-  box-shadow: var(--s-shadow-xs);
+  box-shadow: none;
   font-weight: var(--weight-semibold);
 }
 .new-chat-btn:hover {
@@ -207,70 +207,78 @@
   border-top-color: var(--border);
 }
 
-/* ── 3. Focused Editorial Welcome Screen ───────────────────────────────── */
-.welcome {
-  gap: var(--space-2);
-  padding: var(--space-6) var(--space-4);
+/* The transcript keeps its own scroll area and bottom-docked composer.
+ * In a new chat the brand, composer and shortcuts form one centered stack. */
+.chat-wrapper:has(#chatInner > .welcome) {
+  background: radial-gradient(ellipse at 50% 35%, var(--accent-subtle), transparent 58%);
+}
+.chat-wrapper:has(#chatInner > .welcome) > .chat-container {
+  flex: 0 1 auto;
+  margin-block-start: auto;
+}
+.chat-inner:has(> .welcome) {
+  padding-block: 0;
+}
+.chat-wrapper .welcome {
+  min-height: 0;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4) var(--space-5);
   animation: none;
 }
-.feature-pills {
-  gap: var(--space-1) var(--space-3);
-  margin-top: var(--space-2);
-  max-width: 520px;
+.chat-wrapper .welcome .welcome-icon {
+  inline-size: var(--space-16);
+  block-size: var(--space-16);
+  margin-block-end: var(--space-2);
 }
-.feature-pill {
-  padding: var(--space-1) 0;
-  border: 0;
-  border-radius: 0;
+.chat-wrapper .welcome .welcome-icon img {
+  animation: none;
+}
+.chat-wrapper .welcome .welcome-icon::before {
+  animation: none;
+}
+.chat-wrapper .welcome h2.tofu-brand {
+  margin: 0;
+  line-height: var(--leading-tight);
+}
+.chat-wrapper:has(#chatInner > .welcome) > .input-area {
   background: transparent;
-  box-shadow: none;
-  color: var(--text-tertiary);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-regular);
-  gap: var(--space-1);
+  border-top: 0;
+  padding-block-start: 0;
+  margin-block-end: auto;
 }
-.feature-pill:hover {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-secondary);
-  transform: none;
-  box-shadow: none;
+.chat-wrapper:has(#chatInner > .welcome) .input-inner {
+  min-width: 0;
+  width: min(var(--conversation-reading-measure), 100% - var(--space-8));
+  max-width: none;
+  margin-inline: auto;
 }
-.welcome-browser-install {
-  max-width: var(--conversation-reading-measure);
-  width: 100%;
-  margin-top: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  border: var(--control-edge-inset) solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--surface-panel);
-  box-shadow: none;
-  gap: var(--space-3);
+.chat-wrapper:has(#chatInner > .welcome) .input-box {
+  margin-block-start: 0;
 }
-.welcome-browser-install__copy strong {
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  color: var(--text-primary);
+.welcome-shortcuts {
+  display: none;
 }
-.welcome-browser-install__copy span {
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
+.chat-wrapper:has(#chatInner > .welcome) .welcome-shortcuts {
+  display: grid;
+  justify-items: stretch;
+  gap: var(--space-2);
+  margin-block-start: var(--space-3);
 }
-.welcome-browser-install .ui-btn.welcome-browser-install__action {
-  height: var(--control-h-sm);
-  padding: 0 var(--space-3);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  border-radius: var(--radius-xs);
-  background: var(--surface-control);
-  color: var(--text-primary);
-  border: var(--control-edge-inset) solid var(--border);
-  box-shadow: none;
+.chat-wrapper:has(#chatInner > .welcome) .input-footer {
+  display: none;
 }
-.welcome-browser-install .ui-btn.welcome-browser-install__action:hover {
-  background: var(--surface-control-hover);
-  border-color: var(--accent);
-  color: var(--accent);
+@media (max-width: 768px) {
+  .chat-wrapper:has(#chatInner > .welcome) .input-inner {
+    width: calc(100% - var(--space-4));
+  }
+  .chat-wrapper .welcome {
+    padding-block-end: var(--space-4);
+  }
+}
+@media (max-height: 460px) {
+  .chat-wrapper .welcome .welcome-icon {
+    display: none;
+  }
 }
 
 /* ── 4. Clean Composer & Auto-Collapsing Empty Status Strip ────────────── */
@@ -332,7 +340,7 @@
 }
 @media (hover: hover) {
   .message .message-actions {
-    opacity: 0.35;
+    opacity: 0.74;
     transition: opacity var(--motion-fast) var(--ease-standard);
   }
   .message:hover .message-actions,
@@ -411,8 +419,5 @@
   .input-area .input-actions .search-mode-toggle,
   .input-area .input-actions .send-btn {
     border-radius: var(--radius-sm);
-  }
-  .welcome-browser-install {
-    padding: var(--space-3);
   }
 }

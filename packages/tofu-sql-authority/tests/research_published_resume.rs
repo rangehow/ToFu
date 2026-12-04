@@ -58,3 +58,51 @@ fn research_terminal_record_and_its_summary_commit_in_one_transaction() {
     assert!(summary["value"].get("request").is_none());
     backend.close();
 }
+
+#[test]
+fn research_publication_pair_rolls_back_when_second_artifact_is_different() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(dir.path().to_owned())).unwrap();
+    let end = || Instant::now() + Duration::from_secs(10);
+    let put = |id, payload: Value| {
+        let op = &registry()["research.artifact.upsert"];
+        let payload = payload.as_object().unwrap();
+        backend.command(
+            "research.artifact.upsert",
+            &hex::encode(Sha256::digest(serde_json::to_vec(payload).unwrap())),
+            Some(id),
+            &|session| (op.handler)(session, payload),
+            end(),
+            op.receipt_required,
+            op.transaction_timeout_s,
+        )
+    };
+    let get = |owner, paper_hash| {
+        let op = &registry()["research.artifacts.get"];
+        let payload = json!({"user_id":owner,"paper_hash":paper_hash,"lang":"en"});
+        backend.query(|session| (op.handler)(session, payload.as_object().unwrap()), end()).unwrap()
+    };
+    let row = |hash, lang, kind, report| {
+        json!({"paper_hash":hash,"lang_key":lang,"report":report,"created_at":10,
+            "meta":{"kind":kind,"direction":"Test","accepted":[],"rejected":[]}})
+    };
+    let mut existing = row("collision", "ideate:en", "ideate", "current");
+    existing["user_id"] = json!(11);
+    put("existing", existing).unwrap();
+    let pair = |hash| {
+        json!({"user_id":11,"publication_pair":[
+            row(hash,"survey:en","survey","survey"),
+            row(hash,"ideate:en","ideate","ideas")
+        ]})
+    };
+    assert!(put("collision", pair("collision")).is_err());
+    let original = get(11, "collision");
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    assert_eq!(original[0]["report"], "current");
+    let saved = json!([{"saved":true},{"saved":true}]);
+    assert_eq!(put("publish", pair("new")).unwrap(), saved);
+    assert_eq!(put("retry", pair("new")).unwrap(), saved);
+    assert_eq!(get(11, "new").as_array().unwrap().len(), 2);
+    assert_eq!(get(12, "new"), json!([]));
+    backend.close();
+}

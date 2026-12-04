@@ -168,6 +168,7 @@ fn scan_created_index(
 
 #[derive(Clone, Debug)]
 pub struct ArtifactUpsertRequest {
+    pub publication_only: bool,
     pub paper_hash: String,
     pub lang_key: String,
     pub report: String,
@@ -466,6 +467,24 @@ fn artifact_upsert(
         &request.paper_hash,
         &request.lang_key,
     )?;
+    if request.publication_only && prior.is_some() {
+        let document = get_artifact(
+            database,
+            transaction,
+            &request.paper_hash,
+            &request.lang_key,
+        )?
+        .ok_or_else(|| invalid_data("research artifact state has no document"))?;
+        if document.report == request.report
+            && document.model == request.model
+            && document.meta == request.meta
+        {
+            return Ok(br#"{"saved":true}"#.to_vec());
+        }
+        return Err(conflict(
+            "A different research artifact is already published",
+        ));
+    }
     if let Some(prior) = &prior {
         database.entity_delete(
             transaction,

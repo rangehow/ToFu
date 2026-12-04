@@ -207,6 +207,12 @@ impl NativeEnginePortsFactory {
             }
         })?);
         let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
+        if self.permits_resource_query(task) {
+            let specs = tools.get_or_insert_with(Vec::new);
+            if !specs.iter().any(|spec| spec["function"]["name"] == "resource_query" || spec["name"] == "resource_query") {
+                specs.push(ProductionToolPort::resource_query_spec());
+            }
+        }
         if task.context.get("headlessCheckpoint").is_none() {
             if let Some(browser) = self.browser_tools(task) {
                 let mut specs = tools.take().unwrap_or_default();
@@ -227,6 +233,13 @@ impl NativeEnginePortsFactory {
             sleep_fn: None,
             circuit_breaker: None,
         }))
+    }
+
+    fn permits_resource_query(&self, task: &StartRequest) -> bool {
+        self.config.storage_client.is_some()
+            && task.context.get("headlessCheckpoint").is_none()
+            && !task.identity.conversation_id.is_empty()
+            && ProductionToolPort::permits_conversation_input(task.context.as_object())
     }
 
     fn workspace(&self, task: &StartRequest) -> PathBuf {
@@ -343,6 +356,9 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     task.identity.turn_id.clone(),
                 );
             }
+        }
+        if self.permits_resource_query(task) {
+            tools = tools.with_resource_query();
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

@@ -49,6 +49,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+mod fabric;
+pub(super) use fabric::{observe_manifest, ResourcePresence};
+
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
 const NODE_CREDENTIAL_NAMESPACE: &str = "desktop.node.credential.v1";
@@ -99,7 +102,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
     match path {
         "/api/v4/devices/defaults" => Some(DevicesRoute::Defaults),
         "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
-        "/api/v4/devices/fabric" => Some(DevicesRoute::Fabric),
+        "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
         "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
@@ -234,20 +237,19 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            handle_fabric_get(routes, method, path, headers, principal, request_id).await
+            Some(fabric::get(routes, method, path, headers, principal, request_id).await)
         }
         DevicesRoute::FabricConfig => {
             if *method != Method::PUT {
                 return None;
             }
-            handle_fabric_config_put(routes, method, path, headers, body, principal, request_id)
-                .await
+            Some(fabric::put(routes, method, path, headers, body, principal, request_id).await)
         }
         DevicesRoute::FabricSshDiscover(node_id) => {
             if *method != Method::POST {
                 return None;
             }
-            handle_fabric_ssh_discover(routes, method, path, &node_id, principal, request_id).await
+            Some(fabric::discover_ssh(routes, method, path, &node_id, principal, request_id).await)
         }
         DevicesRoute::Ceiling(node_id) => {
             if *method != Method::PUT {
@@ -1301,7 +1303,16 @@ async fn handle_desktop_nodes(
             bound.insert(repl_cred_id.to_owned());
         }
         let credential = cred_map.get(cred_id);
-        nodes.push(node_row_from_record(record, credential, predecessor));
+        let mut row = node_row_from_record(record, credential, predecessor);
+        if row["state"] == "active" {
+            if let Some(seen) = record["nodeId"].as_str().and_then(|node_id|
+                routes.resource_presence.last_seen(owner, node_id, cred_id)
+            ) {
+                row["last_seen"] = Value::from(seen as f64 / 1000.0);
+                row["online"] = Value::from(super::now_millis() - seen < LIVENESS_WINDOW_S * 1000);
+            }
+        }
+        nodes.push(row);
     }
 
     for cred_id in cred_order {
@@ -2200,7 +2211,7 @@ async fn handle_desktop_pair_code_mint(
         }
     }
     let link = format!("{base}/#{fragment}");
-    let command = format!("python -m lib.desktop_agent --join {}", shlex_quote(&link));
+    let command = format!("tofu node --join {}", shlex_quote(&link));
     v4_json_response(
         method,
         StatusCode::CREATED,
@@ -3885,187 +3896,6 @@ async fn handle_ceiling_put(
             }
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
-    }
-    None
-}
-
-const FABRIC_CONFIG_NAMESPACE: &str = "resource_fabric_config";
-const FABRIC_CONFIG_LIST_KEYS: [&str; 9] = [
-    "home_roots",
-    "ssh_hosts",
-    "service_nodes",
-    "grants",
-    "workspaces",
-    "services",
-    "network_exports",
-    "task_network_grants",
-    "ssh_manifests",
-];
-const FABRIC_CONFIG_PUT_KEYS: [&str; 10] = [
-    "home_roots",
-    "ssh_hosts",
-    "service_nodes",
-    "grants",
-    "workspaces",
-    "services",
-    "network_exports",
-    "task_network_grants",
-    "ssh_manifests",
-    "expected_version",
-];
-
-fn fabric_binary_available(project_root: &Path) -> bool {
-    let candidates = [
-        project_root.join("target/release/tofu-fabric"),
-        project_root.join("target/debug/tofu-fabric"),
-        project_root.join("packages/tofu-resource-fabric/target/release/tofu-fabric"),
-        project_root.join("packages/tofu-resource-fabric/target/debug/tofu-fabric"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return true;
-        }
-    }
-    crate::routes::memory::which_binary("tofu-fabric")
-}
-
-fn normalize_fabric_config(raw: Option<&Value>) -> Map<String, Value> {
-    let mut base = Map::new();
-    let src = raw.and_then(Value::as_object);
-    for key in FABRIC_CONFIG_LIST_KEYS {
-        let arr = src
-            .and_then(|o| o.get(key))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        base.insert(key.to_owned(), Value::Array(arr));
-    }
-    base
-}
-
-async fn load_owner_fabric_config(
-    routes: &NativeRoutes,
-    owner: i64,
-) -> Result<(Map<String, Value>, i64), RouteStorageError> {
-    let mut payload = Map::new();
-    payload.insert(
-        "namespace".to_owned(),
-        Value::String(FABRIC_CONFIG_NAMESPACE.to_owned()),
-    );
-    payload.insert("key".to_owned(), Value::String(owner.to_string()));
-    match routes.query("record.get", payload).await? {
-        Value::Null => Ok((normalize_fabric_config(None), 0)),
-        Value::Object(row) => {
-            let rev = row.get("version").and_then(Value::as_i64).unwrap_or(0);
-            Ok((normalize_fabric_config(row.get("value")), rev))
-        }
-        _ => Ok((normalize_fabric_config(None), 0)),
-    }
-}
-
-async fn handle_fabric_get(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(owner) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    let (config, rev) = match load_owner_fabric_config(routes, owner).await {
-        Ok(res) => res,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    if !fabric_binary_available(&routes.project_root()) {
-        return Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "available": false,
-                "rev": rev,
-                "config": Value::Object(config),
-                "resource_center": null,
-                "graph": null,
-            }),
-            request_id,
-        ));
-    }
-    None
-}
-
-async fn handle_fabric_config_put(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    if let Err(msg) = parse_json_body(body, headers, true, true, Some(&FABRIC_CONFIG_PUT_KEYS)) {
-        return Some(v4_bad_request(method, &msg, path, request_id));
-    }
-    if !fabric_binary_available(&routes.project_root()) {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "fabric_unavailable",
-            "fabric_unavailable: the tofu-fabric binary is not built; run `cargo build -p tofu-resource-fabric` in the repository",
-            path,
-            request_id,
-        ));
-    }
-    None
-}
-
-async fn handle_fabric_ssh_discover(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    node_id: &str,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(owner) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    let (config, _) = match load_owner_fabric_config(routes, owner).await {
-        Ok(res) => res,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    let found = config
-        .get("ssh_hosts")
-        .and_then(Value::as_array)
-        .is_some_and(|hosts| {
-            hosts.iter().any(|h| {
-                h.as_object()
-                    .and_then(|o| o.get("node_id"))
-                    .and_then(Value::as_str)
-                    == Some(node_id)
-            })
-        });
-    if !found {
-        return Some(v4_not_found(
-            method,
-            &format!("SSH host '{node_id}' not found"),
-            path,
-            request_id,
-        ));
-    }
-    if !fabric_binary_available(&routes.project_root()) {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "fabric_unavailable",
-            "fabric_unavailable: the tofu-fabric binary is not built; run `cargo build -p tofu-resource-fabric` in the repository",
-            path,
-            request_id,
-        ));
     }
     None
 }

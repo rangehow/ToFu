@@ -20,6 +20,7 @@ import {
   KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
+import { renderResourceCatalog, type ResourceCatalogState } from './resource_catalog';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 
@@ -28,6 +29,7 @@ export interface DevicesPagePorts {
   openDevice(key: string): void;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
+  askResources?(resource?: { id: string; name: string }): void;
   now?(): number;
 }
 
@@ -138,6 +140,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   let dismissedRestart: number | null = null;
   let closeFilter: (() => void) | undefined;
   const fabricState = createFabricPanelState();
+  const catalogState: ResourceCatalogState = { query: '', expanded: new Set() };
 
   const page = el('section', 'devices-page');
   page.setAttribute('aria-labelledby', 'devicesPageTitle');
@@ -159,23 +162,61 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     title.id = 'devicesPageTitle';
     const heading = el('div', 'devices-page__heading');
     heading.append(title, el('p', 'devices-page__subtitle', t('devicesPage.subtitle')));
-    const fabricSection = snapshot.sources?.fabric?.state === 'ok'
-      ? renderFabricPanel(snapshot.sources.fabric.value, store, fabricState, () => render(store.snapshot()))
-      : null;
+    const source = snapshot.sources?.fabric;
+    const fabric = source?.state === 'ok' ? source.value : undefined;
+    const advancedOpen = page.querySelector<HTMLDetailsElement>('.resource-advanced')?.open ?? false;
+    const connectionsOpen = page.querySelector<HTMLDetailsElement>('.resource-connections')?.open ?? false;
+    const advanced = el('details', 'resource-advanced');
+    advanced.open = advancedOpen;
+    advanced.append(createDisclosureSummary(document, t('devicesPage.resources.topology')));
+    const connections = el('details', 'resource-connections');
+    connections.open = connectionsOpen;
+    connections.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
+    const pair = createButton({ label: t('devicesPage.wizard.title'), variant: 'secondary',
+      onClick: () => ports.openWizard(undefined, 'pair-node') });
+    pair.dataset.focusKey = 'pair-node';
+    const center = fabric?.resource_center;
+    const ask = ports.askResources;
+    if (fabric?.available && center && ask) {
+      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()));
+      if (panel) advanced.append(panel);
+      connections.append(pair, ...banners(snapshot), fleetSection(snapshot));
+      const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
+        ? [active.selectionStart, active.selectionEnd] as const : null;
+      const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
+      page.replaceChildren(nav(true), heading, ...alerts,
+        renderResourceCatalog(center, catalogState, ask), connections, advanced);
+      if (focusKey) {
+        focus(focusKey);
+        const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
+        if (selection && search && selection[0] !== null && selection[1] !== null) {
+          search.setSelectionRange(selection[0], selection[1]);
+        }
+      }
+      return;
+    }
+    const fabricSection = fabric ? renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot())) : null;
+    const unavailable = source?.state === 'failed'
+      ? [createAlert({ variant: 'warning', title: t('devicesPage.resources.unavailable') }).el] : [];
     page.replaceChildren(
-      nav(), heading, ...banners(snapshot), overview(snapshot), fleetSection(snapshot),
+      nav(false), heading, ...unavailable, ...banners(snapshot), overview(snapshot), fleetSection(snapshot),
       ...(fabricSection ? [fabricSection] : []), topology(snapshot, topologyOpen),
     );
     if (focusKey) focus(focusKey);
   };
 
-  const nav = () => {
+  const nav = (catalog: boolean) => {
     const bar = el('header', 'devices-page__nav ui-toolbar ui-toolbar--between');
     const back = createButton({ label: t('topbar.backToChat'), variant: 'ghost', onClick: ports.backToChat });
     back.prepend(glyph('M19 12H5m7-7-7 7 7 7'));
     back.dataset.focusKey = 'back';
-    const add = createButton({ label: t('devicesPage.add'), variant: 'primary',
-      onClick: () => ports.openWizard(undefined, 'add') });
+    const add = createButton({
+      label: catalog ? t('devicesPage.add') : t('devicesPage.wizard.title'), variant: 'primary',
+      onClick: () => {
+        if (catalog && ports.askResources) ports.askResources();
+        else ports.openWizard(undefined, 'add');
+      },
+    });
     add.prepend(glyph('M12 5v14M5 12h14'));
     add.dataset.focusKey = 'add';
     bar.append(back, add);

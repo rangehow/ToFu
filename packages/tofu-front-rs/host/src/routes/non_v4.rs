@@ -930,13 +930,13 @@ pub(crate) async fn handle(
         ));
     }
     if *method == Method::POST && path == "/api/desktop/poll" {
-        if require_owner_id(principal).is_none() {
+        let Some(principal) = principal.filter(|principal| require_owner_id(Some(principal)).is_some()) else {
             return Some(plain_json_error(
                 method,
                 StatusCode::UNAUTHORIZED,
                 "Authentication required",
             ));
-        }
+        };
         let obj = if body.is_empty() {
             Map::new()
         } else {
@@ -954,9 +954,16 @@ pub(crate) async fn handle(
                 ));
             }
         }
+        let manifest_resync_required = match super::devices::observe_manifest(routes, principal, &obj).await {
+            Ok(value) => value,
+            Err(_) => return Some(plain_json_error(
+                method, StatusCode::SERVICE_UNAVAILABLE, "Resource manifest could not be recorded",
+            )),
+        };
         routes.note_desktop_poll();
         let node_id = obj
-            .get("node_id")
+            .get("agent_id")
+            .or_else(|| obj.get("node_id"))
             .and_then(Value::as_str)
             .unwrap_or("desktop")
             .to_owned();
@@ -967,6 +974,7 @@ pub(crate) async fn handle(
                 "ok": true,
                 "node_id": node_id,
                 "commands": [],
+                "manifest_resync_required": manifest_resync_required,
                 "server_time_ms": now_millis(),
             }),
         ));

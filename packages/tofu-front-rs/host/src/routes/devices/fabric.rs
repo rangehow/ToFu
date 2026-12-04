@@ -18,7 +18,6 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -82,8 +81,11 @@ impl ResourcePresence {
     }
 }
 
-use tofu_resource_fabric::registered::{self, config_list, SshObservation, CONFIG_NAMESPACE, OBSERVATION_PAGE_SIZE, SSH_OBSERVATION_NAMESPACE};
-const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
+use tofu_resource_fabric::registered::{
+    self, config_list, NativeObservation as ManifestObservation, SshObservation, CONFIG_NAMESPACE,
+    NATIVE_MANIFEST_NAMESPACE as MANIFEST_NAMESPACE, OBSERVATION_PAGE_SIZE,
+    SSH_OBSERVATION_NAMESPACE,
+};
 const CONFIG_FIELDS: &[&str] = &[
     "home_roots",
     "native_roots",
@@ -167,13 +169,6 @@ async fn write_config_command(
         .ok_or_else(|| integrity_err("Invalid resource configuration receipt"))?;
     routes.notify_devices_changed(owner);
     Ok(rev)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ManifestObservation {
-    credential_id: String,
-    received_at_ms: i64,
-    manifest: NodeManifest,
 }
 
 fn manifest_key(owner: i64, node: &str) -> String {
@@ -310,6 +305,41 @@ pub(in crate::routes) async fn observe_manifest(
         .await?;
     routes.notify_devices_changed(owner);
     Ok(Some(false))
+}
+
+async fn verify_native_workspace(
+    routes: &NativeRoutes,
+    owner: i64,
+    share: &tofu_resource_fabric::changes::NativeShare,
+    path: &str,
+    write: bool,
+) -> Result<Result<(), String>, RouteStorageError> {
+    const MISSING: &str = "The paired node no longer advertises this exact workspace share.";
+    let id = share.node_id.as_str();
+    let Some((node, _)) = read_node_row(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    let Some((observed, _)) = read_observation(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    if node["state"] != "active" || node["credentialId"].as_str() != Some(&observed.credential_id) {
+        return Ok(Err(MISSING.into()));
+    }
+    let now = now_millis() as f64 / 1000.0;
+    let Some(root) = registered::declared_workspace_roots(&observed.manifest, now)
+        .iter().find(|root| root.id == share.root_id && root.path == path && root.filesystem_id == share.filesystem_id)
+    else {
+        return Ok(Err(MISSING.into()));
+    };
+    if write {
+        let (policy, _) = read_device_policy(routes, owner).await?;
+        if root.access != tofu_resource_fabric::discovery::RootAccess::ReadWrite
+            || ceiling_tiers(&policy, id)["write"] != true
+        {
+            return Ok(Err("The paired node and the Home must both allow writes to this workspace.".into()));
+        }
+    }
+    Ok(Ok(()))
 }
 
 async fn read_ssh_observations(

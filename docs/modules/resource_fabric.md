@@ -354,8 +354,9 @@ requirements, model service, dependency service, and an observed network
 target using the owner’s inventory and existing placement authorities. The
 response is compact and contains the selected resource and transport IDs.
 Runtime requirements need fresh toolchain evidence before ranking. Network
-placement starts from the selected execution or storage node, with Home as
-the default. The query never starts probes or launches work.
+placement uses fresh, credential-bound observations from paired nodes and
+starts from the selected execution or storage node, with Home as the default.
+The query never starts probes or launches work.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.
@@ -389,7 +390,7 @@ no durable writes. External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 
-### Registering a Home workspace in chat
+### Registering a workspace in chat
 
 Specify the workspace name and its existing Home directory in the
 conversation. `register_workspace` returns a review with the directory and
@@ -397,6 +398,13 @@ the requested access. Approval checks the canonical directory and saves its
 resource, root grant, and primary logical binding together. The default is
 read-only. An explicit write request appears in the review. The Home server’s
 own storage is excluded.
+
+For a paired node, the same change can name one of that node’s advertised
+workspace shares. `resource_query` with `shared_roots_on` returns the
+share and filesystem identities from its current credential-bound manifest.
+The registration review displays the node and directory. Confirmation checks
+the share’s ID, exact path, filesystem and access against the current manifest
+and Home policy.
 
 An automatically registered current directory was rejected because a
 conversation may use an unintended working directory. The saved logical ID
@@ -547,7 +555,8 @@ that account’s PATH for
 The source and destination use descriptor-relative I/O and verify the same
 content version on both ends. Only the data stream traverses Home. The
 approved move retains the SSH access ID and a digest of its settings. A paired POSIX node can use its locally declared share once the owner adds
-the advertised resource ID and exact path to `native_roots` and grants access.
+the advertised resource ID and exact path through the workspace review and
+grants access.
 The node must advertise `workspace_transfer`. The Home device policy and
 the node’s own write switch must both allow a target write. The Home sends
 the request through the existing authenticated desktop command queue. The

@@ -10,7 +10,7 @@ use crate::{
     oci_service::{OciService, OciServiceSpec},
     path::RootPath,
     service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
-    ResourceId, ServiceId, WorkspaceId,
+    NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,8 @@ pub enum ChangeIntent {
         workspace_root: String,
         #[serde(default, skip_serializing_if = "is_false")]
         workspace_write: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeShare>,
     },
     MoveWorkspace {
         workspace_id: WorkspaceId,
@@ -83,6 +85,14 @@ pub enum ChangeIntent {
         name: String,
         endpoint: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeShare {
+    pub node_id: NodeId,
+    pub root_id: ResourceId,
+    pub filesystem_id: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -509,12 +519,15 @@ impl ChangeIntent {
                 name,
                 workspace_root,
                 workspace_write,
+                native,
             } => {
-                let registration = HomeWorkspaceRegistration::new(name, workspace_root)?;
+                let registration =
+                    WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
                 let intent = Self::RegisterWorkspace {
                     name: registration.name,
                     workspace_root: registration.root,
                     workspace_write: *workspace_write,
+                    native: native.clone(),
                 };
                 return Ok(json!({
                     "resource_id": registration.resource,
@@ -574,9 +587,10 @@ impl ChangeIntent {
             name,
             workspace_root,
             workspace_write,
+            native,
         } = self
         {
-            return HomeWorkspaceRegistration::new(name, workspace_root)?
+            return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
                 .apply(config, *workspace_write);
         }
         let registration = self.registration(default_known_hosts)?;
@@ -636,27 +650,41 @@ impl ChangeIntent {
     }
 }
 
-struct HomeWorkspaceRegistration {
+struct WorkspaceRegistration<'a> {
     root: String,
     name: String,
     resource: String,
     workspace: String,
+    native: Option<&'a NativeShare>,
 }
 
-impl HomeWorkspaceRegistration {
-    fn new(name: &str, path: &str) -> Result<Self, String> {
+impl<'a> WorkspaceRegistration<'a> {
+    fn new(name: &str, path: &str, native: Option<&'a NativeShare>) -> Result<Self, String> {
         let name = validate_name(name)?.to_owned();
         let root = RootPath::parse(path.trim()).map_err(|error| error.message)?;
         if root.platform != crate::path::RootPlatform::Posix || root.path == "/" {
-            return Err("Choose an absolute Home project directory.".into());
+            return Err("Choose an absolute POSIX project directory.".into());
         }
-        let resource = id_for("storage", &root.path);
-        let workspace = id_for("workspace", &root.path);
+        let (resource, workspace) = if let Some(share) = native {
+            NodeId::parse(share.node_id.as_str()).map_err(|error| error.message)?;
+            ResourceId::parse(share.root_id.as_str()).map_err(|error| error.message)?;
+            if share.node_id.as_str() == "home" || share.filesystem_id.is_empty() {
+                return Err("Select the advertised share from a paired node.".into());
+            }
+            let identity = format!("{}\0{}", share.node_id, share.root_id);
+            (share.root_id.to_string(), id_for("workspace", &identity))
+        } else {
+            (
+                id_for("storage", &root.path),
+                id_for("workspace", &root.path),
+            )
+        };
         Ok(Self {
             root: root.path,
             name,
             resource,
             workspace,
+            native,
         })
     }
 
@@ -665,27 +693,52 @@ impl HomeWorkspaceRegistration {
         mut config: Map<String, Value>,
         write: bool,
     ) -> Result<Map<String, Value>, String> {
-        let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
-        if roots
-            .iter()
-            .any(|root| root["path"] == self.root || root["resource_id"] == self.resource)
-        {
-            return Err("This Home directory already has a resource registration.".into());
-        }
-        roots.push(json!({
+        let mut root = json!({
             "resource_id": self.resource,
             "name": self.name,
             "path": self.root,
             "read_only": !write,
-        }));
+        });
+        let (node, grant) = if let Some(share) = self.native {
+            let mut roots: Vec<crate::registered::NativeRootRegistration> =
+                crate::registered::config_list(&config, "native_roots")?;
+            if roots.iter().any(|existing| {
+                existing.root.resource_id.as_ref() == Some(&share.root_id)
+                    || (existing.node_id == share.node_id && existing.root.path == self.root)
+            }) {
+                return Err("This paired workspace already has a resource registration.".into());
+            }
+            root["filesystem_id"] = json!(share.filesystem_id);
+            let root = serde_json::from_value(root)
+                .map_err(|_| "Invalid paired workspace registration.")?;
+            roots.push(crate::registered::NativeRootRegistration {
+                node_id: share.node_id.clone(),
+                root,
+            });
+            config.insert("native_roots".into(), json!(roots));
+            (
+                share.node_id.as_str(),
+                id_for("workspace-grant", &self.resource),
+            )
+        } else {
+            let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
+            if roots.iter().any(|existing| {
+                existing["path"] == self.root || existing["resource_id"] == self.resource
+            }) {
+                return Err("This Home directory already has a resource registration.".into());
+            }
+            roots.push(root);
+            config.insert("home_roots".into(), json!(roots));
+            ("home", format!("{}-owner", self.resource))
+        };
         let mut grants: Vec<Value> = crate::registered::config_list(&config, "grants")?;
         let mut capabilities = vec![WORKSPACE_READ, WORKSPACE_SEARCH];
         if write {
             capabilities.push(WORKSPACE_WRITE);
         }
         grants.push(json!({
-            "id": format!("{}-owner", self.resource),
-            "node_id": "home",
+            "id": grant,
+            "node_id": node,
             "resource_id": self.resource,
             "capabilities": capabilities,
         }));
@@ -695,13 +748,12 @@ impl HomeWorkspaceRegistration {
             "name": self.name,
             "bindings": [{
                 "alias": "files",
-                "node_id": "home",
+                "node_id": node,
                 "resource_id": self.resource,
                 "mode": if write { "read_write" } else { "read_only" },
                 "primary": true,
             }],
         }));
-        config.insert("home_roots".into(), json!(roots));
         config.insert("workspaces".into(), json!(workspaces));
         config.insert("grants".into(), json!(grants));
         Ok(config)

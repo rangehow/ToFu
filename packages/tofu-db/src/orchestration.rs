@@ -206,6 +206,8 @@ struct RunCore {
 struct RunState {
     #[serde(default)]
     continuity_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_chain: Option<tofu_contracts::orchestration_role_chain::Cursor>,
     status: String,
     final_text: String,
     error: Value,
@@ -1145,6 +1147,7 @@ fn definition_change(
 fn initial_state(now: u64) -> RunState {
     RunState {
         continuity_pending: false,
+        role_chain: None,
         status: "pending".into(),
         final_text: String::new(),
         error: Value::Null,
@@ -1257,6 +1260,7 @@ fn run_create(
         if core.created_by == GOAL_CREATED_BY {
             return Err(invalid_input("an orchestration text role is not a chat Goal run"));
         }
+        state.role_chain = role.cursor.clone();
         for (index, event) in role.events.iter().enumerate() {
             append_event(database, tx, &core, &mut state, index as u64 + 1, event.clone(), now)?;
         }
@@ -1391,6 +1395,15 @@ fn run_update(
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"changed":false}));
     };
+    if p.get("native_text_role_stop") == Some(&Value::Bool(true)) {
+        if status != "running" || p.contains_key("native_text_role_entry")
+            || p.contains_key("native_text_role_finish") || p.contains_key("final")
+            || p.contains_key("error")
+        {
+            return Err(invalid_input("invalid orchestration role chain stop"));
+        }
+        return text_role::stop_chain(database, tx, &core, &state, request.now_ms);
+    }
     if let Some(entry) = p.get("native_text_role_entry") {
         if status != "running"
             || p.contains_key("final")
@@ -1404,7 +1417,7 @@ fn run_update(
     if let Some(finish) = p.get("native_text_role_finish") {
         return text_role::finish(database, tx, &core, state, request, status, finish);
     }
-    if text_role::has_resident_role(database, tx, &core, false)? {
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
         return Err(invalid_input(
             "orchestration role lifecycle requires the role authority",
         ));
@@ -1549,7 +1562,7 @@ fn retire_owner(
         };
         if !is_terminal(&s.status)
             && !durable_human_wait(database, tx, &c, &s)?
-            && !text_role::has_resident_role(database, tx, &c, true)?
+            && !text_role::has_resident_role(database, tx, &c, &s, true)?
         {
             targets.push((c, s));
             if targets.len() > MAX_ORCHESTRATION_MAINTENANCE_ROWS {
@@ -1607,7 +1620,7 @@ fn retire_all(
             return Err(invalid_data("active run index points to terminal state"));
         }
         if durable_human_wait(database, tx, &c, &s)?
-            || text_role::has_resident_role(database, tx, &c, true)?
+            || text_role::has_resident_role(database, tx, &c, &s, true)?
         {
             continue;
         }
@@ -1673,6 +1686,9 @@ fn run_delete(
     let Some((core, state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"deleted":false}));
     };
+    if state.role_chain.is_some() && !is_terminal(&state.status) {
+        return Err(conflict("active orchestration role chain requires settlement before deletion"));
+    }
     database.entity_delete(tx, run_core_key(tx, id)?)?;
     database.entity_delete(tx, run_state_key(tx, id)?)?;
     database.entity_delete(tx, run_claim_key(tx, id)?)?;
@@ -1740,7 +1756,7 @@ fn event_write(
     }
     let sequence = integer(p, "sequence", None)?;
     let event = Value::Object(object(p, "event")?);
-    if text_role::has_resident_role(database, tx, &core, false)? {
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
         return Err(invalid_input(
             "orchestration role replay requires the role authority",
         ));

@@ -4544,6 +4544,167 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 }
 
 #[test]
+fn public_tofudb_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false);
+}
+
+#[test]
+fn public_sqlite_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true);
+}
+
+fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: bool) {
+    let root = unique_test_dir("public-durable-role-chain");
+    let storage = root.join("storage.json");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let state = root.join("resident.json");
+    let control = root.join("control.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let token = "tofu_live_durable_role_chain_test_owner";
+    let key = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"chain-owner","name":"chain-owner",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "chain-owner", key);
+    } else {
+        client.command("credential.create", key.as_object(), Some("chain-owner"), None).unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (started, wait) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        let polish = prompt.contains("Polish the draft");
+        started.send((polish, prompt.to_owned())).unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if polish && !prompt.contains("normal") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+        } else {
+            let text = if polish { "published response" } else if prompt.contains("normal") {
+                "settled draft normal"
+            } else if prompt.contains("stop") {
+                "settled draft stop"
+            } else {
+                "settled draft restart"
+            };
+            sse_chunk(&mut socket, &sse_text(text)).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        }
+        let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    } else {
+        seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    }
+    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleChain"], 1);
+    let spawn = |name: &str| ResidentChild::spawn_with_state(
+        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
+    );
+    let path = "/api/v4/orchestrations/tasks";
+    let definition = json!({
+        "name":"Draft and polish",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"polish","type":"role","role":"general","params":{
+                "objective":"Polish the draft","model_override":"gpt-4.1","tools":[],
+                "io":{"inputs":[{"name":"draft","type":"text","from":"draft.text"}]}
+            }},
+            {"id":"draft","type":"role","role":"general","params":{
+                "objective":"Write a draft","model_override":"gpt-4.1","tools":[]
+            }},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"draft"},{"from":"draft","to":"polish"},{"from":"polish","to":"stop"}],
+    });
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    app.request("POST", path, token, Some(json!({"definition":definition,"input":"no resident"})), 501);
+    drop(app);
+    let child = spawn("multi-role-original");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let start = |app: &ComposedHttp, scenario: &str| {
+        let result = app.request(
+            "POST", path, token, Some(json!({"definition":definition,"input":scenario})), 201,
+        );
+        let id = result["data"]["start"]["id"].as_str().unwrap().to_owned();
+        let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
+        assert!(!second && prompt.contains(scenario), "{prompt}");
+        let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
+        assert!(second && prompt.contains(&format!("settled draft {scenario}")), "{prompt}");
+        id
+    };
+    let replay = |app: &ComposedHttp, id: &str, expected: &str| {
+        wait_until(&format!("one settled multi-role graph ({id}, {expected})"), || {
+            let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
+            let graph = response["data"].clone();
+            (graph["status"] == expected).then_some(graph)
+        })
+    };
+    let assert_graph = |graph: &Value, second_status: &str| {
+        let events = graph["events"].as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
+        assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
+        let steps = events.iter().filter(|event| event["type"] == "step_complete").collect::<Vec<_>>();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["node_id"], "draft");
+        assert_eq!(steps[0]["status"], "completed");
+        assert_eq!(steps[0]["outputProjection"]["usage"]["total_tokens"], 16);
+        assert_eq!(steps[0]["outputProjection"]["apiRounds"][0]["cost"]["pricingSource"], "estimated");
+        assert_eq!(steps[1]["node_id"], "polish");
+        assert_eq!(steps[1]["status"], second_status);
+        if second_status == "completed" {
+            assert_eq!(steps[1]["output"], "published response");
+            assert_eq!(steps[1]["outputProjection"]["usage"]["total_tokens"], 16);
+        }
+    };
+    let done = start(&app, "normal");
+    assert_graph(&replay(&app, &done, "done"), "completed");
+    app.request("GET", &format!("/api/v4/tasks/orchestration-role-step%3A{done}%3A0/events"), token, None, 404);
+    let stopped = start(&app, "stop");
+    app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
+    release.send(()).unwrap();
+    assert_graph(&replay(&app, &stopped, "aborted"), "cancelled");
+    let restarted = start(&app, "restart");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    if sqlite {
+        client.close();
+        drop(sidecar.take());
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
+    let replacement = spawn("multi-role-replacement");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    assert_graph(&replay(&app, &restarted, "error"), "failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    drop(app);
+    replacement.terminate_and_expect_clean_exit();
+    drop(provider);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usage() {
     let root = unique_test_dir("http-orchestration-role");
     let storage = root.join("storage.json");

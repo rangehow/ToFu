@@ -128,12 +128,21 @@ transport marks the terminal role checkpoint with `_nativeRoleCheckpoint`.
 The sidecar still verifies the owner, lease and accepted checkpoint version
 before it publishes the checkpoint and replay event.
 
-The shared graph planner prepares an ordered chain of fresh, tool-free text
-roles with explicit models. It resolves typed text input references against
-the start seed and the already-settled prefix of the same graph. An out-of-order
-receipt or a reference to a future role cannot supply model input. Public role
-admission remains single-node until storage can publish a settled predecessor
-and its successor's queued checkpoint atomically.
+The public durable task route also runs a linear chain of fresh, tool-free
+roles with explicit models on TofuDB and the writable SQLite Sidecar. Both the
+selected authority and the resident advertise the chain capability. The shared
+graph planner resolves text inputs from the start seed or committed predecessor
+outputs. All roles publish to the same Run and replay cursor. Each role retains
+its own worker lease, model entry, checkpoint, and usage.
+
+A worker handoff could lose the successor or repeat a paid request if graph
+completion and queue admission were separate writes. Both authorities advance
+the active role, retire the previous job, append its completion, and stage the
+next checkpoint and job in one transaction. The active role pointer also selects
+the job to stop in that transaction boundary. A replacement worker may pick up
+a successor that has yet to enter the model, or settle a role that had already
+entered as interrupted. PostgreSQL, tools, shared-context roles, and other graph
+effects still require their own verified execution paths.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

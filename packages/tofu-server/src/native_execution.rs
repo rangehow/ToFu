@@ -631,6 +631,42 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn refresh_codex_token(
+        &self,
+        owner: i64,
+        form: Vec<u8>,
+    ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
+        use tofu_front_host::routes::execution::{CODEX_TOKEN_URL, MAX_AUXILIARY_RESPONSE_BYTES};
+
+        Box::pin(async move {
+            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if u64::try_from(owner).ok() != Some(storage.owner_id()) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .exact_client(Some("subscription".into()));
+            // The legacy Codex token exchange used a 30-second request deadline.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut response = client.send(CODEX_TOKEN_URL, |client| {
+                    client.post(CODEX_TOKEN_URL)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .header("Accept", "application/json")
+                        .body(form.clone())
+                }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let status = response.status();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                Ok((status, payload))
+            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        })
+    }
+
     fn send_codex_text(
         &self,
         request: tofu_front_host::routes::execution::CodexTextRequest,

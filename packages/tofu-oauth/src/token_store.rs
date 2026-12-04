@@ -18,6 +18,15 @@ pub struct LocalCodexFiles<'a> {
     pub expected_uid: Option<u32>,
 }
 
+fn read_codex_store(config: &Path) -> Option<Value> {
+    let directory = config.join("oauth");
+    if !std::fs::symlink_metadata(&directory).ok()?.is_dir() {
+        return None;
+    }
+    let file = directory.join("codex.json");
+    serde_json::from_slice(&read_private_file(&file, None, cfg!(windows)).ok()?).ok()
+}
+
 /// Read an active legacy Codex login from the existing token store.
 /// A shared reference is only readable with a permitted local CLI location.
 pub fn read_legacy_codex_login(
@@ -28,14 +37,7 @@ pub fn read_legacy_codex_login(
     now: f64,
     local_files: Option<LocalCodexFiles<'_>>,
 ) -> Option<Value> {
-    let directory = config.join("oauth");
-    if !std::fs::symlink_metadata(&directory).ok()?.is_dir() {
-        return None;
-    }
-    let file = directory.join("codex.json");
-    let read = || -> Option<Value> {
-        serde_json::from_slice(&read_private_file(&file, None, cfg!(windows)).ok()?).ok()
-    };
+    let read = || read_codex_store(config);
     let stored = read()?;
     if let Some(reference) = stored
         .get("codex_shared_reference")
@@ -45,7 +47,7 @@ pub fn read_legacy_codex_login(
         if personal_owner != Some(owner) {
             return None;
         }
-        let marker = directory.join("codex.json.shared-disabled");
+        let marker = config.join("oauth/codex.json.shared-disabled");
         let shared_enabled = || {
             std::fs::symlink_metadata(&marker)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -76,24 +78,51 @@ pub fn read_legacy_codex_login(
         }
         return bound_snapshot(&snapshot, &source);
     }
-    if matches!(
-        stored["credential_source"].as_str(),
-        Some("local_codex" | "desktop_codex")
-    ) {
+    let token = owned_codex_snapshot(&stored, owner, tenant, personal_owner)?;
+    (codex_snapshot_expiry(&stored, &token)? > now).then_some(token)
+}
+
+/// Bind a service-owned token to the original owner and bearer account.
+pub fn owned_codex_snapshot(
+    stored: &Value,
+    owner: i64,
+    tenant: &str,
+    personal_owner: Option<i64>,
+) -> Option<Value> {
+    if !stored["codex_shared_reference"].is_null()
+        || matches!(
+            stored["credential_source"].as_str(),
+            Some("local_codex" | "desktop_codex")
+        )
+    {
         return None;
     }
     let source =
-        validate_native_codex_source(Some(&stored), owner, tenant, personal_owner, false).ok()?;
-    let token = bound_snapshot(&stored, &source)?;
+        validate_native_codex_source(Some(stored), owner, tenant, personal_owner, false).ok()?;
+    bound_snapshot(stored, &source)
+}
+
+/// Read a service-owned record whose account can be proved even when the bearer has expired.
+pub fn read_owned_codex_record(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    personal_owner: Option<i64>,
+) -> Option<(Value, Value)> {
+    let stored = read_codex_store(config)?;
+    let snapshot = owned_codex_snapshot(&stored, owner, tenant, personal_owner)?;
+    Some((stored, snapshot))
+}
+
+pub fn codex_snapshot_expiry(stored: &Value, token: &Value) -> Option<f64> {
     let jwt_expiry = decode_jwt_exp(token["access_token"].as_str()?);
     let stored_expiry = safe_expiry_f64(stored.get("expire").or_else(|| stored.get("expires_at")));
-    let expires_at = match (stored_expiry > 0.0, jwt_expiry) {
+    Some(match (stored_expiry > 0.0, jwt_expiry) {
         (true, Some(jwt)) => stored_expiry.min(jwt),
         (true, None) => stored_expiry,
         (false, Some(jwt)) => jwt,
         (false, None) => return None,
-    };
-    (expires_at > now).then_some(token)
+    })
 }
 
 fn bound_snapshot(stored: &Value, source: &Value) -> Option<Value> {

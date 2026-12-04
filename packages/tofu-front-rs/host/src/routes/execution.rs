@@ -73,6 +73,10 @@ type CodexHeaderFuture =
 pub type AuthorizeCodexHeaders = Arc<dyn Fn() -> CodexHeaderFuture + Send + Sync>;
 pub const MAX_AUXILIARY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const AUXILIARY_TIMEOUT_SECS: u64 = 180;
+pub use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_TOKEN_URL};
+pub type CodexRefreshFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(StatusCode, Value), StatusCode>> + Send + 'a>,
+>;
 
 pub struct CodexTextRequest {
     pub owner: i64,
@@ -87,6 +91,10 @@ pub type CodexTextFuture<'a> = std::pin::Pin<
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
     fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }

@@ -21,7 +21,21 @@ fn execution_schema() -> Value {
         "properties":{
             "allocation_id":{"type":"string","description":"The approved Colab change ID."},
             "code":{"type":"string","description":"Python source for one cell. Print results you want to see."},
-            "run_id":{"type":"string","description":"An existing Colab run to reconcile. Omit allocation_id and code."}
+            "run_id":{"type":"string","description":"An existing run to check or fetch an output from."},
+            "inputs":{
+                "type":"array","description":"Home files to copy into the run before code starts.",
+                "items":{"type":"object","properties":{
+                    "path":{"type":"string","description":"Path relative to the current Home project."},
+                    "name":{"type":"string","description":"Optional path relative to the Colab run. Defaults to path."}
+                },"required":["path"],"additionalProperties":false}
+            },
+            "download":{"type":"object","description":"Copy one Colab output back to Home. Supply run_id.",
+                "properties":{
+                    "path":{"type":"string","description":"File relative to the Colab run directory."},
+                    "to":{"type":"string","description":"Destination relative to the current Home project."}
+                },
+                "required":["path","to"],"additionalProperties":false
+            }
         },
         "additionalProperties":false
     })
@@ -40,10 +54,12 @@ impl ProductionToolPort {
         mut self,
         config_dir: std::path::PathBuf,
         host: std::sync::Arc<super::McpHostClient>,
+        turn_config: Option<&Map<String, Value>>,
     ) -> Self {
         self.tool_schemas
             .insert("resource_execute".into(), execution_schema());
-        self.colab_execution = Some((config_dir, host));
+        let workspace = colab::HomeWorkspace::from_turn(turn_config, &self.workspace);
+        self.colab_execution = Some((config_dir, host, workspace));
         self
     }
 
@@ -61,7 +77,7 @@ impl ProductionToolPort {
     pub fn resource_execute_spec() -> Value {
         json!({"type":"function", "function":{
             "name":"resource_execute",
-            "description":"Run one Python cell on an approved Colab allocation. Use resource_change to request one. Print desired outputs. If a run's outcome is unconfirmed, check run_id without supplying any code. Each run uses its own kernel and directory.",
+            "description":"Run one Python cell on an approved Colab allocation. Use resource_change to request one. Print desired outputs. Use inputs for Home project files and run_id plus download to bring results back to the project. File bytes travel outside chat. Check an unconfirmed run with run_id alone.",
             "parameters": execution_schema()
         }})
     }

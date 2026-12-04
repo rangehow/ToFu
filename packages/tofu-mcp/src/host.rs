@@ -181,7 +181,7 @@ impl Host {
         }
         match method {
             #[cfg(feature = "native-network")]
-            "native_colab_refresh" | "native_colab_cell" => {
+            "native_colab_refresh" | "native_colab_cell" | "native_colab_download" => {
                 if self.bound_owner.is_none() {
                     return Err(CallError::Invalid("Colab requires an owner-bound execution host.".into()));
                 }
@@ -195,6 +195,7 @@ impl Host {
                     result = async {
                         match method {
                             "native_colab_refresh" => crate::managed_colab::refresh(network, str_param(params, "form")?).await,
+                            "native_colab_download" => crate::managed_colab::download(network, params).await,
                             _ => crate::managed_colab::cell(network, params).await,
                         }
                     } => result,

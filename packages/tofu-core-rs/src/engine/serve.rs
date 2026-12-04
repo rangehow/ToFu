@@ -251,7 +251,7 @@ fn current_hostname() -> String {
     "localhost".to_owned()
 }
 
-fn read_proc_start_ticks(pid: u32) -> Option<u64> {
+pub(super) fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

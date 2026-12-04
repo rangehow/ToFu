@@ -4404,6 +4404,14 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
         "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
     }));
+    let foreign_owner = "tofu_live_desktop_pair_foreign_fixture";
+    if sqlite {
+        issue("credential.create", "pair-foreign-owner", json!({
+            "owner_user_id":OWNER_ID + 1,"tenant_id":"","credential_id":"pair-foreign-owner",
+            "name":"pair-foreign-owner","prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(foreign_owner)),
+        }));
+    }
     let app = ComposedHttp::start(&root, &storage);
     let mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
     let code = mint["data"]["code"].as_str().unwrap();
@@ -4480,6 +4488,7 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     assert_eq!(poll["commands"], json!([]));
     if let Some(sidecar) = &sidecar {
         let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
+        app.request("POST", confirm, foreign_owner, Some(json!({})), 403);
         write_schema(sidecar, concat!(
             "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
             "WHEN NEW.namespace = 'desktop.device_policy.v1' BEGIN ",
@@ -4499,13 +4508,14 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
             "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
         })), &[200]);
         assert!(active_poll.get("node").is_none());
+        app.request("POST", confirm, owner, Some(json!({})), 409);
         assert_eq!(active_poll["commands"], json!([]));
     }
     redeem(&app, code, &[409]);
     redeem(&app, link, &[409]);
     let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
     for _ in 0..8 {
-        redeem(&app, code, &[409]);
+        redeem(&app, "invalid-link", &[409]);
     }
     redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);
     drop(app);

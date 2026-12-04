@@ -4,7 +4,14 @@ use std::io::Cursor;
 use serde_json::{json, Value};
 
 use super::{chunking::chunk_document, ingest, tokenize::index_text};
-use crate::error::{StudioError, StudioResult};
+
+/// Maximum uncompressed XML member read by the existing Office parsers.
+pub const MAX_OFFICE_XML_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
+
+pub enum ParseError {
+    Unsupported,
+    Invalid,
+}
 
 pub struct IndexedDocument {
     pub kind: String,
@@ -16,22 +23,27 @@ pub struct IndexedDocument {
     pub chunks: Vec<Value>,
 }
 
-/// `None` identifies a recognized format without an installed local parser.
-pub fn parse(name: &str, bytes: &[u8]) -> StudioResult<Option<IndexedDocument>> {
-    let kind = ingest::detect_document_kind(name, &mut Cursor::new(bytes))?;
+pub fn parse(name: &str, bytes: &[u8]) -> Result<IndexedDocument, ParseError> {
+    let kind = ingest::detect_document_kind(name, &mut Cursor::new(bytes))
+        .map_err(|_| ParseError::Unsupported)?;
     let (parsed, mime_type) = match kind.as_str() {
         ".csv" | ".tsv" => (
             ingest::delimited_text_bytes(bytes, &kind, usize::MAX),
-            if kind == ".csv" {
-                "text/csv"
-            } else {
-                "text/tab-separated-values"
-            },
+            "text/plain",
         ),
         ".rtf" => (
             ingest::extract_rtf_bytes(bytes, usize::MAX),
             "application/rtf",
         ),
+        ".docx" => {
+            let text =
+                ingest::extract_word_document_text(Cursor::new(bytes), MAX_OFFICE_XML_MEMBER_BYTES)
+                    .map_err(|_| ParseError::Invalid)?;
+            (
+                json!({"text":text,"method":"docx-local","warnings":[]}),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        }
         kind if ingest::PLAIN_EXTENSIONS.contains(&kind) => {
             let (text, warnings) = ingest::decode_plaintext_bytes(bytes, usize::MAX);
             (
@@ -39,26 +51,20 @@ pub fn parse(name: &str, bytes: &[u8]) -> StudioResult<Option<IndexedDocument>> 
                 "text/plain",
             )
         }
-        _ => return Ok(None),
+        _ => return Err(ParseError::Unsupported),
     };
-    let text = parsed["text"]
-        .as_str()
-        .ok_or_else(|| StudioError::knowledge_ingest_error("Document parser returned no text"))?;
+    let text = parsed["text"].as_str().ok_or(ParseError::Invalid)?;
     let mut chunks = chunk_document(text);
     if chunks.is_empty() {
-        return Err(StudioError::knowledge_ingest_error(
-            "No document text could be indexed",
-        ));
+        return Err(ParseError::Invalid);
     }
     for chunk in &mut chunks {
-        let section = chunk["section"].as_str().unwrap_or("");
-        let content = chunk["content"].as_str().unwrap_or("");
+        let section = chunk["section"].as_str().ok_or(ParseError::Invalid)?;
+        let content = chunk["content"].as_str().ok_or(ParseError::Invalid)?;
         chunk["search_text"] = Value::String(index_text(name, section, content, None));
     }
-    let method = parsed["method"]
-        .as_str()
-        .ok_or_else(|| StudioError::knowledge_ingest_error("Document parser returned no method"))?;
-    Ok(Some(IndexedDocument {
+    let method = parsed["method"].as_str().ok_or(ParseError::Invalid)?;
+    Ok(IndexedDocument {
         kind: kind.trim_start_matches('.').to_owned(),
         mime_type,
         method: method.to_owned(),
@@ -66,5 +72,5 @@ pub fn parse(name: &str, bytes: &[u8]) -> StudioResult<Option<IndexedDocument>> 
         text_chars: text.chars().count(),
         pages: parsed["pages"].as_u64().unwrap_or(0),
         chunks,
-    }))
+    })
 }

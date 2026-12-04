@@ -210,7 +210,7 @@ attachment previews fetch it on demand instead of holding client-side copies.
 
 Native reindex reopens the original within the selected user's source
 directory and checks the saved byte length and SHA-256 before parsing. The
-text, CSV, TSV and RTF parsers rebuild the chunks and search terms locally.
+text, CSV, TSV, RTF and DOCX parsers rebuild the chunks and search terms locally.
 The storage transaction replaces the index only if the document has the
 same revision, source, and scope. A missing or changed original, an
 unsupported format, or a conflicting update preserves the existing index.

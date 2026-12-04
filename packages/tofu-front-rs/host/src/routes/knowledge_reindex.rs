@@ -80,9 +80,10 @@ pub(super) async fn reindex(
         if bytes.len() as u64 != size || sha256_hex(&bytes) != digest {
             return Err(SourceError::Changed);
         }
-        let parsed = indexed_document::parse(filename, &bytes)
-            .map_err(|_| SourceError::Invalid)?
-            .ok_or(SourceError::Unsupported)?;
+        let parsed = indexed_document::parse(filename, &bytes).map_err(|error| match error {
+            indexed_document::ParseError::Unsupported => SourceError::Unsupported,
+            indexed_document::ParseError::Invalid => SourceError::Invalid,
+        })?;
         let mut document = document;
         let chunk_count = parsed.chunks.len();
         document.extend(Map::from_iter([

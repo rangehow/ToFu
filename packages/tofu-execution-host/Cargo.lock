@@ -1238,6 +1238,7 @@ dependencies = [
  "sha1_smol",
  "sha2",
  "tofu-browser",
+ "tofu-business-domains",
  "tofu-contracts",
  "tofu-db",
  "tofu-orchestration",

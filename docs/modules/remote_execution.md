@@ -184,7 +184,10 @@ keeps a durable node registry in its selected storage authority
   credential and its binding, activate it, reset the device policy, revoke the
   old credential, and remove its binding. SQLite fresh confirmation checks the
   pending record version and credential before committing the active node and
-  its reset device policy in the same transaction.
+  its reset device policy in the same transaction. When the Home observes the
+  exact predecessor credential online, it can also confirm a new node ID and
+  retain both nodes. This confirmation clears the relation from the new node
+  and preserves the live predecessor's credential and device policy.
 - **Credentials are bound to one node.** The poll gate (`routes/desktop.py`
   `_node_admission`) admits only an active record bound to the presented
   credential. Another node ID presenting it (a copied config) is refused with

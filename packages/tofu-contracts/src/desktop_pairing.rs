@@ -331,10 +331,26 @@ pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
     if next["state"] != "pending"
         || next["credentialId"] != witness["credential"]
         || row["version"] != witness["version"]
-        || !next["predecessor"].is_null()
         || !next["replacement"].is_null()
     {
         return false;
+    }
+    if !next["predecessor"].is_null() {
+        let Some(predecessor) = next["predecessor"].as_str() else {
+            return false;
+        };
+        if !node_id(predecessor)
+            || next["nodeId"] == predecessor
+            || next["predecessorCredentialId"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        next["predecessor"] = Value::Null;
+        next.as_object_mut()
+            .expect("checked pending node")
+            .remove("predecessorCredentialId");
     }
     let expected = &witness["next"];
     for field in ["state", "name", "confirmedAt", "conflict"] {

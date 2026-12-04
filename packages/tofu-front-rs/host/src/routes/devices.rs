@@ -3463,13 +3463,32 @@ async fn handle_desktop_node_confirm(
         ));
     };
 
-    // Predecessor transfer retires another node record; fall through to Python for that rare flow.
-    if orig_rec
-        .get("predecessor")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return None;
+    let predecessor = orig_rec.get("predecessor").and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if let Some(predecessor) = predecessor {
+        let Some(credential) = orig_rec.get("predecessorCredentialId").and_then(Value::as_str) else {
+            return None;
+        };
+        if orig_rec.get("state").and_then(Value::as_str) != Some("pending") {
+            return None;
+        }
+        let previous = match read_node_row(routes, owner, predecessor).await {
+            Ok(previous) => previous,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        if !previous.is_some_and(|(record, _)| {
+            record.get("state").and_then(Value::as_str) == Some("active")
+                && record.get("credentialId").and_then(Value::as_str) == Some(credential)
+        }) {
+            return None;
+        }
+        let binding = dispatch::CommandBinding::new(owner, &tenant_id_str(principal), predecessor, credential);
+        // A live predecessor stays registered alongside the confirmed node.
+        if routes.desktop_commands.engine.online_connection(
+            &binding.agent_key, &binding.owner_scope, now_seconds(),
+        ).is_null() {
+            return None;
+        }
     }
 
     let mut updated = orig_rec.clone();
@@ -3488,6 +3507,10 @@ async fn handle_desktop_node_confirm(
     if orig_state == "pending" {
         updated.insert("state".to_owned(), Value::String("active".to_owned()));
         updated.insert("confirmedAt".to_owned(), Value::from(now));
+        if predecessor.is_some() {
+            updated.insert("predecessor".to_owned(), Value::Null);
+            updated.remove("predecessorCredentialId");
+        }
     } else if let ("active", Some(replacement)) = (
         orig_state.as_str(),
         orig_rec.get("replacement").and_then(Value::as_object),

@@ -46,6 +46,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use tofu_contracts::desktop_pairing::CEILING_TIERS;
 
 mod distribution;
 mod dispatch;
@@ -58,7 +59,6 @@ pub(super) use poll::poll_device;
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
-const NODE_CREDENTIAL_NAMESPACE: &str = "desktop.node.credential.v1";
 const PAIRING_NAMESPACE: &str = "desktop.pairing.v1";
 const PAIRING_INDEX_NAMESPACE: &str = "desktop.pairing.index.v1";
 const PAIRING_TTL_S: i64 = 300;
@@ -75,7 +75,6 @@ const DIAG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
 const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
 
-const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
 const DEFAULT_KINDS: [&str; 3] = tofu_contracts::desktop_pairing::DEVICE_KINDS;
 
 enum DevicesRoute {
@@ -2256,11 +2255,18 @@ async fn detach_desktop_tokens(
     {
         Ok(receipt) => receipt,
         Err(error) if error.code == "database_conflict" && detach.removal.is_some() => {
+            use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+            let detail = match detach.removal.as_ref().map(|witness| witness.slot) {
+                Some(NodeCredentialSlot::Replacement) => {
+                    "Device changed during rejection. Refresh before trying again."
+                }
+                _ => "Device changed during removal. Refresh before trying again.",
+            };
             return Err(v4_problem_with_code(
                 method,
                 StatusCode::CONFLICT,
                 "conflict",
-                "Device changed during removal. Refresh before trying again.",
+                detail,
                 path,
                 request_id,
             ));
@@ -3215,89 +3221,25 @@ async fn commit_device_policy(
     Ok(rev)
 }
 
-async fn revoke_node_credentials(
-    routes: &NativeRoutes,
-    owner: i64,
-    tenant_id: &str,
-    credentials: &[String],
-) {
-    let now = now_seconds();
-    for cred_id in credentials {
-        if let Ok(suffix) = random_hex(8) {
-            let mut rev_payload = Map::new();
-            rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
-            rev_payload.insert("credential_id".to_owned(), Value::String(cred_id.clone()));
-            rev_payload.insert("revoked_at".to_owned(), Value::from(now));
-            let _ = routes
-                .command(
-                    "credential.revoke",
-                    rev_payload,
-                    Some(format!("credential.revoke:{owner}:{cred_id}:{suffix}")),
-                )
-                .await;
-        }
-    }
-}
-
-async fn unbind_node_credentials(routes: &NativeRoutes, owner: i64, credentials: &[String]) {
-    for cred_id in credentials {
-        let mut get_payload = Map::new();
-        get_payload.insert(
-            "namespace".to_owned(),
-            Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-        );
-        get_payload.insert(
-            "key".to_owned(),
-            Value::String(format!("{owner}:{cred_id}")),
-        );
-        get_payload.insert("user_id".to_owned(), Value::from(owner));
-        if let Ok(Value::Object(row)) = routes.query("record.get", get_payload).await {
-            if let Some(ver) = row.get("version").and_then(Value::as_i64) {
-                if let Ok(suffix) = random_hex(16) {
-                    let mut del = Map::new();
-                    del.insert(
-                        "namespace".to_owned(),
-                        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-                    );
-                    del.insert(
-                        "key".to_owned(),
-                        Value::String(format!("{owner}:{cred_id}")),
-                    );
-                    del.insert("expected_version".to_owned(), Value::from(ver));
-                    let _ = routes
-                        .command(
-                            "record.delete",
-                            del,
-                            Some(format!("desktop-node-delete:{suffix}")),
-                        )
-                        .await;
-                }
-            }
-        }
-    }
-}
-
 fn policy_forget_node_in_place(record: &mut Map<String, Value>, node_id: &str) {
     tofu_contracts::desktop_pairing::reset_node_policy(record, node_id);
 }
 
-fn desktop_node_removal(
+fn desktop_node_detachment(
     node_id: &str,
-    node: &Map<String, Value>,
+    credential: &str,
     version: i64,
     tenant: String,
+    slot: tofu_contracts::desktop_pairing::NodeCredentialSlot,
 ) -> tofu_contracts::desktop_pairing::TokenDetach {
     use tofu_contracts::desktop_pairing::{NodeRemovalWitness, TokenDetach};
     TokenDetach {
-        credential_id: node["credentialId"]
-            .as_str()
-            .expect("validated node credential")
-            .to_owned(),
+        credential_id: credential.to_owned(),
         tenant,
         removal: Some(NodeRemovalWitness {
             node_id: node_id.to_owned(),
             version: version as u64,
+            slot,
         }),
     }
 }
@@ -3408,7 +3350,11 @@ async fn handle_desktop_node_remove(
         Ok(None) => return Some(v4_not_found(method, "node not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let detach = desktop_node_removal(node_id, &node, version, tenant_id_str(principal));
+    use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+    let slot = NodeCredentialSlot::Primary;
+    let credential = slot.credential(&node).expect("validated node credential");
+    let detach =
+        desktop_node_detachment(node_id, credential, version, tenant_id_str(principal), slot);
     let credential = detach.credential_id.clone();
     Some(
         match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
@@ -3651,29 +3597,13 @@ async fn handle_desktop_node_reject(
             request_id,
         ));
     };
-    let state = orig_rec
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("pending")
-        .to_owned();
-    if state == "pending" {
-        let detach = desktop_node_removal(node_id, &orig_rec, row_ver, tenant_id);
-        return Some(match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
-            Ok(Some(result)) => v4_json_response(method, StatusCode::OK, &json!({
-                "node_id": node_id, "state": "removed", "revoked_credentials": result.credentials,
-                "disconnected": result.disconnected,
-            }), request_id),
-            Ok(None) => v4_not_found(method, "node credential unavailable", path, request_id),
-            Err(response) => response,
-        });
-    }
-    let Some(rep_cred) = orig_rec
-        .get("replacement")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("credentialId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
+    use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+    let (slot, state) = if orig_rec.get("state").and_then(Value::as_str) == Some("pending") {
+        (NodeCredentialSlot::Primary, "removed")
+    } else {
+        (NodeCredentialSlot::Replacement, "active")
+    };
+    let Some(credential) = slot.credential(&orig_rec) else {
         return Some(v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
@@ -3683,45 +3613,22 @@ async fn handle_desktop_node_reject(
             request_id,
         ));
     };
-    let mut updated = orig_rec.clone();
-    updated.insert("replacement".to_owned(), Value::Null);
-    let witness = node_policy_witness(
-        node_id,
-        Some((&orig_rec, row_ver)),
-        state == "active",
-        Some(Value::Object(updated)),
-    );
-    let (policy, pol_ver) = match read_device_policy(routes, owner).await {
-        Ok(pair) => pair,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], true).await {
-        Ok(_) => {
-            let revoked = vec![rep_cred];
-            revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
-            unbind_node_credentials(routes, owner, &revoked).await;
-            Some(v4_json_response(
+    let detach = desktop_node_detachment(node_id, credential, row_ver, tenant_id, slot);
+    Some(
+        match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
+            Ok(Some(result)) => v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
-                    "node_id": node_id,
-                    "state": state,
-                    "revoked_credentials": revoked,
-                    "disconnected": [],
+                    "node_id": node_id, "state": state, "revoked_credentials": result.credentials,
+                    "disconnected": result.disconnected,
                 }),
                 request_id,
-            ))
-        }
-        Err(err) if err.code == "database_conflict" => Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "conflict",
-            "Device changed during rejection. Refresh before retrying.",
-            path,
-            request_id,
-        )),
-        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
+            ),
+            Ok(None) => v4_not_found(method, "node credential unavailable", path, request_id),
+            Err(response) => response,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -341,11 +341,17 @@ pub fn sqlite_rename(owner: u64, payload: &serde_json::Map<String, Value>) -> Op
     };
     let id = node.get("id")?.as_str()?;
     let credential = node.get("credential")?.as_str()?;
-    let state = if node.get("active")?.as_bool()? { "active" } else { "pending" };
+    let state = if node.get("active")?.as_bool()? {
+        "active"
+    } else {
+        "pending"
+    };
     let next = node.get("next")?;
     let name = next["name"].as_str()?;
     if payload.get("owner")?.as_u64() != Some(owner)
-        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
+        || payload
+            .get("user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
         || payload.get("tenant_id").is_some_and(|id| id != "")
         || payload.get("namespace")?.as_str() != Some(DEVICE_POLICY)
         || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
@@ -366,6 +372,38 @@ pub fn sqlite_rename(owner: u64, payload: &serde_json::Map<String, Value>) -> Op
         return None;
     }
     Some(node)
+}
+
+/// Scope a Home ceiling write or replay to one active desktop incarnation.
+pub fn sqlite_ceiling(owner: u64, payload: &serde_json::Map<String, Value>) -> Option<&str> {
+    let [node] = payload.get("nodes")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let id = node["id"].as_str()?;
+    let credential = node["credential"].as_str()?;
+    let policy = payload.get("value")?;
+    let tiers = policy["ceilings"][id].as_object()?;
+    let check_only = payload.get("check_only")?.as_bool()?;
+    if payload.get("owner")?.as_u64() != Some(owner)
+        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload.get("namespace")?.as_str() != Some(DEVICE_POLICY)
+        || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
+        || policy["owner"] != owner
+        || policy["version"] != 1
+        || payload.get("expected_version")?.as_u64().is_none()
+        || !node_id(id)
+        || !valid_bridge_id(credential)
+        || node["version"].as_u64().is_none_or(|version| version == 0)
+        || node["active"] != true
+        || node.get("next").is_some()
+        || (!check_only && policy["last_ceiling_write"] != id)
+        || tiers.len() != CEILING_TIERS.len()
+        || !CEILING_TIERS.iter().all(|tier| tiers.get(*tier).is_some_and(Value::is_boolean))
+    {
+        return None;
+    }
+    Some(id)
 }
 
 pub fn renames_current_node(row: &Value, witness: &Value) -> bool {
@@ -415,6 +453,7 @@ pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
 pub const REPLACE: &str = "native_desktop_replacement";
 pub const DEVICE_POLICY: &str = "desktop.device_policy.v1";
 pub const DEVICE_KINDS: [&str; 3] = ["computer", "server", "browser"];
+pub const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -568,6 +607,31 @@ pub struct TokenDetach {
 pub struct NodeRemovalWitness {
     pub node_id: String,
     pub version: u64,
+    #[serde(default, skip_serializing_if = "NodeCredentialSlot::is_primary")]
+    pub slot: NodeCredentialSlot,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeCredentialSlot {
+    #[default]
+    Primary,
+    Replacement,
+}
+
+impl NodeCredentialSlot {
+    fn is_primary(&self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    pub fn credential(self, node: &serde_json::Map<String, Value>) -> Option<&str> {
+        match self {
+            Self::Primary => node.get("credentialId").and_then(Value::as_str),
+            Self::Replacement => node
+                .get("replacement")
+                .and_then(|pending| pending["credentialId"].as_str()),
+        }
+    }
 }
 
 pub enum DetachOperation<'a> {
@@ -619,10 +683,14 @@ impl TokenDetach {
             }
             let key = format!("{owner}:{}", witness.node_id);
             let row = run(Record(NODES, &key))?;
+            let node = row["value"].as_object().ok_or_else(&conflict)?;
             if row["version"] != witness.version
-                || row["value"]["nodeId"] != witness.node_id
-                || row["value"]["owner"] != owner
-                || row["value"]["credentialId"] != id
+                || node.get("nodeId").and_then(Value::as_str) != Some(witness.node_id.as_str())
+                || node.get("owner").and_then(Value::as_u64) != Some(owner)
+                || witness.slot.credential(node) != Some(id)
+                || (matches!(witness.slot, NodeCredentialSlot::Replacement)
+                    && (node.get("state").and_then(Value::as_str) != Some("active")
+                        || NodeCredentialSlot::Primary.credential(node) == Some(id)))
             {
                 return Err(conflict());
             }

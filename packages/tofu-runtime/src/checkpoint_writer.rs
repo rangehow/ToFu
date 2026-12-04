@@ -81,6 +81,56 @@ pub fn quiescent(identity: &Value) -> Result<bool, Error> {
     quiescent_with(identity, true)
 }
 
+/// Adapt the historical Research action owner to the same local kernel proof.
+/// Identities outside the original hostname, boot and PID namespace are left
+/// to the owner of their retirement evidence.
+pub fn legacy_research_writer_quiescent(identity: &Value) -> Result<bool, Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(host) = identity["host"].as_str() else {
+            return Err(Error::Invalid);
+        };
+        if host != kernel_hostname()? {
+            return Ok(false);
+        }
+        let number = |field| {
+            identity[field]
+                .as_str()
+                .and_then(|v| {
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| *n > 0 && n.to_string() == v)
+                })
+                .ok_or(Error::Invalid)
+        };
+        quiescent(&json!({
+            "boot_id": identity["boot"], "pid_namespace": number("pid_namespace")?,
+            "pid": identity["pid"], "start_ticks": number("started")?,
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = identity;
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_hostname() -> Result<String, Error> {
+    // Linux caps hostnames at 64 bytes. Preserve the kernel bytewise identity.
+    let mut buffer = [0u8; 65];
+    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if status != 0 {
+        return Err(Error::Storage);
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or(Error::Storage)?;
+    let host = std::str::from_utf8(&buffer[..end]).map_err(|_| Error::Storage)?;
+    Ok(host.to_owned())
+}
+
 fn quiescent_with(identity: &Value, use_pidfd: bool) -> Result<bool, Error> {
     #[cfg(target_os = "linux")]
     {

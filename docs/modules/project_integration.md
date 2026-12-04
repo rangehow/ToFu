@@ -16,7 +16,7 @@ This domain owns isolated checkpoint/candidate integration, task-owned canonical
 | Cooperative lease for Tofu's own whole-workspace operations | `lib/project_mod/workspace_lease.py` |
 | Canonical-checkout task-end commit, short Git lock, stable/export source policy | `lib/linear_git_checkpoint.py` |
 | Shared forbidden-path, semantic-suffix and repo-scoped gate selection; retirement of publication refs from an unrelated history | `lib/git_checkpoint_policy.py` |
-| Landing agent worktree branches on the canonical checkout | `scripts/git_land.py`; [Landing worktree branches](#landing-worktree-branches) |
+| Landing agent worktree branches | `packages/tofu-project/src/git_landing_engine.rs`; [Landing worktree branches](#landing-worktree-branches) |
 | Owner-scoped transition API | `lib/integration_control.py` through `lib.storage` |
 | Selected durable authority | `lib/storage_authority_sql/operation_domains/integration.py` or `packages/tofu-db/src/integration_workspace.rs` |
 | Isolation creation and fail-closed queueing | `lib/integration_control.py` |
@@ -1010,8 +1010,10 @@ file contents plus the prepared index, and it is removed on success.
 `tofu-project-cli recover-landing` resumes an interrupted publication when
 HEAD, the index and affected files still match the recorded before or after
 states. Unexpected content leaves the record intact and identifies the
-affected paths. If Git's index lock remains after process death, verify
-its owner is gone before clearing it, then use the recovery command.
+affected paths. A native publisher holds a kernel lease while its
+`index.lock` shares the inode of a private ownership marker. Recovery
+can retire that lock after the lease is released. Other Git index locks
+remain governed by their owning process.
 
 Git's index lock coordinates Git writers. Independent filesystem editors can
 still race the file writes, so the publisher checks each file identity before
@@ -1046,6 +1048,53 @@ index lock and recovery transaction. Staged changes and structural conflicts
 still require their normal reconciliation. Keep the bundle in private scratch
 space because it contains working file contents.
 
+### Native merge queue
+
+Give the queue its own checkout of the integration branch and keep writers
+in separate worktrees. `tofu-project-cli queue-landing <branch> --into
+<checkout> --owner <conversation> --user-id <id>` is the submission
+command for the producer that saved the verified source commit. It pins
+that commit in Git and writes the intent to `tofu-merge-queue.json` in the
+common Git directory before returning. A newer submission from the same
+owner must contain the pending commit. A later Git commit on the writer
+branch needs its own submission.
+
+`tofu-project-cli serve-landing-queue --into <checkout>
+--repair-dispatcher <executable>` runs the driver under a service supervisor.
+It reconciles at startup and rechecks for durable changes after one second
+of idle time, including changes made while the driver was stopped. Startup
+resumes an interrupted publication. Before publication the driver checks
+that its checkout still owns the destination branch and is clean. Each
+blocked source waits on its own evidence while later sources can publish.
+A merge advances the branch by compare-and-swap. If a crash interrupts
+queue settlement, the source's ancestry in the current head proves the
+previous publication succeeded.
+
+The repair executable receives a JSON object on stdin with `commandId`,
+`owner`, `ownerUserId`, `repository`, `branch`, `source`, `targetRef`,
+`target`, `reason`, and `paths`. It checks the owner's current project and
+workspace binding with the dispatch authority, delivers one nonhuman repair
+request using `commandId` for deduplication, and replies with the same
+`commandId` and a durable disposition. Accepted dispositions are `started`,
+`steered`, `queued`, and `replayed`. A failed or missing receipt leaves the
+request available for replay with the same ID. The repair agent uses its
+own worktree to merge the target, resolve and verify the changes, then
+commits and submits again. The driver publishes ready branches independently
+of the repair executable.
+
+`landing-queue-status` reads the pending intents. `drain-landing-queue`
+runs one publication pass using the same exclusive driver lease. The
+launcher, the checkpoint producer and the executable that connects repair
+requests to the application's dispatch authority are deployment
+dependencies. Green Spine verification retains its separate ref and state.
+
+**Problem.** When the landing checkout also hosts ongoing work, a user
+or agent must coordinate unpublished edits before a branch can land.
+**Decision.** Separate the publisher's checkout, use durable submissions
+and send unresolved work back to its owner. **Alternatives considered.**
+A global queue that waits for the first conflict stalls compatible changes.
+A preset conflict resolution can drop a writer's intended change.
+
 ### Retired Python publisher
 
 Problem: repository guidance has agents commit in an isolated worktree and merge the branch into
@@ -1065,7 +1114,7 @@ file in the way, a type clash or an operation in progress refuse before anything
 then runs `git worktree remove` (never forced) and `git branch -d` only while
 the source branch's current tip is contained in the published result.
 
-### Merge queue: durable landing, automatic repair, merged-result verification
+### Historical Python merge queue and merged-result verification
 
 **Problem.** A landing was one synchronous command. A branch conflict, an index
 lock, a busy checkout, or a reproduced regression refused the attempt and

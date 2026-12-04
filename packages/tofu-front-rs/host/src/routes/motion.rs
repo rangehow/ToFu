@@ -16,6 +16,8 @@
 //! missing `job.json` or `state == "running"`, returns `None` so Python's live
 //! `_motion_runtime` answers authoritatively.
 
+mod finished_poll;
+
 use crate::auth::AuthContext;
 use crate::routes::{
     is_personal_deployment, parse_json_body, percent_decode_segment, query_param, require_owner_id,
@@ -505,6 +507,10 @@ pub(crate) async fn handle(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+
+    if let Some(response) = finished_poll::dispatch(routes, owner_id, method, path, query, request_id) {
+        return Some(response);
+    }
 
     match route {
         MotionRoute::Status => {

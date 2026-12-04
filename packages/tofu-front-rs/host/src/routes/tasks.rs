@@ -104,7 +104,7 @@ pub(crate) fn clear_task_abort_requested(owner: i64, task_id: &str) {
         .remove(&(owner, task_id.to_owned()));
 }
 
-const TASK_REPLAY_FORMAT: &str = "tofu.task-replay/v1";
+pub(super) const TASK_REPLAY_FORMAT: &str = "tofu.task-replay/v1";
 const DURABLE_CHAT_REPLAY_FETCH_LIMIT: i64 = 129;
 const TASK_REPLAY_HTTP_PAGE_MAX_EVENTS: usize = 128;
 const TASK_REPLAY_HTTP_PAGE_MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -1679,7 +1679,7 @@ async fn handle_get_task(
 
 // ── 3. GET /api/v4/tasks/{task_id}/events ────────────────────────────
 
-fn safe_replay_cursor(query: Option<&str>) -> i64 {
+pub(super) fn safe_replay_cursor(query: Option<&str>) -> i64 {
     query_param(query, "cursor")
         .filter(|s| !s.is_empty())
         .and_then(|s| s.trim().parse::<i64>().ok())

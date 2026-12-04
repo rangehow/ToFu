@@ -30,7 +30,7 @@ use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTE
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Read;
 
 const DOCUMENT_CATEGORIES: [&str; 10] = [
     "all",
@@ -685,31 +685,21 @@ async fn handle_asset(
             request_id,
         ));
     };
-    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("");
-    if stored_name.is_empty()
-        || stored_name.contains('/')
-        || stored_name.contains('\\')
-        || stored_name.contains('\0')
-        || Path::new(stored_name).file_name().and_then(|n| n.to_str()) != Some(stored_name)
-    {
-        return Some(v4_not_found(
-            method,
-            "Knowledge asset not found",
-            path,
-            request_id,
-        ));
-    }
-
-    let asset_path = routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner.to_string())
-        .join("assets")
-        .join(stored_name);
-
-    let bytes = match tokio::fs::read(&asset_path).await {
-        Ok(data) => data,
-        Err(_) => {
+    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("").to_owned();
+    let data_dir = routes.data_dir().to_path_buf();
+    let headers_only = method == Method::HEAD;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut file = super::knowledge_source::open_asset(&data_dir, owner, &stored_name)?;
+        if headers_only {
+            return Ok::<_, std::io::Error>((file.metadata()?.len(), Bytes::new()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64, Bytes::from(bytes)))
+    }).await;
+    let (len, bytes) = match result {
+        Ok(Ok(original)) => original,
+        _ => {
             return Some(v4_not_found(
                 method,
                 "Knowledge asset not found",
@@ -725,13 +715,7 @@ async fn handle_asset(
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
 
-    let len = bytes.len();
-    let body = if method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
-    };
-    let mut response = Response::new(body);
+    let mut response = Response::new(full_body(bytes));
     *response.status_mut() = StatusCode::OK;
     if let Ok(value) = HeaderValue::from_str(mime) {
         response.headers_mut().insert(CONTENT_TYPE, value);

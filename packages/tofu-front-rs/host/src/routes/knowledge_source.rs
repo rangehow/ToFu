@@ -53,15 +53,16 @@ fn validate_stored_name(stored_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn open_document_source(
+fn open_knowledge_file(
     data_dir: &Path,
     owner: i64,
+    child: &str,
     stored_name: &str,
 ) -> io::Result<File> {
     validate_stored_name(stored_name)?;
-    let sources = knowledge_directory(data_dir, owner, "sources", false)?;
+    let directory = knowledge_directory(data_dir, owner, child, false)?;
     let source = File::from(openat(
-        &sources,
+        &directory,
         stored_name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -73,6 +74,18 @@ pub(super) fn open_document_source(
         ));
     }
     Ok(source)
+}
+
+pub(super) fn open_document_source(
+    data_dir: &Path,
+    owner: i64,
+    stored_name: &str,
+) -> io::Result<File> {
+    open_knowledge_file(data_dir, owner, "sources", stored_name)
+}
+
+pub(super) fn open_asset(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<File> {
+    open_knowledge_file(data_dir, owner, "assets", stored_name)
 }
 
 /// Keep the source directory handle for cleanup even if a path is replaced.

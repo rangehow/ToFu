@@ -6178,6 +6178,11 @@ fn compile_knowledge(
             }
             crate::knowledge::KnowledgeRequest::DocumentPatch {
                 document_id: document_id()?,
+                expected_scope_and_digest: match (payload.get("expected_scope"), payload.get("expected_sha256")) {
+                    (None, None) => None,
+                    (Some(Value::String(expected)), Some(Value::String(digest))) if media_metadata_json.is_none() && scope.is_some() => Some((expected.clone(), digest.to_ascii_lowercase())),
+                    _ => return Err(SemanticExecutionError::InvalidPayload),
+                },
                 scope,
                 media_metadata_json,
                 now_unix_ms,

@@ -381,14 +381,25 @@ pub async fn serve_file_result(
     file: &Path,
     options: StaticOptions,
 ) -> Result<Response<BoxBody>, StatusCode> {
-    let mut handle = match tokio::fs::File::open(file).await {
+    let handle = match tokio::fs::File::open(file).await {
         Ok(file) => file,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(StatusCode::NOT_FOUND);
         }
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
+    serve_open_file_result(method, request_headers, handle, options).await
+}
+
+/// Serve a file that was opened below an authenticated directory descriptor.
+pub(crate) async fn serve_open_file_result(
+    method: &Method,
+    request_headers: &HeaderMap,
+    mut handle: tokio::fs::File,
+    options: StaticOptions,
+) -> Result<Response<BoxBody>, StatusCode> {
     let meta = match handle.metadata().await {
+
         Ok(meta) => meta,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(StatusCode::NOT_FOUND);

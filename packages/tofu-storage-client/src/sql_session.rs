@@ -325,6 +325,15 @@ impl SessionTransport for SqlSession {
             && payload.get("expected_updated_at").is_some_and(Value::is_number)
         {
             Some("command")
+        } else if operation == "knowledge.document.patch"
+            && payload.get("expected_scope").is_some_and(Value::is_string)
+            && payload.get("expected_sha256").is_some_and(Value::is_string)
+            && matches!(
+                payload.get("updates").and_then(|updates| updates.get("scope")).and_then(Value::as_str),
+                Some("library" | "shared")
+            )
+        {
+            Some("command")
         } else if role_operation.is_some() {
             role_operation
         } else {

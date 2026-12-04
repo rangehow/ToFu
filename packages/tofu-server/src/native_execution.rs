@@ -25,7 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    CompactionBilling, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
@@ -114,6 +114,7 @@ impl NativeExecution {
             "Execution host unavailable",
             "The resident execution owner did not confirm the request.",
         );
+        let scoped_guidance = method == "guidance_answer" && params.get("liveCommand").is_some();
         let endpoint = ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
         let result = CommandControlClient::call(&endpoint, method, task_id, owner, params, None)
             .map_err(|error| {
@@ -127,6 +128,10 @@ impl NativeExecution {
             return Ok(None);
         }
         let valid = match (result_flag, result[result_flag].as_bool()) {
+            ("resolved", Some(true)) if scoped_guidance => result.as_object().is_some_and(|row| row.len() == 2)
+                && result["acceptance"].as_object().is_some_and(|receipt| receipt.len() == 2)
+                && result["acceptance"]["conversationRevision"].is_u64()
+                && result["acceptance"]["idempotentReplay"].is_boolean(),
             ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
             ("aborted", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
             ("stopped", Some(true)) => result["status"] == "stopped",
@@ -188,6 +193,16 @@ impl NativeExecution {
         guidance_id: &str,
         response: &str,
     ) -> Result<Value, TaskExecutionFailure> {
+        self.deliver_guidance(owner, guidance_id, response, None)
+    }
+
+    fn deliver_guidance(
+        &self,
+        owner: u64,
+        guidance_id: &str,
+        response: &str,
+        command: Option<&LiveGuidanceCommand>,
+    ) -> Result<Value, TaskExecutionFailure> {
         if guidance_id.trim().is_empty() || guidance_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
             || response.trim().is_empty() || response.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
             return Err(TaskExecutionFailure::new(
@@ -200,19 +215,24 @@ impl NativeExecution {
         let missing = || TaskExecutionFailure::new(
             StatusCode::NOT_FOUND, "not_found", "Not found", "Guidance request not found or expired",
         );
-        match gates.answer_owned(owner, guidance_id, response) {
-            Ok(Some(_)) => {}
+        let local = match command {
+            Some(command) => gates.answer_attended(owner, guidance_id, response, command),
+            None => gates.answer_owned(owner, guidance_id, response),
+        };
+        let receipt = match local {
+            Ok(Some(receipt)) => receipt,
             Ok(None) => {
-                if self.remote_control(
-                    "guidance_answer", owner, guidance_id, json!({"response": response}), "resolved",
-                )?.is_none() {
-                    return Err(missing());
+                let mut params = json!({"response":response});
+                if let Some(command) = command {
+                    params["liveCommand"] = json!(command);
                 }
+                self.remote_control("guidance_answer", owner, guidance_id, params, "resolved")?
+                    .ok_or_else(missing)?
             }
             Err(error) if error.code == "database_not_found" => return Err(missing()),
             Err(error) => return Err(Self::guidance_storage_failure(&error.code, &error.message)),
-        }
-        Ok(json!({"guidanceId": guidance_id}))
+        };
+        Ok(if command.is_some() { receipt["acceptance"].clone() } else { json!({"guidanceId": guidance_id}) })
     }
 
     pub fn host(&self) -> &Arc<NativeExecutionHost> {
@@ -655,6 +675,18 @@ impl TaskExecutionPort for NativeExecution {
         let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         self.answer_guidance(owner, guidance_id, response)
+    }
+
+    fn answer_attended_guidance(
+        &self,
+        owner: i64,
+        guidance_id: &str,
+        response: &str,
+        command: &LiveGuidanceCommand,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.deliver_guidance(owner, guidance_id, response, Some(command))
     }
 
     fn background_task_command(

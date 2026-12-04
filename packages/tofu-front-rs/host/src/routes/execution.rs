@@ -127,6 +127,10 @@ pub trait TaskExecutionPort: Send + Sync {
         false
     }
 
+    fn supports_durable_research_survey_multi_synthesis(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn supports_durable_orchestration_role_chain(&self, _owner: i64) -> bool {
         false
     }

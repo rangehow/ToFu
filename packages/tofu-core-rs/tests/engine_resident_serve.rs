@@ -3911,96 +3911,222 @@ impl Drop for SqlSidecar {
 }
 
 #[test]
-fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution() {
+fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death() {
     let root = unique_test_dir("sql-orchestration-role-wire");
     let storage = root.join("storage.json");
+    let data = root.join("data");
+    let state = root.join("execution-state.json");
+    let control = root.join("control.json");
     let sidecar = SqlSidecar::start(&root, &storage);
     let client = sidecar.client(&storage);
-    let run_id = "sql-role-wire";
-    let task_id = "orchestration-role:sql-role-wire";
-    let input = json!({
-        "user_id":OWNER_ID,"run_id":run_id,"tenant_id":"",
-        "native_text_role":{
-            "version":1,"node_id":"role","model":"gpt-4.1",
-            "definition":{"name":"Summary","nodes":[
-                {"id":"start","type":"control","kind":"start"},
-                {"id":"role","type":"role","role":"general",
-                 "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
-                {"id":"stop","type":"control","kind":"stop"}
-            ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
-            "messages":[{"role":"system","content":"Role policy"},{"role":"user","content":"Draft"}],
-            "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
-        }
-    });
-    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleAdmission"], 1);
-    let mut foreign = input.clone();
-    foreign["user_id"] = json!(OWNER_ID + 1);
-    let error = client.command(
-        "orchestration.run.create", foreign.as_object(), Some("foreign-role"), None,
-    ).unwrap_err();
-    assert_eq!(error.code, "database_forbidden");
-    let mut labeled = input.clone();
-    labeled["tenant_id"] = json!("other-tenant");
-    let error = client.command(
-        "orchestration.run.create", labeled.as_object(), Some("labeled-role"), None,
-    ).unwrap_err();
-    assert_eq!(error.code, "database_forbidden");
-    let accept = || {
-        client.command(
-            "orchestration.run.create",
-            input.as_object(),
-            Some(run_id),
-            None,
-        )
-    };
-    assert_eq!(accept().unwrap()["native_text_role"], true);
-    assert_eq!(accept().unwrap()["taskId"], task_id);
-    let job = read_worker_job(&client, task_id);
-    assert_eq!(job["status"], "queued");
-
-    let state = root.join("execution-state.json");
-    fs::create_dir_all(root.join("data")).unwrap();
-    let child = ResidentChild::spawn_with_state(
-        &storage,
-        &root.join("data"),
-        &root.join("control.json"),
-        "",
-        "sqlite-orchestration-lane",
-        root.join("engine.stderr"),
-        Some(&state),
-    );
-    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
-    let health =
-        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
-    assert_eq!(health["state"], "ready");
-    assert_eq!(
-        health["durableJobs"]["kinds"],
-        json!(["conversation-attempt"])
-    );
-    assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
-
+    let sql = client.health(None);
+    assert_eq!(sql["ownerScopedOrchestrationRoleAdmission"], 1);
+    assert_eq!(sql["ownerScopedOrchestrationRoleExecution"], 1);
     let token = "tofu_live_sql_orchestration_role_scope";
-    sqlite_fixture_command(&sidecar.backend, "credential.create", "orch-role-wire-key", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
-        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
-        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-    }));
-    let definition = &input["native_text_role"]["definition"];
-    assert!(tofu_orchestration::engine_runtime::plan_text_role_flow(definition, "Draft").is_ok());
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "credential.create",
+        "orch-role-wire-key",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (started, wait) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let (headers, request) = read_http_post_with_headers(&mut socket);
+        observed.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        started.send(prompt.to_owned()).unwrap();
+        if prompt.ends_with("Interrupted SQL draft") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+            return;
+        } else if prompt.ends_with("Stopped SQL draft") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+        } else {
+            sse_chunk(&mut socket, &sse_text("Durable SQL model output")).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        }
+        let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    let release = release;
+    seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    let definition = json!({
+        "name":"Summary","nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"role","type":"role","role":"general",
+             "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}],
+    });
+    let wrong = json!({
+        "user_id":OWNER_ID + 1,"run_id":"foreign-sql-role",
+        "native_text_role":{"definition":definition},
+    });
+    assert_eq!(
+        client
+            .command(
+                "orchestration.run.create",
+                wrong.as_object(),
+                Some("wrong-owner-role"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_forbidden",
+    );
+    let start_path = "/api/v4/orchestrations/tasks";
+    let model_request = |input: &str| json!({"definition":definition,"input":input});
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let refusal = app.request(
         "POST",
-        "/api/v4/orchestrations/tasks",
+        start_path,
         token,
-        Some(json!({
-            "definition":definition,"input":"Draft",
-        })),
+        Some(model_request("No resident")),
         501,
     );
     assert_eq!(refusal["code"], "execution_operation_unsupported");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let launch = |worker, stderr| {
+        ResidentChild::spawn_with_state(
+            &storage,
+            &data,
+            &control,
+            "",
+            worker,
+            root.join(stderr),
+            Some(&state),
+        )
+    };
+    let child = launch("sqlite-orchestration-first", "engine.stderr");
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
+    assert!(health["durableJobs"]["kinds"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("orchestration-text-role")));
+    let start = |app: &ComposedHttp, input| {
+        let response = app.request("POST", start_path, token, Some(model_request(input)), 201);
+        response["data"]["start"]["id"].as_str().unwrap().to_owned()
+    };
+    let events = |app: &ComposedHttp, id: &str| {
+        app.request(
+            "GET",
+            &format!("{start_path}/{id}/events"),
+            token,
+            None,
+            200,
+        )["data"]
+            .clone()
+    };
+    let done = start(&app, "Settled SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Settled SQL draft"));
+    let replay = wait_until("SQLite public role success", || {
+        let view = events(&app, &done);
+        (view["status"] == "done").then_some(view)
+    });
+    let steps = replay["events"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|event| event["type"] == "step_delta"
+                && event["chunk"] == "Durable SQL model output")
+    );
+    let completion = steps
+        .iter()
+        .find(|event| event["type"] == "step_complete")
+        .unwrap();
+    assert_eq!(completion["output"], "Durable SQL model output");
+    assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 16);
+    let done_task = format!("orchestration-role:{done}");
+    let rounds = &completion["outputProjection"]["apiRounds"];
+    assert_eq!(rounds.as_array().unwrap().len(), 1);
+    assert_eq!(rounds[0]["cost"]["pricingSource"], "estimated");
+    let rows = read_all_task_events(&client, &done_task).unwrap();
+    let mut usage = rows.iter().filter(|row| row["event"]["type"] == "round_usage");
+    let estimate = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
+    assert!(estimate.as_f64().is_some_and(|cost| cost > 0.0));
+    assert_eq!(&rounds[0]["cost"]["costUsd"], estimate);
+    assert!(usage.next().is_none());
+    let cursor = replay["next_cursor"].as_u64().unwrap();
+    let tail = app.request(
+        "GET",
+        &format!("{start_path}/{done}/events?cursor={cursor}"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(tail["data"]["events"], json!([]));
+
+    let stopped = start(&app, "Stopped SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Stopped SQL draft"));
+    assert_eq!(
+        app.request(
+            "POST",
+            &format!("{start_path}/{stopped}/abort"),
+            token,
+            None,
+            200
+        )["ok"],
+        true
+    );
+    release.send(()).unwrap();
+    wait_until("SQLite public role stop", || {
+        let view = events(&app, &stopped);
+        (view["status"] == "aborted").then_some(())
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let interrupted = start(&app, "Interrupted SQL draft");
+    assert!(wait
+        .recv_timeout(WATCHDOG)
+        .unwrap()
+        .ends_with("Interrupted SQL draft"));
+    assert_eq!(events(&app, &interrupted)["status"], "running");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    client.close();
+    drop(sidecar);
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let child = launch("sqlite-orchestration-replacement", "replacement.stderr");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let recovered = wait_until(
+        "SQLite public interrupted role settles after restart",
+        || {
+            let view = events(&app, &interrupted);
+            (view["status"] == "error").then_some(view)
+        },
+    );
+    assert_eq!(
+        recovered["run"]["error"],
+        "The worker stopped after entering the model invocation."
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(app);
     child.terminate_and_expect_clean_exit();
     drop(sidecar);
+    drop(provider);
     fs::remove_dir_all(root).unwrap();
 }
 

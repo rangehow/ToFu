@@ -538,6 +538,11 @@ fn guard_role_replay(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
 }
 
 pub(super) fn event_project(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(body) = payload.get("native_text_role_progress") {
+        let run_id = required_text(payload, "run_id", 200)?;
+        let (owner, tenant) = run_owner(payload)?;
+        return text_role::progress(session, &run_id, owner, &tenant, body);
+    }
     guard_role_replay(session, payload)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let status = run_status(payload, true)?;

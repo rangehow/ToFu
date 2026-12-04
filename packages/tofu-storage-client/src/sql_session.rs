@@ -90,6 +90,7 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             orchestration_role_admission: false,
+            orchestration_role_execution: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -128,6 +129,8 @@ impl SessionConnector for SqlConnector {
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
+        session.orchestration_role_execution = session.orchestration_role_admission
+            && health["ownerScopedOrchestrationRoleExecution"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -142,6 +145,7 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     orchestration_role_admission: bool,
+    orchestration_role_execution: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -285,8 +289,28 @@ impl SessionTransport for SqlSession {
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
+        let role_key = |field: &str| {
+            payload.get(field).and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("orchestration-role:"))
+        };
+        let role_record = operation == "record.get"
+            && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
+            && role_key("key");
+        let role_operation = self.orchestration_role_execution.then(|| match operation {
+            "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
+            "record.get" if role_record => Some("query"),
+            "task_results.replay_get" if role_key("key") => Some("query"),
+            "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
+            "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
+                || payload.contains_key("native_text_role_finish") => Some("command"),
+            "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
+            "task_results.checkpoint" if role_key("key") => Some("command"),
+            _ => None,
+        }).flatten();
         let kind = if role_admission {
             Some("command")
+        } else if role_operation.is_some() {
+            role_operation
         } else {
             supported_kind(
                 operation,
@@ -301,7 +325,8 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation has no verified owner-scoped transport",
             ));
         };
-        if matches!(kind, "query" | "command") && (kind == "command") != command_id.is_some() {
+        let role_progress = role_operation.is_some() && operation == "orchestration.event.project";
+        if !role_progress && matches!(kind, "query" | "command") && (kind == "command") != command_id.is_some() {
             return Ok(refusal(
                 "database_protocol_error",
                 "SQL Sidecar operation kind mismatch",
@@ -357,6 +382,7 @@ impl SessionTransport for SqlSession {
             || (manual_record && record_digest.is_none())
             || (operation == "record.get"
                 && !manual_record
+                && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload))
         {
             return Ok(refusal(
@@ -365,7 +391,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if (model_routing || role_admission)
+        if (model_routing || role_admission || role_operation.is_some())
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
@@ -373,11 +399,14 @@ impl SessionTransport for SqlSession {
                 if model_routing {
                     "SQL Sidecar model routing escaped the owner-only session"
                 } else {
-                    "SQL Sidecar orchestration admission escaped the owner-only session"
+                    "SQL Sidecar orchestration request escaped the owner-only session"
                 },
             ));
         }
         let mut body = payload.clone();
+        if role_operation.is_some() && operation == "task_results.checkpoint" {
+            body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
+        }
         if wallet || manual_record || operation == "turn.compact" {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));
             body.insert("owner_user_id".into(), json!(self.owner));

@@ -2111,6 +2111,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if started["entryRefused"] == "conversation_stop" {
+        settle_pending_stop();
+        return;
+    }
     if started.get("status").and_then(Value::as_str) != Some("running") {
         finish_worker_job(
             &ctx.client,

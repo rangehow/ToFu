@@ -5390,6 +5390,12 @@ pub(crate) fn create_pair(
         return encode_response(&result);
     }
 
+    if pending_stop_matches(
+        database, transaction, &request.conversation_id,
+        request.config.get("_dispatchRequestStartedAtMs"), request.created_at_ms,
+    )? {
+        return encode_response(&json!({"aborted": true}));
+    }
     crate::conversation_header::ensure_for_turn(
         database,
         transaction,
@@ -14489,6 +14495,20 @@ pub(crate) fn attempt_start_with_automation(
     {
         return encode_response(&Value::Null);
     }
+    if worker_claim.is_some()
+        && pending_stop_matches(
+            database, transaction, &loaded.conversation_id,
+            loaded.document.get("_config").and_then(|config| config.get("_dispatchRequestStartedAtMs")),
+            now_ms,
+        )?
+    {
+        let owner = transaction.owner_user_id();
+        crate::worker_job::request_cancel(
+            database, transaction, task_id, owner, now_ms, "attempt_stopped_by_user",
+        )?
+        .ok_or_else(|| invalid_data("pending Stop lost its worker job"))?;
+        return encode_response(&json!({"entryRefused": "conversation_stop"}));
+    }
     let mut attempt = loaded.document.clone();
     if let Some(witness) = witness {
         let config = attempt
@@ -14557,6 +14577,47 @@ pub(crate) fn attempt_start_with_automation(
         )?;
     }
     encode_response(&public_attempt(&attempt)?)
+}
+
+/// The generic record read joins worker entry's OCC witness, including when
+/// the record is absent. A concurrently committed Stop cannot slip past it.
+fn pending_stop_matches(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation: &str,
+    request_started_ms: Option<&Value>,
+    now_ms: u64,
+) -> io::Result<bool> {
+    // Keep the persisted format aligned with tofu-conversation-sync's broker_state.
+    const NAMESPACE: &str = "conversation.pending_abort.v1";
+    const TTL_SECONDS: f64 = 300.0;
+    let Some(request_started_ms) = request_started_ms
+        .and_then(Value::as_f64)
+        .filter(|started| *started > 0.0)
+    else {
+        return Ok(false);
+    };
+    let owner = transaction.owner_user_id();
+    let logical_key = format!("{owner}:{:x}", Sha256::digest(conversation.as_bytes()));
+    let key = crate::versioned_document::record_key(
+        transaction.tenant_id(),
+        owner,
+        NAMESPACE,
+        &logical_key,
+    )?;
+    let Some(bytes) =
+        crate::versioned_document::get_value(database, transaction, &key, NAMESPACE, &logical_key)?
+    else {
+        return Ok(false);
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid_data("Conversation Stop fence is malformed"))?;
+    let stopped_at = value["occurredAt"]
+        .as_f64()
+        .filter(|_| value["owner"] == owner && value["conversationId"] == conversation)
+        .ok_or_else(|| invalid_data("Conversation Stop fence is malformed"))?;
+    Ok(stopped_at * 1000.0 >= request_started_ms
+        && now_ms as f64 / 1000.0 - stopped_at <= TTL_SECONDS)
 }
 
 fn merge_terminal_client_trace(

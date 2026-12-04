@@ -710,7 +710,7 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     }))
 }
 
-fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let now_ms = job_now(payload)?;

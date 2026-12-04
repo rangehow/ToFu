@@ -256,9 +256,31 @@ fn enqueue_turn(
     config: Value,
     cmd_suffix: &str,
 ) -> (String, String, String) {
+    let pair = create_turn_pair(client, conversation_id, prompt, config, cmd_suffix);
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("conversation-attempt:{attempt_id}");
+    dispatch_attempt_worker(
+        client,
+        OWNER_ID,
+        &attempt_id,
+        now_unix_ms(),
+        &format!("dispatch-{cmd_suffix}"),
+    )
+    .unwrap();
+    (turn_id, attempt_id, task_id)
+}
+
+fn create_turn_pair(
+    client: &StorageV2Client,
+    conversation_id: &str,
+    prompt: &str,
+    config: Value,
+    cmd_suffix: &str,
+) -> Value {
     let now = now_unix_ms();
     let pair_cmd = format!("pair-{cmd_suffix}");
-    let pair = client
+    client
         .command(
             "turn.create_pair",
             json!({
@@ -279,19 +301,7 @@ fn enqueue_turn(
             Some(&pair_cmd),
             None,
         )
-        .unwrap();
-    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
-    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
-    let task_id = format!("conversation-attempt:{attempt_id}");
-    dispatch_attempt_worker(
-        client,
-        OWNER_ID,
-        &attempt_id,
-        now,
-        &format!("dispatch-{cmd_suffix}"),
-    )
-    .unwrap();
-    (turn_id, attempt_id, task_id)
+        .unwrap()
 }
 
 fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -426,6 +436,118 @@ fn read_worker_job(client: &StorageV2Client, task_id: &str) -> Value {
             None,
         )
         .unwrap()
+}
+
+#[test]
+fn conversation_stop_fences_admission_and_worker_entry_without_stopping_the_next_send() {
+    use sha2::{Digest, Sha256};
+
+    let root = unique_test_dir("conversation-stop");
+    let storage_cfg = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let conversation = "startup-stop";
+    let now = now_unix_ms() as f64;
+    let config = |started_at_ms| {
+        json!({
+            "model": "gpt-4.1", "_dispatchRequestStartedAtMs": started_at_ms,
+        })
+    };
+    let old_config = config(now - 1.0);
+    let (old_turn, old_attempt, old_task) = enqueue_turn(
+        &client,
+        conversation,
+        "Old pending request",
+        old_config.clone(),
+        "stop-worker-entry",
+    );
+    // Keep Stop between two requests less than a millisecond apart.
+    let stopped_at = (now + 0.25) / 1000.0;
+    let key = format!("{OWNER_ID}:{:x}", Sha256::digest(conversation.as_bytes()));
+    client.command(
+        "record.put",
+        json!({
+            "namespace": "conversation.pending_abort.v1", "key": key, "expected_version": 0,
+            "value": {"owner": OWNER_ID, "conversationId": conversation, "occurredAt": stopped_at},
+        }).as_object(),
+        Some("conversation-stop-fence"),
+        None,
+    ).unwrap();
+    let replay = create_turn_pair(
+        &client,
+        conversation,
+        "Old pending request",
+        old_config.clone(),
+        "stop-worker-entry",
+    );
+    assert_eq!(replay["attempt"]["attemptId"], old_attempt);
+    assert_eq!(replay["idempotentReplay"], true);
+    let dropped = create_turn_pair(
+        &client,
+        conversation,
+        "Still preparing",
+        old_config,
+        "stop-before-admission",
+    );
+    assert_eq!(dropped, json!({"aborted": true}));
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&provider_calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        let request = read_http_post_json(&mut socket);
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["content"] == "Next send" }));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(
+            &mut socket,
+            &(sse_text("Next reply") + &sse_finish("stop") + "data: [DONE]\n\n"),
+        )
+        .unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        &provider.base_url(),
+        "worker-conversation-stop",
+        root.join("engine.stderr"),
+    );
+    let job = wait_until("startup stopped worker job", || {
+        let job = read_worker_job(&client, &old_task);
+        (job["status"] == "cancelled").then_some(job)
+    });
+    assert_eq!(job["cancelSequence"], 1);
+    let attempt = read_attempt(&client, OWNER_ID, &old_attempt, false).unwrap();
+    assert_eq!(attempt["status"], "interrupted");
+    assert!(attempt["startedAt"].is_null());
+    let turn = read_turn_record(&client, OWNER_ID, conversation, &old_turn).unwrap();
+    assert_eq!(turn["settlement"]["cause"], "user_abort");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
+
+    let (new_turn, _, new_task) = enqueue_turn(
+        &client,
+        conversation,
+        "Next send",
+        config(now + 0.75),
+        "after-stop",
+    );
+    wait_until("later send completes", || {
+        let job = read_worker_job(&client, &new_task);
+        (job["status"] == "succeeded").then_some(job)
+    });
+    let turn = read_turn_record(&client, OWNER_ID, conversation, &new_turn).unwrap();
+    assert_eq!(turn["projection"]["content"], "Next reply");
+    assert_eq!(provider_calls.load(Ordering::Relaxed), 1);
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

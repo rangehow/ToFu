@@ -139,6 +139,15 @@ a successor that has yet to enter the model, or settle a role that had already
 entered as interrupted. PostgreSQL, tools, shared-context roles, and other graph
 effects still require their own verified execution paths.
 
+On the same two authorities, durable text-role graphs can follow the first
+outgoing edge of a branch without a classifier. A branch with one outgoing
+edge needs no classifier call. The HTTP replay preserves the original graph
+and shows a `branch_pick` when execution reaches the branch. Picks between
+roles commit with the preceding role's completion and the successor's
+checkpoint. Recovery can therefore reuse the choice without starting the
+unselected path. A multi-exit classifier branch still needs the model-router
+execution path.
+
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,

@@ -82,7 +82,7 @@ pub(super) async fn handle(
                 use super::durable_role::RolePlan;
                 let plan = single_role.map(RolePlan::Single).or_else(|| {
                     plan_text_role_chain(&definition, &input).ok()
-                        .filter(|chain| chain.node_ids().len() > 1)
+                        .filter(|chain| chain.has_branches() || chain.node_ids().len() > 1)
                         .map(RolePlan::Chain)
                 });
                 if let Some(plan) = plan {

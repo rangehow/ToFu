@@ -42,12 +42,16 @@ pub(super) async fn start(
         return None;
     }
     let execution = routes.task_execution()?.clone();
-    let chain = matches!(&plan, RolePlan::Chain(_));
+    let version = match &plan {
+        RolePlan::Single(_) => 1,
+        RolePlan::Chain(chain) if chain.has_branches() => 3,
+        RolePlan::Chain(_) => 2,
+    };
     if !tokio::task::spawn_blocking(move || {
-        if chain {
-            execution.supports_durable_orchestration_role_chain(owner)
-        } else {
-            execution.supports_durable_orchestration_role(owner)
+        match version {
+            3 => execution.supports_durable_orchestration_first_edge_branch(owner),
+            2 => execution.supports_durable_orchestration_role_chain(owner),
+            _ => execution.supports_durable_orchestration_role(owner),
         }
     })
         .await
@@ -63,7 +67,7 @@ pub(super) async fn start(
             request_id,
         ));
     };
-    let run_id = format!("{}{random}", if chain { CHAIN_RUN_PREFIX } else { RUN_PREFIX });
+    let run_id = format!("{}{random}", if version > 1 { CHAIN_RUN_PREFIX } else { RUN_PREFIX });
     let (definition, inspection, node_id, model, messages) = match &plan {
         RolePlan::Single(role) => (
             &role.definition, &role.inspection, &role.node["id"], &role.model_route["resolved_model"],
@@ -90,7 +94,7 @@ pub(super) async fn start(
         (
             "native_text_role".into(),
             json!({
-                "version":if chain { 2 } else { 1 }, "definition":definition, "node_id":node_id,
+                "version":version, "definition":definition, "node_id":node_id,
                 "model":model, "messages":messages, "events":journal,
             }),
         ),

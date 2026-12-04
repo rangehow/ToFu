@@ -73,6 +73,7 @@ pub(crate) struct SettingsUpdateRequest {
 pub(crate) struct MetadataUpdateRequest {
     pub conversation_id: String,
     pub title: Option<String>,
+    pub expected_title: Option<String>,
     pub updated_at_ms: Option<u64>,
     pub committed_at_ms: u64,
 }
@@ -2984,6 +2985,14 @@ pub(crate) fn update_metadata(
         .get("rev")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("conversation revision is malformed"))?;
+    if request.expected_title.as_deref().is_some_and(|expected| {
+        header.get("title").and_then(Value::as_str) != Some(expected)
+    }) {
+        return serde_json::to_vec(&json!({
+            "applied": false, "missing": false, "conflict": true, "rev": revision
+        }))
+        .map_err(|_| invalid_data("conversation result cannot be encoded"));
+    }
     let previous_updated_at_ms = header
         .get("updated_at")
         .and_then(Value::as_u64)
@@ -4269,6 +4278,7 @@ mod tests {
                 &MetadataUpdateRequest {
                     conversation_id: "a".to_owned(),
                     title: None,
+                    expected_title: None,
                     updated_at_ms: Some(timestamp),
                     committed_at_ms: timestamp,
                 },
@@ -4469,6 +4479,7 @@ mod tests {
             &MetadataUpdateRequest {
                 conversation_id: "a".to_owned(),
                 title: Some("stale".to_owned()),
+                expected_title: None,
                 updated_at_ms: None,
                 committed_at_ms: 325,
             },
@@ -4514,6 +4525,7 @@ mod tests {
             &MetadataUpdateRequest {
                 conversation_id: "c".to_owned(),
                 title: None,
+                expected_title: None,
                 updated_at_ms: Some(50),
                 committed_at_ms: 350,
             },

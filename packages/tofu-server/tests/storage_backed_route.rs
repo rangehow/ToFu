@@ -63,6 +63,8 @@ mod daily_report_activity;
 mod conversation_search;
 #[path = "support/response_document_publish.rs"]
 mod response_document_publish;
+#[path = "support/response_surfaces.rs"]
+mod response_surfaces;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
 #[path = "support/paper_library_reads.rs"]

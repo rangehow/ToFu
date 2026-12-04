@@ -2724,12 +2724,11 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     // Artifacts read, versions, pin, delete + owner 2 isolation.
     let alist = send_req(server.addr, "GET", "/api/v4/artifacts?conv=c1", auth1, b"").await;
     assert_eq!(alist.status, 200);
-    // art_rf is in c1 so ?conv=c1 falls through because response_file is present;
-    // test direct get/pin/delete on art1 first!
-    assert_eq!(
-        alist.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    // A response_file row is intentionally not projected into the public list;
+    // the inline artifact is served natively without the retired Python host.
+    assert_eq!(alist.headers.get("x-proxied-by"), None);
+    assert_eq!(alist.json()["data"]["count"], 1);
+    assert_eq!(alist.json()["data"]["artifacts"][0]["id"], "art1");
     let hits_before = server.upstream_hits.load(Ordering::SeqCst);
 
     let aget = send_req(server.addr, "GET", "/api/v4/artifacts/art1", auth1, b"").await;

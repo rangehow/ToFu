@@ -37,6 +37,7 @@ pub mod client_support;
 pub mod colab;
 pub mod resource_endpoint_probe;
 pub mod resource_oci_runtime;
+mod response_surfaces;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;

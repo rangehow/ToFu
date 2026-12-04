@@ -88,6 +88,8 @@ pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
 const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
 const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
+const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -1788,13 +1790,27 @@ fn finish_worker_job(
     }
 }
 
-/// A cancelled job which never entered the engine still owes the browser a
+fn pending_interruption_error(cause: &str) -> Value {
+    if cause == PROJECT_DISPATCH_RUNTIME_UNAVAILABLE {
+        json!({"code": cause})
+    } else {
+        json!({})
+    }
+}
+
+/// A job refused before engine entry still owes the browser a
 /// terminal Turn. Publish it under the worker fence before closing the job.
-fn settle_cancelled_pending_attempt(
+fn settle_pending_interruption(
     ctx: &ServeContext,
     claim: &WorkerClaim,
     identity: &StorageIdentity,
+    cause: &str,
 ) {
+    let command_prefix = if cause == "user_abort" {
+        "stop-pending"
+    } else {
+        "project-dispatch-fence"
+    };
     let result = (|| {
         let turn = read_turn_record(
             &ctx.client,
@@ -1817,11 +1833,11 @@ fn settle_cancelled_pending_attempt(
             base_revision,
             projection.clone(),
             1,
-            "user_abort",
+            cause,
             now_unix_ms(),
             Some(claim),
             &format!(
-                "stop-pending:{}:{}",
+                "{command_prefix}:{}:{}",
                 identity.attempt_id, claim.fencing_token
             ),
         )?;
@@ -1834,11 +1850,11 @@ fn settle_cancelled_pending_attempt(
                 &identity.task_id,
                 claim,
                 "cancelled",
-                json!({}),
+                pending_interruption_error(cause),
             );
         }
         other => eprintln!(
-            "tofu-engine serve: pending cancellation of {} did not settle: {other:?}",
+            "tofu-engine serve: pending interruption of {} did not settle: {other:?}",
             identity.attempt_id
         ),
     }
@@ -2116,7 +2132,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let settle_pending_stop = || {
+    let settle_pending = |cause| {
         let identity = StorageIdentity {
             owner_user_id: ctx.owner_user_id,
             conversation_id: conversation_id.to_owned(),
@@ -2124,10 +2140,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
         };
-        settle_cancelled_pending_attempt(ctx, &claim, &identity);
+        settle_pending_interruption(ctx, &claim, &identity, cause);
     };
     if worker_cancellation_requested(&job) {
-        settle_pending_stop();
+        settle_pending("user_abort");
+        return;
+    }
+
+    // The generic Turn runner has no bounded project-dispatch execution owner.
+    // Existing grants can already have queued Attempts from the previous runtime.
+    if attempt["config"]
+        .as_object()
+        .is_some_and(|config| config.contains_key(PROJECT_DISPATCH_ADMISSION_KEY))
+    {
+        settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
         return;
     }
 
@@ -2148,7 +2174,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             if verify_worker_claim_state(&ctx.client, task_id, &claim, now_unix_ms())
                 .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
             {
-                settle_pending_stop();
+                settle_pending("user_abort");
                 return;
             }
             eprintln!(
@@ -2166,7 +2192,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     };
     if started["entryRefused"] == "conversation_stop" {
-        settle_pending_stop();
+        settle_pending("user_abort");
         return;
     }
     if started.get("status").and_then(Value::as_str) != Some("running") {

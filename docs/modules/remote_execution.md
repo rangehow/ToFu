@@ -421,7 +421,8 @@ connection after checking the caller's tenant, active node credential and Home
 egress ceiling. The running node reads its local CLIProxyAPI account inventory
 and returns the public account projection. Home reports registration readiness
 from its scoped model-routing catalog and the connection for that exact node.
-Automatic provider registration remains part of the account provisioning flow.
+The read leaves the catalog unchanged. Native automatic provider registration
+and provisioning task status still require a provisioning owner.
 
 ## Nodes and pairing
 

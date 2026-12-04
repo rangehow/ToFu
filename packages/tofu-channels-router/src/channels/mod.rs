@@ -11,6 +11,8 @@ pub mod github_inbox;
 pub mod github_sender;
 pub mod model;
 pub mod outbox;
+#[cfg(feature = "native-outbox")]
+pub mod pending_delivery;
 pub mod platforms;
 pub mod policy;
 pub mod quotes;

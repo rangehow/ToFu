@@ -205,6 +205,86 @@ fn invisible_burn_in_keeps_the_movie_and_style_unpublished() {
 }
 
 #[test]
+fn failed_and_cancelled_attempts_keep_their_receipts_and_allow_fresh_retry() {
+    let root = Scratch::new();
+    let original = spec();
+    let accept = || accept_initial_video(&root.0, 11, 23, &original).unwrap();
+    let failed = accept();
+    render_initial_video(
+        &render(&failed),
+        &mut |_| Err(io::Error::other("codec fixture failed")),
+        || false,
+        || true,
+    )
+    .unwrap_err();
+    let failed_receipt = fs::read(failed.workdir.join(MANIFEST)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed_receipt).unwrap()["state"],
+        "failed"
+    );
+
+    let (one, two) = std::thread::scope(|scope| {
+        let competing = scope.spawn(accept);
+        (accept(), competing.join().unwrap())
+    });
+    assert_eq!(one.task_id, two.task_id);
+    assert_ne!(one.deduped, two.deduped);
+    assert!(!one.terminal && !two.terminal);
+    assert_ne!(one.task_id, failed.task_id);
+    assert_eq!(
+        job_manifest(&one.workdir, 11, 23).unwrap()["initial_attempt"],
+        1
+    );
+    assert_eq!(
+        job_manifest(&one.workdir, 11, 23).unwrap()["initial_request_task_id"],
+        failed.task_id
+    );
+    let cancelled = render_initial_video(
+        &render(&one),
+        &mut |_| panic!("cancelled retry must skip the codec"),
+        || true,
+        || panic!("cancelled retry cannot publish"),
+    )
+    .unwrap_err();
+    assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+    let aborted_receipt = fs::read(one.workdir.join(MANIFEST)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&aborted_receipt).unwrap()["state"],
+        "aborted"
+    );
+
+    let third = accept();
+    assert_ne!(third.task_id, one.task_id);
+    assert_ne!(third.task_id, failed.task_id);
+    assert!(!third.deduped && !third.terminal);
+    assert_eq!(
+        job_manifest(&third.workdir, 11, 23).unwrap()["initial_attempt"],
+        2
+    );
+    assert_eq!(
+        job_manifest(&third.workdir, 11, 23).unwrap()["initial_request_task_id"],
+        failed.task_id
+    );
+    // A fresh invocation recovers the current queued attempt from durable files.
+    let reopened_root = root.0.canonicalize().unwrap();
+    let recovered = accept_initial_video(&reopened_root, 11, 23, &original).unwrap();
+    assert!(recovered.deduped && !recovered.terminal);
+    assert_eq!(recovered.task_id, third.task_id);
+    render_initial_video(&render(&recovered), &mut mock_codec, || false, || true).unwrap();
+    let settled = accept();
+    assert!(settled.deduped && settled.terminal);
+    assert_eq!(settled.task_id, third.task_id);
+    assert_eq!(
+        fs::read(failed.workdir.join(MANIFEST)).unwrap(),
+        failed_receipt
+    );
+    assert_eq!(
+        fs::read(one.workdir.join(MANIFEST)).unwrap(),
+        aborted_receipt
+    );
+}
+
+#[test]
 fn concurrent_admission_assigns_one_owned_job_and_rejects_invalid_input() {
     let root = Scratch::new();
     let original = spec();

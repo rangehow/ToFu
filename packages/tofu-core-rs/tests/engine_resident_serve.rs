@@ -3707,7 +3707,9 @@ impl SqlSidecar {
 
     fn client(&self, storage: &Path) -> Arc<StorageV2Client> {
         let config = tofu_storage_client::read_connection_file(storage).unwrap();
-        Arc::new(StorageV2Client::new(config).unwrap())
+        let client = Arc::new(StorageV2Client::new(config).unwrap());
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
     }
 }
 
@@ -3807,7 +3809,6 @@ fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
     let storage_cfg = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage_cfg);
     let client = sidecar.client(&storage_cfg);
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
     let execution = exercise_fenced_project_consultation(
         &root, &storage_cfg, client.clone(), Some(&sidecar.backend), |binding| {

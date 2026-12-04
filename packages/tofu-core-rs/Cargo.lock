@@ -2301,6 +2301,7 @@ dependencies = [
  "tofu-db",
  "tofu-front-host",
  "tofu-orchestration",
+ "tofu-research",
  "tofu-project",
  "tofu-resource-fabric",
  "tofu-search-native",

@@ -4,7 +4,7 @@
 //! receipts. This stage chooses the missing invocation, preserves existing
 //! results, and builds the original evaluate checkpoint after review closes.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
@@ -21,7 +21,8 @@ const MAX_JUDGES: u8 = 3;
 const JUDGE_OUTPUT_TOKENS: u64 = 3500;
 const TIEBREAK_SCORE_DELTA: f64 = 1.5;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrozenReviewPolicy {
     pub model: String,
     pub primary_judges: u8,
@@ -76,6 +77,69 @@ pub enum ReviewError {
     ReceiptMismatch,
     InvalidSettledJudgement,
     InvalidRevisionEvidence,
+}
+
+/// Resolve the next step exclusively from the frozen plan and retained model
+/// receipts. Accounting and writer proof are verified by the storage owner
+/// before any provider invocation or terminal publication.
+pub fn retained_review_progress(record: &Value) -> Result<ReviewProgress, ReviewError> {
+    let checkpoint = &record["checkpoint"];
+    let policy: FrozenReviewPolicy =
+        serde_json::from_value(checkpoint["evaluation_plan_v1"].clone())
+            .map_err(|_| ReviewError::PolicyUnavailable)?;
+    let state = &checkpoint["review_dispatch_v1"];
+    let review = InitialReview::prepare(record, policy.clone())?;
+    if state.is_null() {
+        return review.progress(&[]);
+    }
+    if serde_json::from_value::<FrozenReviewPolicy>(state["policy"].clone()).ok() != Some(policy) {
+        return Err(ReviewError::ReceiptMismatch);
+    }
+    let parse = |value: &Value| {
+        let slot = u8::try_from(value["slot"].as_u64()?).ok()?;
+        let request_digest = value["request_digest"].as_str()?.to_owned();
+        Some((slot, request_digest))
+    };
+    let mut receipts = Vec::new();
+    for entry in state["settled"]
+        .as_array()
+        .ok_or(ReviewError::ReceiptMismatch)?
+    {
+        let raw = &entry["receipt"];
+        let (slot, request_digest) = parse(raw).ok_or(ReviewError::ReceiptMismatch)?;
+        let response = match &raw["response"] {
+            Value::String(text) => {
+                serde_json::from_str(text).map_err(|_| ReviewError::InvalidSettledJudgement)?
+            }
+            response => response.clone(),
+        };
+        receipts.push(JudgeEvidence::Settled(JudgeReceipt {
+            slot,
+            request_digest,
+            attempt_ordinal: raw["attempt_ordinal"]
+                .as_u64()
+                .ok_or(ReviewError::ReceiptMismatch)?,
+            model: raw["model"]
+                .as_str()
+                .ok_or(ReviewError::ReceiptMismatch)?
+                .to_owned(),
+            usage: raw["usage"].clone(),
+            response,
+        }));
+    }
+    let pending = &state["pending"];
+    if !pending.is_null() {
+        let (slot, request_digest) =
+            parse(&pending["request"]).ok_or(ReviewError::ReceiptMismatch)?;
+        receipts.push(JudgeEvidence::Pending {
+            slot,
+            request_digest,
+            attempt_ordinal: pending["attempt_ordinal"]
+                .as_u64()
+                .ok_or(ReviewError::ReceiptMismatch)?,
+        });
+    }
+    review.progress(&receipts)
 }
 
 pub struct InitialReview {

@@ -18,6 +18,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 #[path = "support/colab_allocation.rs"]
 mod colab_allocation;
+#[path = "native_routes_wave7/desktop_presence.rs"]
+mod desktop_presence;
 
 #[derive(Default)]
 struct Wave7MockStore {

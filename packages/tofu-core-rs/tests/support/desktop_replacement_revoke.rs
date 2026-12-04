@@ -228,6 +228,7 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
             json!([pending_id])
         );
         assert_eq!(rejection["data"]["disconnected"], json!([]));
+        app.request("POST", &reject, OWNER_TOKEN, Some(json!({})), 409);
     } else if action == Action::RemoveNode {
         let remove = format!("/api/v4/desktop/nodes/{NODE}");
         let client = if let Some(sidecar) = &sql {
@@ -386,7 +387,33 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
             poll(&app, another_token, 200)["node"]["fingerprint"],
             another["fingerprint"]
         );
+        let pending_version =
+            get("desktop.node.v1", format!("{OWNER_ID}:{NODE}"))["version"].clone();
         app.request("POST", &confirm, OWNER_TOKEN, Some(json!({})), 200);
+        if action == Action::RejectReplacement {
+            let client = if let Some(sidecar) = &sql {
+                sidecar.client(&storage)
+            } else {
+                native.as_ref().unwrap().client()
+            };
+            let stale = json!({
+                "namespace":"desktop.pairing.v1", "user_id":OWNER_ID,
+                "native_desktop_token_detach":{
+                    "credential_id":another["id"], "tenant":"",
+                    "removal":{"node_id":NODE,"version":pending_version,"slot":"replacement"}
+                },
+            });
+            let error = client
+                .command(
+                    "record.put",
+                    stale.as_object(),
+                    Some("reject-after-promoted-replacement"),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "database_conflict");
+            assert_eq!(node()["credentialId"], another["id"]);
+        }
         assert!(poll(&app, another_token, 200).get("node").is_none());
         poll(&app, active_token, 401);
     }

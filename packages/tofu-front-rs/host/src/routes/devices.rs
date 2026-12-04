@@ -2227,34 +2227,15 @@ async fn handle_desktop_token_revoke(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    use tofu_contracts::desktop_pairing::{TokenDetach, DETACH, RECORDS};
+
     let tenant_id = tenant_id_str(principal);
-    let mut get_payload = Map::new();
-    get_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    get_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-    get_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
-    let row = match routes.query("credential.get", get_payload).await {
-        Ok(Value::Object(obj)) if !obj.is_empty() => obj,
-        Ok(_) => {
-            return Some(v4_not_found(
-                method,
-                "bridge token not found",
-                path,
-                request_id,
-            ));
-        }
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    let detach = TokenDetach {
+        credential_id: key_id.to_owned(),
+        tenant: tenant_id.clone(),
     };
-    let has_bridge = row
-        .get("scopes")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(BRIDGE_SCOPE)));
-    if !has_bridge {
-        return Some(v4_not_found(
-            method,
-            "bridge token not found",
-            path,
-            request_id,
-        ));
+    if !detach.valid() {
+        return Some(v4_not_found(method, "bridge token not found", path, request_id));
     }
     let suffix = match random_hex(8) {
         Ok(h) => h,
@@ -2268,42 +2249,66 @@ async fn handle_desktop_token_revoke(
             ));
         }
     };
-    let mut rev_payload = Map::new();
-    rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-    rev_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
-    rev_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
+    let payload = json!({"namespace": RECORDS, "user_id":owner, (DETACH):detach});
     let receipt = match routes
         .command(
-            "credential.revoke",
-            rev_payload,
-            Some(format!("credential.revoke:{owner}:{key_id}:{suffix}")),
+            "record.put",
+            payload.as_object().unwrap().clone(),
+            Some(format!("desktop.token.detach:{owner}:{key_id}:{suffix}")),
         )
         .await
     {
         Ok(receipt) => receipt,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let scope = dispatch::CommandBinding::owner_scope(owner, &tenant_id);
-    routes.resource_presence.forget_credential(owner, key_id);
-    let disconnected = match routes.desktop_commands.engine.disconnect_credential(key_id, &scope) {
-        Ok(mut report) => report["wire_agent_ids"].take(),
-        Err(_) => {
-            return Some(v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "desktop_engine_unavailable",
-                "The desktop command queue is unavailable",
-                path,
-                request_id,
-            ));
-        }
-    };
-    routes.desktop_commands.completed.notify_waiters();
-    routes.notify_devices_changed(owner);
     if receipt["revoked"] == false {
         return Some(v4_not_found(method, "bridge token not found", path, request_id));
     }
+    let detached = serde_json::from_value::<Vec<String>>(receipt["revoked_credentials"].clone());
+    let Some(detached) = detached.ok().filter(|credentials| {
+        receipt["revoked"] == true && credentials.iter().any(|id| id == key_id)
+    }) else {
+        return Some(v4_storage_problem(
+            method,
+            &RouteStorageError::new(
+                "database_protocol_error",
+                "Invalid desktop token detachment receipt",
+                false,
+                None,
+                None,
+            ),
+            path,
+            request_id,
+            false,
+        ));
+    };
+    let scope = dispatch::CommandBinding::owner_scope(owner, &tenant_id);
+    let mut disconnected = std::collections::BTreeSet::new();
+    for credential in detached {
+        routes.resource_presence.forget_credential(owner, &credential);
+        match routes.desktop_commands.engine.disconnect_credential(&credential, &scope) {
+            Ok(report) => disconnected.extend(
+                report["wire_agent_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            Err(_) => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop_engine_unavailable",
+                    "The desktop command queue is unavailable",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+    routes.desktop_commands.completed.notify_waiters();
+    routes.notify_devices_changed(owner);
     Some(v4_json_response(
         method,
         StatusCode::OK,

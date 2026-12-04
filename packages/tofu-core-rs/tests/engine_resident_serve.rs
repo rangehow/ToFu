@@ -4828,9 +4828,26 @@ fn exercise_fenced_project_consultation(
         changes.push(assignment("rejected", request("rejected")));
         ("rejected".to_owned(), String::new(), "rejected".to_owned())
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"head":{},"expected_revision":0,"changes":changes
-    }).as_object(), Some("project-grants"), None).unwrap();
+    let mut assignment_count = 0;
+    let mut append_grants = |revision, mut changes: Vec<Value>, command_id| {
+        let mut indexes = Vec::new();
+        for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
+            assignment_count += 1;
+            grant["value"]["sequence"] = json!(assignment_count);
+            indexes.push(json!({
+                "collection":"indexes","id":format!("assignments:order:{assignment_count:020}"),
+                "expected_version":0,"value":{"sequence":assignment_count,"id":grant["id"]},
+            }));
+        }
+        changes.extend(indexes);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"expected_revision":revision,"changes":changes,
+            "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":assignment_count,
+                "counts":{"assignments":assignment_count,"batches":usize::from(sql_backend.is_some()),
+                    "coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}}
+        }).as_object(), Some(command_id), None).unwrap();
+    };
+    append_grants(0, changes, "project-grants");
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         storage.query("project.dispatch.get", json!({
             "user_id":OWNER_ID,"project_path":project,"collection":"assignments","id":id
@@ -4902,6 +4919,13 @@ fn exercise_fenced_project_consultation(
     );
     let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
     if let Some(http) = &http {
+        let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":"/empty-documented-project","expected_revision":0,
+            "head":{"dagPump":{}},"changes":[],
+        }).as_object(), Some("another-project-owner-starts-the-head"), None).unwrap();
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
         let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);
         assert_eq!(response["code"], "project_dispatch_scope_unavailable");
@@ -4981,10 +5005,7 @@ fn exercise_fenced_project_consultation(
         request["dependencies"] = json!([dependency]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":1,"head":{},
-        "changes":[dependency_grant("dependent"),dependency_grant("after-review-changed")]
-    }).as_object(), Some("dependent-grants"), None).unwrap();
+    append_grants(1, vec![dependency_grant("dependent"), dependency_grant("after-review-changed")], "dependent-grants");
     let birth = |id: &str, nonce: &str| {
         client.command("turn.create_pair", json!({
             "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
@@ -5031,6 +5052,19 @@ fn exercise_fenced_project_consultation(
         let version = read_assignment(&client, "consult")["version"].clone();
         http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
         assert_eq!(read_assignment(&client, "consult")["version"], version);
+        let list = "/api/v4/project/coordination/assignments?path=%2Fproject";
+        let page = http.request("GET", list, SQL_PROJECT_TOKEN, None, 200);
+        let visible = page["data"]["assignments"].as_array().unwrap();
+        let consult = visible.iter().find(|row| row["assignmentId"] == "consult").unwrap();
+        assert_eq!(consult["review"]["decision"], "accept");
+        assert_eq!(consult["execution"]["result"]["content"], "Bounded answer");
+        assert!(consult["request"]["authorizationSource"].is_null());
+        let exact = format!("{list}&assignmentId=consult");
+        let lookup = http.request("GET", &exact, SQL_PROJECT_TOKEN, None, 200);
+        let row = &lookup["data"]["assignments"][0];
+        assert_eq!(row["review"]["decision"], "accept");
+        assert_eq!(row["request"]["authorizationSource"], source_witness);
+        http.request("GET", &exact, SQL_TENANT_TOKEN, None, 404);
     } else {
         review("consult", "accept", revision, "review-prerequisite");
     }
@@ -5078,10 +5112,7 @@ fn exercise_fenced_project_consultation(
         }]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":2,"head":{},
-        "changes":[child_grant("after-withdrawal"),child_grant("queued-before-withdrawal")]
-    }).as_object(), Some("transitive-dependency-grants"), None).unwrap();
+    append_grants(2, vec![child_grant("after-withdrawal"), child_grant("queued-before-withdrawal")], "transitive-dependency-grants");
     assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
     review("consult", "accept", revision, "restore-prerequisite-review");
     let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();
@@ -5106,6 +5137,12 @@ fn exercise_fenced_project_consultation(
                 "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
             }]
         }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
+    if let Some(http) = &http {
+        let exact = "/api/v4/project/coordination/assignments?path=%2Fproject&assignmentId=consult";
+        let lookup = http.request("GET", exact, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(lookup["data"]["assignments"][0]["revoked"], true);
+        assert_eq!(lookup["data"]["assignments"][0]["grantRevision"], 3);
     }
     assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
     let child = ResidentChild::spawn(

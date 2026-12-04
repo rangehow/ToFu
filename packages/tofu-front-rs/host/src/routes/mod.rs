@@ -205,6 +205,10 @@ impl RouteStorageError {
 /// [`StorageV2ApiPort`] over the host's shared `StorageV2Client`; tests inject
 /// deterministic in-memory stores.
 pub trait ApiStoragePort: Send + Sync {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        None
+    }
+
     fn bound_tenant_id(&self) -> Option<u64> {
         None
     }
@@ -228,6 +232,11 @@ struct StorageV2ApiPort {
 }
 
 impl ApiStoragePort for StorageV2ApiPort {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        (self.client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .then(|| self.client.owner_id())
+    }
+
     fn bound_tenant_id(&self) -> Option<u64> {
         self.client.tenant_id()
     }

@@ -39,6 +39,9 @@ struct FakeAuthority {
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
 
+#[path = "support/document_attachments.rs"]
+mod document_attachments;
+
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
     operation: &str,

@@ -6212,6 +6212,11 @@ fn compile_knowledge(
         }
         "knowledge.document.delete" => crate::knowledge::KnowledgeRequest::DocumentDelete {
             document_id: document_id()?,
+            expected_scope: match payload.get("expected_scope") {
+                None => None,
+                Some(Value::String(scope)) => Some(scope.clone()),
+                _ => return Err(SemanticExecutionError::InvalidPayload),
+            },
         },
         "knowledge.settings.get" => crate::knowledge::KnowledgeRequest::SettingsGet,
         "knowledge.settings.patch" => {

@@ -1061,7 +1061,7 @@ pub struct SwarmSessionState {
 /// `swarm_abort`, `swarm_agent_stop`, and `background_activity`.
 #[derive(Default)]
 pub struct SwarmSessionRegistry {
-    sessions: Mutex<HashMap<String, SwarmSessionState>>,
+    sessions: Mutex<HashMap<(u64, String), SwarmSessionState>>,
 }
 
 impl SwarmSessionRegistry {
@@ -1073,28 +1073,32 @@ impl SwarmSessionRegistry {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session.swarm_id.clone(), session);
+            .insert((session.owner_user_id, session.swarm_id.clone()), session);
     }
 
-    pub fn unregister(&self, swarm_id: &str) -> bool {
+    pub fn unregister(&self, owner_user_id: u64, swarm_id: &str) -> bool {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(swarm_id)
+            .remove(&(owner_user_id, swarm_id.to_owned()))
             .is_some()
     }
 
     fn find_owned_mut<'a>(
-        map: &'a mut HashMap<String, SwarmSessionState>,
+        map: &'a mut HashMap<(u64, String), SwarmSessionState>,
         owner_user_id: u64,
         key: &str,
     ) -> Option<&'a mut SwarmSessionState> {
-        map.values_mut().find(|s| {
-            s.owner_user_id == owner_user_id
-                && (s.swarm_id == key
-                    || s.swarm_run_id == key
-                    || s.task_aliases.iter().any(|alias| alias == key))
-        })
+        let exact = (owner_user_id, key.to_owned());
+        if map.contains_key(&exact) {
+            return map.get_mut(&exact);
+        }
+        let mut candidates = map.values_mut().filter(|s| {
+            s.owner_user_id == owner_user_id && !s.terminated
+                && (s.swarm_run_id == key || s.task_aliases.iter().any(|alias| alias == key))
+        });
+        let session = candidates.next()?;
+        candidates.next().is_none().then_some(session)
     }
 
     fn project_status(session: &SwarmSessionState) -> Value {
@@ -1151,14 +1155,14 @@ impl SwarmSessionRegistry {
     pub fn stop_agent_owned(
         &self,
         owner_user_id: u64,
-        swarm_key: &str,
+        swarm_id: &str,
         agent_id: &str,
     ) -> Option<Value> {
         let action: Result<CancelToken, String> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let session = Self::find_owned_mut(&mut map, owner_user_id, swarm_key)?;
+            let session = map.get_mut(&(owner_user_id, swarm_id.to_owned())).filter(|session| session.active && !session.terminated)?;
             let agent = session.agents.iter_mut().find(|a| a.agent_id == agent_id)?;
-            if agent.status == "running" || agent.status == "queued" {
+            if agent.status == "running" && !agent.cancel.is_cancelled() {
                 agent.status = "stopped".to_owned();
                 Ok(agent.cancel.clone())
             } else {
@@ -3328,6 +3332,14 @@ mod tests {
             CommandControlClient::call(&ep, "background_activity", "", 9, json!({}), None).unwrap();
         assert!(activity_9["swarms"].as_array().unwrap().is_empty());
 
+        for (key, owner) in [("task-swarm-alias", 7), ("run-1", 7), ("swarm-1", 9)] {
+            let result = CommandControlClient::call(
+                &ep, "swarm_agent_stop", key, owner, json!({"agent_id":"agent-a"}), None,
+            ).unwrap();
+            assert_eq!(result, Value::Null);
+            assert!(!agent_a_cancel.is_cancelled());
+        }
+
         // Stop single agent `agent-a`.
         let stop_a = CommandControlClient::call(
             &ep,
@@ -3340,6 +3352,16 @@ mod tests {
         .unwrap();
         assert_eq!(stop_a["stopped"], true);
         assert!(agent_a_cancel.is_cancelled());
+        assert!(!agent_b_cancel.is_cancelled());
+
+        {
+            let mut sessions = handler.swarms.sessions.lock().unwrap();
+            sessions.get_mut(&(7, "swarm-1".to_owned())).unwrap().agents[1].status = "queued".into();
+        }
+        let queued = CommandControlClient::call(
+            &ep, "swarm_agent_stop", "swarm-1", 7, json!({"agent_id":"agent-b"}), None,
+        ).unwrap();
+        assert_eq!(queued, json!({"stopped":false, "reason":"not_running", "status":"queued"}));
         assert!(!agent_b_cancel.is_cancelled());
 
         // Second stop on already-stopped agent reports not_running.

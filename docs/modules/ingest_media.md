@@ -127,6 +127,8 @@ NativeDB and the SQL authority can settle a manuscript when shared kernel
 evidence proves the original executor exited on its recorded host, the first
 response carries a matching native Responses final-answer item with no tool
 calls, and the original request, usage and workspace revision are verified.
+Retained reasoning items before the final answer are permitted and stay out
+of the recovered result.
 The workspace update and normal action terminal result share one transaction.
 The original accounting is retained without a further model call. Actions
 with unfinished model calls, tool effects or later rounds require their

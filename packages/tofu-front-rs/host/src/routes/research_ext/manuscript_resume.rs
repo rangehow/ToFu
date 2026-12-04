@@ -388,8 +388,11 @@ mod tests {
         let content =
             json!({"summary":"Acknowledged draft","manuscript":{"title":"Draft"}}).to_string();
         let response = json!({"finish":"stop","message":{"role":"assistant","content":content,
-            "_responses_items":[{"type":"message","role":"assistant","phase":"final_answer",
-                "content":[{"type":"output_text","text":content}]}]}});
+        "_responses_items":[
+            {"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque","summary":[]},
+            {"type":"message","role":"assistant","phase":"final_answer",
+             "content":[{"type":"output_text","text":content}]}
+        ]}});
         let request_id = canonical_digest(&request);
         let response_id = canonical_digest(&response);
         let call_id = "0123456789abcdef0123456789abcdef";

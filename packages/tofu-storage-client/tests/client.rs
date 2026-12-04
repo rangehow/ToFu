@@ -275,6 +275,25 @@ impl StorageObserver for Recorder {
 }
 
 #[test]
+fn refuses_to_commit_a_response_file_that_requires_credential_redaction() {
+    let daemon = FakeDaemon::start(|_, _| Action::Ok(json!({})));
+    let storage = client(&daemon);
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::build([(
+        "GITHUB_TOKEN",
+        Some("ghp_0123456789abcdef"),
+    )])));
+    let refused = storage.command(
+        "artifact.create",
+        Some(&object(json!({"source":"response_file","content":"Token ghp_0123456789abcdef"}))),
+        Some("must-not-issue"),
+        None,
+    ).unwrap_err();
+    assert_eq!(refused.code, "database_forbidden");
+    assert!(refused.request_not_dispatched);
+    assert!(daemon.seen().is_empty());
+}
+
+#[test]
 fn commands_redact_known_credentials_and_publish_committed_notices() {
     let contract = tofu_storage_client::contract::contract();
     let envelope = json!({

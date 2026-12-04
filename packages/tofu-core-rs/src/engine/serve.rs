@@ -2598,6 +2598,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
+        builtins.insert(super::tools::response_documents::NAME.to_owned());
         builtins.extend(ProductionToolPort::resource_specs().into_iter()
             .chain([ProductionToolPort::resource_execute_spec()])
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
@@ -2617,6 +2618,22 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
 
     let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
+    let response_publication = resource_tools_allowed
+        .then(|| super::tools::response_documents::PublicationRoot::verify(
+            &ctx.data_root,
+            ctx.owner_user_id,
+            conversation_id,
+            &ctx.client,
+            &attempt_config,
+            attempt["createdAt"].as_u64(),
+        ))
+        .flatten();
+    if response_publication.is_some() {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::response_documents::specification());
+        }
+    }
     let colab_config = ctx.data_root.join("config");
     let colab_host = (resource_tools_allowed
         && ProductionToolPort::permits_resource_execution(&attempt_config)
@@ -2737,14 +2754,15 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_web_cfg.allow_private_ips = allow_private;
     }
 
-    let workspace_dir = attempt_config
+let workspace_dir = response_publication.as_ref().map(|publication| publication.path.clone())
+    .unwrap_or_else(|| attempt_config
         .get("workspace")
         .or_else(|| attempt_config.get("workingDir"))
         .or_else(|| attempt_config.get("working_dir"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.data_root.clone());
+        .unwrap_or_else(|| ctx.data_root.clone()));
 
     let mut tools = ProductionToolPort::new(
         workspace_dir,
@@ -2765,6 +2783,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         if let Some(host) = colab_host {
             tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
         }
+    }
+    if let Some(publication) = response_publication {
+        tools = tools.with_response_publication(publication);
     }
     tools.client_tools = client_tools;
     tools.browser = browser;

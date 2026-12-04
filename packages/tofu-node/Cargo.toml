@@ -21,6 +21,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tofu-resource-fabric = { path = "../tofu-resource-fabric" }
+tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }

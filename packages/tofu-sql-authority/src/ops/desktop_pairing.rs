@@ -134,22 +134,30 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     Ok(())
 }
 
-/// Recheck the pending incarnation in the same transaction as the policy commit.
-pub(crate) fn authorize_confirmation(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
+/// Recheck the allowed registry edit in the same transaction as the policy commit.
+pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::desktop_pairing::{
+        confirms_current_node, renames_current_node, sqlite_confirmation, sqlite_rename,
+    };
     if session.sqlite_connection().is_none() {
-        return fail("database_unsupported", "Desktop confirmation requires SQLite");
+        return fail("database_unsupported", "Desktop node edits require SQLite");
     }
     let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
-        return fail("database_forbidden", "Desktop confirmation requires the configured owner");
+        return fail("database_forbidden", "Desktop node edits require the configured owner");
     };
-    let Some(witness) = tofu_contracts::desktop_pairing::sqlite_confirmation(owner, payload) else {
-        return fail("database_forbidden", "Desktop confirmation escaped the configured owner");
-    };
-    let id = witness["id"].as_str().expect("typed confirmation witness");
+    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) =
+        if let Some(witness) = sqlite_rename(owner, payload) {
+            (witness, renames_current_node)
+        } else if let Some(witness) = sqlite_confirmation(owner, payload) {
+            (witness, confirms_current_node)
+        } else {
+            return fail("database_forbidden", "Desktop node edit escaped the configured owner");
+        };
+    let id = witness["id"].as_str().expect("validated node witness");
     let key = format!("{owner}:{id}");
     let row = record_get_owned(session, json!({"namespace":NODES,"key":key}).as_object().unwrap())?;
-    if !tofu_contracts::desktop_pairing::confirms_current_node(&row, witness) {
-        return fail("database_conflict", "Desktop pending incarnation changed");
+    if !allowed(&row, witness) {
+        return fail("database_conflict", "Desktop node incarnation changed");
     }
     Ok(())
 }
@@ -252,4 +260,45 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     Ok(json!({
         "node_id":input.node_id, "state":"active", "revoked_credentials":[input.old_credential], "disconnected":[]
     }))
+}
+
+pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::core::records::record_delete_owned;
+    use crate::ops::identity::credential_get_for_boundary;
+    use tofu_contracts::desktop_pairing::{DetachOperation::*, TokenDetach, DETACH};
+
+    let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
+        return fail("database_forbidden", "Desktop token detachment requires the configured owner");
+    };
+    authorize(session, "record.put", payload)?;
+    let Ok(input) = serde_json::from_value::<TokenDetach>(payload[DETACH].clone()) else {
+        return fail("database_protocol_error", "Invalid desktop token detachment");
+    };
+    if !input.valid() {
+        return fail("database_protocol_error", "Invalid desktop token detachment");
+    }
+    let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
+    input.apply(
+        owner,
+        |operation| match operation {
+            Credential(id) => credential_get_for_boundary(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
+            }).as_object().unwrap(), true),
+            Revoke(id) => credential_revoke(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
+            }).as_object().unwrap()),
+            Record(namespace, key) => record_get_owned(session, json!({
+                "namespace":namespace, "key":key,
+            }).as_object().unwrap()),
+            Put(namespace, key, value, version) => record_put_owned(session, json!({
+                "namespace":namespace, "key":key, "value":value, "expected_version":version,
+            }).as_object().unwrap()),
+            Delete(namespace, key, version) => record_delete_owned(session, json!({
+                "namespace":namespace, "key":key, "expected_version":version,
+            }).as_object().unwrap()),
+        },
+        || crate::error::Failure::Storage(crate::error::StorageError::new(
+            "database_conflict", "Desktop credential binding changed",
+        )),
+    )
 }

@@ -217,6 +217,14 @@ pub fn sqlite_record(
         return false;
     }
     match (text("namespace"), operation) {
+        (Some(RECORDS), "record.put") if payload.contains_key(DETACH) => {
+            payload
+                .keys()
+                .all(|key| matches!(key.as_str(), "namespace" | "user_id" | DETACH))
+                && payload
+                    .get(DETACH)
+                    .is_some_and(|value| value["tenant"] == "")
+        }
         (Some(RECORDS), "record.put") if payload.contains_key(REDEEM) => {
             payload
                 .keys()
@@ -324,6 +332,51 @@ pub fn sqlite_confirmation(owner: u64, payload: &serde_json::Map<String, Value>)
         return None;
     }
     Some(node)
+}
+
+/// Rename uses the same witnessed commit while preserving the policy version and node incarnation.
+pub fn sqlite_rename(owner: u64, payload: &serde_json::Map<String, Value>) -> Option<&Value> {
+    let [node] = payload.get("nodes")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let id = node.get("id")?.as_str()?;
+    let credential = node.get("credential")?.as_str()?;
+    let state = if node.get("active")?.as_bool()? { "active" } else { "pending" };
+    let next = node.get("next")?;
+    let name = next["name"].as_str()?;
+    if payload.get("owner")?.as_u64() != Some(owner)
+        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload.get("namespace")?.as_str() != Some(DEVICE_POLICY)
+        || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
+        || payload.get("value")?["owner"].as_u64() != Some(owner)
+        || payload.get("check_only")?.as_bool() != Some(true)
+        || payload.get("expected_version")?.as_u64().is_none()
+        || !node_id(id)
+        || !valid_bridge_id(credential)
+        || node["version"].as_u64().is_none_or(|version| version == 0)
+        || next["state"] != state
+        || next["owner"] != owner
+        || next["nodeId"] != id
+        || next["credentialId"] != credential
+        || name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 80
+    {
+        return None;
+    }
+    Some(node)
+}
+
+pub fn renames_current_node(row: &Value, witness: &Value) -> bool {
+    if row["version"] != witness["version"] {
+        return false;
+    }
+    let Some(mut node) = row["value"].as_object().cloned() else {
+        return false;
+    };
+    node.insert("name".into(), witness["next"]["name"].clone());
+    witness["next"].as_object() == Some(&node)
 }
 
 pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
@@ -497,4 +550,172 @@ pub fn sqlite_replacement(payload: &serde_json::Map<String, Value>, owner: u64) 
         && payload
             .get(REPLACE)
             .is_some_and(|value| value["tenant"] == "")
+}
+
+pub const DETACH: &str = "native_desktop_token_detach";
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenDetach {
+    pub credential_id: String,
+    pub tenant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<NodeRemovalWitness>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRemovalWitness {
+    pub node_id: String,
+    pub version: u64,
+}
+
+pub enum DetachOperation<'a> {
+    Credential(&'a str),
+    Revoke(&'a str),
+    Record(&'a str, &'a str),
+    Put(&'a str, &'a str, &'a Value, u64),
+    Delete(&'a str, &'a str, u64),
+}
+
+impl TokenDetach {
+    pub fn valid(&self) -> bool {
+        valid_bridge_id(&self.credential_id)
+            && self.tenant.len() <= 256
+            && self
+                .removal
+                .as_ref()
+                .is_none_or(|witness| node_id(&witness.node_id) && witness.version > 0)
+    }
+
+    /// Runs within one owner-scoped storage transaction.
+    pub fn apply<E>(
+        &self,
+        owner: u64,
+        mut run: impl FnMut(DetachOperation<'_>) -> Result<Value, E>,
+        conflict: impl Fn() -> E,
+    ) -> Result<Value, E> {
+        use DetachOperation::*;
+        let id = self.credential_id.as_str();
+        if !bridge_credential(&run(Credential(id))?) {
+            return Ok(json!({"revoked":false, "revoked_credentials":[]}));
+        }
+        let index_key = format!("{owner}:{id}");
+        let binding = run(Record(NODE_CREDENTIALS, &index_key))?;
+        let indexed = if binding.is_null() {
+            None
+        } else {
+            let node = binding["value"]["nodeId"]
+                .as_str()
+                .filter(|id| node_id(id))
+                .ok_or_else(&conflict)?;
+            let version = binding_version(&binding, owner, id, node).ok_or_else(&conflict)?;
+            Some((node, version))
+        };
+        let mut detached = vec![];
+        let node_record = if let Some(witness) = &self.removal {
+            if indexed.is_some_and(|(node, _)| node != witness.node_id) {
+                return Err(conflict());
+            }
+            let key = format!("{owner}:{}", witness.node_id);
+            let row = run(Record(NODES, &key))?;
+            if row["version"] != witness.version
+                || row["value"]["nodeId"] != witness.node_id
+                || row["value"]["owner"] != owner
+                || row["value"]["credentialId"] != id
+            {
+                return Err(conflict());
+            }
+            Some((witness.node_id.as_str(), key, row))
+        } else if let Some((node_id, _)) = indexed {
+            let key = format!("{owner}:{node_id}");
+            let row = run(Record(NODES, &key))?;
+            Some((node_id, key, row))
+        } else {
+            None
+        };
+        let credential_revoked = run(Revoke(id))?["revoked"] == true;
+        if let Some((node_id, node_key, row)) = node_record {
+            if !row.is_null() {
+                let mut node = row["value"].clone();
+                let version = row["version"].as_u64().ok_or_else(&conflict)?;
+                if node["owner"] != owner || node["nodeId"] != node_id {
+                    return Err(conflict());
+                }
+                if node["credentialId"] == id {
+                    if !node["replacement"].is_null() {
+                        let pending = node["replacement"]["credentialId"]
+                            .as_str()
+                            .filter(|pending| valid_bridge_id(pending) && *pending != id)
+                            .ok_or_else(&conflict)?;
+                        let key = format!("{owner}:{pending}");
+                        let binding = run(Record(NODE_CREDENTIALS, &key))?;
+                        let version = binding_version(&binding, owner, pending, node_id)
+                            .ok_or_else(&conflict)?;
+                        if !bridge_credential(&run(Credential(pending))?) {
+                            return Err(conflict());
+                        }
+                        run(Revoke(pending))?;
+                        if run(Delete(NODE_CREDENTIALS, &key, version))?["deleted"] != true {
+                            return Err(conflict());
+                        }
+                        detached.push(pending.to_owned());
+                    }
+                    let policy_key = owner.to_string();
+                    let row = run(Record(DEVICE_POLICY, &policy_key))?;
+                    if !row.is_null() {
+                        let policy_version = row["version"].as_u64().ok_or_else(&conflict)?;
+                        let mut policy = row["value"].clone();
+                        if policy["version"] != 1
+                            || policy["owner"] != owner
+                            || !policy["ceilings"].is_object()
+                            || !policy["defaults"].is_object()
+                        {
+                            return Err(conflict());
+                        }
+                        reset_node_policy(policy.as_object_mut().ok_or_else(&conflict)?, node_id);
+                        if policy != row["value"] {
+                            run(Put(DEVICE_POLICY, &policy_key, &policy, policy_version))?;
+                        }
+                    }
+                    if run(Delete(NODES, &node_key, version))?["deleted"] != true {
+                        return Err(conflict());
+                    }
+                } else if node["replacement"]["credentialId"] == id {
+                    node["replacement"] = Value::Null;
+                    run(Put(NODES, &node_key, &node, version))?;
+                }
+            }
+        }
+        if let Some((_, index_version)) = indexed {
+            if run(Delete(NODE_CREDENTIALS, &index_key, index_version))?["deleted"] != true {
+                return Err(conflict());
+            }
+        }
+        let revoked = credential_revoked || indexed.is_some() || self.removal.is_some();
+        if revoked {
+            detached.push(id.to_owned());
+        }
+        Ok(json!({"revoked":revoked, "revoked_credentials":detached}))
+    }
+}
+
+fn valid_bridge_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.trim() == id
+}
+
+fn bridge_credential(row: &Value) -> bool {
+    row["scopes"]
+        .as_array()
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
+}
+
+fn binding_version(row: &Value, owner: u64, id: &str, node: &str) -> Option<u64> {
+    let binding = &row["value"];
+    (binding["version"] == 1
+        && binding["owner"] == owner
+        && binding["credentialId"] == id
+        && binding["nodeId"] == node)
+        .then(|| row["version"].as_u64())
+        .flatten()
 }

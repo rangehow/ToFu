@@ -243,3 +243,51 @@ pub(crate) fn replace(
         "node_id":input.node_id, "state":"active", "revoked_credentials":[input.old_credential], "disconnected":[]
     })).map_err(io::Error::other)
 }
+
+pub(crate) fn detach(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    input: &tofu_contracts::desktop_pairing::TokenDetach,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    use tofu_contracts::desktop_pairing::DetachOperation::*;
+
+    let owner = transaction.owner_user_id();
+    let tenant = transaction.tenant_id();
+    let boundary = Boundary { owner_user_id: owner, tenant_label: input.tenant.clone() };
+    let now = now_ms as f64 / 1000.0;
+    let result = input.apply(
+        owner,
+        |operation| {
+            let bytes = match operation {
+                Credential(id) => credential::get_for_boundary(database, transaction, &boundary, id, true)?,
+                Revoke(id) => Some(credential::revoke(database, transaction, &boundary, id, now)?),
+                Record(namespace, key) => versioned_document::get(
+                    database, transaction, &record_key(tenant, owner, namespace, key)?, namespace, key,
+                )?,
+                Put(namespace, key, value, version) => Some(versioned_document::put(
+                    database,
+                    transaction,
+                    PutRequest {
+                        key: record_key(tenant, owner, namespace, key)?,
+                        namespace: namespace.to_owned(),
+                        logical_key: key.to_owned(),
+                        value_json: serde_json::to_vec(value).map_err(io::Error::other)?,
+                        expected_version: Some(version),
+                        updated_at_ms: now_ms,
+                    },
+                )?),
+                Delete(namespace, key, version) => Some(versioned_document::delete(
+                    database, transaction, record_key(tenant, owner, namespace, key)?,
+                    namespace, key, Some(version),
+                )?),
+            };
+            match bytes {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+                None => Ok(Value::Null),
+            }
+        },
+        || io::Error::new(io::ErrorKind::WouldBlock, "Desktop credential binding changed"),
+    )?;
+    serde_json::to_vec(&result).map_err(io::Error::other)
+}

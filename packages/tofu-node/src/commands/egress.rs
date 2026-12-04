@@ -402,6 +402,32 @@ fn do_request(
     }))
 }
 
+/// Read the adapter's account inventory through the local configured port.
+/// A bridge request cannot supply a host, method or path.
+pub(super) fn adapter_auth_files(
+    port: u16,
+    management_secret: &str,
+    timeout: Duration,
+) -> Result<Value, wire::Error> {
+    let url = wire::parse_url(&format!("http://127.0.0.1:{port}/v0/management/auth-files"))
+        .map_err(wire::Error::Invalid)?;
+    let headers = header_list(
+        json!({"Authorization":format!("Bearer {management_secret}")})
+            .as_object()
+            .expect("management headers"),
+    )?;
+    do_request(
+        &Request {
+            method: "GET",
+            url: &url,
+            headers: &headers,
+            body: &[],
+        },
+        timeout,
+        None,
+    )
+}
+
 /// One HTTP request for the server. Network failures come back as `status: 0`
 /// plus `error`; refusals as `error` alone.
 pub fn egress_http(params: &Value) -> Value {

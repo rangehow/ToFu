@@ -534,7 +534,7 @@ impl Server {
                 crate::ops::desktop_pairing::authorize(session, &operation, payload)?;
             }
             if operation == "record.device_policy_commit" && payload.contains_key("owner_user_id") {
-                crate::ops::desktop_pairing::authorize_confirmation(session, payload)?;
+                crate::ops::desktop_pairing::authorize_device_policy(session, payload)?;
             }
             let result = (spec.handler)(session, payload)?;
             match spec.after {

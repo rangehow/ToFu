@@ -416,6 +416,14 @@ state remains owned until settlement; only terminal status uses the TTL cache. C
 event-driven; fresh quota headers trigger a TTL-throttled (1 h) re-sync only when
 the upstream model set changed.
 
+The native subscription-adapter status route reads through the current v3
+connection after checking the caller's tenant, active node credential and Home
+egress ceiling. The running node reads its local CLIProxyAPI account inventory
+and returns the public account projection. Home reports registration readiness
+from its scoped model-routing catalog and the connection for that exact node.
+The read leaves the catalog unchanged. Native automatic provider registration
+and provisioning task status still require a provisioning owner.
+
 ## Nodes and pairing
 
 Problem: the desktop product shipped two artifacts. The full app bundled a
@@ -453,12 +461,16 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
-- `DELETE /api/v4/desktop/token/<id>` checks the caller's bridge credential
-  in the configured authority and revokes it in that owner and tenant.
-  The Home clears its resource presence and disconnects its command-engine
-  sessions. Pending commands receive a credential-revoked error, and the
-  node's next poll receives `401`. Removing the node's durable registration
-  is handled by `DELETE /api/v4/desktop/nodes/<node_id>`.
+- `DELETE /api/v4/desktop/token/<id>` revokes the bridge credential within
+  the caller's owner and tenant. SQLite and TofuDB use one storage transaction
+  to remove its binding and settle the node registration. Revoking the current
+  credential removes the node and its Home policy entries and rescinds a
+  pending replacement. Revoking the pending credential clears only the
+  replacement. The same operation can clear a retained binding for a credential
+  already revoked by older code. After commit, Home clears resource presence
+  and disconnects command-engine sessions for the withdrawn credentials.
+  Pending commands receive a credential-revoked error and later polls receive
+  `401`.
 
 Migration: a node config with the retired single `remote_server` is folded into
 `attachments` on first read (`migrate_attachments`), keeping its credential and
@@ -819,7 +831,9 @@ Decision:
   and policy cleanup together. Even empty cleanup
   advances the revision and ends the previous ceiling acknowledgement window.
   Same-ID replacement commits credential revocation and binding cleanup with
-  the node transition. Bridge disconnection is a runtime effect. A new ID with
+  the node transition. Explicit node removal checks the exact owner, node,
+  credential, and registry version before retiring its credentials and
+  bindings and clearing that node's policy in one transaction. Bridge disconnection is a runtime effect. A new ID with
   an observed live predecessor can be confirmed while both keep their own
   credentials and policy. Offline predecessor transfer additionally requires
   the exact source credential and a safe offline witness before retiring the
@@ -830,6 +844,9 @@ Decision:
   transaction. Older authorities reject the new command rather than fall back
   to unchecked writes. A second owner read outside the write or a process-local
   mutex cannot order independent clients against the durable commit.
+- Renaming a pending or active node uses its current registry version and
+  preserves the policy revision. SQLite verifies that the proposed registry
+  record changes only the name before applying the witnessed commit.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

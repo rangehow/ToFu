@@ -1,9 +1,11 @@
-//! SQLite device reads through the composed server and owner-scoped SQL client.
+//! Desktop registry HTTP and storage coverage through the composed server.
 
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
+use tofu_storage_client::{
+    read_connection_file, ClientConfig, KnownCredentialRedactor, StorageV2Client,
+};
 
 const BRIDGE_TOKEN: &str = "tofu_live_desktop_registry_read_fixture";
 
@@ -204,6 +206,198 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
     ));
     let authority = authority_with_database(Some(database));
     let server = start_server_in(root, authority.port, |_, _| {});
+    let reader = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    verify_paired_revocation(&server, |_, _, _| {}, |namespace, key| {
+        reader
+            .query(
+                "record.get",
+                json!({"namespace":namespace,"key":key,"user_id":1}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    });
+}
+
+#[test]
+fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
+    let root = scratch("desktop-revoke-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    verify_paired_revocation(
+        &server,
+        |key, token, node| {
+            sidecar.execute_fixture_sql(
+                "CREATE TRIGGER fail_desktop_detach BEFORE DELETE ON storage_records
+                 WHEN OLD.namespace = 'desktop.node.credential.v1'
+                 BEGIN SELECT RAISE(ABORT, 'desktop detach fault'); END",
+            );
+            let failed = request(
+                server.address,
+                "DELETE",
+                &format!("/api/v4/desktop/token/{key}"),
+            );
+            assert!(failed.starts_with("HTTP/1.1 4") || failed.starts_with("HTTP/1.1 5"), "{failed}");
+            json_response(&desktop_poll(server.address, token, node), 200);
+            assert_eq!(
+                sidecar.query_fixture("record.get", json!({
+                    "namespace":"desktop.node.v1", "key":format!("1:{node}")
+                }))["value"]["credentialId"],
+                key,
+            );
+            assert_eq!(
+                sidecar.query_fixture("record.get", json!({
+                    "namespace":"desktop.node.credential.v1", "key":format!("1:{key}")
+                }))["value"]["nodeId"],
+                node,
+            );
+            sidecar.execute_fixture_sql("DROP TRIGGER fail_desktop_detach");
+        },
+        |namespace, key| {
+            sidecar.query_fixture(
+                "record.get",
+                json!({"namespace":namespace,"key":key,"user_id":1}),
+            )
+        },
+    );
+}
+
+#[test]
+fn desktop_patch_persists_a_paired_sqlite_node_name() {
+    let root = scratch("desktop-rename-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    let node = "rename-fixture";
+    let code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":code["data"]["code"], "node_id":node, "name":"Before"}).to_string(),
+        ),
+        201,
+    );
+    let read = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({
+                "namespace":"desktop.node.v1", "key":format!("1:{node}"),
+            }),
+        )
+    };
+    let read_policy = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({
+                "namespace":"desktop.device_policy.v1", "key":"1",
+            }),
+        )
+    };
+    for (name, state) in [("Pending name", "pending"), ("Confirmed name", "active")] {
+        if state == "active" {
+            json_response(
+                &request_with_body(
+                    server.address,
+                    "POST",
+                    &format!("/api/v4/desktop/nodes/{node}/confirm"),
+                    None,
+                    "{}",
+                ),
+                200,
+            );
+        }
+        let before = read();
+        let policy = read_policy();
+        assert_eq!(
+            json_response(
+                &request_with_body(
+                    server.address,
+                    "PATCH",
+                    &format!("/api/v4/desktop/nodes/{node}"),
+                    None,
+                    &json!({"name":format!(" {name} ")}).to_string(),
+                ),
+                200
+            )["data"],
+            json!({"node_id":node, "state":state})
+        );
+        let after = read();
+        let mut expected = before["value"].clone();
+        expected["name"] = json!(name);
+        assert_eq!(after["value"], expected);
+        assert_eq!(
+            after["version"].as_u64(),
+            before["version"].as_u64().map(|v| v + 1)
+        );
+        assert_eq!(read_policy(), policy);
+    }
+    let before = read();
+    let policy = read_policy();
+    let client =
+        StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
+            .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let mut forged = before["value"].clone();
+    forged["name"] = json!("Forged");
+    forged["kind"] = json!("server");
+    let request = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1", "owner":1,
+        "check_only":true, "expected_version":policy["version"], "value":policy["value"],
+        "nodes":[{"id":node, "active":true, "credential":paired["data"]["id"],
+            "version":before["version"], "next":forged}],
+    });
+    assert_eq!(
+        client
+            .command(
+                "record.device_policy_commit",
+                request.as_object(),
+                Some("forged-rename"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict",
+    );
+    assert_eq!(read(), before);
+    assert_eq!(read_policy(), policy);
+    let token = paired["data"]["token"].as_str().unwrap();
+    json_response(&desktop_poll(server.address, token, node), 200);
+}
+
+fn verify_paired_revocation(
+    server: &RunningServer,
+    before_revoke: impl Fn(&str, &str, &str),
+    read_record: impl Fn(&str, &str) -> Value,
+) {
     let pair_code = json_response(
         &request_with_body(
             server.address,
@@ -238,10 +432,21 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
     );
     let key = paired["data"]["id"].as_str().unwrap();
     let token = paired["data"]["token"].as_str().unwrap();
+    let node_key = format!("1:{node}");
+    let credential_key = format!("1:{key}");
+    assert_eq!(
+        read_record("desktop.node.v1", &node_key)["value"]["credentialId"],
+        key
+    );
+    assert_eq!(
+        read_record("desktop.node.credential.v1", &credential_key)["value"]["nodeId"],
+        node
+    );
     assert_eq!(
         json_response(&desktop_poll(server.address, token, node), 200)["protocol_version"],
         3
     );
+    before_revoke(key, token, node);
     assert_eq!(
         json_response(
             &request(
@@ -254,6 +459,14 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
         json!({"revoked":key,"disconnected":[node]}),
     );
     json_response(&desktop_poll(server.address, token, node), 401);
+    assert!(
+        read_record("desktop.node.v1", &node_key).is_null(),
+        "revoked node is still registered"
+    );
+    assert!(
+        read_record("desktop.node.credential.v1", &credential_key).is_null(),
+        "revoked credential is still bound"
+    );
 }
 
 fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {

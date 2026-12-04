@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 mod colab_allocation;
 #[path = "native_routes_wave7/desktop_presence.rs"]
 mod desktop_presence;
+#[path = "native_routes_wave7/adapter_status.rs"]
+mod adapter_status;
 
 #[derive(Default)]
 struct Wave7MockStore {

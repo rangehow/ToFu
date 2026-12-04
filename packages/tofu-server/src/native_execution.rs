@@ -69,6 +69,23 @@ impl NativeExecution {
             .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
     }
 
+    fn background_command(
+        &self,
+        owner: u64,
+        task_id: &str,
+        round: u32,
+        call: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let registry = self.commands.as_ref()
+            .ok_or_else(|| Self::unsupported("background-command", "no command registry is composed"))?;
+        registry.background_command(owner, task_id, round, call)
+            .or_else(|| self.host.status(owner, task_id).ok().map(|task| {
+                let reason = if task.status == "running" { "no_active_command" } else { "task_not_running" };
+                json!({"backgrounded": false, "reason": reason})
+            }))
+            .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
+    }
+
     fn failure(error: HostError) -> TaskExecutionFailure {
         TaskExecutionFailure::from_status(
             error.status_code(),
@@ -110,14 +127,16 @@ impl ExecutionPort for NativeExecution {
         if request.path == "/api/v4/tasks/start"
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
-            || (self.commands.is_some() && chat_interrupt_task_id(&request.path).is_some())
+            || (self.commands.is_some()
+                && (chat_interrupt_task_id(&request.path).is_some()
+                    || chat_background_task_id(&request.path).is_some()))
         {
             return Ok(());
         }
         Err(ExecutionError::UnsupportedOperation {
             endpoint,
             owner: ExecutionOwner::NativeCore,
-            reason: "start and abort are native; tool_result, chat background, \
+            reason: "start and abort are native; tool_result, \
                      orchestration, scheduler/timer, channel outbox, motion, project dispatch, \
                      research resume and swarm stop still belong to the retained execution host",
         })
@@ -168,6 +187,33 @@ impl ExecutionPort for NativeExecution {
                 accepted: receipt.accepted,
             });
         }
+        if let Some(task_id) = chat_background_task_id(&request.path) {
+            let params = request.body.as_ref().and_then(Value::as_object)
+                .filter(|params| params.len() == 2)
+                .and_then(|params| {
+                    let round = params.get("roundNum")?.as_u64().and_then(|round| u32::try_from(round).ok())
+                        .filter(|round| *round > 0)?;
+                    let call = params.get("toolCallId")?.as_str()?.trim();
+                    (!call.is_empty() && call.chars().count() <= 256).then_some((round, call))
+                })
+                .ok_or_else(|| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".to_owned(),
+                    detail: "background-command requires a positive roundNum and a toolCallId".to_owned(),
+                })?;
+            let data = self.background_command(owner_user_id, task_id, params.0, params.1)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                })?;
+            return Ok(ExecutionReceipt {
+                task_id: task_id.to_owned(),
+                accepted: data["backgrounded"] == true,
+            });
+        }
         if let Some(task_id) = chat_interrupt_task_id(&request.path) {
             let data = self.interrupt_command(owner_user_id, task_id).map_err(|failure| {
                 ExecutionError::NativeRefusal {
@@ -213,10 +259,36 @@ impl ExecutionPort for NativeExecution {
 
     fn shutdown(&self) {
         self.host.shutdown("server_shutdown");
+        if let Some(commands) = &self.commands {
+            commands.shutdown_background_commands();
+        }
     }
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn background_task_command(
+        &self,
+        owner: i64,
+        task_id: &str,
+        round: u32,
+        call: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let mut result = self.background_command(owner, task_id, round, call)?;
+        // The handle is published in the tool result after the command transfer.
+        if let Some(payload) = result.as_object_mut() {
+            payload.remove("commandId");
+        }
+        Ok(result)
+    }
+
+    fn list_background_commands(&self, owner: i64) -> Vec<Value> {
+        self.commands.as_ref()
+            .and_then(|commands| u64::try_from(owner).ok().map(|owner| commands.list_background_commands_owned(owner)))
+            .unwrap_or_default()
+    }
+
     fn interrupt_task_command(
         &self,
         owner_user_id: i64,
@@ -288,6 +360,11 @@ fn task_segment(path: &str, suffix: &str) -> Option<String> {
         return None;
     }
     Some(task_id.to_owned())
+}
+
+fn chat_background_task_id(path: &str) -> Option<&str> {
+    let raw = path.strip_prefix("/api/v4/chat/background-command/")?;
+    (!raw.is_empty() && !raw.contains('/')).then_some(raw)
 }
 
 fn chat_interrupt_task_id(path: &str) -> Option<&str> {

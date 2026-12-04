@@ -1,15 +1,7 @@
 //! Native Rust handler for background activity reads
 //! (mirrors `routes/api_v1/activity.py:background_activity`):
 //! - `GET` / `HEAD` `/api/v4/activity/background`
-//!
-//! Dynamic fallthrough invariant:
-//! - In non-split mode (`TOFU_PROCESS_ROLE != "api"`), when no execution route
-//!   has been proxied since boot and the owner has zero active durable worker
-//!   jobs in `worker_job.active.list`, neither running swarms nor detached
-//!   background shell commands can exist; returns `{"swarms": [], "backgroundCommands": []}`.
-//! - In split-API mode or after any execution traffic (or with any active
-//!   durable worker job), falls through cleanly to Python's live registries /
-//!   execution control channel.
+//! The resident execution owner supplies live background commands.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -61,7 +53,7 @@ pub(crate) async fn handle(
         headers,
         &json!({
             "swarms": [],
-            "backgroundCommands": [],
+            "backgroundCommands": commands,
         }),
         request_id,
     ))

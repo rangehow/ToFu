@@ -43,6 +43,11 @@ pub trait ToolPort: Send + Sync {
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;
+
+    /// Execute a call with its verified round identity.
+    fn run_in_round(&self, call: &ToolCall, _round: u32, cancel: &CancelToken) -> ToolRun {
+        self.run(call, cancel)
+    }
 }
 
 /// A storage failure as the storage.v2 client reports it

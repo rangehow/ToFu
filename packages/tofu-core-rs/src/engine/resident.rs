@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageObserver, StorageV2Client};
@@ -281,10 +281,11 @@ impl ResidentHealth {
 /// Handoff callback invoked by `command_control_v1` `background` RPC.
 /// Returns `Some(background_command_id)` ONLY after the running command has
 /// actually transferred its child process and pipe readers to background tracking.
-pub type BackgroundHandoffFn = Arc<dyn Fn(Duration) -> Option<String> + Send + Sync>;
+pub type BackgroundHandoffFn = Arc<dyn Fn(Instant) -> Option<String> + Send + Sync>;
 
 struct ForegroundCommandSlot {
     tool_call_id: String,
+    round: Option<u32>,
     pid: u32,
     handoff: BackgroundHandoffFn,
     interrupt: CancelToken,
@@ -396,6 +397,7 @@ struct ActiveTurnEntry {
     pid: Option<u32>,
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
+    command_rounds: HashMap<String, u32>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -417,6 +419,25 @@ impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         if let Some(task_id) = self.task_id.take() {
             self.registry.unregister(&task_id);
+        }
+    }
+}
+
+/// Binds an exact tool round until the command tool finishes.
+pub struct CommandRoundGuard {
+    registry: Arc<ActiveTurnRegistry>,
+    task_id: String,
+    tool_call_id: String,
+    round: u32,
+}
+
+impl Drop for CommandRoundGuard {
+    fn drop(&mut self) {
+        let mut active = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = active.get_mut(&self.task_id) {
+            if turn.command_rounds.get(&self.tool_call_id) == Some(&self.round) {
+                turn.command_rounds.remove(&self.tool_call_id);
+            }
         }
     }
 }
@@ -461,6 +482,7 @@ impl ActiveTurnRegistry {
                 pid: reg.pid,
                 work_unit: None,
                 foreground_commands: Vec::new(),
+                command_rounds: HashMap::new(),
                 started_at_ms: now_unix_ms(),
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
@@ -513,6 +535,23 @@ impl ActiveTurnRegistry {
         }
     }
 
+    pub fn bind_command_round(
+        self: &Arc<Self>,
+        task_id: &str,
+        tool_call_id: &str,
+        round: u32,
+    ) -> Option<CommandRoundGuard> {
+        let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = active.get_mut(task_id)?;
+        turn.command_rounds.insert(tool_call_id.to_owned(), round);
+        Some(CommandRoundGuard {
+            registry: Arc::clone(self),
+            task_id: task_id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            round,
+        })
+    }
+
     pub fn register_foreground_command(
         &self,
         task_id: &str,
@@ -530,6 +569,7 @@ impl ActiveTurnRegistry {
             entry.pid = Some(pid);
             entry.foreground_commands.push(ForegroundCommandSlot {
                 tool_call_id: tool_call_id.to_owned(),
+                round: entry.command_rounds.get(tool_call_id).copied(),
                 pid,
                 handoff,
                 interrupt,
@@ -547,6 +587,29 @@ impl ActiveTurnRegistry {
             entry.foreground_commands.retain(|slot| slot.pid != pid);
             entry.pid = entry.foreground_commands.last().map(|slot| slot.pid);
         }
+    }
+
+    /// Transfer a still-live command occurrence before the handoff deadline.
+    /// Removal and the interrupt check share the live Turn lock.
+    pub(crate) fn claim_background_command(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        pid: u32,
+        deadline: Instant,
+    ) -> Option<Instant> {
+        let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
+        let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
+        let now = Instant::now();
+        if now >= deadline || turn.cancel.is_cancelled()
+            || turn.foreground_commands[index].interrupt.is_cancelled()
+        {
+            return None;
+        }
+        turn.foreground_commands.remove(index);
+        turn.pid = turn.foreground_commands.last().map(|slot| slot.pid);
+        Some(now)
     }
 
     pub fn register_background_command(&self, handle: Arc<BackgroundCommandHandle>) {
@@ -594,8 +657,33 @@ impl ActiveTurnRegistry {
         &self,
         owner_user_id: u64,
         task_id: &str,
+        round: u32,
         tool_call_id: &str,
         deadline_unix_ms: u64,
+    ) -> Option<Value> {
+        let remaining_ms = deadline_unix_ms.saturating_sub(now_unix_ms()).min(ACKNOWLEDGEMENT_MS);
+        let deadline = Instant::now() + Duration::from_millis(remaining_ms);
+        self.background_before(owner_user_id, task_id, round, tool_call_id, deadline)
+    }
+
+    pub fn background_command(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        round: u32,
+        tool_call_id: &str,
+    ) -> Option<Value> {
+        let deadline = Instant::now() + Duration::from_millis(ACKNOWLEDGEMENT_MS);
+        self.background_before(owner_user_id, task_id, round, tool_call_id, deadline)
+    }
+
+    fn background_before(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        round: u32,
+        tool_call_id: &str,
+        deadline: Instant,
     ) -> Option<Value> {
         let handoff: Result<BackgroundHandoffFn, &'static str> = {
             let guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,8 +693,10 @@ impl ActiveTurnRegistry {
             if entry.status != "running" || entry.cancel.is_cancelled() {
                 Err("task_not_running")
             } else {
-                match entry.foreground_commands.last() {
-                    Some(slot) if slot.tool_call_id == tool_call_id && slot.pid > 0 => {
+                match entry.foreground_commands.iter().rev().find(|slot| {
+                    slot.tool_call_id == tool_call_id && slot.round == Some(round) && slot.pid > 0
+                }) {
+                    Some(slot) => {
                         Ok(Arc::clone(&slot.handoff))
                     }
                     _ => Err("no_active_command"),
@@ -619,10 +709,8 @@ impl ActiveTurnRegistry {
                 "reason": reason,
             })),
             Ok(cb) => {
-                let remaining_ms = deadline_unix_ms
-                    .saturating_sub(now_unix_ms())
-                    .clamp(50, ACKNOWLEDGEMENT_MS);
-                match cb(Duration::from_millis(remaining_ms)) {
+                let confirmation = (Instant::now() < deadline).then(|| cb(deadline)).flatten();
+                match confirmation {
                     Some(bg_id) => Some(json!({
                         "backgrounded": true,
                         "commandId": bg_id,
@@ -1473,6 +1561,9 @@ impl ControlHandler for ResidentControlHandler {
                 .interrupt_owned(request.owner_id, &request.task_id, "user_abort")
                 .unwrap_or(Value::Null)),
             "background" => {
+                let round = request.params.get("round_num").and_then(Value::as_u64)
+                    .and_then(|round| u32::try_from(round).ok())
+                    .ok_or_else(|| "control_refused".to_owned())?;
                 let tool_call_id = request
                     .params
                     .get("tool_call_id")
@@ -1483,6 +1574,7 @@ impl ControlHandler for ResidentControlHandler {
                     .background_owned(
                         request.owner_id,
                         &request.task_id,
+                        round,
                         tool_call_id,
                         request.deadline_unix_ms,
                     )
@@ -2812,6 +2904,7 @@ mod tests {
 
         // 1. `background`: live foreground command handoff + negative cases + owner isolation.
         let (_cancel_7, _guard_7) = register_turn(&registry, 7, "task-bg-7", None);
+        let _round = registry.bind_command_round("task-bg-7", "call-cmd-1", 1).unwrap();
         let handoff_called = Arc::new(AtomicBool::new(false));
         {
             let flag = Arc::clone(&handoff_called);
@@ -2851,6 +2944,18 @@ mod tests {
         .unwrap();
         assert_eq!(wrong_call_bg["backgrounded"], false);
         assert_eq!(wrong_call_bg["reason"], "no_active_command");
+
+        let wrong_round = CommandControlClient::call(
+            &ep,
+            "background",
+            "task-bg-7",
+            7,
+            json!({"round_num": 2, "tool_call_id": "call-cmd-1"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wrong_round["reason"], "no_active_command");
+        assert!(!handoff_called.load(Ordering::SeqCst));
 
         // Matching tool_call_id transfers cleanly.
         let ok_bg = CommandControlClient::call(

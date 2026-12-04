@@ -224,6 +224,7 @@ pub struct CreatePairQueueBinding {
 
 #[derive(Clone, Debug)]
 pub struct CreatePairRequest {
+    pub(crate) require_new_conversation: bool,
     pub dispatch_worker: bool,
     pub dispatch_principal: Option<(Value, String)>,
     pub(crate) project_birth: Option<project_birth::Request>,
@@ -5405,6 +5406,11 @@ pub(crate) fn create_pair(
         request.config.get("_dispatchRequestStartedAtMs"), request.created_at_ms,
     )? {
         return encode_response(&json!({"aborted": true}));
+    }
+    if request.require_new_conversation
+        && crate::conversation_header::active_exists(database, transaction, &request.conversation_id)?
+    {
+        return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
     }
     crate::conversation_header::ensure_for_turn(
         database,

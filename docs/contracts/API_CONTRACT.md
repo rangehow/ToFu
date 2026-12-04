@@ -1035,6 +1035,16 @@ composer state pair this conversation's model name with that conversation's
 reference. Contract: `ResolveConvSettingsTest` in
 `tests/conversation/test_conv_config.py`.
 
+**Ordinary text submission.** `POST /api/v4/conversations/{id}/turns`
+admits an authenticated human text message on an idle lane with a stable
+`commandId`. The selected storage authority creates the human Turn, assistant
+Turn, Attempt, and resident worker job in one transaction. Replays return the
+original Attempt. Admission checks the observed conversation revision or
+absence, the lane, and the conversation Stop timestamp before committing new
+work. The worker job carries the admitted owner and tenant. Project and Worker
+bindings, external runtimes, media inputs, and active-lane injection have
+separate admission rules.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

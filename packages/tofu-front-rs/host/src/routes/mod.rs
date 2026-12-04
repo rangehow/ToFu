@@ -202,6 +202,10 @@ impl RouteStorageError {
 /// [`StorageV2ApiPort`] over the host's shared `StorageV2Client`; tests inject
 /// deterministic in-memory stores.
 pub trait ApiStoragePort: Send + Sync {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        None
+    }
+
     fn query(
         &self,
         operation: &str,
@@ -221,6 +225,10 @@ struct StorageV2ApiPort {
 }
 
 impl ApiStoragePort for StorageV2ApiPort {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        self.client.tenant_id()
+    }
+
     fn query(
         &self,
         operation: &str,

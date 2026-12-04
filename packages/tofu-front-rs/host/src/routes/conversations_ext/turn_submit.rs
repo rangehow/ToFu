@@ -1,0 +1,716 @@
+//! Admit ordinary human text through atomic Turn birth and worker dispatch.
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+use std::sync::OnceLock;
+
+use tofu_conversation_sync::command_policy::{
+    plan_create_turn_phase2, validate_create_turn_input,
+    ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
+};
+use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
+use tofu_conversation_sync::workspace::resolve_workspace_config;
+
+use super::*;
+use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
+
+fn identity_contract() -> &'static IdentityContract {
+    static CONTRACT: OnceLock<IdentityContract> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let source =
+            include_str!("../../../../../../contracts/conversation_execution_identity_v1.json");
+        IdentityContract::from_value(
+            &serde_json::from_str(source).expect("execution identity JSON"),
+        )
+        .expect("execution identity contract")
+    })
+}
+
+fn meaningful(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+fn protected(conversation_id: &str, settings: &Map<String, Value>) -> bool {
+    if ["coordinator-", "worker-"]
+        .iter()
+        .any(|prefix| conversation_id.starts_with(prefix))
+    {
+        return true;
+    }
+    [
+        "projectPath",
+        "projectPaths",
+        "readOnlyPaths",
+        "project_remote",
+        "projectRole",
+        "conversationRole",
+        "workerBinding",
+        "workerId",
+        "coordinatorId",
+        "autopilotEnabled",
+        "activeFlow",
+        "flowId",
+        "flowBuiltin",
+        "autopilot",
+        "delegateMode",
+        "imageGenMode",
+        "planMode",
+    ]
+    .iter()
+    .any(|key| settings.get(*key).is_some_and(meaningful))
+        || settings.keys().any(|key| {
+            key.starts_with("_project")
+                || key.starts_with("_worker")
+                || key.starts_with("_coordinator")
+        })
+}
+
+fn plain_text(parsed: &Map<String, Value>) -> Option<&str> {
+    let input = parsed.get("inputTurn").filter(|input| !input.is_null());
+    let message = parsed.get("message").filter(|message| !message.is_null());
+    let (input, content_key) = match (input, message) {
+        (Some(input), None) => (input, "content"),
+        (None, Some(message)) => (message, "text"),
+        _ => return None,
+    };
+    let text = if let Some(text) = input.as_str() {
+        text
+    } else {
+        let input = input.as_object()?;
+        if input.iter().any(|(key, value)| match key.as_str() {
+            "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx" => false,
+            "role" => value != "user",
+            "type" => value != "text" && value != "message",
+            "images" | "attachments" | "pdfTexts" | "videos" | "convRefs" | "replyQuotes" => {
+                meaningful(value)
+            }
+            _ => true,
+        }) {
+            return None;
+        }
+        input.get(content_key).and_then(Value::as_str)?
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn ensure_managed_directory(root: &Path, directory: &Path) -> std::io::Result<()> {
+    let relative = directory
+        .strip_prefix(root)
+        .map_err(std::io::Error::other)?;
+    let mut current = root.to_path_buf();
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            return Err(std::io::Error::other("Invalid workspace path"));
+        };
+        current.push(part);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&current)?.is_dir() {
+                    return Err(std::io::Error::other("Invalid workspace directory"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn submit(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    parsed: Map<String, Value>,
+    request_started_at_ms: i64,
+) -> Response<BoxBody> {
+    let bad_request = |message: &str| v4_bad_request(method, message, path, request_id);
+    let unsupported = |message: &str| {
+        v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            message,
+            path,
+            request_id,
+        )
+    };
+    let unavailable = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Conversation execution scope is unavailable",
+            path,
+            request_id,
+        )
+    };
+    let command = match validate_create_turn_input(&parsed) {
+        Ok(command) if command.trim() == command && command.chars().count() <= 256 => command,
+        Ok(_) => return bad_request("Invalid commandId"),
+        Err((_, message)) => return bad_request(&message),
+    };
+    let Some(config) = parsed.get("config").and_then(Value::as_object) else {
+        return bad_request("config object required");
+    };
+    if parsed.iter().any(|(key, value)| match key.as_str() {
+        "commandId" | "config" | "message" | "inputTurn" | "conversation" | "parentTurnId"
+        | "laneId" => false,
+        "actor" => value != "assistant",
+        "kind" => value != "reply",
+        "inputActor" => value != "human",
+        "inputKind" => value != "input",
+        "requireParentIsLaneTail" | "requireParentNotStopped" => !value.is_boolean(),
+        "runId" | "injectMode" => meaningful(value),
+        _ => true,
+    }) {
+        return unsupported("This Turn requires its declared execution owner");
+    }
+    if parsed.get("laneId").is_some_and(|lane| {
+        !lane
+            .as_str()
+            .is_some_and(|lane| !lane.is_empty() && lane.chars().count() <= 256)
+    }) || parsed.get("parentTurnId").is_some_and(|parent| {
+        !parent.is_null()
+            && !parent
+                .as_str()
+                .is_some_and(|parent| !parent.is_empty() && parent.chars().count() <= 128)
+    }) {
+        return bad_request("Invalid Turn lane or parent");
+    }
+    let Some(text) = plain_text(&parsed) else {
+        return unsupported("Only ordinary text Turns are available here");
+    };
+    let requested_defaults = parsed.get("conversation").and_then(Value::as_object);
+    if parsed
+        .get("conversation")
+        .is_some_and(|value| !value.is_null() && !value.is_object())
+    {
+        return bad_request("conversation must contain Turn defaults");
+    }
+    let raw_settings = requested_defaults
+        .and_then(|defaults| defaults.get("settings"))
+        .and_then(Value::as_object);
+    if protected(conversation_id, config)
+        || raw_settings.is_some_and(|settings| protected(conversation_id, settings))
+        || config.get("autoTranslate") == Some(&Value::Bool(true))
+            && text.chars().any(
+                |character| matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'),
+            )
+        || [
+            "externalRuntime",
+            "tools",
+            "_explicitToolSchemas",
+            "providerRoute",
+        ]
+        .iter()
+        .any(|key| config.get(*key).is_some_and(meaningful))
+    {
+        return unsupported(
+            "Project, agent and specialized Turns require their declared admission owner",
+        );
+    }
+    let document = match load_conversation_meta(routes, owner, conversation_id, false).await {
+        Ok(document) => document,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if document.is_none()
+        && !requested_defaults
+            .is_some_and(|defaults| defaults.get("allowCreate") == Some(&Value::Bool(true)))
+    {
+        return v4_not_found(method, "Conversation not found", path, request_id);
+    }
+    let metadata = document
+        .as_ref()
+        .and_then(|doc| doc.get("metadata"))
+        .and_then(Value::as_object);
+    let stored_settings = document
+        .as_ref()
+        .and_then(|doc| doc.get("settings"))
+        .or_else(|| metadata.and_then(|meta| meta.get("settings")))
+        .and_then(Value::as_object);
+    if stored_settings.is_some_and(|settings| protected(conversation_id, settings))
+        || metadata.is_some_and(|meta| protected(conversation_id, meta))
+    {
+        return unsupported("This conversation requires its declared execution owner");
+    }
+    let expected_revision = metadata
+        .and_then(|meta| meta.get("rev"))
+        .and_then(Value::as_u64);
+    if document.is_some() && expected_revision.is_none() {
+        return unavailable();
+    }
+    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+    if authority_tenant
+        .as_deref()
+        .zip(principal.tenant_id.as_deref())
+        .is_some_and(|(authority, authenticated)| authority != authenticated)
+    {
+        return v4_forbidden(
+            method,
+            "Conversation tenant differs from the storage scope",
+            path,
+            request_id,
+        );
+    }
+    let Some(tenant) = principal
+        .tenant_id
+        .as_deref()
+        .or(authority_tenant.as_deref())
+    else {
+        return unavailable();
+    };
+    let subject_id = if principal.account_user_id.is_empty() {
+        format!("user:{owner}")
+    } else {
+        principal.account_user_id.clone()
+    };
+    let setting = |key: &str| {
+        config
+            .get(key)
+            .or_else(|| stored_settings.and_then(|settings| settings.get(key)))
+    };
+    let mut ordinary = Map::new();
+    for key in [
+        "model",
+        "reasoningEffort",
+        "reasoningEnabled",
+        "temperature",
+        "maxTokens",
+        "systemPrompt",
+        "preferredProviderId",
+        "thinkingDepth",
+        "thinkingEnabled",
+    ] {
+        if let Some(value) = setting(key) {
+            ordinary.insert(key.into(), value.clone());
+        }
+    }
+    if ordinary
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|model| model.trim().is_empty())
+    {
+        let default = crate::routes::server_config::default_conversation_model(routes);
+        if default.trim().is_empty() {
+            return bad_request("A conversation model is required");
+        }
+        ordinary.insert("model".into(), json!(default));
+    }
+    if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
+        let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
+        else {
+            return bad_request("Invalid modelRef");
+        };
+        if let Some(model) = reference.get("model_id") {
+            if ordinary.get("model") != Some(model) {
+                return bad_request("Model and modelRef disagree");
+            }
+            ordinary.insert("creatorId".into(), reference["creator_id"].clone());
+        } else {
+            let provider = &reference["provider_id"];
+            if ordinary
+                .get("preferredProviderId")
+                .is_some_and(|preferred| meaningful(preferred) && preferred != provider)
+            {
+                return bad_request("Provider and modelRef disagree");
+            }
+            ordinary.insert("preferredProviderId".into(), provider.clone());
+            ordinary.insert("offeringId".into(), reference["offering_id"].clone());
+        }
+        ordinary.insert("modelRef".into(), Value::Object(reference));
+    }
+    ordinary.insert("chatMode".into(), json!("chat"));
+    let identity = match capture_execution_identity(
+        identity_contract(),
+        &ordinary,
+        owner,
+        "user",
+        &subject_id,
+        Some(tenant),
+        &[],
+        false,
+    ) {
+        Ok(config) => config,
+        Err(_) => return unavailable(),
+    };
+    let root = match routes.data_dir().canonicalize() {
+        Ok(path) => path,
+        Err(_) => return unavailable(),
+    };
+    let tenant_root = root
+        .join("conversation-tenants")
+        .join(sha256_hex(tenant.as_bytes()));
+    let resolved = match resolve_workspace_config(
+        &identity,
+        conversation_id,
+        Some(owner),
+        &tenant_root.to_string_lossy(),
+        true,
+    ) {
+        Ok(resolved) => resolved,
+        Err(_) => return unavailable(),
+    };
+    let Some(mut config) = resolved["config"].as_object().cloned() else {
+        return unavailable();
+    };
+    let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
+        return unavailable();
+    };
+    if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
+        return unavailable();
+    }
+    let mut defaults = requested_defaults.cloned().unwrap_or_default();
+    // Existing owners control saved settings; only public title and creation defaults are caller-owned here.
+    let defaults_settings = [
+        "model",
+        "modelRef",
+        "preferredProviderId",
+        "reasoningEffort",
+        "reasoningEnabled",
+        "thinkingDepth",
+        "thinkingEnabled",
+        "maxTokens",
+        "temperature",
+        "systemPrompt",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        ordinary
+            .get(key)
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect::<Map<_, _>>();
+    defaults.insert("settings".into(), Value::Object(defaults_settings));
+    let mut private = tofu_storage_client::contract::contract()
+        .private_conversation_setting_keys
+        .clone();
+    private.insert("_portableImport".to_owned());
+    let planning = json!({
+        "data":parsed,"config":{},"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
+        "expected_conversation_revision":expected_revision,"raw_defaults":defaults,"raw_message":{"text":text},
+        "private_setting_keys":private.iter().collect::<BTreeSet<_>>(),
+    });
+    let plan = match plan_create_turn_phase2(planning.as_object().expect("turn plan object")) {
+        Ok(plan) => plan,
+        Err(error) => return bad_request(&error),
+    };
+    config.extend(
+        plan["dispatchPatch"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    config.insert(
+        ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
+        json!(request_started_at_ms),
+    );
+    let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
+    payload.extend(Map::from_iter([
+        ("conversation_id".into(), json!(conversation_id)),
+        ("user_id".into(), json!(owner)),
+        (
+            "input_projection".into(),
+            json!({"role":"user","content":text,"timestamp":request_started_at_ms,"_msgId":command}),
+        ),
+        ("dispatch_worker".into(), json!(true)),
+        ("require_new_conversation".into(), json!(document.is_none())),
+        ("require_lane_idle".into(), json!(true)),
+        ("reject_if_human_queued".into(), json!(true)),
+        (
+            "dispatch_principal".into(),
+            config["_conversationExecutionIdentity"]["principal"].clone(),
+        ),
+        (
+            "conversation_defaults".into(),
+            plan["conversationDefaults"].clone(),
+        ),
+        ("config".into(), json!(config)),
+    ]));
+    let receipt_id = format!(
+        "conversation-submit:{}",
+        sha256_hex(format!("{conversation_id}\n{command}").as_bytes())
+    );
+    match routes
+        .command("turn.create_pair", payload, Some(receipt_id))
+        .await
+    {
+        Ok(Value::Object(mut result)) => {
+            let aborted = result.get("aborted") == Some(&Value::Bool(true));
+            if !aborted
+                && !result.get("attempt").is_some_and(|attempt| {
+                    attempt["taskId"].as_str().is_some_and(|id| !id.is_empty())
+                })
+            {
+                return unavailable();
+            }
+            result.remove("_needsStart");
+            result.insert("conversationId".into(), json!(conversation_id));
+            if aborted && !result.contains_key("conversationRevision") {
+                result.insert(
+                    "conversationRevision".into(),
+                    json!(expected_revision.unwrap_or(0)),
+                );
+            }
+            v4_json_response(method, StatusCode::OK, &Value::Object(result), request_id)
+        }
+        Ok(_) => unavailable(),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct Store {
+        settings: Value,
+        tenant: u64,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for Store {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(self.tenant)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            assert_eq!(operation, "conversation.get");
+            assert_eq!(payload["user_id"], 7);
+            if payload["conv_id"] == "new-conversation" {
+                return Ok(Value::Null);
+            }
+            Ok(json!({"metadata":{"rev":12,"settings":self.settings}}))
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            assert_eq!(operation, "turn.create_pair");
+            self.writes
+                .lock()
+                .unwrap()
+                .push((command_id.unwrap().to_owned(), payload.clone()));
+            Ok(
+                json!({"ok":true,"_needsStart":false,"conversationRevision":13,
+                "attempt":{"attemptId":"att","taskId":"conversation-attempt:att"}}),
+            )
+        }
+    }
+
+    fn browser_body() -> Value {
+        json!({
+            "commandId":"send-7", "inputTurn":null, "actor":"assistant", "kind":"reply",
+            "runId":"", "laneId":"main",
+            "message":{"text":"Hello","images":[],"timestamp":123,"_msgId":"send-7",
+                "ctx":{"roots":[],"model":"mock-model"}},
+            "conversation":{"allowCreate":true,"title":"New conversation","createdAt":123,"settings":{}},
+            "config":{
+                "model":"mock-model","modelRef":{"creator_id":"mock-creator","model_id":"mock-model"},
+                "externalRuntime":null,"projectPath":"","projectPaths":[],"readOnlyPaths":[],
+                "autoTranslate":true,"maxTokens":500,"autopilot":false,
+                "assistantMsgId":"optimistic-id","_conversationExecutionIdentity":{"principal":{"subject_id":"forged"}}
+            }
+        })
+    }
+
+    async fn request(
+        routes: &NativeRoutes,
+        id: &str,
+        scope: &str,
+        tenant: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: [scope.to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: tenant.is_none(),
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: tenant.map(str::to_owned),
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle_with_peer(
+                &Method::POST,
+                &format!("/api/v4/conversations/{id}/turns"),
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                None,
+                Some(&principal),
+                "test",
+            )
+            .await
+            .expect("ordinary send must be claimed");
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn browser_send_births_an_owned_dispatch_with_the_same_replay_identity() {
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let first = request(
+            &routes,
+            "ordinary-conversation",
+            "chat",
+            None,
+            browser_body(),
+        )
+        .await;
+        let retry = request(
+            &routes,
+            "ordinary-conversation",
+            "chat",
+            Some("37"),
+            browser_body(),
+        )
+        .await;
+        assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+        assert_eq!(first, retry);
+        assert_eq!(first.1["conversationId"], "ordinary-conversation");
+        assert!(first.1.get("_needsStart").is_none());
+        let mut body = browser_body();
+        body["conversation"]["allowCreate"] = json!(false);
+        assert_eq!(
+            request(&routes, "new-conversation", "chat", Some("37"), body)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            request(
+                &routes,
+                "new-conversation",
+                "chat",
+                Some("37"),
+                browser_body()
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes[0].0, writes[1].0);
+        assert_ne!(writes[1].0, writes[2].0);
+        let payload = &writes[0].1;
+        assert_eq!(payload["user_id"], 7);
+        assert_eq!(payload["expected_conversation_revision"], 12);
+        assert_eq!(payload["lane_id"], "main");
+        assert_eq!(payload["require_lane_idle"], true);
+        assert_eq!(payload["reject_if_human_queued"], true);
+        assert_eq!(payload["dispatch_worker"], true);
+        assert_eq!(payload["input_projection"]["content"], "Hello");
+        assert_eq!(payload["input_projection"]["_msgId"], "send-7");
+        assert_eq!(payload["dispatch_principal"]["subject_id"], "account-seven");
+        assert_eq!(payload["dispatch_principal"]["tenant_id"], "37");
+        let config = &payload["config"];
+        assert_eq!(config["creatorId"], "mock-creator");
+        assert_eq!(config["maxTokens"], 500);
+        assert_eq!(
+            config["_conversationExecutionIdentity"]["principal"],
+            payload["dispatch_principal"]
+        );
+        assert!(config["_dispatchRequestStartedAtMs"].as_i64().unwrap() > 0);
+        assert!(Path::new(config["projectPath"].as_str().unwrap()).is_dir());
+        assert!(writes[2].1["expected_conversation_revision"].is_null());
+        assert_eq!(writes[2].1["require_new_conversation"], true);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn denies_protected_and_foreign_browser_sends_before_dispatch() {
+        let store = Arc::new(Store {
+            settings: json!({"projectPath":"/owned-project"}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let denial = request(
+            &routes,
+            "ordinary-conversation",
+            "chat",
+            Some("37"),
+            browser_body(),
+        )
+        .await;
+        assert_eq!(denial.0, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(denial.1["code"], "execution_operation_unsupported");
+        assert_eq!(
+            request(&routes, "worker-bound", "chat", Some("37"), browser_body())
+                .await
+                .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            request(
+                &routes,
+                "new-conversation",
+                "agents:run",
+                Some("37"),
+                browser_body()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request(
+                &routes,
+                "new-conversation",
+                "chat",
+                Some("38"),
+                browser_body()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let mut body = browser_body();
+        body["inputActor"] = json!("agent");
+        assert_eq!(
+            request(&routes, "new-conversation", "chat", Some("37"), body)
+                .await
+                .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert!(store.writes.lock().unwrap().is_empty());
+    }
+}

@@ -2641,6 +2641,11 @@ fn compile_turn(
             (
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
+                        require_new_conversation: match payload.get("require_new_conversation") {
+                            None | Some(Value::Null) => false,
+                            Some(Value::Bool(value)) => *value,
+                            _ => return Err(SemanticExecutionError::InvalidPayload),
+                        },
                         dispatch_worker,
                         dispatch_principal,
                         project_birth,

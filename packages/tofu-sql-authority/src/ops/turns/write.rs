@@ -172,6 +172,9 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
     let defaults = if truthy(raw_defaults) { as_obj(raw_defaults) } else { Obj::new() };
     let now = payload_now(payload)?;
     let rev = match conversation {
+        Some(_) if get(payload, "require_new_conversation") == &Value::Bool(true) => {
+            return fail("turn_lane_advanced", "The conversation changed before admission.");
+        }
         Some(row) => row.int("rev")?,
         None => {
             if !truthy(get(&defaults, "allowCreate")) {
@@ -260,6 +263,9 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
     let dispatch_principal = payload.get("dispatch_principal");
+    if !matches!(get(payload, "require_new_conversation"), Value::Null | Value::Bool(_)) {
+        return fail("database_protocol_error", "require_new_conversation requires a boolean");
+    }
     if let Some(principal) = dispatch_principal {
         let identity = &get(payload, "config")["_conversationExecutionIdentity"];
         if !dispatch_worker || input_actor != "human" || principal["kind"] != "user"

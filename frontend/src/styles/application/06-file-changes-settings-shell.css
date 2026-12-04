@@ -151,6 +151,7 @@
   scrollbar-color: var(--s-skin) transparent;
 }
 /* Group labels — quiet captions (Linear/macOS sidebar register) */
+.settings-tab-select { display: none; }
 .settings-tab-group {
   display: flex;
   align-items: center;

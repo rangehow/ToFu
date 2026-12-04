@@ -384,13 +384,14 @@ fn verify_generated_tree(
     let archive_arg = format!("--output={}", archive.display());
     let generator = gi_command(family, true, "")?;
     let sources = match family {
-        "i18n" => vec!["frontend/src/i18n", generator[1].as_str()],
+        "i18n" => vec!["frontend/src/i18n".to_owned(), generator[1].clone()],
+        "runtime" => gi_family_roots(&[family.to_owned()])?,
         "styles" => vec![
-            "frontend/src",
-            generator[1].as_str(),
-            "scripts/style_token_policy.mjs",
-            "static/styles.css",
-            "static/settings.css",
+            "frontend/src".to_owned(),
+            generator[1].clone(),
+            "scripts/style_token_policy.mjs".to_owned(),
+            "static/styles.css".to_owned(),
+            "static/settings.css".to_owned(),
         ],
         _ => {
             return Err(landing_err(format!(
@@ -399,7 +400,7 @@ fn verify_generated_tree(
         }
     };
     let mut archive_arguments = vec!["archive", &archive_arg, tree, "--"];
-    archive_arguments.extend(sources);
+    archive_arguments.extend(sources.iter().map(String::as_str));
     cl_git(root, &archive_arguments, env, &[], None, true)?;
     let extracted = Command::new("tar")
         .args(["-xf"])
@@ -412,7 +413,7 @@ fn verify_generated_tree(
             "could not extract merged {family} sources"
         )));
     }
-    if family == "styles" && root.join("node_modules").is_dir() {
+    if matches!(family, "runtime" | "styles") && root.join("node_modules").is_dir() {
         std::os::unix::fs::symlink(
             root.join("node_modules"),
             snapshot.path().join("node_modules"),
@@ -690,6 +691,10 @@ fn publish(
             "i18n" => (
                 verify_generated_tree(Path::new(&top), tree, &family, env),
                 "npm run generate:i18n",
+            ),
+            "runtime" => (
+                verify_generated_tree(Path::new(&top), tree, &family, env),
+                "npm run generate:runtime",
             ),
             "styles" => (
                 verify_generated_tree(Path::new(&top), tree, &family, env),
@@ -1031,6 +1036,50 @@ mod tests {
         git(top, &["switch", "--quiet", "main"]);
         let landed = land(top, "presentation", &env).unwrap();
         assert_eq!(landed["status"], "landed", "{landed}");
+    }
+
+    #[test]
+    fn runtime_must_match_the_merged_sources_before_publication() {
+        let repo = fixture();
+        let top = repo.path();
+        let source = "frontend/src/runtime/sections/draft.js";
+        let generated = "frontend/src/runtime/app-runtime.js";
+        let generator = "scripts/compose_frontend_runtime.mjs";
+        let analysis = "scripts/runtime_action_analysis.mjs";
+        let panel = "static/settings_panels/general.html";
+        for path in [source, generated, generator, analysis, panel] {
+            fs::create_dir_all(top.join(path).parent().unwrap()).unwrap();
+        }
+        for path in [source, generated, "index.html", panel] {
+            fs::write(top.join(path), "original").unwrap();
+        }
+        fs::write(top.join(analysis), "export const valid = true;\n").unwrap();
+        fs::write(
+            top.join(generator),
+            format!(
+                "import {{readFileSync}} from 'node:fs';\nimport {{valid}} from './runtime_action_analysis.mjs';\nif (!valid || !readFileSync('index.html') || !readFileSync('{panel}') || readFileSync('{source}', 'utf8') !== readFileSync('{generated}', 'utf8')) process.exit(1);\n"
+            ),
+        )
+        .unwrap();
+        git(top, &["add", "."]);
+        git(top, &["commit", "-qm", "runtime authority"]);
+        let before = git(top, &["rev-parse", "HEAD"]);
+        git(top, &["switch", "-qc", "runtime-update"]);
+        fs::write(top.join(source), "updated").unwrap();
+        git(top, &["commit", "-qam", "update runtime source"]);
+        git(top, &["switch", "--quiet", "main"]);
+        let env = std::env::vars().collect();
+        let refused = land(top, "runtime-update", &env).unwrap();
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert_eq!(refused["paths"], json!(["runtime"]));
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), before);
+        git(top, &["switch", "--quiet", "runtime-update"]);
+        fs::write(top.join(generated), "updated").unwrap();
+        git(top, &["commit", "-qam", "generate runtime"]);
+        git(top, &["switch", "--quiet", "main"]);
+        let accepted = land(top, "runtime-update", &env).unwrap();
+        assert_eq!(accepted["status"], "landed", "{accepted}");
+        assert_eq!(fs::read_to_string(top.join(generated)).unwrap(), "updated");
     }
 
     fn fixture() -> TempDirGuard {

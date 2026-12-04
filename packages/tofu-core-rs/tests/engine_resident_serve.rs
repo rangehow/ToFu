@@ -4828,8 +4828,22 @@ fn exercise_fenced_project_consultation(
         changes.push(assignment("rejected", request("rejected")));
         ("rejected".to_owned(), String::new(), "rejected".to_owned())
     };
+    let mut indexes = Vec::new();
+    for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
+        let sequence = indexes.len() + 1;
+        grant["value"]["sequence"] = json!(sequence);
+        indexes.push(json!({
+            "collection":"indexes","id":format!("assignments:order:{sequence:020}"),
+            "expected_version":0,"value":{"sequence":sequence,"id":grant["id"]},
+        }));
+    }
+    let assignment_count = indexes.len();
+    changes.extend(indexes);
     client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"head":{},"expected_revision":0,"changes":changes
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":0,"changes":changes,
+        "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":assignment_count,
+            "counts":{"assignments":assignment_count,"batches":usize::from(sql_backend.is_some()),
+                "coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}}
     }).as_object(), Some("project-grants"), None).unwrap();
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         storage.query("project.dispatch.get", json!({
@@ -5031,6 +5045,19 @@ fn exercise_fenced_project_consultation(
         let version = read_assignment(&client, "consult")["version"].clone();
         http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
         assert_eq!(read_assignment(&client, "consult")["version"], version);
+        let list = "/api/v4/project/coordination/assignments?path=%2Fproject";
+        let page = http.request("GET", list, SQL_PROJECT_TOKEN, None, 200);
+        let visible = page["data"]["assignments"].as_array().unwrap();
+        let consult = visible.iter().find(|row| row["assignmentId"] == "consult").unwrap();
+        assert_eq!(consult["review"]["decision"], "accept");
+        assert_eq!(consult["execution"]["result"]["content"], "Bounded answer");
+        assert!(consult["request"]["authorizationSource"].is_null());
+        let exact = format!("{list}&assignmentId=consult");
+        let lookup = http.request("GET", &exact, SQL_PROJECT_TOKEN, None, 200);
+        let row = &lookup["data"]["assignments"][0];
+        assert_eq!(row["review"]["decision"], "accept");
+        assert_eq!(row["request"]["authorizationSource"], source_witness);
+        http.request("GET", &exact, SQL_TENANT_TOKEN, None, 404);
     } else {
         review("consult", "accept", revision, "review-prerequisite");
     }
@@ -5106,6 +5133,12 @@ fn exercise_fenced_project_consultation(
                 "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
             }]
         }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
+    if let Some(http) = &http {
+        let exact = "/api/v4/project/coordination/assignments?path=%2Fproject&assignmentId=consult";
+        let lookup = http.request("GET", exact, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(lookup["data"]["assignments"][0]["revoked"], true);
+        assert_eq!(lookup["data"]["assignments"][0]["grantRevision"], 3);
     }
     assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
     let child = ResidentChild::spawn(

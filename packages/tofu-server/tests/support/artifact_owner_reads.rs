@@ -305,6 +305,15 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
         )
         .unwrap();
     assert_eq!(hidden_content, Value::Null);
+    let wrong_scope = foreign_storage
+        .query(
+            "artifact.get",
+            json!({"user_id":1,"artifact_id":original,"include_content":true}).as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(wrong_scope.code, "database_forbidden");
     let library = json_response(&read_foreign(&format!("{ARTIFACTS}?limit=1")), 200);
     assert_eq!(library["data"]["artifacts"][0]["id"], replacement);
 }

@@ -330,6 +330,40 @@ pub fn retire_attempt_interrupted(
     } else {
         ("system_recovery", "interrupted")
     };
+    let projection = Value::Object(projection);
+    let resume_options = if cause == "server_restart"
+        && tofu_contracts::pending_guidance::has_unanswered_guidance(&projection)
+    {
+        use tofu_contracts::pending_guidance::PendingGuidanceWitness;
+        let archive_id = format!("ckpt-{}", identity.attempt_id);
+        let anchor = read_checkpoint_archive(
+            client, identity.owner_user_id, &identity.conversation_id, &archive_id,
+        ).ok().and_then(|record| {
+            let archive = &record["archive"];
+            let receipt = &archive["receipt"];
+            if archive["resultStatus"] != "completed" || archive["taskId"] != identity.task_id
+                || receipt["implementation"] != super::super::checkpoint::CHECKPOINT_IMPLEMENTATION
+                || receipt["trigger"] != "checkpoint" || receipt["turnId"] != identity.turn_id
+                || receipt["attemptId"] != identity.attempt_id
+                || receipt["resumeWitness"]["version"] != 1
+                || receipt["resumeWitness"]["turnId"] != identity.turn_id
+            {
+                return None;
+            }
+            PendingGuidanceWitness::from_checkpoint(receipt)?.anchor(&projection)
+        });
+        let mut options = Vec::new();
+        if let Some(anchor) = anchor {
+            options.push(json!({"operation": "answer_guidance", "anchor": anchor}));
+        }
+        options.push(json!({"operation": "regenerate", "anchor": {"type": "turn_start"}}));
+        options
+    } else {
+        vec![
+            json!({"operation": "continue", "anchor": {}}),
+            json!({"operation": "checkpoint_resume", "anchor": {}}),
+        ]
+    };
     let mut payload = json!({
         "attempt_id": identity.attempt_id,
         "user_id": identity.owner_user_id,
@@ -343,10 +377,7 @@ pub fn retire_attempt_interrupted(
             "streamState": Value::Null,
             "providerFinishReason": finish_reason,
             "error": Value::Null,
-            "resumeOptions": [
-                {"operation": "continue", "anchor": {}},
-                {"operation": "checkpoint_resume", "anchor": {}},
-            ],
+            "resumeOptions": resume_options,
         },
         "error": Value::Null,
         "event_type": "terminal_settlement",

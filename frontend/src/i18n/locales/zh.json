@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "在对话中打开",
   "devicesPage.resources.noMatches": "没有符合搜索条件的资源。",
   "devicesPage.resources.empty": "添加资源后，它会显示在这里。",
+  "devicesPage.colab.chatUse": "请用我已确认的 Colab 运行时 {id} 来",
   "devicesPage.colab.use": "使用 Colab",
   "devicesPage.colab.offer": "创建此运行时可能消耗 Colab 配额或产生费用。",
   "devicesPage.colab.failed": "Google 报告创建失败。",

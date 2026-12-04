@@ -1506,6 +1506,7 @@ fn is_attended_checkpoint_recovery(attempt: &Value, config: &Map<String, Value>)
     let marker = match attempt["operation"].as_str() {
         Some("continue") => "_attendedCheckpointContinue",
         Some("checkpoint_resume") => "_attendedCheckpointRewind",
+        Some("answer_guidance") => "_attendedLateGuidance",
         _ => return false,
     };
     config.get(marker) == Some(&Value::Bool(true))
@@ -1550,6 +1551,17 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
         }
     }
     (pending.is_none() && usage.rounds > 0).then_some(usage)
+}
+
+fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
+    let Some(guidance) = &checkpoint.guidance else {
+        return attended_checkpoint_usage(&checkpoint.source_events);
+    };
+    let event = &guidance.paid_usage;
+    let mut usage = TurnUsageTotals::default();
+    usage.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
+    usage.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
+    Some(usage)
 }
 
 fn load_owned_reference(
@@ -2144,6 +2156,15 @@ fn recover_crashed_running_attempt(
         return;
     }
 
+    // The settled owner may have selected a required human answer. A resident
+    // takeover cannot synthesize the owner action or reissue its model call.
+    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+        .is_ok_and(|turn| turn["settlement"]["resumeOptions"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["operation"] == "continue")
+        }))
+    {
+        return;
+    }
     let successor_cmd = format!("restart-resume:{attempt_id}");
     let successor_cfg = sanitize_successor_config(&config_map);
     let created = match create_successor_attempt(
@@ -2203,7 +2224,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if job["taskKind"] == orchestration_text_role::KIND {
+    if job["taskKind"] == orchestration_text_role::KIND
+        || job["taskKind"] == orchestration_text_role::CHAIN_KIND
+    {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
     }
@@ -2530,7 +2553,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     "The source Attempt has a tool call without a confirmed result.");
                 return;
             }
-            Some(Ok(checkpoint)) => match attended_checkpoint_usage(&checkpoint.source_events) {
+            Some(Ok(checkpoint)) => match attended_recovery_usage(checkpoint) {
                 Some(usage) => usage,
                 None => {
                     settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_usage_unconfirmed",
@@ -2555,7 +2578,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        let builtins = super::tools::builtin_tool_schemas().into_keys().collect();
+        let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
+        builtins.extend(ProductionToolPort::resource_specs().into_iter()
+            .chain([ProductionToolPort::resource_execute_spec()])
+            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
         match super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
@@ -2571,6 +2597,18 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
+    let colab_config = ctx.data_root.join("config");
+    let colab_host = (resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config)
+        && colab_config.join("colab-oauth.json").is_file())
+        .then(|| ctx.mcp_client.clone()).flatten();
+    if resource_tools_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            ProductionToolPort::advertise_resources(specs, colab_host.is_some());
+        }
+    }
     let web_search_enabled =
         consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
@@ -2696,6 +2734,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if resource_tools_allowed {
+        tools = tools.with_resource_tools();
+        if let Some(host) = colab_host {
+            tools = tools.with_resource_execution(colab_config, host);
+        }
+    }
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
@@ -2805,7 +2849,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         match adopted {
             Err(err) => Err(err),
                 Ok(adopted) => {
-                    let initial_rounds: Vec<Value> = adopted
+                    let mut initial_rounds: Vec<Value> = adopted
                         .settled_tools
                         .iter()
                         .map(|t| {
@@ -2817,6 +2861,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                             })
                         })
                         .collect();
+                    initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
                     let projection = Arc::new(LiveProjection::new(
                         adopted.projection_revision,
                         1,
@@ -3260,7 +3305,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && authority.client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1);
-    let kinds: &[_] = if can_execute_roles {
+    let can_execute_chains = matches!(authority.backend, StorageBackend::TofuDb | StorageBackend::Sqlite)
+        && authority.client.health(None)["ownerScopedOrchestrationRoleChain"] == 1;
+    let kinds: &[_] = if can_execute_chains {
+        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND, orchestration_text_role::CHAIN_KIND]
+    } else if can_execute_roles {
         &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
     } else {
         &[CONVERSATION_ATTEMPT_KIND]

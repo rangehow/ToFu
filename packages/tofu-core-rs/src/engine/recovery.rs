@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use tofu_storage_client::StorageV2Client;
 
 use super::checkpoint::{
@@ -252,6 +252,13 @@ pub struct ValidatedCheckpointView {
     pub announced_without_entry: Vec<AnnouncedTool>,
 }
 
+/// An owner-approved original question and the source model round's actual bill.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdoptedGuidance {
+    pub round: Value,
+    pub paid_usage: Value,
+}
+
 /// Complete, fail-closed recovery state authorized for successor continuation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdoptedRecoveryView {
@@ -265,6 +272,7 @@ pub struct AdoptedRecoveryView {
     pub settled_tools: Vec<SettledToolEvidence>,
     pub announced_without_entry: Vec<AnnouncedTool>,
     pub source_events: Vec<Value>,
+    pub guidance: Option<AdoptedGuidance>,
     pub rolled_back: Vec<Value>,
     pub projection_revision: u64,
 }
@@ -1540,7 +1548,7 @@ pub fn verify_and_adopt_checkpoint(
 
     // 4. Read source task event log and summarize committed tool & presentation prefixes.
     let source_events = read_all_task_events(client, &lineage.source_task_id)?;
-    let source_summary = summarize_source_task_log(&source_events)?;
+    let mut source_summary = summarize_source_task_log(&source_events)?;
 
     // 5. Read and fail-closed validate the completed checkpoint archive.
     let archive_response = read_checkpoint_archive(
@@ -1559,7 +1567,68 @@ pub fn verify_and_adopt_checkpoint(
     }
     let rolled_back = turn_projection.and_then(|projection| projection.get("rolledBack"))
         .and_then(Value::as_array).cloned().unwrap_or_default();
-    let validated = validate_checkpoint_view_for_recovery(
+    let mut guidance = None;
+    let mut pending_messages = None;
+    if lineage.successor_operation == "answer_guidance" {
+        let refused = || RecoveryError::new(RecoveryRefusalCode::UncertainToolEffect,
+            "The accepted answer does not match a single paid, pending source question");
+        let receipt = &archive_response["archive"]["receipt"];
+        let witness = tofu_contracts::pending_guidance::PendingGuidanceWitness::from_checkpoint(receipt)
+            .ok_or_else(refused)?;
+        let [answered] = current_turn["projection"]["toolRounds"].as_array()
+            .map(Vec::as_slice).ok_or_else(refused)? else {
+            return Err(refused());
+        };
+        let mut pending = answered.clone();
+        pending["status"] = json!("awaiting_human");
+        pending["toolContent"] = Value::Null;
+        pending["guidanceAnswerCommandId"] = Value::Null;
+        let pending = json!({"toolRounds":[pending]});
+        if successor_attempt["config"]["_attendedLateGuidance"] != true
+            || witness.anchor(&pending).as_ref() != Some(&successor_attempt["resumeAnchor"])
+            || answered["status"] != "completed"
+            || answered["guidanceAnswerAttemptId"] != lineage.successor_attempt_id
+            || answered["guidanceAnswerCommandId"] != successor_attempt["commandId"]
+            || !source_summary.settled_tools.is_empty()
+        {
+            return Err(refused());
+        }
+        let response = tofu_contracts::pending_guidance::requested_answer(
+            &successor_attempt["config"]["_humanGuidanceAnswer"], true,
+        ).filter(|response| answered["guidanceResponse"].as_str() == Some(*response))
+            .ok_or_else(refused)?;
+        let paid = witness.paid_round(&source_events).ok_or_else(refused)?.clone();
+        // The exact pending ask_human entered only the human-wait gate. Its
+        // owner answer now supplies this result; other open intents still fail.
+        let [effect] = source_summary.unsettled_entered_effects.as_slice() else {
+            return Err(refused());
+        };
+        if effect.call_id != witness.tool_call_id || effect.operation_id != witness.operation_id
+            || effect.tool_name != "ask_human"
+        {
+            return Err(refused());
+        }
+        source_summary.unsettled_entered_effects.clear();
+        let tool_result = json!({
+            "guidance_id": witness.guidance_id,
+            "question": witness.question,
+            "response": response,
+        }).to_string();
+        let result = Message::tool_result(&witness.tool_call_id, tool_result);
+        let assistant = Message {
+            role: Role::Assistant,
+            content: witness.assistant_content,
+            tool_calls: vec![ToolCall {
+                id: witness.tool_call_id,
+                name: "ask_human".into(),
+                arguments: witness.arguments,
+            }],
+            tool_call_id: None,
+        };
+        pending_messages = Some([assistant, result]);
+        guidance = Some(AdoptedGuidance { round: answered.clone(), paid_usage: paid });
+    }
+    let mut validated = validate_checkpoint_view_for_recovery(
         &lineage,
         &req.archive_id,
         &archive_response,
@@ -1568,6 +1637,10 @@ pub fn verify_and_adopt_checkpoint(
         &req.expectations,
         rewound,
     )?;
+
+    if let Some(messages) = pending_messages {
+        validated.messages.extend(messages);
+    }
 
     let projection_revision = current_turn
         .get("projectionRevision")
@@ -1585,6 +1658,7 @@ pub fn verify_and_adopt_checkpoint(
         settled_tools: validated.settled_tools,
         announced_without_entry: validated.announced_without_entry,
         source_events,
+        guidance,
         rolled_back,
         projection_revision,
     })

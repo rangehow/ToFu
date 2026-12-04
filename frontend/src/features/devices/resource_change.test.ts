@@ -67,3 +67,27 @@ it('checks whether Colab can reuse a runtime and requires a click to submit paid
     close();
   }
 });
+
+it('hands a settled Colab allocation to the ordinary chat composer', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'applied',
+    base_revision: 0, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'prepare_colab' } },
+    colab: {
+      spec: { variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_STANDARD' },
+      runtime: 'runtimes/assigned', outcome: 'reused',
+    },
+  };
+  const openChat = vi.fn();
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft) };
+  const close = openResourceChange({ client } as unknown as DevicesStore, draft.id, vi.fn(), openChat);
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('runtimes/assigned'));
+    const action = Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.resources.openInChat'))!;
+    action.click();
+    expect(openChat).toHaveBeenCalledWith(draft.id);
+  } finally {
+    close();
+  }
+});

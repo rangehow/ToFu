@@ -9,17 +9,17 @@ use super::{
 use crate::auth::AuthContext;
 use crate::BoxBody;
 use http::{header, HeaderValue, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{future::Future, io, pin::Pin};
-use tofu_resource_fabric::colab::{self, OAuthClient, Tokens, CALLBACK_PATH};
+use tofu_resource_fabric::colab::{
+    self, Authorization, Grant, GrantTokens, OAuthClient, Pending, Tokens,
+    AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH, SECRET_PURPOSE,
+};
 
 pub use tofu_resource_fabric::colab::{Body as ColabBody, Request as ColabRequest};
 
 const COLLECTION: &str = "/api/v4/resources/colab";
 const AUTHORIZE: &str = "/api/v4/resources/colab/oauth/authorize";
-const NAMESPACE: &str = "resource_fabric.colab.authorization.v1";
-const SECRET_PURPOSE: &str = "colab.oauth";
 /// OAuth state may be returned only while this interaction is current.
 const OAUTH_FLOW_TTL_SECONDS: i64 = 600;
 
@@ -41,34 +41,6 @@ pub trait ColabTransport: Send + Sync {
 
 #[derive(Debug)]
 pub struct ColabNetworkError;
-
-#[derive(Default, Deserialize, Serialize)]
-struct Authorization {
-    pending: Option<Pending>,
-    grant: Option<Grant>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Pending {
-    state_digest: String,
-    verifier: Option<String>,
-    client_id: String,
-    expires_at: i64,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Grant {
-    id: String,
-    client_id: String,
-    sealed_tokens: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct GrantTokens {
-    access: String,
-    refresh: String,
-    expires_at: i64,
-}
 
 fn storage_error(message: &'static str) -> RouteStorageError {
     RouteStorageError::new("database_integrity", message, false, None, None)
@@ -157,7 +129,17 @@ fn unseal(
         .map_err(|_| "Colab authorization secrets could not be opened.")
 }
 
-impl Grant {
+trait StoredGrant {
+    fn open(&self, routes: &NativeRoutes, owner: i64) -> Result<GrantTokens, &'static str>;
+    fn update(
+        &mut self,
+        routes: &NativeRoutes,
+        owner: i64,
+        tokens: &GrantTokens,
+    ) -> Result<(), &'static str>;
+}
+
+impl StoredGrant for Grant {
     fn open(&self, routes: &NativeRoutes, owner: i64) -> Result<GrantTokens, &'static str> {
         let plaintext = unseal(routes, owner, SECRET_PURPOSE, &self.id, &self.sealed_tokens)?;
         serde_json::from_str(&plaintext).map_err(|_| "Invalid stored Colab grant.")

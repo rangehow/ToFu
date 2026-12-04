@@ -7141,6 +7141,7 @@
   "devicesPage.resources.openInChat": "Открыть в чате",
   "devicesPage.resources.noMatches": "Ресурсы по этому запросу не найдены.",
   "devicesPage.resources.empty": "Добавленные ресурсы появятся здесь.",
+  "devicesPage.colab.chatUse": "Используй одобренную среду Colab {id}, чтобы ",
   "devicesPage.colab.use": "Использовать Colab",
   "devicesPage.colab.offer": "При создании может расходоваться квота Colab или взиматься плата.",
   "devicesPage.colab.failed": "Google сообщил, что создать среду не удалось.",

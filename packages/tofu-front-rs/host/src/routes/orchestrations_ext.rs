@@ -37,6 +37,7 @@ pub(super) fn hides_text_role_task_alias(path: &str, tenant_labeled: bool) -> bo
     .and_then(|tail| percent_decode_segment(tail.split('/').next()?))
     .is_some_and(|task| {
         task.starts_with(durable_role::WORKER_PREFIX)
+            || task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
             || (tenant_labeled && task.starts_with(text_role::ID_PREFIX))
     })
 }

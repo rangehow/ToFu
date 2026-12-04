@@ -817,7 +817,10 @@ pub fn turn_change_capture(
         let changes = map.shift_remove("_conversationSyncTurnPatches").unwrap_or(Value::Array(vec![]));
         turn_changes.extend(mappings(&changes));
         attempt_events.extend(mappings(&private));
-        if truthy(get(&map, "idempotentReplay")) || map.get("applied") == Some(&Value::Bool(false)) {
+        if truthy(get(&map, "idempotentReplay"))
+            || map.get("applied") == Some(&Value::Bool(false))
+            || (operation == "turn.create_pair" && map.get("aborted") == Some(&Value::Bool(true)))
+        {
             return Ok(Value::Object(map));
         }
         clean_result = Value::Object(map);

@@ -277,31 +277,16 @@ pub(crate) fn detach(
 
     let owner = transaction.owner_user_id();
     let tenant = transaction.tenant_id();
-    let boundary = Boundary {
-        owner_user_id: owner,
-        tenant_label: input.tenant.clone(),
-    };
+    let boundary = Boundary { owner_user_id: owner, tenant_label: input.tenant.clone() };
     let now = now_ms as f64 / 1000.0;
     let result = input.apply(
         owner,
         |operation| {
             let bytes = match operation {
-                Credential(id) => {
-                    credential::get_for_boundary(database, transaction, &boundary, id, true)?
-                }
-                Revoke(id) => Some(credential::revoke(
-                    database,
-                    transaction,
-                    &boundary,
-                    id,
-                    now,
-                )?),
+                Credential(id) => credential::get_for_boundary(database, transaction, &boundary, id, true)?,
+                Revoke(id) => Some(credential::revoke(database, transaction, &boundary, id, now)?),
                 Record(namespace, key) => versioned_document::get(
-                    database,
-                    transaction,
-                    &record_key(tenant, owner, namespace, key)?,
-                    namespace,
-                    key,
+                    database, transaction, &record_key(tenant, owner, namespace, key)?, namespace, key,
                 )?,
                 Put(namespace, key, value, version) => Some(versioned_document::put(
                     database,
@@ -316,12 +301,8 @@ pub(crate) fn detach(
                     },
                 )?),
                 Delete(namespace, key, version) => Some(versioned_document::delete(
-                    database,
-                    transaction,
-                    record_key(tenant, owner, namespace, key)?,
-                    namespace,
-                    key,
-                    Some(version),
+                    database, transaction, record_key(tenant, owner, namespace, key)?,
+                    namespace, key, Some(version),
                 )?),
             };
             match bytes {
@@ -329,12 +310,7 @@ pub(crate) fn detach(
                 None => Ok(Value::Null),
             }
         },
-        || {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Desktop credential binding changed",
-            )
-        },
+        || io::Error::new(io::ErrorKind::WouldBlock, "Desktop credential binding changed"),
     )?;
     serde_json::to_vec(&result).map_err(io::Error::other)
 }

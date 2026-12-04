@@ -66,6 +66,43 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let policy = list("/api/v4/devices/defaults");
     assert_eq!(policy["data"]["defaults"]["computer"], "fixture-1");
     assert_eq!(policy["data"]["rev"], 1);
+    let change_default = |value: Value| {
+        request_with_body(
+            server.address,
+            "PUT",
+            "/api/v4/devices/defaults",
+            None,
+            &json!({"computer":value}).to_string(),
+        )
+    };
+    let cleared = json_response(&change_default(Value::Null), 200);
+    assert!(cleared["data"]["defaults"]["computer"].is_null());
+    assert_eq!(cleared["data"]["rev"], 2);
+    let restored = json_response(&change_default(json!("fixture-1")), 200);
+    assert_eq!(restored["data"]["defaults"]["computer"], "fixture-1");
+    assert_eq!(restored["data"]["rev"], 3);
+    assert_eq!(json_response(&change_default(json!("fixture-1")), 200)["data"], restored["data"]);
+    json_response(&change_default(json!("fixture-2")), 404);
+    assert_eq!(list("/api/v4/devices/defaults")["data"]["defaults"]["computer"], "fixture-1");
+    let policy_record = || sidecar.query_fixture(
+        "record.get",
+        json!({"namespace":"desktop.device_policy.v1", "key":"1"}),
+    );
+    let before = policy_record();
+    let mut forged = before["value"].clone();
+    forged["defaults"]["computer"] = json!("fixture-2");
+    let payload = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1",
+        "expected_version":before["version"], "value":forged,
+    });
+    assert_eq!(
+        client.command("record.put", payload.as_object(), Some("forged-default"), None)
+            .unwrap_err().code,
+        "database_conflict",
+    );
+    assert_eq!(policy_record(), before);
+
+
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
     // A command-only v3 poll exercises the real bridge credential without an inventory update.

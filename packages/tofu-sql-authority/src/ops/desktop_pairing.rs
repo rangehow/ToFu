@@ -117,6 +117,21 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 
 pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
     let namespace = payload.get("namespace").and_then(Value::as_str);
+    if operation == "record.put" && namespace == Some(tofu_contracts::desktop_pairing::DEVICE_POLICY)
+        && payload.contains_key("owner_user_id")
+    {
+        let Some(owner) = payload["owner_user_id"].as_u64().filter(|owner| *owner > 0) else {
+            return fail("database_forbidden", "Desktop defaults require the configured owner");
+        };
+        let mut scoped = payload.clone();
+        scoped.remove("owner_user_id");
+        if session.sqlite_connection().is_none()
+            || !tofu_contracts::desktop_pairing::sqlite_defaults(owner, operation, &scoped)
+        {
+            return fail("database_forbidden", "Desktop defaults escaped the configured owner");
+        }
+        return authorize_defaults(session, owner, payload);
+    }
     if !matches!(namespace, Some(RECORDS | INDEX | NODES)) {
         return Ok(());
     }
@@ -153,7 +168,7 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
 /// Recheck the allowed registry edit in the same transaction as the policy commit.
 pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::desktop_pairing::{
-        confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_rename,
+        confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_defaults, sqlite_rename,
     };
     if session.sqlite_connection().is_none() {
         return fail("database_unsupported", "Desktop node edits require SQLite");
@@ -164,14 +179,17 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     if let Some(id) = sqlite_ceiling(owner, payload) {
         return authorize_ceiling(session, owner, id, payload);
     }
-    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) = if let Some(witness) = sqlite_rename(owner, payload)
-    {
-        (witness, renames_current_node)
-    } else if let Some(witness) = sqlite_confirmation(owner, payload) {
-        (witness, confirms_current_node)
-    } else {
-        return fail("database_forbidden", "Desktop node edit escaped the configured owner");
-    };
+    if sqlite_defaults(owner, "record.device_policy_commit", payload) {
+        return authorize_defaults(session, owner, payload);
+    }
+    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) =
+        if let Some(witness) = sqlite_rename(owner, payload) {
+            (witness, renames_current_node)
+        } else if let Some(witness) = sqlite_confirmation(owner, payload) {
+            (witness, confirms_current_node)
+        } else {
+            return fail("database_forbidden", "Desktop node edit escaped the configured owner");
+        };
     let id = witness["id"].as_str().expect("validated node witness");
     let key = format!("{owner}:{id}");
     let row = record_get_owned(session, json!({"namespace":NODES,"key":key}).as_object().unwrap())?;
@@ -181,21 +199,55 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     Ok(())
 }
 
+/// Apply only default changes whose new desktop locations have active witnesses.
+fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<()> {
+    use tofu_contracts::desktop_pairing::DEVICE_KINDS;
+
+    let (version, mut expected) = current_policy(session, owner)?;
+    let proposed = &payload["value"];
+    let conflict = || crate::error::Failure::Storage(crate::error::StorageError::new(
+        "database_conflict", "Device policy or defaults scope changed",
+    ));
+    if payload["expected_version"] != version {
+        return Err(conflict());
+    }
+    if payload.get("check_only").and_then(Value::as_bool) == Some(true) {
+        return if expected == *proposed { Ok(()) } else { Err(conflict()) };
+    }
+
+    let Some(defaults) = expected["defaults"].as_object_mut() else {
+        return fail("database_integrity", "Invalid desktop defaults policy");
+    };
+    let mut changed = false;
+    for kind in DEVICE_KINDS {
+        let target = &proposed["defaults"][kind];
+        if defaults.get(kind) == Some(target) {
+            continue;
+        }
+        if kind != "browser" && !target.is_null()
+            && !payload.get("nodes").and_then(Value::as_array).is_some_and(|nodes| {
+                nodes.iter().any(|node| node["id"] == *target)
+            })
+        {
+            return Err(conflict());
+        }
+        defaults.insert(kind.to_owned(), target.clone());
+        changed = true;
+    }
+    if !changed {
+        return Err(conflict());
+    }
+    expected.as_object_mut().unwrap().remove("last_ceiling_write");
+    if expected != *proposed {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 /// Compare the whole policy so a scoped edit cannot alter a second node or a default.
 fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: &Payload) -> OpResult<()> {
-    use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
-
-    let lookup = json!({"namespace":DEVICE_POLICY, "key":owner.to_string()});
-    let row = record_get_owned(session, lookup.as_object().unwrap())?;
+    let (version, mut expected) = current_policy(session, owner)?;
     let proposed = &payload["value"];
-    let version = row["version"].as_u64().unwrap_or(0);
-    let mut expected = if row.is_null() {
-        let defaults: serde_json::Map<String, Value> =
-            DEVICE_KINDS.into_iter().map(|kind| (kind.to_owned(), Value::Null)).collect();
-        json!({"version":1, "owner":owner, "ceilings":{}, "defaults":defaults})
-    } else {
-        row["value"].clone()
-    };
     if payload["check_only"] == false {
         let Some(ceilings) = expected["ceilings"].as_object_mut() else {
             return fail("database_integrity", "Invalid device ceiling policy");
@@ -207,6 +259,23 @@ fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: 
         return fail("database_conflict", "Device policy or ceiling scope changed");
     }
     Ok(())
+}
+
+fn current_policy(session: &Session<'_>, owner: u64) -> OpResult<(u64, Value)> {
+    use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
+
+    let lookup = json!({"namespace":DEVICE_POLICY, "key":owner.to_string()});
+    let row = record_get_owned(session, lookup.as_object().unwrap())?;
+    let version = row["version"].as_u64().unwrap_or(0);
+    let policy = if row.is_null() {
+        let defaults: serde_json::Map<String, Value> = DEVICE_KINDS.into_iter()
+            .map(|kind| (kind.to_owned(), Value::Null))
+            .collect();
+        json!({"version":1, "owner":owner, "ceilings":{}, "defaults":defaults})
+    } else {
+        row["value"].clone()
+    };
+    Ok((version, policy))
 }
 
 pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -328,53 +397,24 @@ pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     input.apply(
         owner,
         |operation| match operation {
-            Credential(id) => credential_get_for_boundary(
-                session,
-                json!({
-                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
-                })
-                .as_object()
-                .unwrap(),
-                true,
-            ),
-            Revoke(id) => credential_revoke(
-                session,
-                json!({
-                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
-                })
-                .as_object()
-                .unwrap(),
-            ),
-            Record(namespace, key) => record_get_owned(
-                session,
-                json!({
-                    "namespace":namespace, "key":key,
-                })
-                .as_object()
-                .unwrap(),
-            ),
-            Put(namespace, key, value, version) => record_put_owned(
-                session,
-                json!({
-                    "namespace":namespace, "key":key, "value":value, "expected_version":version,
-                })
-                .as_object()
-                .unwrap(),
-            ),
-            Delete(namespace, key, version) => record_delete_owned(
-                session,
-                json!({
-                    "namespace":namespace, "key":key, "expected_version":version,
-                })
-                .as_object()
-                .unwrap(),
-            ),
+            Credential(id) => credential_get_for_boundary(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
+            }).as_object().unwrap(), true),
+            Revoke(id) => credential_revoke(session, json!({
+                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
+            }).as_object().unwrap()),
+            Record(namespace, key) => record_get_owned(session, json!({
+                "namespace":namespace, "key":key,
+            }).as_object().unwrap()),
+            Put(namespace, key, value, version) => record_put_owned(session, json!({
+                "namespace":namespace, "key":key, "value":value, "expected_version":version,
+            }).as_object().unwrap()),
+            Delete(namespace, key, version) => record_delete_owned(session, json!({
+                "namespace":namespace, "key":key, "expected_version":version,
+            }).as_object().unwrap()),
         },
-        || {
-            crate::error::Failure::Storage(crate::error::StorageError::new(
-                "database_conflict",
-                "Desktop credential binding changed",
-            ))
-        },
+        || crate::error::Failure::Storage(crate::error::StorageError::new(
+            "database_conflict", "Desktop credential binding changed",
+        )),
     )
 }

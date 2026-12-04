@@ -227,6 +227,19 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if actual_revision != expected_revision {
         return Ok(json!({"applied": false, "conversationRevision": actual_revision}));
     }
+    let manual_archive = if let Some(archive) = payload.get("manual_archive") {
+        let Some(id) = summary_projection.get("compaction")
+            .filter(|marker| marker["trigger"] == "manual")
+            .and_then(|marker| marker.get("archiveId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+        else {
+            return fail("database_protocol_error", "Manual compaction archive identity is missing");
+        };
+        Some((id.to_owned(), archive))
+    } else {
+        None
+    };
     if conv_id.starts_with("coordinator-") {
         return fail("database_conflict", "Coordinator conversations cannot be compacted.");
     }
@@ -389,6 +402,11 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         .fetch_one("SELECT * FROM storage_conversation_turns WHERE turn_id=?", &params![summary_turn_id])?
         .expect("inserted summary");
     upsert_turn_search_row(session, &summary_row, None)?;
+    if let Some((archive_id, archive)) = manual_archive {
+        crate::ops::archives::finish_manual_compaction(
+            session, user_id, &conv_id, &archive_id, expected_revision, archive,
+        )?;
+    }
     Ok(json!({
         "applied": true,
         "turn": turn_public(session, &summary_row)?,

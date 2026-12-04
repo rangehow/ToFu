@@ -599,6 +599,11 @@ idle-only rewrite; while their task runs the same request schedules the
 working-view marker (`protection: null`) instead of returning 409, and a
 withdrawn request is never applied by a later model call. The storage authority
 checks the project binding again inside the canonical compaction transaction.
+When that command carries a `manual_archive` result, it finalizes the root
+archive identified by the summary marker in the same transaction. The pending
+archive must belong to the same conversation and record the expected source
+revision. Completion requires a verified summary receipt and its post view.
+A rejected or stale rewrite leaves the pending archive available for recovery.
 No idle fresh-context endpoint or
 implicit rebind is provided; see
 [CONTEXT_COMPACTION.md](../CONTEXT_COMPACTION.md#coordinator-context-lifecycle).

@@ -992,6 +992,85 @@ pub(crate) fn get(
     Ok(Some(encoded))
 }
 
+/// Finalize a root manual archive inside the transaction publishing its Turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_manual_compaction(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    archive_id: &str,
+    source_revision: u64,
+    encoded: &[u8],
+    committed_at_ms: u64,
+) -> io::Result<()> {
+    let archive: Value =
+        serde_json::from_slice(encoded).map_err(|_| invalid_input("Invalid manual archive result"))?;
+    let receipt = &archive["receipt"];
+    if receipt["status"] != "completed"
+        || receipt["trigger"] != "manual"
+        || receipt["summary"]["complete"] != true
+        || receipt["summary"]["accepted"] != true
+    {
+        return Err(invalid_input("Manual archive needs a complete accepted receipt"));
+    }
+    let summary = archive["summary"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= 200_000)
+        .ok_or_else(|| invalid_input("Invalid manual archive summary"))?;
+    let tokens_after = archive["tokens_after"]
+        .as_u64()
+        .ok_or_else(|| invalid_input("Invalid manual archive token count"))?;
+    let post = archive["post_messages"]
+        .as_array()
+        .filter(|messages| !messages.is_empty())
+        .ok_or_else(|| invalid_input("Manual archive needs its post-compaction view"))?;
+
+    let unavailable = || conflict("Manual archive does not match the pending conversation revision");
+    let claim_key = global_claim_key(transaction, archive_id)?;
+    let claim = database.entity_get(transaction, &claim_key)?.ok_or_else(unavailable)?;
+    if !claim_matches(&claim, transaction.owner_user_id(), "", conversation_id) {
+        return Err(unavailable());
+    }
+    let (core, _) = load_value(
+        database,
+        transaction,
+        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+        archive_id,
+    )?
+    .ok_or_else(unavailable)?;
+    let (pending, _) = load_value(
+        database,
+        transaction,
+        COMPACTION_ARCHIVE_RECEIPT_NAMESPACE,
+        archive_id,
+    )?
+    .ok_or_else(unavailable)?;
+    if core["trigger"] != "manual"
+        || pending["status"] != "pending"
+        || pending["sourceConversationRevision"].as_u64() != Some(source_revision)
+    {
+        return Err(unavailable());
+    }
+    let result = update_summary(
+        database,
+        transaction,
+        &UpdateSummaryRequest {
+            archive_id: archive_id.to_owned(),
+            archive_scope: String::new(),
+            summary: summary.to_owned(),
+            tokens_after,
+            msgs_after: post.len() as u64,
+            receipt_json: Some(serde_json::to_vec(receipt).map_err(io::Error::other)?),
+            post_messages_json: Some(serde_json::to_vec(post).map_err(io::Error::other)?),
+            committed_at_ms,
+        },
+    )?;
+    if result.as_slice() != br#"{"updated":true}"# {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 pub(crate) fn update_summary(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

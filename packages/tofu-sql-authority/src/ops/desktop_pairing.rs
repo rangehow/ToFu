@@ -95,6 +95,22 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
             .as_object()
             .unwrap(),
         )?;
+        let key = format!("{owner}:{credential}");
+        let binding = get(NODE_CREDENTIALS, &key)?;
+        if !binding.is_null() {
+            let Some(version) =
+                tofu_contracts::desktop_pairing::binding_version(&binding, owner, &credential, &input.node_id)
+            else {
+                return fail("database_conflict", "Pairing code or link is unavailable");
+            };
+            let deleted = crate::ops::core::records::record_delete_owned(
+                session,
+                json!({"namespace":NODE_CREDENTIALS,"key":key,"expected_version":version}).as_object().unwrap(),
+            )?;
+            if deleted["deleted"] != true {
+                return fail("database_conflict", "Pairing code or link is unavailable");
+            }
+        }
     }
     Ok(json!({"owner_id": owner, "fingerprint": fingerprint}))
 }
@@ -148,14 +164,14 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     if let Some(id) = sqlite_ceiling(owner, payload) {
         return authorize_ceiling(session, owner, id, payload);
     }
-    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) =
-        if let Some(witness) = sqlite_rename(owner, payload) {
-            (witness, renames_current_node)
-        } else if let Some(witness) = sqlite_confirmation(owner, payload) {
-            (witness, confirms_current_node)
-        } else {
-            return fail("database_forbidden", "Desktop node edit escaped the configured owner");
-        };
+    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) = if let Some(witness) = sqlite_rename(owner, payload)
+    {
+        (witness, renames_current_node)
+    } else if let Some(witness) = sqlite_confirmation(owner, payload) {
+        (witness, confirms_current_node)
+    } else {
+        return fail("database_forbidden", "Desktop node edit escaped the configured owner");
+    };
     let id = witness["id"].as_str().expect("validated node witness");
     let key = format!("{owner}:{id}");
     let row = record_get_owned(session, json!({"namespace":NODES,"key":key}).as_object().unwrap())?;
@@ -174,9 +190,8 @@ fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: 
     let proposed = &payload["value"];
     let version = row["version"].as_u64().unwrap_or(0);
     let mut expected = if row.is_null() {
-        let defaults: serde_json::Map<String, Value> = DEVICE_KINDS.into_iter()
-            .map(|kind| (kind.to_owned(), Value::Null))
-            .collect();
+        let defaults: serde_json::Map<String, Value> =
+            DEVICE_KINDS.into_iter().map(|kind| (kind.to_owned(), Value::Null)).collect();
         json!({"version":1, "owner":owner, "ceilings":{}, "defaults":defaults})
     } else {
         row["value"].clone()
@@ -313,24 +328,53 @@ pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     input.apply(
         owner,
         |operation| match operation {
-            Credential(id) => credential_get_for_boundary(session, json!({
-                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
-            }).as_object().unwrap(), true),
-            Revoke(id) => credential_revoke(session, json!({
-                "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
-            }).as_object().unwrap()),
-            Record(namespace, key) => record_get_owned(session, json!({
-                "namespace":namespace, "key":key,
-            }).as_object().unwrap()),
-            Put(namespace, key, value, version) => record_put_owned(session, json!({
-                "namespace":namespace, "key":key, "value":value, "expected_version":version,
-            }).as_object().unwrap()),
-            Delete(namespace, key, version) => record_delete_owned(session, json!({
-                "namespace":namespace, "key":key, "expected_version":version,
-            }).as_object().unwrap()),
+            Credential(id) => credential_get_for_boundary(
+                session,
+                json!({
+                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id,
+                })
+                .as_object()
+                .unwrap(),
+                true,
+            ),
+            Revoke(id) => credential_revoke(
+                session,
+                json!({
+                    "owner_user_id":owner, "tenant_id":input.tenant, "credential_id":id, "revoked_at":now,
+                })
+                .as_object()
+                .unwrap(),
+            ),
+            Record(namespace, key) => record_get_owned(
+                session,
+                json!({
+                    "namespace":namespace, "key":key,
+                })
+                .as_object()
+                .unwrap(),
+            ),
+            Put(namespace, key, value, version) => record_put_owned(
+                session,
+                json!({
+                    "namespace":namespace, "key":key, "value":value, "expected_version":version,
+                })
+                .as_object()
+                .unwrap(),
+            ),
+            Delete(namespace, key, version) => record_delete_owned(
+                session,
+                json!({
+                    "namespace":namespace, "key":key, "expected_version":version,
+                })
+                .as_object()
+                .unwrap(),
+            ),
         },
-        || crate::error::Failure::Storage(crate::error::StorageError::new(
-            "database_conflict", "Desktop credential binding changed",
-        )),
+        || {
+            crate::error::Failure::Storage(crate::error::StorageError::new(
+                "database_conflict",
+                "Desktop credential binding changed",
+            ))
+        },
     )
 }

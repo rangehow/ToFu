@@ -129,6 +129,29 @@ pub(crate) fn redeem(
     )?;
     if let Some(credential) = pending.superseded {
         credential::revoke(database, transaction, &boundary, &credential, now)?;
+        let key = format!("{owner}:{credential}");
+        let binding = get(transaction, NODE_CREDENTIALS, &key)?;
+        if !binding.is_null() {
+            let version = tofu_contracts::desktop_pairing::binding_version(
+                &binding,
+                owner,
+                &credential,
+                &input.node_id,
+            )
+            .ok_or_else(unavailable)?;
+            let deleted = versioned_document::delete(
+                database,
+                transaction,
+                record_key(tenant_id, owner, NODE_CREDENTIALS, &key)?,
+                NODE_CREDENTIALS,
+                &key,
+                Some(version),
+            )?;
+            let deleted: Value = serde_json::from_slice(&deleted).map_err(io::Error::other)?;
+            if deleted["deleted"] != true {
+                return Err(unavailable());
+            }
+        }
     }
     serde_json::to_vec(&json!({"owner_id": owner, "fingerprint": fingerprint}))
         .map_err(io::Error::other)
@@ -254,16 +277,31 @@ pub(crate) fn detach(
 
     let owner = transaction.owner_user_id();
     let tenant = transaction.tenant_id();
-    let boundary = Boundary { owner_user_id: owner, tenant_label: input.tenant.clone() };
+    let boundary = Boundary {
+        owner_user_id: owner,
+        tenant_label: input.tenant.clone(),
+    };
     let now = now_ms as f64 / 1000.0;
     let result = input.apply(
         owner,
         |operation| {
             let bytes = match operation {
-                Credential(id) => credential::get_for_boundary(database, transaction, &boundary, id, true)?,
-                Revoke(id) => Some(credential::revoke(database, transaction, &boundary, id, now)?),
+                Credential(id) => {
+                    credential::get_for_boundary(database, transaction, &boundary, id, true)?
+                }
+                Revoke(id) => Some(credential::revoke(
+                    database,
+                    transaction,
+                    &boundary,
+                    id,
+                    now,
+                )?),
                 Record(namespace, key) => versioned_document::get(
-                    database, transaction, &record_key(tenant, owner, namespace, key)?, namespace, key,
+                    database,
+                    transaction,
+                    &record_key(tenant, owner, namespace, key)?,
+                    namespace,
+                    key,
                 )?,
                 Put(namespace, key, value, version) => Some(versioned_document::put(
                     database,
@@ -278,8 +316,12 @@ pub(crate) fn detach(
                     },
                 )?),
                 Delete(namespace, key, version) => Some(versioned_document::delete(
-                    database, transaction, record_key(tenant, owner, namespace, key)?,
-                    namespace, key, Some(version),
+                    database,
+                    transaction,
+                    record_key(tenant, owner, namespace, key)?,
+                    namespace,
+                    key,
+                    Some(version),
                 )?),
             };
             match bytes {
@@ -287,7 +329,12 @@ pub(crate) fn detach(
                 None => Ok(Value::Null),
             }
         },
-        || io::Error::new(io::ErrorKind::WouldBlock, "Desktop credential binding changed"),
+        || {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Desktop credential binding changed",
+            )
+        },
     )?;
     serde_json::to_vec(&result).map_err(io::Error::other)
 }

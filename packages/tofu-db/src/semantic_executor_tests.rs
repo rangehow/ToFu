@@ -15881,10 +15881,16 @@
 
         let project = "/fixture/compaction/project";
         let vfs = prepared_vfs();
-        let mut database = seeded_turn_compaction_database_with_settings(
+        let database = seeded_turn_compaction_database_with_settings(
             vfs.clone(),
             json!({"projectPath": format!("{project}/")}),
         );
+        // Reopen without installing the optional logical outbox. The direct
+        // commit below isolates the entity read witness from outbox sequence
+        // conflicts between commands in the same owner scope.
+        drop(database);
+        let mut database =
+            AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs.clone()).unwrap();
         let view = request(
             "conversation.get",
             11,
@@ -15933,10 +15939,8 @@
         execute(&mut database, &binding(0, "project-router"), 1_600).unwrap();
         // A binding committed after compaction staged its rewrite. The
         // earlier miss must remain a commit witness.
-        assert_eq!(
-            database.commit(pending).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        let conflict = database.commit(pending).unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::WouldBlock, "{conflict}");
         assert_eq!(
             execute(&mut database, &compact, 2_000).unwrap_err().code(),
             "database_conflict"

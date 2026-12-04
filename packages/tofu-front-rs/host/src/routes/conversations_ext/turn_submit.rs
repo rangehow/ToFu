@@ -26,7 +26,7 @@ fn identity_contract() -> &'static IdentityContract {
     })
 }
 
-fn meaningful(value: &Value) -> bool {
+pub(super) fn meaningful(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => false,
         Value::String(text) => !text.trim().is_empty(),
@@ -36,7 +36,7 @@ fn meaningful(value: &Value) -> bool {
     }
 }
 
-fn protected(conversation_id: &str, settings: &Map<String, Value>) -> bool {
+pub(super) fn protected(conversation_id: &str, settings: &Map<String, Value>) -> bool {
     if ["coordinator-", "worker-"]
         .iter()
         .any(|prefix| conversation_id.starts_with(prefix))
@@ -122,6 +122,172 @@ fn ensure_managed_directory(root: &Path, directory: &Path) -> std::io::Result<()
     Ok(())
 }
 
+pub(super) enum AdmissionError {
+    BadRequest(&'static str),
+    TenantMismatch,
+    Unavailable,
+}
+
+impl AdmissionError {
+    pub(super) fn response(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        match self {
+            Self::BadRequest(message) => v4_bad_request(method, message, path, request_id),
+            Self::TenantMismatch => v4_forbidden(
+                method,
+                "Conversation tenant differs from the storage scope",
+                path,
+                request_id,
+            ),
+            Self::Unavailable => v4_problem_with_code(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Conversation execution scope is unavailable",
+                path,
+                request_id,
+            ),
+        }
+    }
+}
+
+pub(super) fn scoped_tenant(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+) -> Result<String, AdmissionError> {
+    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+    if authority_tenant
+        .as_deref()
+        .zip(principal.tenant_id.as_deref())
+        .is_some_and(|(authority, authenticated)| authority != authenticated)
+    {
+        return Err(AdmissionError::TenantMismatch);
+    }
+    principal
+        .tenant_id
+        .clone()
+        .or(authority_tenant)
+        .ok_or(AdmissionError::Unavailable)
+}
+
+pub(super) fn ordinary_config(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    tenant: &str,
+    config: &Map<String, Value>,
+    stored_settings: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, AdmissionError> {
+    let subject_id = if principal.account_user_id.is_empty() {
+        format!("user:{owner}")
+    } else {
+        principal.account_user_id.clone()
+    };
+    let setting = |key: &str| {
+        config
+            .get(key)
+            .or_else(|| stored_settings.and_then(|settings| settings.get(key)))
+    };
+    let mut ordinary = Map::new();
+    for key in [
+        "model",
+        "reasoningEffort",
+        "reasoningEnabled",
+        "temperature",
+        "maxTokens",
+        "systemPrompt",
+        "preferredProviderId",
+        "thinkingDepth",
+        "thinkingEnabled",
+    ] {
+        if let Some(value) = setting(key) {
+            ordinary.insert(key.into(), value.clone());
+        }
+    }
+    if ordinary
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|model| model.trim().is_empty())
+    {
+        let default = crate::routes::server_config::default_conversation_model(routes);
+        if default.trim().is_empty() {
+            return Err(AdmissionError::BadRequest(
+                "A conversation model is required",
+            ));
+        }
+        ordinary.insert("model".into(), json!(default));
+    }
+    if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
+        let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
+        else {
+            return Err(AdmissionError::BadRequest("Invalid modelRef"));
+        };
+        if let Some(model) = reference.get("model_id") {
+            if ordinary.get("model") != Some(model) {
+                return Err(AdmissionError::BadRequest("Model and modelRef disagree"));
+            }
+            ordinary.insert("creatorId".into(), reference["creator_id"].clone());
+        } else {
+            let provider = &reference["provider_id"];
+            if ordinary
+                .get("preferredProviderId")
+                .is_some_and(|preferred| meaningful(preferred) && preferred != provider)
+            {
+                return Err(AdmissionError::BadRequest("Provider and modelRef disagree"));
+            }
+            ordinary.insert("preferredProviderId".into(), provider.clone());
+            ordinary.insert("offeringId".into(), reference["offering_id"].clone());
+        }
+        ordinary.insert("modelRef".into(), Value::Object(reference));
+    }
+    ordinary.insert("chatMode".into(), json!("chat"));
+    let identity = match capture_execution_identity(
+        identity_contract(),
+        &ordinary,
+        owner,
+        "user",
+        &subject_id,
+        Some(tenant),
+        &[],
+        false,
+    ) {
+        Ok(config) => config,
+        Err(_) => return Err(AdmissionError::Unavailable),
+    };
+    let root = match routes.data_dir().canonicalize() {
+        Ok(path) => path,
+        Err(_) => return Err(AdmissionError::Unavailable),
+    };
+    let tenant_root = root
+        .join("conversation-tenants")
+        .join(sha256_hex(tenant.as_bytes()));
+    let resolved = match resolve_workspace_config(
+        &identity,
+        conversation_id,
+        Some(owner),
+        &tenant_root.to_string_lossy(),
+        true,
+    ) {
+        Ok(resolved) => resolved,
+        Err(_) => return Err(AdmissionError::Unavailable),
+    };
+    let Some(config) = resolved["config"].as_object().cloned() else {
+        return Err(AdmissionError::Unavailable);
+    };
+    let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
+        return Err(AdmissionError::Unavailable);
+    };
+    if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
+        return Err(AdmissionError::Unavailable);
+    }
+    Ok(config)
+}
+
 pub(super) async fn submit(
     routes: &NativeRoutes,
     method: &Method,
@@ -190,25 +356,9 @@ pub(super) async fn submit(
     let Some(text) = plain_text(&parsed) else {
         return unsupported("Only ordinary text Turns are available here");
     };
-    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
-    if authority_tenant
-        .as_deref()
-        .zip(principal.tenant_id.as_deref())
-        .is_some_and(|(authority, authenticated)| authority != authenticated)
-    {
-        return v4_forbidden(
-            method,
-            "Conversation tenant differs from the storage scope",
-            path,
-            request_id,
-        );
-    }
-    let Some(tenant) = principal
-        .tenant_id
-        .as_deref()
-        .or(authority_tenant.as_deref())
-    else {
-        return unavailable();
+    let tenant = match scoped_tenant(routes, principal) {
+        Ok(tenant) => tenant,
+        Err(error) => return error.response(method, path, request_id),
     };
     let requested_defaults = parsed.get("conversation").and_then(Value::as_object);
     if parsed
@@ -269,106 +419,18 @@ pub(super) async fn submit(
     if document.is_some() && expected_revision.is_none() {
         return unavailable();
     }
-    let subject_id = if principal.account_user_id.is_empty() {
-        format!("user:{owner}")
-    } else {
-        principal.account_user_id.clone()
-    };
-    let setting = |key: &str| {
-        config
-            .get(key)
-            .or_else(|| stored_settings.and_then(|settings| settings.get(key)))
-    };
-    let mut ordinary = Map::new();
-    for key in [
-        "model",
-        "reasoningEffort",
-        "reasoningEnabled",
-        "temperature",
-        "maxTokens",
-        "systemPrompt",
-        "preferredProviderId",
-        "thinkingDepth",
-        "thinkingEnabled",
-    ] {
-        if let Some(value) = setting(key) {
-            ordinary.insert(key.into(), value.clone());
-        }
-    }
-    if ordinary
-        .get("model")
-        .and_then(Value::as_str)
-        .is_none_or(|model| model.trim().is_empty())
-    {
-        let default = crate::routes::server_config::default_conversation_model(routes);
-        if default.trim().is_empty() {
-            return bad_request("A conversation model is required");
-        }
-        ordinary.insert("model".into(), json!(default));
-    }
-    if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
-        let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
-        else {
-            return bad_request("Invalid modelRef");
-        };
-        if let Some(model) = reference.get("model_id") {
-            if ordinary.get("model") != Some(model) {
-                return bad_request("Model and modelRef disagree");
-            }
-            ordinary.insert("creatorId".into(), reference["creator_id"].clone());
-        } else {
-            let provider = &reference["provider_id"];
-            if ordinary
-                .get("preferredProviderId")
-                .is_some_and(|preferred| meaningful(preferred) && preferred != provider)
-            {
-                return bad_request("Provider and modelRef disagree");
-            }
-            ordinary.insert("preferredProviderId".into(), provider.clone());
-            ordinary.insert("offeringId".into(), reference["offering_id"].clone());
-        }
-        ordinary.insert("modelRef".into(), Value::Object(reference));
-    }
-    ordinary.insert("chatMode".into(), json!("chat"));
-    let identity = match capture_execution_identity(
-        identity_contract(),
-        &ordinary,
+    let mut config = match ordinary_config(
+        routes,
+        principal,
         owner,
-        "user",
-        &subject_id,
-        Some(tenant),
-        &[],
-        false,
+        conversation_id,
+        &tenant,
+        config,
+        stored_settings,
     ) {
         Ok(config) => config,
-        Err(_) => return unavailable(),
+        Err(error) => return error.response(method, path, request_id),
     };
-    let root = match routes.data_dir().canonicalize() {
-        Ok(path) => path,
-        Err(_) => return unavailable(),
-    };
-    let tenant_root = root
-        .join("conversation-tenants")
-        .join(sha256_hex(tenant.as_bytes()));
-    let resolved = match resolve_workspace_config(
-        &identity,
-        conversation_id,
-        Some(owner),
-        &tenant_root.to_string_lossy(),
-        true,
-    ) {
-        Ok(resolved) => resolved,
-        Err(_) => return unavailable(),
-    };
-    let Some(mut config) = resolved["config"].as_object().cloned() else {
-        return unavailable();
-    };
-    let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
-        return unavailable();
-    };
-    if ensure_managed_directory(&root, Path::new(workspace)).is_err() {
-        return unavailable();
-    }
     let mut defaults = requested_defaults.cloned().unwrap_or_default();
     // Existing owners control saved settings; only public title and creation defaults are caller-owned here.
     let defaults_settings = [
@@ -384,11 +446,7 @@ pub(super) async fn submit(
         "systemPrompt",
     ]
     .into_iter()
-    .filter_map(|key| {
-        ordinary
-            .get(key)
-            .map(|value| (key.to_owned(), value.clone()))
-    })
+    .filter_map(|key| config.get(key).map(|value| (key.to_owned(), value.clone())))
     .collect::<Map<_, _>>();
     defaults.insert("settings".into(), Value::Object(defaults_settings));
     let mut private = tofu_storage_client::contract::contract()

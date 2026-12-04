@@ -1076,6 +1076,15 @@ fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
 
+The browser can regenerate an ordinary text reply at the end of its lane
+through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
+existing Turn keeps its identity. The storage authority checks both the
+observed conversation revision and the supplied projection revision, applies
+the Stop fence, and atomically binds the new Attempt to a durable worker job.
+The worker rebuilds the prompt from the original input Turn. Repeated command
+IDs return the original Attempt. Input editing, discarding
+later Turns and specialized recovery keep their separate admission rules.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

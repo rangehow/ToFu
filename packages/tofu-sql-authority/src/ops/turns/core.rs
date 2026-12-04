@@ -819,7 +819,8 @@ pub fn turn_change_capture(
         attempt_events.extend(mappings(&private));
         if truthy(get(&map, "idempotentReplay"))
             || map.get("applied") == Some(&Value::Bool(false))
-            || (operation == "turn.create_pair" && map.get("aborted") == Some(&Value::Bool(true)))
+            || (matches!(operation, "turn.create_pair" | "turn.attempt.create")
+                && map.get("aborted") == Some(&Value::Bool(true)))
         {
             return Ok(Value::Object(map));
         }
@@ -951,9 +952,10 @@ pub fn turn_change_capture(
             committed.push(committed_event_notice(event, user_id));
         }
         "turn.attempt.create" => {
+            let expected_attempt_events = if payload.contains_key("dispatch_principal") { 2 } else { 1 };
             let turn = match clean.get("turn") {
                 Some(Value::Object(turn))
-                    if attempt_events.len() == 1
+                    if attempt_events.len() == expected_attempt_events
                         && !(payload.get("input_update").is_some_and(|value| !value.is_null())
                             && turn_changes.is_empty()) =>
                 {

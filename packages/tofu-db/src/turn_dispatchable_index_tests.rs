@@ -628,3 +628,53 @@ fn atomic_human_turn_birth_preserves_the_authenticated_worker_principal() {
         Some("competing-browser-send")), 1004).unwrap_err();
     assert!(rejection.to_string().contains("turn_lane_advanced"), "{rejection}");
 }
+
+#[test]
+fn atomic_attended_regenerate_keeps_the_turn_and_queues_exactly_one_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let conversation = "browser-regenerate";
+    let call = |db: &mut AuthorityDatabase, operation, body, command, now| {
+        execute(db, &request(operation, 11, body, command), now)
+    };
+    call(&mut database, "conversation.create", json!({
+        "conv_id":conversation,"user_id":11,"title":"Regenerate",
+    }), Some("create"), 1000).unwrap();
+    call(&mut database, "turn.append_settled", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
+        "actor":"human","kind":"input","projection":{"content":"Original text"},
+    }), Some("fixture-input"), 1001).unwrap();
+    let source = call(&mut database, "turn.append_settled", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"reply","turn_id":"reply",
+        "actor":"assistant","kind":"reply","parent_turn_id":"input",
+        "projection":{"content":"Original response"},"settlement":{"outcome":"completed"},
+    }), Some("fixture-reply"), 1002).unwrap();
+    let auth = json!({"kind":"user","subject_id":"account:browser","owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let payload = json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"new-attempt","turn_id":"reply",
+        "expected_conversation_revision":source["conversationRevision"],
+        "expected_projection_revision":source["turn"]["projectionRevision"],
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":auth,
+        "config":{"model":"fixture","_dispatchRequestStartedAtMs":1003,
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":auth}},
+    });
+    let mut stale = payload.clone();
+    stale["expected_conversation_revision"] = json!(0);
+    let error = call(&mut database, "turn.attempt.create", stale, Some("stale"), 1004).unwrap_err();
+    assert_eq!(error.code(), "turn_lane_advanced");
+    let accepted = call(&mut database, "turn.attempt.create", payload.clone(), Some("retry"), 1005).unwrap();
+    assert_eq!(accepted["turn"]["turnId"], "reply");
+    assert_eq!(accepted["turn"]["status"], "pending");
+    assert_eq!(accepted["_needsStart"], false);
+    assert_eq!(accepted["turn"]["projection"]["content"], "");
+    let replay = call(&mut database, "turn.attempt.create", payload, Some("replay"), 1006).unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"], accepted["attempt"]);
+    let job = call(&mut database, "worker_job.get", json!({
+        "user_id":11,"task_id":accepted["attempt"]["taskId"],
+    }), None, 1007).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["principal"], auth);
+    assert_eq!(job["payload"]["operation"], "regenerate");
+}

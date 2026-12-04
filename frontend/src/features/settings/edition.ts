@@ -175,9 +175,10 @@ export function createEditionPanelController(
     const host = el('edHeroActions');
     if (host) {
       const refreshButton = host.querySelector('button') ?? createButton({
-        label: t('settings.editionRefresh'), size: 'sm', variant: 'secondary',
+        label: '', size: 'sm', variant: 'secondary',
         onClick: () => { void refresh(); },
       }, doc);
+      refreshButton.textContent = t('settings.editionRefresh');
       refreshButton.disabled = loading || busy || deviceBusy;
       if (!refreshButton.isConnected) host.append(refreshButton);
     }

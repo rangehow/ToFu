@@ -64,7 +64,7 @@ impl StorageToolContext<'_> {
         Ok(())
     }
 
-    fn cmd_id(&self, tag: &str) -> String {
+    pub(super) fn cmd_id(&self, tag: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(tag.as_bytes());
         hasher.update(b":");

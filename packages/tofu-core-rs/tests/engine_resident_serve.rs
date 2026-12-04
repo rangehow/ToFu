@@ -3444,6 +3444,192 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
 }
 
 #[test]
+fn public_browser_references_reach_the_model_from_owner_storage() {
+    let root = unique_test_dir("browser-conversation-references");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_reference_reader";
+    let chat_only = "tofu_live_reference_chat_only";
+    for (id, key, scopes) in [
+        ("reference-owner", token, json!(["chat","conversations"])),
+        ("reference-chat-only", chat_only, json!(["chat"])),
+    ] {
+        client.command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,
+                "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+                "created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
+            }).as_object(), Some(id), None,
+        ).unwrap();
+    }
+    let command = |operation, id, body: Value| {
+        client.command(operation, body.as_object(), Some(id), None).unwrap()
+    };
+    command("conversation.create", "reference-source", json!({
+        "conv_id":"reference-source","user_id":OWNER_ID,"title":"Owned source",
+    }));
+    command("turn.append_settled", "reference-content", json!({
+        "conversation_id":"reference-source","user_id":OWNER_ID,"command_id":"reference-content",
+        "turn_id":"reference-content","actor":"human","kind":"input","projection":{"content":"Stored source bytes"},
+    }));
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Read the reference.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-reference-target/turns";
+    let body = json!({
+        "commandId":"reference-send","message":{"text":"","convRefs":[{
+            "id":"reference-source","title":"Forged title","text":"Forged transcript",
+        }]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true},
+    });
+    api.request("POST", path, chat_only, Some(body.clone()), 403);
+    let mut missing = body.clone();
+    missing["message"]["convRefs"][0]["id"] = json!("not-owned-or-absent");
+    api.request("POST", path, token, Some(missing), 404);
+    let accepted = api.request("POST", path, token, Some(body), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "");
+    assert_eq!(original["projection"]["convRefs"], json!([{"id":"reference-source","title":"Owned source"}]));
+    assert!(original["projection"].get("convRefTexts").is_none());
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "browser-references", root.join("engine.stderr"),
+    );
+    let request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    for expected in ["[REFERENCED_CONVERSATION", "Owned source", "Stored source bytes"] {
+        assert!(request.contains(expected), "{request}");
+    }
+    assert!(!request.contains("Forged"), "{request}");
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let completed = wait_until("referenced Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-reference-target", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let input_id = original["turnId"].as_str().unwrap();
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-reference-target", input_id).unwrap();
+    let updated = api.request(
+        "POST", &format!("{path}/{turn_id}/attempts"), token, Some(json!({
+            "commandId":"reference-remove","operation":"regenerate",
+            "expectedProjectionRevision":completed["projectionRevision"],
+            "expectedInputProjectionRevision":latest_input["projectionRevision"],
+            "config":{"model":"gpt-4.1"},
+            "inputUpdate":{"content":"Use only the new prompt", "convRefs":[]},
+        })), 200,
+    );
+    assert_eq!(updated["data"]["submittedTurn"]["projection"]["convRefs"], json!([]));
+    let corrected = requests.recv_timeout(WATCHDOG).unwrap().to_string();
+    assert!(corrected.contains("Use only the new prompt"));
+    assert!(!corrected.contains("Stored source bytes"), "{corrected}");
+    let task = updated["data"]["attempt"]["taskId"].as_str().unwrap();
+    wait_until("regenerated reference Turn completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
+    let root = unique_test_dir("browser-reply-quotes");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_browser_quote_owner";
+    client
+        .command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"quote-owner",
+                "name":"Quote owner","prefix":"tofu_live_","scopes":["chat","conversations"],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+            }).as_object(),
+            Some("quote-owner"),
+            None,
+        )
+        .unwrap();
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Quote received.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-quotes/turns";
+    let mut body = json!({
+        "commandId":"quote-send","message":{"text":"Discuss these excerpts","replyQuotes":["First","Second"]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true}
+    });
+    let mut malformed = body.clone();
+    malformed["message"]["replyQuotes"] = json!(["valid", {"text":"invalid"}]);
+    assert_eq!(api.request("POST", path, token, Some(malformed), 400)["status"], 400);
+    let accepted = api.request("POST", path, token, Some(body.clone()), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "Discuss these excerpts");
+    assert_eq!(original["projection"]["replyQuotes"], json!(["First", "Second"]));
+    let duplicate = api.request("POST", path, token, Some(body.clone()), 200);
+    assert_eq!(duplicate["data"]["attempt"]["taskId"], accepted["attempt"]["taskId"]);
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "reply-quotes", root.join("engine.stderr")
+    );
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let input_id = original["turnId"].as_str().unwrap();
+    let check_prompt = |text: &str| {
+        let request = requests.recv_timeout(WATCHDOG).unwrap();
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == text
+        }), "{request}");
+    };
+    check_prompt("[引用1]\nFirst\n[/引用1]\n\n[引用2]\nSecond\n[/引用2]\n\nDiscuss these excerpts");
+    let completed = wait_until("quoted send completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-quotes", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-quotes", input_id).unwrap();
+    body = json!({
+        "commandId":"quote-regenerate","operation":"regenerate",
+        "expectedProjectionRevision":completed["projectionRevision"],
+        "expectedInputProjectionRevision":latest_input["projectionRevision"],
+        "config":{"model":"gpt-4.1"},
+        "inputUpdate":{"content":"Discuss the corrected excerpt","replyQuotes":["Corrected"]},
+    });
+    let response = api.request("POST", &format!("{path}/{turn_id}/attempts"), token, Some(body), 200);
+    let corrected = &response["data"];
+    assert_eq!(corrected["submittedTurn"]["projection"]["replyQuotes"], json!(["Corrected"]));
+    check_prompt("[引用]\nCorrected\n[/引用]\n\nDiscuss the corrected excerpt");
+    let task = corrected["attempt"]["taskId"].as_str().unwrap();
+    wait_until("quoted regenerate completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpoint() {
     let root = unique_test_dir("owned-regenerate");
     let data = root.join("data");
@@ -3671,48 +3857,159 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
-    use tofu_sql_authority::backend::{Backend, Config};
-    use tofu_sql_authority::server::Server;
+struct SqlSidecar {
+    server: Arc<tofu_sql_authority::server::Server>,
+    backend: Arc<tofu_sql_authority::backend::Backend>,
+    accept: Option<JoinHandle<()>>,
+    port: u16,
+}
 
-    struct SqlSidecar {
-        server: Arc<Server>,
-        backend: Arc<Backend>,
-        accept: Option<JoinHandle<()>>,
-        port: u16,
-    }
+impl SqlSidecar {
+    fn start(root: &Path, storage: &Path) -> Self {
+        use tofu_sql_authority::backend::{Backend, Config};
+        use tofu_sql_authority::server::Server;
 
-    impl Drop for SqlSidecar {
-        fn drop(&mut self) {
-            self.server.stop();
-            let _ = TcpStream::connect(("127.0.0.1", self.port));
-            if let Some(accept) = self.accept.take() {
-                accept.join().unwrap();
-            }
-            self.backend.close();
+        let backend = Arc::new(Backend::start(Config::for_data_dir(root.join("db"))).unwrap());
+        let secret = std::str::from_utf8(AUTH_SECRET).unwrap();
+        let server = Server::new(Arc::clone(&backend), secret.to_owned(), false);
+        let listener = Server::bind().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = {
+            let owner = Arc::clone(&server);
+            thread::spawn(move || owner.serve(listener))
+        };
+        let config = json!({
+            "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1","port":port,
+            "ownerId":OWNER_ID,"token":secret,
+        });
+        fs::write(storage, config.to_string()).unwrap();
+        Self {
+            server,
+            backend,
+            accept: Some(accept),
+            port,
         }
     }
 
+    fn client(&self, storage: &Path) -> Arc<StorageV2Client> {
+        let config = tofu_storage_client::read_connection_file(storage).unwrap();
+        let client = Arc::new(StorageV2Client::new(config).unwrap());
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+    }
+}
+
+impl Drop for SqlSidecar {
+    fn drop(&mut self) {
+        self.server.stop();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(accept) = self.accept.take() {
+            accept.join().unwrap();
+        }
+        self.backend.close();
+    }
+}
+
+#[test]
+fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution() {
+    let root = unique_test_dir("sql-orchestration-role-wire");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let client = sidecar.client(&storage);
+    let run_id = "sql-role-wire";
+    let task_id = "orchestration-role:sql-role-wire";
+    let input = json!({
+        "user_id":OWNER_ID,"run_id":run_id,"tenant_id":"",
+        "native_text_role":{
+            "version":1,"node_id":"role","model":"gpt-4.1",
+            "definition":{"name":"Summary","nodes":[
+                {"id":"start","type":"control","kind":"start"},
+                {"id":"role","type":"role","role":"general",
+                 "params":{"objective":"Summarize the draft","tools":[],"model_override":"gpt-4.1"}},
+                {"id":"stop","type":"control","kind":"stop"}
+            ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
+            "messages":[{"role":"system","content":"Role policy"},{"role":"user","content":"Draft"}],
+            "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
+        }
+    });
+    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleAdmission"], 1);
+    let mut foreign = input.clone();
+    foreign["user_id"] = json!(OWNER_ID + 1);
+    let error = client.command(
+        "orchestration.run.create", foreign.as_object(), Some("foreign-role"), None,
+    ).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    let mut labeled = input.clone();
+    labeled["tenant_id"] = json!("other-tenant");
+    let error = client.command(
+        "orchestration.run.create", labeled.as_object(), Some("labeled-role"), None,
+    ).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    let accept = || {
+        client.command(
+            "orchestration.run.create",
+            input.as_object(),
+            Some(run_id),
+            None,
+        )
+    };
+    assert_eq!(accept().unwrap()["native_text_role"], true);
+    assert_eq!(accept().unwrap()["taskId"], task_id);
+    let job = read_worker_job(&client, task_id);
+    assert_eq!(job["status"], "queued");
+
+    let state = root.join("execution-state.json");
+    fs::create_dir_all(root.join("data")).unwrap();
+    let child = ResidentChild::spawn_with_state(
+        &storage,
+        &root.join("data"),
+        &root.join("control.json"),
+        "",
+        "sqlite-orchestration-lane",
+        root.join("engine.stderr"),
+        Some(&state),
+    );
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
+    assert_eq!(health["state"], "ready");
+    assert_eq!(
+        health["durableJobs"]["kinds"],
+        json!(["conversation-attempt"])
+    );
+    assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
+
+    let token = "tofu_live_sql_orchestration_role_scope";
+    sqlite_fixture_command(&sidecar.backend, "credential.create", "orch-role-wire-key", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    }));
+    let definition = &input["native_text_role"]["definition"];
+    assert!(tofu_orchestration::engine_runtime::plan_text_role_flow(definition, "Draft").is_ok());
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let refusal = app.request(
+        "POST",
+        "/api/v4/orchestrations/tasks",
+        token,
+        Some(json!({
+            "definition":definition,"input":"Draft",
+        })),
+        501,
+    );
+    assert_eq!(refusal["code"], "execution_operation_unsupported");
+    drop(app);
+    child.terminate_and_expect_clean_exit();
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
     let root = unique_test_dir("sql-project-consultation-execution");
     let storage_cfg = root.join("storage.json");
-    let backend = Arc::new(Backend::start(Config::for_data_dir(root.join("db"))).unwrap());
-    let secret = std::str::from_utf8(AUTH_SECRET).unwrap();
-    let server = Server::new(backend.clone(), secret.to_owned(), false);
-    let listener = Server::bind().unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let accept = {
-        let listener_owner = server.clone();
-        thread::spawn(move || listener_owner.serve(listener))
-    };
-    let sidecar = SqlSidecar { server, backend, accept: Some(accept), port };
-    fs::write(&storage_cfg, json!({
-        "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1","port":port,
-        "ownerId":OWNER_ID,"token":secret,
-    }).to_string()).unwrap();
-    let config = tofu_storage_client::read_connection_file(&storage_cfg).unwrap();
-    let client = Arc::new(StorageV2Client::new(config).unwrap());
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let sidecar = SqlSidecar::start(&root, &storage_cfg);
+    let client = sidecar.client(&storage_cfg);
     assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
     let execution = exercise_fenced_project_consultation(
         &root, &storage_cfg, client.clone(), Some(&sidecar.backend), |binding| {

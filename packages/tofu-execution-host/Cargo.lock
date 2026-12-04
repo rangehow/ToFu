@@ -1288,6 +1288,7 @@ dependencies = [
  "sha1_smol",
  "sha2",
  "tofu-browser",
+ "tofu-business-domains",
  "tofu-contracts",
  "tofu-db",
  "tofu-orchestration",
@@ -1295,6 +1296,7 @@ dependencies = [
  "tofu-resource-fabric",
  "tofu-search-native",
  "tofu-storage-client",
+ "tofu-tasks-handlers",
  "tofu-tools",
  "url",
  "webpki-roots",
@@ -1379,6 +1381,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "url",
 ]
 
 [[package]]
@@ -1431,6 +1434,20 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "tofu-tasks-handlers"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2",
+ "url",
+ "uuid",
 ]
 
 [[package]]

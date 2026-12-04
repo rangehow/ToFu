@@ -49,6 +49,7 @@ url = "2"
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+fs2 = "0.4"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -4,6 +4,8 @@
 //! Resource validation, inventory construction and graph projection belong to
 //! tofu-resource-fabric. A manifest never enables any operation by itself.
 
+pub(super) mod changes_api;
+
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,
     BRIDGE_SCOPE, LIVENESS_WINDOW_S,
@@ -137,6 +139,13 @@ async fn write_config(
     expected_version: i64,
 ) -> Result<i64, RouteStorageError> {
     let command_id = random_hex(16).map_err(integrity_err)?;
+    write_config_command(routes, owner, config, expected_version, format!("resource-config:{command_id}")).await
+}
+
+async fn write_config_command(
+    routes: &NativeRoutes, owner: i64, config: &Map<String, Value>,
+    expected_version: i64, command_id: String,
+) -> Result<i64, RouteStorageError> {
     let receipt = routes
         .command(
             "record.put",
@@ -149,7 +158,7 @@ async fn write_config(
             .as_object()
             .unwrap()
             .clone(),
-            Some(format!("resource-config:{command_id}")),
+            Some(command_id),
         )
         .await?;
     let rev = receipt["version"]
@@ -373,7 +382,7 @@ fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Res
     let center = resource_center(inventory, now);
     let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;
     Ok(json!({
-        "available": true, "rev": rev, "config": config,
+        "available": true, "rev": rev, "config": config, "change_drafts": true,
         "resource_center": center, "graph": graph,
     }))
 }

@@ -492,6 +492,70 @@ pub fn canonical_image_ref(url: &str) -> String {
     String::new()
 }
 
+/// Render the user's quoted excerpts for the model prompt.
+pub fn format_reply_quotes(mo: &Map<String, Value>, text: &str) -> String {
+    let quotes: Vec<String> = if let Some(arr) = mo.get("replyQuotes").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            arr.iter().map(value_to_py_str).collect()
+        } else if let Some(q) = mo.get("replyQuote").filter(|v| is_truthy(Some(*v))) {
+            vec![value_to_py_str(q)]
+        } else {
+            Vec::new()
+        }
+    } else if let Some(q) = mo.get("replyQuote").filter(|v| is_truthy(Some(*v))) {
+        vec![value_to_py_str(q)]
+    } else {
+        Vec::new()
+    };
+
+    if quotes.is_empty() {
+        text.to_owned()
+    } else {
+        let quotes_block = if quotes.len() == 1 {
+            format!("[引用]\n{}\n[/引用]", quotes[0])
+        } else {
+            quotes
+                .iter()
+                .enumerate()
+                .map(|(i, q)| format!("[引用{}]\n{q}\n[/引用{}]", i + 1, i + 1))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        format!("{quotes_block}\n\n{text}")
+    }
+}
+
+/// Render the model-facing wrapper around the selected conversation transcripts.
+pub fn format_conversation_references(refs: &[Value], text: &str) -> String {
+    if refs.is_empty() {
+        return text.to_owned();
+    }
+    let refs_block = if refs.len() == 1 {
+        let cr = &refs[0];
+        let title = cr.get("title").map(value_to_py_str).unwrap_or_default();
+        let id = cr.get("id").map(value_to_py_str).unwrap_or_default();
+        let text = cr.get("text").map(value_to_py_str).unwrap_or_default();
+        format!(
+            "[REFERENCED_CONVERSATION title=\"{title}\" id=\"{id}\"]\n{text}\n[/REFERENCED_CONVERSATION]"
+        )
+    } else {
+        refs.iter()
+            .enumerate()
+            .map(|(i, cr)| {
+                let title = cr.get("title").map(value_to_py_str).unwrap_or_default();
+                let id = cr.get("id").map(value_to_py_str).unwrap_or_default();
+                let text = cr.get("text").map(value_to_py_str).unwrap_or_default();
+                format!(
+                    "[REFERENCED_CONVERSATION #{} title=\"{title}\" id=\"{id}\"]\n{text}\n[/REFERENCED_CONVERSATION]",
+                    i + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    format!("The user has attached the following conversation(s) for reference:\n\n{refs_block}\n\n---\n\n{text}")
+}
+
 /// Build user text content with `<notranslate>` stripping, reply quotes, conv refs, and PDF/archive blocks.
 pub fn format_user_text_content(msg: &Value, pdf_refs: &[String]) -> (String, usize) {
     let Some(mo) = msg.as_object() else {
@@ -507,65 +571,10 @@ pub fn format_user_text_content(msg: &Value, pdf_refs: &[String]) -> (String, us
         text_content = nt_regex().replace_all(&text_content, "").into_owned();
     }
 
-    // Reply quotes
-    let quotes: Vec<String> = if let Some(arr) = mo.get("replyQuotes").and_then(Value::as_array) {
-        if !arr.is_empty() {
-            arr.iter().map(value_to_py_str).collect()
-        } else if let Some(q) = mo.get("replyQuote").filter(|v| is_truthy(Some(*v))) {
-            vec![value_to_py_str(q)]
-        } else {
-            Vec::new()
-        }
-    } else if let Some(q) = mo.get("replyQuote").filter(|v| is_truthy(Some(*v))) {
-        vec![value_to_py_str(q)]
-    } else {
-        Vec::new()
-    };
+    text_content = format_reply_quotes(mo, &text_content);
 
-    if !quotes.is_empty() {
-        let quotes_block = if quotes.len() == 1 {
-            format!("[引用]\n{}\n[/引用]", quotes[0])
-        } else {
-            quotes
-                .iter()
-                .enumerate()
-                .map(|(i, q)| format!("[引用{}]\n{q}\n[/引用{}]", i + 1, i + 1))
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        };
-        text_content = format!("{quotes_block}\n\n{text_content}");
-    }
-
-    // Conversation references
     if let Some(refs) = mo.get("convRefTexts").and_then(Value::as_array) {
-        if !refs.is_empty() {
-            let refs_block = if refs.len() == 1 {
-                let cr = &refs[0];
-                let title = cr.get("title").map(value_to_py_str).unwrap_or_default();
-                let id = cr.get("id").map(value_to_py_str).unwrap_or_default();
-                let text = cr.get("text").map(value_to_py_str).unwrap_or_default();
-                format!(
-                    "[REFERENCED_CONVERSATION title=\"{title}\" id=\"{id}\"]\n{text}\n[/REFERENCED_CONVERSATION]"
-                )
-            } else {
-                refs.iter()
-                    .enumerate()
-                    .map(|(i, cr)| {
-                        let title = cr.get("title").map(value_to_py_str).unwrap_or_default();
-                        let id = cr.get("id").map(value_to_py_str).unwrap_or_default();
-                        let text = cr.get("text").map(value_to_py_str).unwrap_or_default();
-                        format!(
-                            "[REFERENCED_CONVERSATION #{} title=\"{title}\" id=\"{id}\"]\n{text}\n[/REFERENCED_CONVERSATION]",
-                            i + 1
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
-            text_content = format!(
-                "The user has attached the following conversation(s) for reference:\n\n{refs_block}\n\n---\n\n{text_content}"
-            );
-        }
+        text_content = format_conversation_references(refs, &text_content);
     }
 
     // PDF / archive blocks

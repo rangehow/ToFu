@@ -540,6 +540,9 @@ impl ToolPort for ProductionToolPort {
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
                     self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
                 }
+                "resource_change" if self.tool_schemas.contains_key("resource_change") => {
+                    self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))
+                }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),

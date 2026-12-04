@@ -203,7 +203,7 @@ fn existing_document(row: Option<Row>, missing: &str) -> OpResult<Value> {
     }
 }
 
-fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let row = session.fetch_one(
@@ -289,13 +289,20 @@ fn worker_job_active_list(session: &Session<'_>, payload: &Payload) -> OpResult<
 
 /// Generic producers cannot bypass automation's atomic job owners.
 fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if reserved_task_kinds().contains(&required_text(payload, "task_kind", 128)?) {
+    use crate::ops::workflows::text_role;
+    let kind = required_text(payload, "task_kind", 128)?;
+    if kind == text_role::TASK_KIND
+        || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
+    {
+        return fail("database_protocol_error", "Orchestration role jobs require their workflow authority");
+    }
+    if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
     }
     worker_job_enqueue_owned(session, payload)
 }
 
-fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
     let tenant_id = optional_text(payload, "tenant_id", 256)?;
@@ -718,6 +725,22 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     Ok(
         json!({"ok": true, "job": existing_document(job_row(session, &task_id)?, "'NoneType' object is not subscriptable")?}),
     )
+}
+
+/// Pin the current SQL worker epoch and job in the caller's write transaction.
+pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Some(proof) = proof.as_object().filter(|proof| proof.len() == 2) else {
+        return fail("database_protocol_error", "Invalid worker publication claim");
+    };
+    let worker_id = required_text(proof, "worker_id", 256)?;
+    let fence = integer(proof, "fencing_token", None, Some(1), None)?;
+    session.lock_key("worker_job", task_id);
+    let row = scoped_job_row(session, task_id, Some(owner), true)?;
+    let authority = lease_authority(session)?;
+    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    }
+    job_document(row.as_ref().expect("live claim has a row"))
 }
 
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

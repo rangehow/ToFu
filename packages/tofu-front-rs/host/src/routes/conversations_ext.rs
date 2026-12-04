@@ -32,6 +32,7 @@ mod debug_messages;
 mod stop;
 mod turn_attempt;
 mod turn_submit;
+mod turn_references;
 
 enum ConvExtRoute {
     PendingResumeGet,
@@ -448,7 +449,7 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue")) {
+            if matches!(parsed.get("operation").and_then(Value::as_str), Some("regenerate" | "continue" | "checkpoint_resume")) {
                 let Some(principal) = principal else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };

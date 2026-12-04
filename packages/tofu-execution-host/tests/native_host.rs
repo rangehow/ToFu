@@ -288,6 +288,30 @@ fn start_drives_a_tool_round_and_commits_a_terminal() {
 }
 
 #[test]
+fn a_stop_after_terminal_settlement_does_not_claim_cancellation() {
+    let control = tofu_execution_host::TaskControl::new(
+        start_request(7, "done-task", "done-attempt").identity,
+    );
+    let report = tofu_execution_host::SessionReport {
+        task_id: "done-task".to_owned(),
+        attempt_id: "done-attempt".to_owned(),
+        terminal: "done",
+        terminal_committed: true,
+        finish_reason: Some("stop".to_owned()),
+        content: "finished".to_owned(),
+        error_kind: None,
+        error_detail: None,
+        requests: 1,
+        tools: Vec::new(),
+        published_events: 1,
+    };
+    control.finish(report.clone());
+    assert!(!control.cancel("user_abort"));
+    assert!(!control.cancel_token().is_cancelled());
+    assert_eq!(control.report(), Some(report));
+}
+
+#[test]
 fn abort_accepts_a_stop_and_settles_the_active_provider_wait() {
     struct BlockedProvider {
         entered: Arc<Barrier>,

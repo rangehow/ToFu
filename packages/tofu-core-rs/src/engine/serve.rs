@@ -43,6 +43,7 @@ use super::context::{
 use super::cost::TurnUsageTotals;
 use super::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
+use super::ports::{ProviderPort, ToolPort};
 use super::provider_adapters::ProviderVendor;
 use super::provider_routing::{RouteLookup, SecretKeySource, StorageProviderResolver};
 use super::provider_wire::{
@@ -90,6 +91,9 @@ const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
 const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
+
+#[path = "serve/project_consultation.rs"]
+mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -2157,11 +2161,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
-    // The generic Turn runner has no bounded project-dispatch execution owner.
-    // Existing grants can already have queued Attempts from the previous runtime.
+    let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
+    // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
         .is_some_and(|config| config.contains_key(PROJECT_DISPATCH_ADMISSION_KEY))
+        && !staged_consultation
     {
         settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
         return;
@@ -2185,6 +2190,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                 .is_ok_and(|state| state["ok"] == true && worker_cancellation_requested(&state))
             {
                 settle_pending("user_abort");
+                return;
+            }
+            if staged_consultation {
+                settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
                 return;
             }
             eprintln!(
@@ -2221,6 +2230,25 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let consultation = if staged_consultation {
+        let Some(admission) = project_consultation::Admission::read(
+            &ctx.client, ctx.owner_user_id, &attempt["config"], &started, task_id, &claim,
+        ) else {
+            finish_worker_job(
+                &ctx.client, task_id, &claim, "failed",
+                json!({"code":"project_model_reservation_missing"}),
+            );
+            return;
+        };
+        attempt_config = json!({
+            "model":attempt["config"]["model"],
+            "maxTokens":admission.output_cap().max(1),
+            "tools":[],"autoTurnRetryMax":0,"streamingToolExec":false,
+        }).as_object().unwrap().clone();
+        Some(admission)
+    } else {
+        None
+    };
     let model = match attempt_config
         .get("model")
         .and_then(Value::as_str)
@@ -2304,7 +2332,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()));
+    let browser = consultation.is_none().then(|| {
+        super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()))
+    }).flatten();
     if let Some(browser) = &browser {
         let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
         browser.advertise(ctx.owner_user_id, &mut specs);
@@ -2313,7 +2343,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let provider = match build_provider_from_config(
+    let mut provider = match build_provider_from_config(
         ctx,
         &attempt_config,
         &model,
@@ -2333,6 +2363,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             );
             return;
         }
+    };
+    if consultation.is_some() {
+        provider.retry.max_retries_per_endpoint = 0;
+        provider.retry.max_total_attempts = 1;
+        for targets in provider.routes.values_mut() {
+            targets.retain(|target| target.protocol == Protocol::OpenAi);
+        }
+    }
+    let consultation_provider = consultation.as_ref().map(|admission| {
+        project_consultation::SingleCall::new(&provider, admission)
+    });
+    let provider_port: &dyn ProviderPort = match &consultation_provider {
+        Some(provider) => provider,
+        None => &provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
     if let Some(endpoint) = attempt_config
@@ -2392,6 +2436,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         tools = tools.with_command_stdin()
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
+    let no_tools = project_consultation::NoTools;
+    let tool_port: &dyn ToolPort = if consultation.is_some() { &no_tools } else { &tools };
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),
@@ -2466,7 +2512,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         context_budget,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
-        tool_schemas: Some(&tools.tool_schemas),
+        tool_schemas: consultation.is_none().then_some(&tools.tool_schemas),
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
@@ -2585,8 +2631,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                 adopted.messages,
                                 adopted.committed_content,
                                 &Ports {
-                                    provider: &provider,
-                                    tools: &tools,
+                                    provider: provider_port,
+                                    tools: tool_port,
                                     store: &store,
                                     sink: &wake_sink,
                                     redactor: ctx.redactor.as_ref(),
@@ -2608,13 +2654,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                match load_initial_messages(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    &turn,
-                    &attempt_config,
-                ) {
+                let messages = if let Some(admission) = &consultation {
+                    Ok(vec![Message::text(Role::User, admission.brief)])
+                } else {
+                    load_initial_messages(
+                        &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
+                    )
+                };
+                match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(messages) => {
                         let projection = Arc::new(LiveProjection::new(
@@ -2658,8 +2705,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                                     messages,
                                     String::new(),
                                     &Ports {
-                                        provider: &provider,
-                                        tools: &tools,
+                                        provider: provider_port,
+                                        tools: tool_port,
                                         store: &store,
                                         sink: &wake_sink,
                                         redactor: ctx.redactor.as_ref(),

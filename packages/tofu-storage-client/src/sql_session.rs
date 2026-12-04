@@ -85,6 +85,7 @@ impl SessionConnector for SqlConnector {
             worker_owner_scope: false,
             turn_event_owner_scope: false,
             consultation_dispatch: false,
+            orchestration_role_admission: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -118,6 +119,9 @@ impl SessionConnector for SqlConnector {
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
+        session.orchestration_role_admission = self.backend == "sqlite"
+            && session.worker_owner_scope
+            && health["ownerScopedOrchestrationRoleAdmission"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -130,6 +134,7 @@ struct SqlSession {
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
     consultation_dispatch: bool,
+    orchestration_role_admission: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -261,11 +266,15 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
-        let Some(kind) = supported_kind(
-            operation,
-            self.worker_owner_scope,
-            self.turn_event_owner_scope,
-        ) else {
+        let role_admission = self.orchestration_role_admission
+            && operation == "orchestration.run.create"
+            && payload.contains_key("native_text_role");
+        let kind = if role_admission {
+            Some("command")
+        } else {
+            supported_kind(operation, self.worker_owner_scope, self.turn_event_owner_scope)
+        };
+        let Some(kind) = kind else {
             return Ok(refusal(
                 "database_unsupported",
                 "SQL Sidecar operation has no verified owner-scoped transport",
@@ -289,10 +298,16 @@ impl SessionTransport for SqlSession {
             ));
         }
         let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if model_routing && payload.get("tenant_id").is_some_and(|tenant| tenant != "") {
+        if (model_routing || role_admission)
+            && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+        {
             return Ok(refusal(
                 "database_forbidden",
-                "SQL Sidecar model routing escaped the owner-only session",
+                if model_routing {
+                    "SQL Sidecar model routing escaped the owner-only session"
+                } else {
+                    "SQL Sidecar orchestration admission escaped the owner-only session"
+                },
             ));
         }
         let mut body = payload.clone();

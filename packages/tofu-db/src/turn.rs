@@ -224,6 +224,7 @@ pub struct CreatePairQueueBinding {
 
 #[derive(Clone, Debug)]
 pub struct CreatePairRequest {
+    pub dispatch_worker: bool,
     pub conversation_id: String,
     pub command_id: String,
     pub dispatch_mode: String,
@@ -5791,9 +5792,42 @@ pub(crate) fn create_pair(
         Some(&request.output_turn_id),
         Some(&request.output_attempt_id),
     )?;
+    let (public_output_attempt, output_raw, revision) = if request.dispatch_worker {
+        let owner = transaction.owner_user_id();
+        let dispatched = attempt_dispatch_worker(
+            database,
+            transaction,
+            &AttemptDispatchWorkerRequest {
+                attempt_id: request.output_attempt_id.clone(),
+                user_id: owner,
+                principal: json!({
+                    "kind": "user", "subject_id": format!("user:{owner}"),
+                    "owner_user_id": owner, "tenant_id": null, "scopes": [],
+                }),
+                tenant_label: String::new(),
+                priority: 100,
+                now_ms: request.committed_at_ms,
+            },
+        )?;
+        let result: Value = serde_json::from_slice(&dispatched)
+            .map_err(|_| invalid_data("Worker dispatch response cannot be decoded"))?;
+        let attempt = result.get("attempt").filter(|attempt| attempt.is_object())
+            .cloned().ok_or_else(|| invalid_data("Created attempt was not dispatched"))?;
+        let output = get(database, transaction, &request.conversation_id, &request.output_turn_id)?
+            .ok_or_else(|| invalid_data("Dispatched Turn is missing"))?;
+        let output = RawValue::from_string(String::from_utf8(output)
+            .map_err(|_| invalid_data("Dispatched Turn is not UTF-8"))?)
+            .map_err(|_| invalid_data("Dispatched Turn is not JSON"))?;
+        let revision = crate::conversation_header::revision(
+            database, transaction, &request.conversation_id,
+        )?;
+        (attempt, output, revision)
+    } else {
+        (public_output_attempt, output_raw, revision)
+    };
     let queued = queue_item.is_some();
     let response = CreatePairResponse {
-        needs_start: queue_id.is_empty(),
+        needs_start: queue_id.is_empty() && !request.dispatch_worker,
         attempt: &public_output_attempt,
         conversation_revision: revision,
         idempotent_replay: false,

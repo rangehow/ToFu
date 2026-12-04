@@ -2489,3 +2489,113 @@ fn split_resident_stdin_reaches_the_command_and_model() {
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn atomic_turn_admission_survives_caller_loss_and_replay() {
+    let root = unique_test_dir("atomic-turn-admission");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let conversation = "scheduled-atomic";
+    let payload = json!({
+        "conversation_id": conversation,
+        "user_id": OWNER_ID,
+        "command_id": "scheduled:stable",
+        "input_projection": {"content": "Process the scheduled continuation."},
+        "conversation_defaults": {"allowCreate": true},
+        "dispatch_mode": "conversation_executor",
+        "dispatch_worker": true,
+        "kind": "timer_reply",
+        "config": {"model": "gpt-4.1", "protocol": "openai", "apiKey": "test-key"}
+    });
+    // Simulate losing the API process immediately after admission. There is
+    // no executor start or wake call between committing and starting the host.
+    let admitted = client
+        .command(
+            "turn.create_pair",
+            payload.as_object(),
+            Some("scheduled:stable"),
+            None,
+        )
+        .unwrap();
+    let attempt = admitted["attempt"]["attemptId"].as_str().unwrap();
+    let task = format!("conversation-attempt:{attempt}");
+    assert_eq!(admitted["attempt"]["taskId"], task);
+    assert_eq!(admitted["_needsStart"], false);
+    let turn_id = admitted["turn"]["turnId"].as_str().unwrap();
+    let pending = read_worker_job(&client, &task);
+    assert_eq!(pending["status"], "queued");
+    assert_eq!(pending["payload"]["attemptId"], attempt);
+    assert_eq!(
+        read_turn_record(&client, OWNER_ID, conversation, turn_id).unwrap()["projectionRevision"],
+        admitted["turn"]["projectionRevision"]
+    );
+
+    let (calls, inputs) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let _ = calls.send(request);
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let payload = sse_text("Schedule ran.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &payload).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "scheduled-atomic",
+        root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let missing = CommandControlClient::call(
+        &endpoint,
+        "wake",
+        "",
+        OWNER_ID,
+        json!({"attemptId": "missing-attempt"}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(missing.code, "control_failed");
+    let settled = wait_until("atomically admitted Turn", || {
+        let value = read_turn_record(&client, OWNER_ID, conversation, turn_id).ok()?;
+        (value["status"] == "completed").then_some(value)
+    });
+    assert_eq!(settled["projection"]["content"], "Schedule ran.");
+    let request = inputs.recv_timeout(WATCHDOG).unwrap();
+    assert!(request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["content"].as_str() == Some("Process the scheduled continuation.")
+        }));
+
+    // A replay may arrive after the worker already consumed the handoff.
+    let replay = client
+        .command("turn.create_pair", payload.as_object(), None, None)
+        .unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"]["attemptId"], attempt);
+    assert_eq!(replay["attempt"]["taskId"], task);
+    assert_eq!(replay["_needsStart"], false);
+    wait_until("worker completion", || {
+        let job = read_worker_job(&client, &task);
+        (job["status"] == "succeeded").then_some(())
+    });
+    assert_eq!(
+        read_worker_job(&client, &task)["payload"]["attemptId"],
+        attempt
+    );
+    assert!(inputs.try_recv().is_err());
+
+    child.terminate_and_expect_clean_exit();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

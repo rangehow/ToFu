@@ -1595,7 +1595,7 @@ impl ControlHandler for ResidentControlHandler {
                         return Err("control_refused".to_owned());
                     }
                     let cmd_id = format!("ctrl-wake:{}:{attempt_id}", request.request_id);
-                    dispatch_attempt_worker(
+                    let dispatch = dispatch_attempt_worker(
                         client,
                         request.owner_id,
                         attempt_id,
@@ -1603,6 +1603,13 @@ impl ControlHandler for ResidentControlHandler {
                         &cmd_id,
                     )
                     .map_err(|_| "control_failed".to_owned())?;
+                    let expected_task = format!("conversation-attempt:{attempt_id}");
+                    if dispatch["attempt"]["attemptId"] != attempt_id
+                        || dispatch["attempt"]["taskId"] != expected_task
+                        || dispatch["job"]["taskId"] != expected_task
+                    {
+                        return Err("control_failed".into());
+                    }
                     dispatched_attempt_id = json!(attempt_id);
                 }
                 if let Some(hook) = self.wake_hook.get() {

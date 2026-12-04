@@ -244,6 +244,14 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     if !queue_id.is_empty() && (queue_id.chars().count() > 256 || input_actor != "human") {
         return fail("database_protocol_error", "Invalid queue binding");
     }
+    let dispatch_worker = match get(payload, "dispatch_worker") {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        _ => return fail("database_protocol_error", "dispatch_worker requires a boolean"),
+    };
+    if dispatch_worker && (dispatch_mode != "conversation_executor" || !queue_id.is_empty()) {
+        return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
+    }
     let existing = session.fetch_one(
         "SELECT a.attempt_id, a.turn_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.conversation_id=? AND a.command_id=? AND t.user_id=?",
         &params![conv_id.clone(), command_id.clone(), user_id],
@@ -617,6 +625,27 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         "UPDATE storage_conversations SET rev=?, updated_at_ms=? WHERE id=? AND user_id=?",
         &params![revision, now, conv_id.clone(), user_id],
     )?;
+    let (revision, dispatch_events) = if dispatch_worker {
+        let dispatch = json!({
+            "attempt_id": attempt_id,
+            "user_id": user_id,
+            "now_ms": now,
+            "principal": {
+                "kind": "user", "subject_id": format!("user:{user_id}"),
+                "owner_user_id": user_id, "tenant_id": null, "scopes": [],
+            },
+        });
+        let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
+        if !dispatched["attempt"].is_object() {
+            return internal("Created attempt was not dispatched");
+        }
+        (
+            conversation_revision(session, &conv_id, user_id)?,
+            Some(dispatched["_conversationSyncAttemptEvents"].clone()),
+        )
+    } else {
+        (revision, None)
+    };
     let input_row = fetch_turn(session, &SqlValue::Text(input_turn_id))?;
     let output_row = fetch_turn(session, &SqlValue::Text(output_turn_id))?;
     let attempt_row = fetch_attempt(session, &SqlValue::Text(attempt_id))?;
@@ -632,7 +661,10 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     result.insert("conversationRevision".into(), Value::from(revision));
     result.insert("streamCursor".into(), json!(1));
     result.insert("idempotentReplay".into(), json!(false));
-    result.insert("_needsStart".into(), Value::Bool(queue_id.is_empty()));
+    result.insert("_needsStart".into(), Value::Bool(queue_id.is_empty() && !dispatch_worker));
+    if let Some(events) = dispatch_events {
+        result.insert("_conversationSyncAttemptEvents".into(), events);
+    }
     if let Some(queue_row) = queue_row {
         result.insert("queued".into(), json!(true));
         result.insert("queueId".into(), Value::String(queue_id));

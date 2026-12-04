@@ -1690,8 +1690,11 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
             || !get(&projection, "content").as_str().is_some_and(|text| !text.trim().is_empty())
-            || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
+            || ["images", "attachments", "videos", "pdfTexts", "convRefs"].iter()
                 .any(|key| truthy(get(&projection, key)))
+            || projection.get("replyQuotes").is_some_and(|quotes| {
+                truthy(quotes) && (operation != "regenerate" || !valid_reply_quotes(quotes))
+            })
         {
             return fail("turn_parent_invalid", "Only ordinary submitted text can regenerate here");
         }

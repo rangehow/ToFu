@@ -30637,6 +30637,13 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
 @media (max-width: 768px) {
   .input-area .input-actions {
     column-gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+  .input-actions .input-actions-right {
+    gap: var(--space-1);
+  }
+  .input-actions-right > .send-btn {
+    margin-inline-start: 0;
   }
   .input-actions > .input-group:has(#submenuConvTools) {
     flex: none;

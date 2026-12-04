@@ -398,6 +398,7 @@ struct ActiveTurnEntry {
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
     command_rounds: HashMap<String, u32>,
+    command_events: HashMap<String, (String, super::ports::ToolEventPublisher)>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -446,8 +447,24 @@ impl Drop for CommandRoundGuard {
 /// resident process. Holds no capacity cap: every accepted Turn registers freely.
 #[derive(Default)]
 pub struct ActiveTurnRegistry {
+    pub(crate) command_stdin: Arc<super::tools::command_stdin::CommandStdinRegistry>,
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
+}
+
+pub(crate) struct CommandEventsGuard {
+    registry: Arc<ActiveTurnRegistry>,
+    task: String,
+    call: String,
+}
+
+impl Drop for CommandEventsGuard {
+    fn drop(&mut self) {
+        let mut turns = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = turns.get_mut(&self.task) {
+            turn.command_events.remove(&self.call);
+        }
+    }
 }
 
 impl ActiveTurnRegistry {
@@ -483,6 +500,7 @@ impl ActiveTurnRegistry {
                 work_unit: None,
                 foreground_commands: Vec::new(),
                 command_rounds: HashMap::new(),
+                command_events: HashMap::new(),
                 started_at_ms: now_unix_ms(),
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
@@ -549,6 +567,37 @@ impl ActiveTurnRegistry {
             task_id: task_id.to_owned(),
             tool_call_id: tool_call_id.to_owned(),
             round,
+        })
+    }
+
+    pub fn respond_to_command_stdin(&self, owner: u64, id: &str, line: Option<&str>) -> bool {
+        use super::tools::command_stdin::StdinInput;
+        let reply = line.map_or(StdinInput::Eof, |line| StdinInput::Line(line.to_owned()));
+        self.command_stdin.respond(owner, id, reply)
+    }
+
+    pub(crate) fn command_events(
+        &self, owner: u64, task: &str, call: &str,
+    ) -> Option<(String, super::ports::ToolEventPublisher)> {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+            .filter(|turn| turn.owner_user_id == owner && !turn.conversation_id.is_empty())?
+            .command_events.get(call).cloned()
+    }
+
+    pub(crate) fn attach_command_events(
+        self: &Arc<Self>, task: &str, call: &str, operation_id: &str,
+        publisher: super::ports::ToolEventPublisher,
+    ) -> Option<CommandEventsGuard> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = turns.get_mut(task)?;
+        let std::collections::hash_map::Entry::Vacant(slot) = turn.command_events.entry(call.to_owned()) else {
+            return None;
+        };
+        slot.insert((operation_id.to_owned(), publisher));
+        Some(CommandEventsGuard {
+            registry: Arc::clone(self),
+            task: task.to_owned(),
+            call: call.to_owned(),
         })
     }
 

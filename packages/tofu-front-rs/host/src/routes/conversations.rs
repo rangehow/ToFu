@@ -8463,9 +8463,9 @@ fn handle_chat_stdin_response(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -8485,9 +8485,10 @@ fn handle_chat_stdin_response(
         Ok(s) => s,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    if let Err(detail) = optional_bool(&parsed, "eof", false) {
-        return Some(v4_bad_request(method, &detail, path, request_id));
-    }
+    let eof = match optional_bool(&parsed, "eof", false) {
+        Ok(eof) => eof,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
     if let Some(raw_input) = parsed.get("input") {
         if !raw_input.is_null() {
             let Some(s) = raw_input.as_str() else {
@@ -8510,6 +8511,13 @@ fn handle_chat_stdin_response(
     }
     if stdin_id.is_empty() {
         return Some(v4_bad_request(method, "No stdinId", path, request_id));
+    }
+    if let Some(execution) = routes.task_execution() {
+        let line = (!eof).then(|| parsed.get("input").and_then(Value::as_str).unwrap_or(""));
+        return Some(match execution.answer_command_stdin(owner_id, &stdin_id, line) {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+        });
     }
     if is_split_execution() || routes.has_execution_activity() {
         return None;

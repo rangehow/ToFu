@@ -46,7 +46,22 @@ pub struct PreparedHumanGuidance<'a> {
     pub wait: Box<dyn FnOnce() -> ToolRun + Send + 'a>,
 }
 
+/// Serializes a live tool event through the owning Session and acknowledges
+/// only events committed to the same stream as its tool intent.
+pub type ToolEventPublisher = std::sync::Arc<dyn Fn(&'static str, Value) -> bool + Send + Sync>;
+
 pub trait ToolPort: Send + Sync {
+    fn run_with_live_events(
+        &self,
+        call: &ToolCall,
+        round: u32,
+        _operation_id: &str,
+        _publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        self.run_in_round(call, round, cancel)
+    }
+
     fn prepare_human_guidance<'a>(
         &'a self,
         _call: &ToolCall,

@@ -91,6 +91,24 @@ impl NativeExecution {
         &self.host
     }
 
+    fn send_stdin(
+        &self, owner: u64, stdin_id: &str, line: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        if stdin_id.is_empty() || stdin_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+            || line.is_some_and(|line| line.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH) {
+            return Err(invalid("stdinId/input", "empty stdinId or an oversized field"));
+        }
+        let commands = self.commands.as_ref().ok_or_else(|| Self::unsupported(
+            "stdin-response", "no command registry is composed",
+        ))?;
+        if !commands.respond_to_command_stdin(owner, stdin_id, line) {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::NOT_FOUND, "not_found", "Not found", "Stdin request not found or expired",
+            ));
+        }
+        Ok(json!({"stdinId": stdin_id}))
+    }
+
     fn interrupt_command(
         &self,
         owner_user_id: u64,
@@ -174,7 +192,8 @@ impl ExecutionPort for NativeExecution {
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
             || (self.commands.is_some()
-                && (chat_interrupt_task_id(&request.path).is_some()
+                && (request.path == "/api/v4/chat/stdin-response"
+                    || chat_interrupt_task_id(&request.path).is_some()
                     || chat_background_task_id(&request.path).is_some()))
         {
             return Ok(());
@@ -232,6 +251,30 @@ impl ExecutionPort for NativeExecution {
                 task_id: receipt.task_id,
                 accepted: receipt.accepted,
             });
+        }
+        if request.path == "/api/v4/chat/stdin-response" {
+            let (id, line) = request.body.as_ref().and_then(Value::as_object)
+                .filter(|p| p.keys().all(|key| matches!(key.as_str(), "stdinId" | "input" | "eof")))
+                .and_then(|p| {
+                    let id = p.get("stdinId")?.as_str()?.trim();
+                    let input = match p.get("input") {
+                        None | Some(Value::Null) => "",
+                        Some(value) => value.as_str()?,
+                    };
+                    let eof = match p.get("eof") {
+                        None | Some(Value::Null) => false,
+                        Some(value) => value.as_bool()?,
+                    };
+                    Some((id, (!eof).then_some(input)))
+                })
+                .ok_or_else(|| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(), status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".into(), detail: "Invalid command input".into(),
+                })?;
+            self.send_stdin(owner_user_id, id, line).map_err(|failure| ExecutionError::NativeRefusal {
+                endpoint, status: failure.status, code: failure.code, detail: failure.detail,
+            })?;
+            return Ok(ExecutionReceipt { task_id: id.to_owned(), accepted: true });
         }
         if request.path == "/api/v4/chat/human-response" {
             let params = request.body.as_ref().and_then(Value::as_object)
@@ -327,6 +370,14 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn answer_command_stdin(
+        &self, owner: i64, stdin_id: &str, line: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.send_stdin(owner, stdin_id, line)
+    }
+
     fn answer_human_guidance(
         &self,
         owner: i64,
@@ -810,6 +861,121 @@ mod tests {
             assert_eq!(response.status(), expected);
         }
         assert_eq!(waiter.wait_timeout(Duration::ZERO).as_deref(), Some(" Keep the spaces. "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_stdin_route_resumes_the_command_and_model() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tofu_execution_host::{CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
+        use tofu_front_host::{auth::AuthContext, routes::NativeRoutes};
+
+        struct Capture(mpsc::Sender<Value>);
+        impl EventSink for Capture {
+            fn publish(&self, event: &Value) {
+                let _ = self.0.send(event.clone());
+            }
+        }
+        let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_url = format!("http://{}/v1", provider.local_addr().unwrap());
+        let (model, seen_by_model) = mpsc::channel();
+        let service = std::thread::spawn(move || {
+            for response in [
+                json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0, "id":"read-1", "type":"function", "function":{
+                        "name":"run_command",
+                        "arguments": json!({
+                            "command":"printf 'input: '; IFS= read -r line; printf '[%s]\n' \"$line\"",
+                            "timeout_secs": 10,
+                        }).to_string()
+                    }
+                }]},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[{"delta":{"content":"command finished"},"finish_reason":"stop"}]}),
+            ] {
+                let (mut stream, _) = provider.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((header, value)) = line.split_once(':') {
+                        if header.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                model.send(serde_json::from_slice::<Value>(&body).unwrap()).unwrap();
+                let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let factory = Arc::new(NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: std::env::temp_dir(),
+            default_provider_base_url: Some(base_url),
+            default_provider_api_key: Some("test-key".into()),
+            default_protocol: Some("openai".into()),
+            ..Default::default()
+        }));
+        let commands = Arc::clone(factory.command_registry().unwrap());
+        let (events, observed) = mpsc::channel();
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(CoreSessionLauncher::new(factory)), Arc::new(Capture(events)),
+        ));
+        let execution = Arc::new(NativeExecution::new(Arc::clone(&host)).with_command_registry(commands));
+        let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
+            .with_task_execution(execution.clone());
+        let owner = AuthContext {
+            key_id:"k-7".into(), name:"test owner".into(),
+            scopes:["chat"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm:0, rate_limit_tpd:0, via_open_mode:false,
+            owner_user_id:Some(7), account_user_id:String::new(), tenant_id:None,
+        }.validate().unwrap();
+
+        let task = json!({
+            "kind":"native-turn", "taskId":"t-stdin", "conversationId":"c-stdin",
+            "turnId":"turn-stdin", "attemptId":"attempt-stdin", "prompt":"Read my command input",
+            "model":"gpt-4.1",
+        });
+        execution.start_task(7, &task).unwrap();
+        let timeout = Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        let stdin_id = loop {
+            let event = observed.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            if event["type"] == "stdin_request" {
+                assert_eq!(event["toolCallId"], "read-1");
+                assert_eq!(event["roundNum"], 1);
+                break event["stdinId"].as_str().unwrap().to_owned();
+            }
+        };
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let response = routes.handle(
+            &Method::POST, "/api/v4/chat/stdin-response", None, &headers,
+            json!({"stdinId":stdin_id,"input":"  native pipe  "}).to_string().into(),
+            Some(&owner), "stdin-test",
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        seen_by_model.recv_timeout(timeout).unwrap();
+        let resumed = seen_by_model.recv_timeout(timeout).unwrap();
+        assert!(resumed["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "tool" && message["content"].as_str().is_some_and(|text| text.contains("[  native pipe  ]"))
+        }));
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let event = observed.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            if event["type"] == "done" {
+                break;
+            }
+        }
+        service.join().unwrap();
+        host.shutdown("test completed");
     }
 
     #[test]

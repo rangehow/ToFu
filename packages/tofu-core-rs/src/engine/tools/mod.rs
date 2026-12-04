@@ -17,6 +17,7 @@
 //!   and `store_artifact`.
 
 pub mod command;
+pub(crate) mod command_stdin;
 pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
@@ -304,6 +305,18 @@ impl ToolPort for ProductionToolPort {
         cancel: &'a CancelToken,
     ) -> Result<Option<super::ports::PreparedHumanGuidance<'a>>, String> {
         self.prepare_conversation_question(call, guidance_id, cancel)
+    }
+
+    fn run_with_live_events(
+        &self, call: &ToolCall, round: u32, operation_id: &str,
+        publish: super::ports::ToolEventPublisher, cancel: &CancelToken,
+    ) -> ToolRun {
+        let _events = self.registry.as_ref().and_then(|registry| {
+            (call.name == "run_command").then(|| {
+                registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
+            }).flatten()
+        });
+        self.run_in_round(call, round, cancel)
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {

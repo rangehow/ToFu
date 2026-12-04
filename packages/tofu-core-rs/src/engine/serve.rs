@@ -867,6 +867,32 @@ impl StorageProjection for LiveProjection {
                 guard.content.clear();
                 guard.thinking.clear();
             }
+            Some("stdin_request") => {
+                let round = json!({
+                    "roundNum": event["roundNum"],
+                    "toolCallId": event["toolCallId"],
+                    "toolName": "run_command",
+                    "status": "awaiting_stdin",
+                    "stdinId": event["stdinId"],
+                    "stdinPrompt": event["prompt"],
+                });
+                if let Some(previous) = guard.tool_rounds.iter_mut().rev().find(|previous| {
+                    previous["toolCallId"] == event["toolCallId"]
+                        && previous["roundNum"] == event["roundNum"]
+                        && previous["stdinId"].is_string()
+                }) {
+                    *previous = round;
+                } else {
+                    guard.tool_rounds.push(round);
+                }
+            }
+            Some("stdin_resolved") => {
+                if let Some(waiting) = guard.tool_rounds.iter_mut().find(|round| {
+                    round["stdinId"] == event["stdinId"] && round["status"] == "awaiting_stdin"
+                }) {
+                    waiting["status"] = json!("running");
+                }
+            }
             Some("human_guidance_request") if event["guidanceId"].as_str().is_some_and(|id| id.starts_with("hg_")) => {
                 guard.tool_rounds.push(json!({
                     "roundNum": event["roundNum"],
@@ -890,7 +916,10 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        round["toolCallId"] == event["toolCallId"] && round["status"] == "awaiting_human"
+                        round["toolCallId"] == event["toolCallId"] && (
+                            round["status"] == "awaiting_human"
+                            || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
+                        )
                     }) {
                         prompt.as_object_mut().expect("guidance round is an object")
                             .extend(finished.as_object().expect("finished round is an object").clone());
@@ -1035,6 +1064,8 @@ impl EventSink for ConversationWakeSink {
             "done"
                 | "aborted"
                 | "error"
+                | "stdin_request"
+                | "stdin_resolved"
                 | "human_guidance_request"
                 | "approval_required"
                 | "compaction_done"

@@ -13,9 +13,9 @@
  *   - frontend/src test harnesses (.test.* / .cjs — they are type-checked and
  *     assert on shipped literals)
  *   - HTML templates / fragments (data-i18n* attributes, incl. -aria-label)
- *   - Python lib/ + routes/ sources (exact catalog literals — the server emits
+ *   - Rust packages and contracts (exact catalog literals — the server emits
  *     detailKey/summaryKey/reasonKey payloads the HUD localizes client-side)
- *   - tests/ (pytest/vitest assert on shipped key literals)
+ *   - tests/ (Node tests assert on shipped key literals)
  *
  * Dynamic key families like t('swarm.phase.' + phase) and
  * t(`err.k.${kind}.title`) never yield static keys; concatenation prefixes are
@@ -47,6 +47,8 @@ const sourceExtensions = new Set(['.ts', '.js', '.tsx', '.cjs', '.mjs']);
 // prefixes are reachable only at runtime, so static scanning cannot see them.
 // Keep each entry paired with the call site that justifies it.
 const DYNAMIC_PREFIXES = [
+  // features/settings/local-deploy.ts — purpose chips derive their labels.
+  'settings.localRecPurpose',
   // features/settings/tools-inventory.ts — localized(prefix, registry ID)
   'toolsInv.tool.',
   'toolsInv.family.',
@@ -82,6 +84,21 @@ const DYNAMIC_PREFIXES = [
   // goal_run_transition / flow_complete status and outcome-category labels
   'orch.ev.status.', 'orch.ev.outcome.',
 ];
+
+// Historical Turn events retain their original localization keys on replay.
+const HISTORICAL_EVENT_KEYS = new Set([
+  'activity.tool.aborted',
+  'stream.phase.compactingWindow',
+  'stream.phase.connectingTask',
+  'stream.phase.dispatchQueued',
+  'stream.phase.executorQueuedWithMetrics',
+  'stream.phase.planning',
+  'stream.phase.resumingTask',
+  'stream.phase.sendingRequest',
+  'stream.phase.streamInterruptedRetryDirect',
+  'stream.phase.vuAssembleContext',
+  'stream.phase.vuVerifyAssistant',
+]);
 
 async function* walkScriptFiles(directory) {
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -139,22 +156,23 @@ async function optionalHtmlFiles() {
   return files.sort();
 }
 
-// Server-side + test scan: Python emitters ship dotted key literals the HUD
-// localizes, and pytest/vitest harnesses assert on shipped literals. A raw
+// Server-side + test scan: Rust emitters and contracts ship dotted key literals
+// the HUD localizes, and browser tests assert on shipped literals. A raw
 // exact-catalog-literal scan over tracked files is sufficient — i18n keys are
 // distinctive dotted names, so a quoted literal match is unambiguous.
 async function collectTextKeys(referenced, catalogSet) {
   let stdout;
   try {
     ({ stdout } = await execFileAsync(
-      'git', ['ls-files', 'lib', 'routes', 'tests'],
+      'git', ['ls-files', 'packages', 'contracts', 'tests'],
       { cwd: repositoryRoot, maxBuffer: 64 * 1024 * 1024 },
     ));
   } catch {
     return; // not a git checkout (or git unavailable): skip the text scan
   }
   const files = stdout.split('\n').filter(
-    (name) => /\.(py|json|js|cjs|mjs|ts|html)$/.test(name),
+    (name) => /\.(rs|json|ya?ml|js|cjs|mjs|ts|html)$/.test(name)
+      && !name.startsWith('packages/vendor/'),
   );
   await Promise.all(files.map(async (relative) => {
     let source;
@@ -202,7 +220,8 @@ export async function findDeadKeys() {
     (prefix) => catalog.keys.some((key) => key.startsWith(prefix)),
   );
   const dead = catalog.keys.filter(
-    (key) => !referenced.has(key) && !livePrefixes.some((prefix) => key.startsWith(prefix)),
+    (key) => !referenced.has(key) && !HISTORICAL_EVENT_KEYS.has(key)
+      && !livePrefixes.some((prefix) => key.startsWith(prefix)),
   );
   return { catalog, referenced, livePrefixes, dead };
 }
@@ -220,7 +239,7 @@ async function main() {
   process.stdout.write(
     `i18n dead-key scan: ${catalog.keys.length} declared keys, `
     + `${livePrefixes.length} dynamic prefix families allowlisted, `
-    + `${dead.length} dead key(s) not referenced in frontend/src, scanned HTML, Python emitters, or tests.\n`
+    + `${dead.length} dead key(s) not referenced in frontend/src, scanned HTML, Rust packages, contracts, or tests.\n`
     + (sample.length ? `sample:\n${sample.map((key) => `  ${key}`).join('\n')}\n` : '')
     + (dead.length > sample.length ? `  … ${dead.length - sample.length} more\n` : '')
     + (fail ? '' : 'WARNING only: this gate does not fail builds yet (use --fail to enforce).\n'),

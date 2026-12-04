@@ -102,6 +102,47 @@ fn verify(sqlite: bool) {
     assert_eq!(accepted["task_id"], changed_task);
     assert_eq!(dedup["job"]["taskId"], accepted["job"]["taskId"]);
     assert_eq!(dedup["deduped"], true);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claim_job = |worker: &str| {
+        let claim = command(
+            "worker_job.claim_next",
+            json!({"worker_id":worker,"task_kinds":["research-discovery-harvest"],"now_ms":now}),
+            &format!("claim-research-harvest:{worker}"),
+        )
+        .unwrap();
+        assert_eq!(claim["taskId"], accepted["job"]["taskId"]);
+        claim["fencingToken"].as_u64().unwrap()
+    };
+    let defer_job = |worker: &str, fence: u64| {
+        let deferred = command(
+            "worker_job.defer",
+            json!({"task_id":accepted["job"]["taskId"],"worker_id":worker,
+                "fencing_token":fence,"now_ms":now,"available_at_ms":now,"replay_cursor":0,
+                "observed_cancel_sequence":0}),
+            &format!("defer-research-harvest:{worker}"),
+        )
+        .unwrap();
+        assert_eq!(deferred["ok"], true);
+    };
+    let old_worker = "first-harvest-worker";
+    let old_fence = claim_job(old_worker);
+    defer_job(old_worker, old_fence);
+    let new_worker = "replacement-harvest-worker";
+    let new_fence = claim_job(new_worker);
+    assert!(new_fence > old_fence);
+    let mut harvest = json!({"namespace":"research.runs.v1","key":changed_key,"user_id":1,
+        "expected_version":"research-discovery-harvest/v1"});
+    assert!(command("record.put", harvest.clone(), "missing-harvest-fence").is_err());
+    harvest["worker_claim"] = json!({"worker_id":old_worker,"fencing_token":old_fence});
+    assert!(command("record.put", harvest, "stale-harvest-fence").is_err());
+    assert_eq!(
+        query("record.get", json!({"namespace":"research.runs.v1","key":changed_key}))["version"],
+        1
+    );
+    defer_job(new_worker, new_fence);
     let changed = text.replacen("Toy", "Two", 1);
     assert_eq!(changed.len(), text.len());
     put_paper(0, &changed, "change-only-parsed-bytes");

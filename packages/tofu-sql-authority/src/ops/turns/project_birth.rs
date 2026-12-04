@@ -71,7 +71,7 @@ fn check_dependencies(
                         node.attempt = attempt;
                     }
                     let turn = json!({
-                        "user_id":owner,"conv_id":recipient,"turn_id":turn_id,"include_projection":false,
+                        "user_id":owner,"conversation_id":recipient,"turn_id":turn_id,"include_projection":false,
                     });
                     node.turn = super::read::turn_get(session, turn.as_object().unwrap())?;
                 }

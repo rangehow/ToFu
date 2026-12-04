@@ -20,8 +20,9 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
 
 /// `restart_budget.NATIVE_SERVICE_STOP_SECONDS`.
@@ -42,21 +43,28 @@ pub enum Kind {
 struct ManagedChild(libc::pid_t);
 
 impl ManagedChild {
-    fn try_wait_exited(&self) -> Option<String> {
-        let mut status: libc::c_int = 0;
+    fn poll_exit(&self) -> std::io::Result<Option<ExitStatus>> {
+        let mut status = 0;
         let rc = unsafe { libc::waitpid(self.0, &mut status, libc::WNOHANG) };
         if rc > 0 {
-            if libc::WIFEXITED(status) {
-                Some(format!("exit status: {}", libc::WEXITSTATUS(status)))
-            } else if libc::WIFSIGNALED(status) {
-                Some(format!("signal: {}", libc::WTERMSIG(status)))
-            } else {
-                Some(format!("wait status: {status}"))
+            return Ok(Some(ExitStatus::from_raw(status)));
+        }
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
             }
-        } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            Some("already reaped".to_owned())
-        } else {
-            None
+        }
+        Ok(None)
+    }
+
+    fn try_wait_exited(&self) -> Option<String> {
+        match self.poll_exit() {
+            Ok(status) => status.map(|status| status.to_string()),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                Some("already reaped".into())
+            }
+            Err(error) => Some(error.to_string()),
         }
     }
 
@@ -1023,7 +1031,7 @@ impl ResidentService {
                 None => true,
                 Some(plan) => {
                     record.get("plan") != Some(plan)
-                        || (reset_failed && record.str_of("state") == "failed")
+                        || (reset_failed && matches!(record.str_of("state"), "failed" | "draining"))
                 }
             }
     }
@@ -1055,6 +1063,9 @@ impl ResidentService {
         if !matches!(host, None | Some(Value::Null)) && record.str_of("host") != procfs::hostname()
         {
             return format!("{} service belongs to another host", self.service_name());
+        }
+        if record.str_of("state") == "draining" {
+            return format!("{} service is still draining", self.service_name());
         }
         let (me, _) = manager_identity();
         if self.host_matches(record) {
@@ -1509,7 +1520,108 @@ impl ResidentService {
         let _ = self.try_reap_status();
     }
 
-    /// Signal, join physical exit and release the lease of this manager's host.
+    fn wait_for_native_storage_exit(
+        &self,
+        record: &Object,
+        deadline: Deadline,
+    ) -> Result<Option<ExitStatus>, String> {
+        let pid = record.i64_of("pid").unwrap_or_default();
+        loop {
+            let observed = procfs::start_ticks(pid);
+            if pid <= 0 || observed.is_none() || observed != record.i64_of("processStartTime") {
+                return Err("native storage exit status is unavailable".into());
+            }
+            match ManagedChild(pid as libc::pid_t).poll_exit() {
+                Ok(Some(status)) => {
+                    let mut tracked = self.process.lock().unwrap();
+                    if tracked
+                        .as_ref()
+                        .is_some_and(|child| i64::from(child.0) == pid)
+                    {
+                        *tracked = None;
+                    }
+                    return Ok(Some(status));
+                }
+                Ok(None) => {}
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ECHILD) && self.host_matches(record) => {}
+                Err(error) => {
+                    return Err(format!("could not confirm native storage exit: {error}"))
+                }
+            }
+            if deadline.expired() {
+                return Ok(None);
+            }
+            sleep(0.05);
+        }
+    }
+
+    fn stop_native_storage(
+        &self,
+        record: &Object,
+        timeout: f64,
+        deadline: &mut Deadline,
+        retire_failed_close: bool,
+    ) -> Result<String, ServiceError> {
+        let live = self.host_matches(record);
+        if !live && record.str_of("state") != "draining" {
+            return Ok(String::new());
+        }
+        let mut draining = record.clone();
+        if record.str_of("state") != "draining" {
+            draining.insert("state".into(), json!("draining"));
+            write_private_atomic(&self.state_path, &Value::Object(draining.clone())).map_err(
+                |error| ServiceError::Failed(format!("could not record storage drain: {error}")),
+            )?;
+        }
+
+        // Closing this exact writer delivers EOF to tofu-db's graceful drain path.
+        close_manager_control(record);
+        let mut exit = self.wait_for_native_storage_exit(record, *deadline);
+        if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
+            unsafe { libc::kill(record.i64_of("pid").unwrap() as libc::pid_t, libc::SIGKILL) };
+            *deadline = Deadline::after(timeout);
+            exit = self.wait_for_native_storage_exit(record, *deadline);
+        }
+
+        let detail = match exit {
+            Ok(Some(status)) if status.success() => String::new(),
+            Ok(Some(status)) => format!("native storage exited with {status}"),
+            Ok(None) => {
+                return Err(ServiceError::Draining(
+                    "native storage is still draining".into(),
+                ))
+            }
+            Err(error) => {
+                let previous = record.str_of("error");
+                if previous.is_empty() {
+                    error
+                } else {
+                    previous.to_owned()
+                }
+            }
+        };
+        if detail.is_empty() {
+            draining.insert("state".into(), json!("stopped"));
+            draining.remove("error");
+        } else {
+            draining.insert("error".into(), json!(&detail));
+        }
+        if self.record().get("serviceId") != record.get("serviceId") {
+            return Err(ServiceError::Failed(
+                "native storage changed during drain".into(),
+            ));
+        }
+        write_private_atomic(&self.state_path, &Value::Object(draining)).map_err(|error| {
+            ServiceError::Failed(format!("could not record storage exit: {error}"))
+        })?;
+        if !detail.is_empty() && !retire_failed_close {
+            return Err(ServiceError::Failed(detail));
+        }
+        Ok(detail)
+    }
+
+    /// Request drain, join physical exit and release this manager's host lease.
     pub fn stop(&self, timeout: f64, retire_failed_close: bool) -> Result<String, ServiceError> {
         let record = self.record();
         let refusal = self.stop_refusal(&record);
@@ -1518,7 +1630,12 @@ impl ResidentService {
         }
         let mut retired = String::new();
         let mut deadline = Deadline::after(timeout);
-        if self.host_matches(&record) {
+        let native_storage =
+            self.kind == Kind::Storage && record.str_of("implementation") == "rust";
+        if native_storage {
+            retired =
+                self.stop_native_storage(&record, timeout, &mut deadline, retire_failed_close)?;
+        } else if self.host_matches(&record) {
             let pid = record.i64_of("pid").unwrap_or(0) as i32;
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
@@ -1588,6 +1705,13 @@ impl ResidentService {
             if !record.is_empty() && self.record().get("serviceId") == record.get("serviceId") {
                 self.record_exit(&record, deadline);
                 close_manager_control(&record);
+                if native_storage
+                    && !record.str_of("serviceId").is_empty()
+                    && read_object(&self.connection_path()).get("serviceId")
+                        == record.get("serviceId")
+                {
+                    let _ = std::fs::remove_file(self.connection_path());
+                }
                 let _ = std::fs::remove_file(&self.state_path);
             }
             drop(lease);
@@ -2196,6 +2320,70 @@ else:
         assert!(document["processStartTime"].as_i64().unwrap() > 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_storage_shutdown_checks_exit_status_after_stdin_eof_and_manager_exec() {
+        let project = temp_dir("storage-eof");
+        let binary = project.join("tofu-db");
+        write_executable(
+            &binary,
+            r#"#!/bin/bash
+exec -a "$0" /bin/bash -c '
+    trap "exit 72" TERM
+    echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
+    while read -r line; do :; done
+    if [ -n "$TOFU_TEST_STORAGE_GATE" ]; then
+        while [ ! -f "$TOFU_TEST_STORAGE_GATE" ]; do /bin/sleep 0.02; done
+    fi
+    exit "${TOFU_TEST_STORAGE_EXIT_CODE:-0}"
+' "$@"
+"#,
+        );
+        let service = ResidentService::new(Kind::Storage, &project);
+        let plan = json!({
+            "implementation": "rust",
+            "binary": binary,
+            "dataDirectory": project.join("authority"),
+        });
+        service.ensure(&plan, &Env::new()).unwrap();
+        let record = service.record();
+        assert!(service.host_matches(&record));
+        let pid = record.i64_of("pid").unwrap();
+
+        // An exec retains the recorded control descriptor but loses the in-memory child handle.
+        let reloaded = ResidentService::new(Kind::Storage, &project);
+        assert_eq!(reloaded.stop(2.0, false).unwrap(), "");
+        assert!(!procfs::pid_is_alive(pid));
+        assert!(reloaded.record().is_empty());
+        assert!(!reloaded.connection_path().exists());
+
+        let env = Env::from([("TOFU_TEST_STORAGE_EXIT_CODE".into(), "47".into())]);
+        reloaded.ensure(&plan, &env).unwrap();
+        let failure = reloaded.stop(2.0, false).unwrap_err().to_string();
+        assert!(failure.contains("47"), "{failure}");
+        assert_eq!(reloaded.record().str_of("state"), "draining");
+        assert_eq!(reloaded.stop(2.0, false).unwrap_err().to_string(), failure);
+        assert_eq!(reloaded.stop(2.0, true).unwrap(), failure);
+        assert!(reloaded.record().is_empty());
+        assert!(!reloaded.connection_path().exists());
+
+        let gate = project.join("finish-drain");
+        let env = Env::from([(
+            "TOFU_TEST_STORAGE_GATE".into(),
+            gate.to_string_lossy().into_owned(),
+        )]);
+        reloaded.ensure(&plan, &env).unwrap();
+        let interrupted_stop = reloaded.stop(0.0, false);
+        let during_drain = reloaded.record();
+        let reuse = reloaded.ensure(&plan, &env);
+        std::fs::write(gate, []).unwrap();
+        assert_eq!(reloaded.stop(2.0, false).unwrap(), "");
+        assert!(matches!(interrupted_stop, Err(ServiceError::Draining(_))));
+        assert_eq!(during_drain.str_of("state"), "draining");
+        assert!(reuse.is_err());
+        assert!(reloaded.record().is_empty());
+        let _ = std::fs::remove_dir_all(project);
     }
     #[test]
     fn probe_generation_accepts_a_candidate_that_serves_the_protocol() {

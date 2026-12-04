@@ -1224,6 +1224,22 @@ impl Drop for TestServer {
     }
 }
 
+struct Wave4BrowserPresence;
+
+impl tofu_browser::bridge::BridgePort for Wave4BrowserPresence {
+    fn poll(&self, _owner: u64, _body: &Value) -> Result<Value, tofu_browser::bridge::PollError> {
+        panic!("this fixture supplies already connected browser status");
+    }
+
+    fn status(&self, owner: u64) -> Result<Value, tofu_browser::bridge::PollError> {
+        let clients = match owner {
+            1 => json!([{"client_id": "client-1", "profile": "test-profile"}]),
+            _ => json!([]),
+        };
+        Ok(json!({"clients": clients, "pendingCommands": 0}))
+    }
+}
+
 async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&upstream_hits);
@@ -1264,7 +1280,8 @@ async fn start_wave4_server(store: Arc<Wave4MockStore>) -> (TestServer, PathBuf,
     ));
     let routes = NativeRoutes::with_store(store)
         .with_auth_mode_provider(mode_provider)
-        .with_data_dir(&data_dir);
+        .with_data_dir(&data_dir)
+        .with_browser_bridge(Arc::new(Wave4BrowserPresence));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1483,18 +1500,44 @@ async fn webhooks_browser_and_oauth_egress_lifecycle_and_fallthroughs() {
     assert_eq!(oa_clear.json()["data"]["pinned"], "");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // POST /api/v4/webhooks is native in Wave 7; browser access with `grant` still falls through.
+    let grant_request = br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"test-profile"}}"#;
+    let foreign = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/browser/access",
+        auth2,
+        grant_request,
+    )
+    .await;
+    assert_eq!(foreign.status, 400);
+    let disconnected = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/browser/access",
+        auth1,
+        br#"{"grant":{"host":"example.com","client_id":"client-1","profile":"stale-profile"}}"#,
+    )
+    .await;
+    assert_eq!(disconnected.status, 400);
     let ba_grant = send_req(
         server.addr,
         "PUT",
         "/api/v4/browser/access",
         auth1,
-        br#"{"grant":{"host":"example.com"}}"#,
+        grant_request,
     )
     .await;
     assert_eq!(ba_grant.status, 200);
-    assert_eq!(ba_grant.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    let grant_view = ba_grant.json();
+    let grant = &grant_view["data"]["write_grants"][0];
+    assert_eq!(grant["domain"], "example.com");
+    assert_eq!(grant["client_id"], "client-1");
+    assert_eq!(grant["profile"], "test-profile");
+    let persisted = send_req(server.addr, "GET", "/api/v4/browser/access", auth1, b"").await;
+    assert_eq!(persisted.json()["data"]["write_grants"][0], *grant);
+    let isolated = send_req(server.addr, "GET", "/api/v4/browser/access", auth2, b"").await;
+    assert_eq!(isolated.json()["data"]["write_grants"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 2: Slides, Motion, Media Attachments & Videos + Range 206 ───

@@ -1069,6 +1069,18 @@ and its list entry. It preserves the original budget and model journal.
 Interrupted model stages and transferred producers still require the discovery
 runner.
 
+The Rust initial-review phase can reconstruct a missing evaluation from a
+verified harvest, survey and ideation prefix. Its plan binds accepted model,
+judge count, budget digest, and the prior attempt ordinal to the original
+rubric input. It selects an unentered review slot, waits on a pending receipt,
+and carries settled responses and usage into the original evaluate checkpoint
+when no unresolved issues remain. A split result adds the historical
+tiebreaker. The public resume route still requires a resident owner to issue
+and persist these facts before it can enter the review phase. Legacy journals
+do not identify the judge slot, retain the returned rubric, or freeze the
+judge count, so recovery preserves confirmed prior work without guessing which
+model call to repeat.
+
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later
 sends while allowing cleanup of the original unsent lease. Unknown usage, gaps

@@ -83,7 +83,7 @@ fn usage(map: &Map<String, Value>, field: &str) -> Result<Value, PublishedResume
     Ok(object_field(map, field)?.map_or(Value::Null, |value| Value::Object(value.clone())))
 }
 
-fn verified_artifacts(
+pub(super) fn verified_artifacts(
     record: &Value,
     count: usize,
 ) -> Result<Vec<&Map<String, Value>>, PublishedResumeError> {
@@ -249,6 +249,11 @@ where
         return Err(PublicationStageError::UnconfirmedPublication);
     }
     Ok(publication_checkpoint())
+}
+
+pub(super) fn evaluation_checkpoint(artifact: Value) -> Value {
+    json!({"ok":true, "checkpoint_version":STAGES[3].1,
+        "checkpoint_contract":checkpoint_contracts()[3], "artifact":artifact})
 }
 
 fn publication_checkpoint() -> Value {

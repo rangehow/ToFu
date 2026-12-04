@@ -107,7 +107,7 @@ pub(crate) fn deliver(
     now_ms: u64,
 ) -> io::Result<Vec<u8>> {
     use serde_json::json;
-    use tofu_contracts::desktop_device_waits::{self as waits, PENDING, WAITS};
+    use tofu_contracts::desktop_device_waits::{WakeCandidate, PENDING, WAITS};
     use tofu_contracts::desktop_pairing::{binding_version, NODES, NODE_CREDENTIALS};
 
     let owner = tx.owner_user_id();
@@ -151,102 +151,36 @@ pub(crate) fn deliver(
     let bytes = crate::credential::get(database, tx, &boundary, &request.credential_id)?
         .ok_or_else(forbidden)?;
     let credential: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if credential["disabled"] != false
-        || credential["expires_at"]
-            .as_f64()
-            .is_some_and(|at| at <= now_ms as f64 / 1000.0)
-        || !credential["scopes"]
-            .as_array()
-            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
-    {
+    if !request.permits_credential(&credential, now_ms) {
         return Err(forbidden());
     }
-
-    let key = format!("{owner}:{}", request.wait_id);
-    let row = get(tx, WAITS, &key)?;
-    if row.is_null() {
-        return encode(json!({"outcome":"missing"}));
-    }
-    let mut wait = row["value"].clone();
+    let mut pending =
+        match request.read_pending(owner, |namespace, key| get(tx, namespace, key), rejection)? {
+            WakeCandidate::Pending(pending) => pending,
+            WakeCandidate::Unchanged(response) => return encode(response),
+        };
+    let conversation = &pending.conversation;
     let integrity = || {
         rejection(Integrity(
             "Desktop wake record or pending index is inconsistent",
         ))
     };
-    if !waits::record_matches(owner, WAITS, &key, &wait) {
-        return Err(integrity());
-    }
-    if wait["device"]["agentId"] != request.agent_id {
-        return Err(forbidden());
-    }
-    if wait["state"] != "pending" {
-        return encode(json!({"outcome":"closed","wait":wait}));
-    }
-    if wait["createdAt"].as_u64().ok_or_else(integrity)? > request.observed_at {
-        return encode(json!({"outcome":"stale"}));
-    }
-    let pointer_key = waits::pending_key(owner, &wait["device"]["key"], &wait["conversationId"])
-        .ok_or_else(integrity)?;
-    let pointer = get(tx, PENDING, &pointer_key)?;
-    if !waits::record_matches(owner, PENDING, &pointer_key, &pointer["value"])
-        || pointer["value"]["waitId"] != request.wait_id
-    {
-        return Err(integrity());
-    }
-    let updated_wait_version = row["version"]
-        .as_u64()
-        .filter(|version| *version > 0)
-        .ok_or_else(integrity)?;
-    let pointer_version = pointer["version"]
-        .as_u64()
-        .filter(|version| *version > 0)
-        .ok_or_else(integrity)?;
-    let conversation = wait["conversationId"]
-        .as_str()
-        .ok_or_else(integrity)?
-        .to_owned();
     let mut execution = Value::Null;
 
     let outcome = if let Some((revision, settings)) =
-        crate::conversation_header::sync_header(database, tx, &conversation)?
+        crate::conversation_header::sync_header(database, tx, conversation)?
     {
         if settings.get("planMode").is_some_and(|mode| mode == true)
-            || crate::turn::lane_has_live_attempt(database, tx, &conversation, "main")?
-            || crate::queue::contains_kind(database, tx, &conversation, "real")?
-            || crate::queue::contains_kind(database, tx, &conversation, "goal_continuation")?
+            || crate::turn::lane_has_live_attempt(database, tx, conversation, "main")?
+            || crate::queue::contains_kind(database, tx, conversation, "real")?
+            || crate::queue::contains_kind(database, tx, conversation, "goal_continuation")?
         {
             return encode(json!({"outcome":"busy"}));
         }
-        if !waits::permits_ordinary_desktop_conversation(&conversation, &settings) {
-            return encode(json!({"outcome":"desktop_unavailable"}));
-        }
-        let wake = &wait["wake"];
-        if !wake["overrides"]["project_remote"].is_null() {
-            return encode(json!({"outcome":"unsupported_binding"}));
-        }
-        let mut config = tofu_contracts::continuation_policy::extract_continuation_tools_config(
-            &wake["toolsConfig"],
-        )
-        .as_object()
-        .cloned()
-        .ok_or_else(integrity)?;
-        config.insert("desktopEnabled".into(), json!(true));
-        config.insert("convDesktopEnabled".into(), json!(true));
-        config.insert(
-            "_dispatchRequestStartedAtMs".into(),
-            json!(request.observed_at),
-        );
-        config.insert(
-            "schedulerEnabled".into(),
-            json!(wake["overrides"]["schedulerEnabled"] == true),
-        );
-        if config
-            .get("model")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-        {
-            return encode(json!({"outcome":"model_missing"}));
-        }
+        let config = match request.continuation_config(&pending, &settings) {
+            Ok(config) => config,
+            Err(outcome) => return encode(json!({"outcome":outcome})),
+        };
         let identity = serde_json::to_vec(&(owner, &request.wait_id)).map_err(io::Error::other)?;
         let command = format!("device-wait:{:x}", Sha256::digest(identity));
         let id = || uuid::Uuid::new_v4().to_string();
@@ -261,17 +195,7 @@ pub(crate) fn deliver(
             lane_id: "main".into(),
             input_actor: "human".into(),
             output_actor: "assistant".into(),
-            input_projection: serde_json::Map::from_iter([
-                (
-                    "content".into(),
-                    json!(request.notice(&wait, &node["value"])),
-                ),
-                ("timestamp".into(), json!(now_ms as f64 / 1000.0)),
-                ("initiator".into(), json!("proactive")),
-                ("_initiator".into(), json!("proactive")),
-                ("_proactive".into(), json!(true)),
-                ("_deviceWaitId".into(), json!(request.wait_id)),
-            ]),
+            input_projection: request.input_projection(&pending, &node["value"], now_ms),
             input_presentation_id: format!("{command}:input"),
             output_presentation_id: format!("{command}:output"),
             input_kind: "input".into(),
@@ -308,40 +232,35 @@ pub(crate) fn deliver(
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(integrity)?);
-        wait["state"] = json!("delivered");
-        wait["delivery"] = request.started(&command, now_ms);
-        wait["closeReason"] = Value::Null;
+        request.close(&mut pending, Some(&command), now_ms);
         "started"
     } else {
-        wait["state"] = json!("cancelled");
-        wait["closeReason"] = json!("conversation_missing");
-        wait["delivery"] = Value::Null;
+        request.close(&mut pending, None, now_ms);
         "target_missing"
     };
-    wait["closedAt"] = json!(now_ms);
     versioned_document::put(
         database,
         tx,
         PutRequest {
-            key: record_key(tenant, owner, WAITS, &key)?,
+            key: record_key(tenant, owner, WAITS, &pending.key)?,
             namespace: WAITS.into(),
-            logical_key: key,
-            value_json: serde_json::to_vec(&wait).map_err(io::Error::other)?,
-            expected_version: Some(updated_wait_version),
+            logical_key: pending.key,
+            value_json: serde_json::to_vec(&pending.wait).map_err(io::Error::other)?,
+            expected_version: Some(pending.version),
             updated_at_ms: now_ms,
         },
     )?;
     let deleted: Value = serde_json::from_slice(&versioned_document::delete(
         database,
         tx,
-        record_key(tenant, owner, PENDING, &pointer_key)?,
+        record_key(tenant, owner, PENDING, &pending.pointer_key)?,
         PENDING,
-        &pointer_key,
-        Some(pointer_version),
+        &pending.pointer_key,
+        Some(pending.pointer_version),
     )?)
     .map_err(io::Error::other)?;
     if deleted["deleted"] != true {
         return Err(integrity());
     }
-    encode(json!({"outcome":outcome,"wait":wait,"execution_task_id":execution}))
+    encode(json!({"outcome":outcome,"wait":pending.wait,"execution_task_id":execution}))
 }

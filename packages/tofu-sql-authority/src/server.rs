@@ -455,6 +455,7 @@ impl Server {
                         health["ownerScopedOrchestrationFirstEdgeChecklist"] = json!(1);
                         health["ownerScopedOrchestrationControlRecovery"] = json!(1);
                         health["ownerScopedOrchestrationHumanGate"] = json!(1);
+                        health["ownerScopedOrchestrationHumanGateOpen"] = json!(1);
                     }
                 }
                 if let Some(pipeline) = self.backend.logical_outbox() {

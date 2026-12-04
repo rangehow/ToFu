@@ -4558,6 +4558,203 @@ fn public_sqlite_resolves_one_durable_human_gate() {
     public_resolves_one_durable_human_gate(true);
 }
 
+#[test]
+fn public_tofudb_starts_and_closes_a_durable_human_gate() {
+    public_starts_and_closes_a_durable_human_gate(false);
+}
+
+#[test]
+fn public_sqlite_starts_and_closes_a_durable_human_gate() {
+    public_starts_and_closes_a_durable_human_gate(true);
+}
+
+fn public_starts_and_closes_a_durable_human_gate(sqlite: bool) {
+    let root = unique_test_dir("public-native-human-gate-start");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let token = "tofu_live_native_human_start_fixture_owner";
+    let credential = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"native-human-start",
+        "name":"human start","prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("native-human-start"),
+                None,
+            )
+            .unwrap();
+    } else if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "native-human-start",
+            credential,
+        );
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let tasks = "/api/v4/orchestrations/tasks";
+    let launch = json!({"definition":{
+        "name":"Owner handoff","nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Original seed"}},
+            {"id":"gate","type":"control","kind":"human","name":"Review","params":{"mode":"input","prompt":"Your recommendation?"}},
+            {"id":"end","type":"control","kind":"stop"}
+        ],"edges":[{"from":"start","to":"gate"},{"from":"gate","to":"end"}]
+    }});
+    {
+        use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
+
+        let id = "redacted-human-start";
+        let secret = "fixture_only_nonproduction_provider_token_47";
+        let input = format!("Draft contains {secret}");
+        let opening = prepare_human_gate_continuation(&launch["definition"], &input)
+            .unwrap()
+            .open(id, &input, now_unix_ms() as f64 / 1000.0)
+            .unwrap();
+        let client = if let Some(db) = &db {
+            db.client()
+        } else {
+            sidecar.as_ref().unwrap().client(&storage)
+        };
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::build([(
+            "fixture provider",
+            Some(secret),
+        )])));
+        let staged = json!({"run_id":id,"user_id":OWNER_ID,"input":input,
+            "native_human_gate_open":{"definition":opening.definition,"events":opening.events}});
+        let error = client
+            .command(
+                "orchestration.run.create",
+                staged.as_object(),
+                Some(id),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_protocol_error");
+        app.request("GET", &format!("{tasks}/{id}"), token, None, 404);
+    }
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_start_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_start_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'human_request' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure opening a human gate'); END",
+        ));
+        app.request("POST", tasks, token, Some(launch.clone()), 500);
+        assert_eq!(
+            app.request("GET", tasks, token, None, 200)["data"]["runs"],
+            json!([])
+        );
+        write_schema("DROP TRIGGER force_human_gate_start_failure");
+    }
+    let created = app.request("POST", tasks, token, Some(launch.clone()), 201);
+    let id = created["data"]["start"]["id"].as_str().unwrap();
+    let route = format!("{tasks}/{id}");
+    assert_eq!(
+        app.request("GET", &route, token, None, 200)["data"]["run"]["status"],
+        "paused"
+    );
+    let listed = app.request("GET", tasks, token, None, 200);
+    assert_eq!(listed["data"]["runs"][0]["id"], id);
+    let event_route = format!("{route}/events");
+    let initial = app.request("GET", &event_route, token, None, 200);
+    let events = initial["data"]["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "execution_journal_start",
+            "execution_journal_ready",
+            "flow_start",
+            "execution_effect_started",
+            "human_request"
+        ]
+    );
+    let gate = events.last().unwrap();
+    assert_eq!(gate["mode"], "input");
+    assert_eq!(gate["prompt"], "Your recommendation?");
+    let gate_id = gate["request_id"].as_str().unwrap();
+    assert!(gate_id.starts_with(&format!("dg.{id}.")));
+
+    let mut unsupported = launch;
+    unsupported["definition"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"role","type":"role","role":"general"}));
+    unsupported["definition"]["edges"][1] = json!({"from":"gate","to":"role"});
+    unsupported["definition"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"role","to":"end"}));
+    app.request("POST", tasks, token, Some(unsupported), 501);
+    drop(app);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let after_restart = app.request("GET", &event_route, token, None, 200);
+    assert_eq!(
+        after_restart["data"]["events"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["request_id"],
+        gate_id
+    );
+    let decision = json!({"requestId":gate_id,"response":"Proceed with the review"});
+    for _ in 0..2 {
+        let receipt = app.request(
+            "POST",
+            "/api/v4/orchestrations/run/human-input",
+            token,
+            Some(decision.clone()),
+            200,
+        );
+        assert_eq!(receipt["data"]["mutation"]["resource_status"], "done");
+    }
+    let run = app.request("GET", &route, token, None, 200);
+    assert_eq!(run["data"]["run"]["status"], "done");
+    assert_eq!(
+        run["data"]["run"]["final"],
+        "Original seed\n\n[Human input — Review]\nProceed with the review"
+    );
+    drop(app);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn public_resolves_one_durable_human_gate(sqlite: bool) {
     use tofu_orchestration::journal::{fingerprint, format_identity};
     use tofu_orchestration::recovery_runtime::{build_begin_events, build_human_request};

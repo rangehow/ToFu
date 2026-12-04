@@ -602,6 +602,66 @@ fn prepare_linear_flow(
 pub struct HumanGateFlow {
     pub node: Value,
     pub context: String,
+    definition: Value,
+    inspection: Value,
+    start_event: Value,
+}
+
+pub struct HumanGateOpening {
+    pub definition: Value,
+    pub inspection: Value,
+    pub events: [Value; 5],
+}
+
+impl HumanGateFlow {
+    pub fn effect_identity(&self) -> (String, String) {
+        let id = self.node["id"].as_str().unwrap_or_default();
+        let key = crate::journal::format_identity("root", "human", id, 0, 1);
+        (key, fingerprint(&json!([self.node, self.context])))
+    }
+
+    pub fn open(
+        mut self,
+        run_id: &str,
+        input: &str,
+        now_seconds: f64,
+    ) -> Result<HumanGateOpening, ControlFlowRunError> {
+        use crate::recovery_runtime::{build_begin_events, build_human_request};
+        use ControlFlowRunError::RequiresResidentExecutor;
+
+        let definition = crate::graph::project_definition_layout(&self.definition);
+        let nodes = definition["nodes"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?;
+        self.node = nodes
+            .iter()
+            .find(|node| node["id"] == self.node["id"])
+            .cloned()
+            .ok_or(RequiresResidentExecutor)?;
+        let (key, digest) = self.effect_identity();
+        let opening = build_begin_events(&definition, input, &Map::new(), "", false, None);
+        let request = build_human_request(
+            run_id,
+            &key,
+            &self.node,
+            &self.context,
+            &digest,
+            now_seconds,
+        );
+        let entered =
+            json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest});
+        Ok(HumanGateOpening {
+            definition,
+            inspection: self.inspection,
+            events: [
+                opening[0].clone(),
+                opening[1].clone(),
+                self.start_event,
+                entered,
+                request,
+            ],
+        })
+    }
 }
 
 pub fn prepare_human_gate_continuation(
@@ -632,6 +692,9 @@ pub fn prepare_human_gate_continuation(
     Ok(HumanGateFlow {
         node: node.clone(),
         context: plan.context,
+        definition: plan.definition,
+        inspection: plan.inspection,
+        start_event: plan.start_event,
     })
 }
 

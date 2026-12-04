@@ -20,7 +20,7 @@ fn rejected<T>(detail: &str) -> OpResult<T> {
     fail("database_conflict", detail)
 }
 
-fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Option<(Value, i64)>> {
+pub(super) fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Option<(Value, i64)>> {
     session
         .fetch_one_for_update(
             "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
@@ -30,12 +30,12 @@ fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Option<(Va
         .transpose()
 }
 
-fn put(session: &Session<'_>, namespace: &str, key: &str, value: Value, version: i64) -> OpResult<Value> {
+pub(super) fn put(session: &Session<'_>, namespace: &str, key: &str, value: Value, version: i64) -> OpResult<Value> {
     let payload = json!({"namespace":namespace,"key":key,"value":value,"expected_version":version});
     record_put_owned(session, payload.as_object().expect("Research record mutation"))
 }
 
-fn papers(session: &Session<'_>, owner: u64, request: &BirthRequest) -> OpResult<Value> {
+pub(super) fn papers(session: &Session<'_>, owner: u64, request: &BirthRequest) -> OpResult<Value> {
     let mut rows = Vec::new();
     for batch in request.seed_arxiv_ids.chunks(crate::ops::research::PAPER_FANIN_MAX_PAPERS) {
         let payload = json!({"arxiv_ids":batch,"user_id":owner,"max_text_chars":0});

@@ -73,7 +73,7 @@ fn lock(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Option<(V
         .transpose()
 }
 
-fn read_journal(
+pub(super) fn read_journal(
     session: &Session<'_>,
     key_prefix: &str,
     mut observe: impl FnMut(&Value) -> Option<()>,

@@ -9,6 +9,7 @@
     "budgets": "research.model_budget_bindings.v1"
   },
   "x-tofu-review-dispatch": "research-review-dispatch/v1",
+  "x-tofu-survey-map": "research-survey-map/v1",
   "x-tofu-cached-discovery": {
     "birth": "research-discovery-birth/v1",
     "harvest": "research-discovery-harvest/v1"

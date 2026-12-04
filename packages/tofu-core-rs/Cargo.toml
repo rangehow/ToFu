@@ -31,6 +31,7 @@ tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
 tofu-orchestration = { path = "../tofu-orchestration" }
 tofu-research = { path = "../tofu-research" }
+tofu-paper = { path = "../tofu-paper" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
 tofu-tools = { path = "../tofu-tools" }

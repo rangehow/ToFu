@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
-use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -1232,19 +1232,42 @@ fn run_create(
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let completed = p.get("completed_control_flow");
-    let role = p.get(text_role::FIELD).map(|value| text_role::plan(value, label)).transpose()?;
-    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
-        return Err(invalid_input("orchestration run admits exactly one prepared definition"));
+    let role = p
+        .get(text_role::FIELD)
+        .map(|value| text_role::plan(value, label))
+        .transpose()?;
+    let human = p
+        .get(human_gate::OPEN_FIELD)
+        .map(|value| {
+            serde_json::from_value::<HumanGateOpening>(value.clone())
+                .map_err(|_| invalid_input("invalid durable human gate opening"))
+        })
+        .transpose()?;
+    if human.is_some()
+        && (!label.is_empty()
+            || role.is_some()
+            || completed.is_some()
+            || p.contains_key("definition"))
+    {
+        return Err(invalid_input(
+            "orchestration admits one owner-scoped durable human gate",
+        ));
     }
-    let definition = match (&role, completed) {
-        (Some(role), _) => Value::Object(role.definition.clone()),
-        (None, Some(value)) => Value::Object(object(
+    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
+        return Err(invalid_input(
+            "orchestration run admits exactly one prepared definition",
+        ));
+    }
+    let definition = match (&human, &role, completed) {
+        (Some(gate), _, _) => Value::Object(gate.definition.clone()),
+        (None, Some(role), _) => Value::Object(role.definition.clone()),
+        (None, None, Some(value)) => Value::Object(object(
             value
                 .as_object()
                 .ok_or_else(|| invalid_input("invalid completed control flow"))?,
             "definition",
         )?),
-        (None, None) => Value::Object(object(p, "definition")?),
+        (None, None, None) => Value::Object(object(p, "definition")?),
     };
     let now = request.now_ms;
     let core = RunCore {
@@ -1259,13 +1282,49 @@ fn run_create(
         created_at: now,
     };
     let mut state = initial_state(now);
+    if let Some(human) = human {
+        let gate_id = human
+            .request_id(id, &core.input, |bytes| {
+                format!("{:x}", Sha256::digest(bytes))
+            })
+            .filter(|_| !matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run"))
+            .ok_or_else(|| invalid_input("durable human request does not match its run"))?;
+        state.status = "paused".into();
+        for (index, event) in human.events.iter().enumerate() {
+            if !append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )? {
+                return Err(conflict("durable human gate journal already exists"));
+            }
+        }
+        create_run(database, tx, &core, &state, now)?;
+        return bounded_response(
+            &json!({"created":true,"paused_human_gate":true,"request_id":gate_id}),
+        );
+    }
     if let Some(role) = &role {
         if core.created_by == GOAL_CREATED_BY {
-            return Err(invalid_input("an orchestration text role is not a chat Goal run"));
+            return Err(invalid_input(
+                "an orchestration text role is not a chat Goal run",
+            ));
         }
         state.role_chain = role.cursor.clone();
         for (index, event) in role.events.iter().enumerate() {
-            append_event(database, tx, &core, &mut state, index as u64 + 1, event.clone(), now)?;
+            append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )?;
         }
         create_run(database, tx, &core, &state, now)?;
         return bounded_response(&text_role::stage(database, tx, id, now, role)?);

@@ -5,7 +5,7 @@ use crate::routes::optional_str;
 use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
 use tofu_orchestration::engine_runtime::{
     execute_control_flow, plan_text_role_chain, plan_text_role_chain_with_tools,
-    plan_text_role_flow, ControlFlowRunError,
+    plan_text_role_flow, prepare_human_gate_continuation, ControlFlowRunError, HumanGateFlow,
 };
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
@@ -78,6 +78,14 @@ pub(super) async fn handle(
             return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
         }
         Err(ControlFlowRunError::RequiresResidentExecutor) => {
+            if durable && tenant.is_empty() {
+                if let Ok(gate) = prepare_human_gate_continuation(&definition, &input) {
+                    return start_human_gate(
+                        routes, method, path, storage_boundary(), &source, &orch_id, &input,
+                        created_by, gate, request_id,
+                    ).await;
+                }
+            }
             let single_role = plan_text_role_flow(&definition, &input).ok();
             if durable {
                 use super::durable_role::RolePlan;
@@ -116,15 +124,7 @@ pub(super) async fn handle(
                     return response;
                 }
             }
-            return crate::routes::v4_problem(
-                method,
-                StatusCode::NOT_IMPLEMENTED,
-                "execution_operation_unsupported",
-                "Execution operation unsupported",
-                "This orchestration requires the resident graph executor",
-                path,
-                request_id,
-            );
+            return runtime_unavailable(method, path, request_id);
         }
     };
     let run_id = match random_hex(16) {
@@ -172,6 +172,79 @@ pub(super) async fn handle(
         }
     }
     start_response(method, &run_id, &source, &run.inspection, true, request_id)
+}
+
+async fn start_human_gate(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    mut payload: Map<String, Value>,
+    source: &str,
+    orch_id: &str,
+    input: &str,
+    created_by: &str,
+    gate: HumanGateFlow,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use tofu_contracts::orchestration_human_gate::OPEN_FIELD;
+
+    let Ok(run_id) = random_hex(16) else {
+        return v4_internal_error(method, "RunServiceError", path, request_id);
+    };
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let Ok(opening) = gate.open(&run_id, input, now) else {
+        return runtime_unavailable(method, path, request_id);
+    };
+    payload.extend([
+        ("run_id".into(), json!(run_id)),
+        ("orch_id".into(), json!(orch_id)),
+        ("name".into(), opening.definition["name"].clone()),
+        ("input".into(), json!(input)),
+        ("created_by".into(), json!(created_by)),
+        (
+            OPEN_FIELD.into(),
+            json!({"definition":opening.definition,"events":opening.events}),
+        ),
+    ]);
+    match routes
+        .command(
+            "orchestration.run.create",
+            payload,
+            Some(format!("orchestration-human-gate:{run_id}")),
+        )
+        .await
+    {
+        Ok(receipt) if receipt["paused_human_gate"] == true => start_response(
+            method,
+            &run_id,
+            source,
+            &opening.inspection,
+            true,
+            request_id,
+        ),
+        Ok(_) => v4_internal_error(method, "RunServiceError", path, request_id),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "database_protocol_error" | "database_unsupported"
+            ) =>
+        {
+            runtime_unavailable(method, path, request_id)
+        }
+        Err(error) => crate::routes::v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+fn runtime_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    crate::routes::v4_problem(
+        method,
+        StatusCode::NOT_IMPLEMENTED,
+        "execution_operation_unsupported",
+        "Execution operation unsupported",
+        "This orchestration requires the resident graph executor",
+        path,
+        request_id,
+    )
 }
 
 pub(super) fn start_response(

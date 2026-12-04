@@ -244,7 +244,6 @@ impl ApiStoragePort for StorageV2ApiPort {
 }
 
 const DESKTOP_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
-const BROWSER_POLL_LIVENESS_WINDOW_MS: u64 = 30_000;
 const MCP_ACTIVITY_LIVENESS_WINDOW_MS: u64 = 300_000;
 const PROBE_CELLS_START_WINDOW_MS: u64 = 300_000;
 const OAUTH_FLOW_LIVENESS_WINDOW_MS: u64 = 1_800_000;
@@ -261,8 +260,6 @@ pub struct NativeRoutes {
     uploads_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
-    last_browser_poll_ms: AtomicU64,
-    last_browser_poll_attempt_ms: AtomicU64,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     last_probe_cells_start_ms: AtomicU64,
@@ -281,6 +278,7 @@ pub struct NativeRoutes {
     last_proxied_api_traffic_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
+    browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
@@ -306,8 +304,6 @@ impl NativeRoutes {
             uploads_dir_override: None,
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
-            last_browser_poll_ms: AtomicU64::new(0),
-            last_browser_poll_attempt_ms: AtomicU64::new(0),
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             last_probe_cells_start_ms: AtomicU64::new(0),
@@ -326,6 +322,7 @@ impl NativeRoutes {
             last_proxied_api_traffic_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
+            browser_bridge: None,
             task_execution: None,
             license_store: OnceLock::new(),
         })
@@ -351,6 +348,11 @@ impl NativeRoutes {
 
     /// Attach the composed resident-execution owner. The task start/abort
     /// routes then delegate to it after authentication.
+    pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
+        self
+    }
+
     pub fn with_task_execution(
         mut self: Arc<Self>,
         port: execution::SharedTaskExecutionPort,
@@ -491,20 +493,6 @@ impl NativeRoutes {
         now.saturating_sub(last) <= DESKTOP_POLL_LIVENESS_WINDOW_MS
     }
 
-    pub fn note_browser_poll(&self) {
-        self.last_browser_poll_ms
-            .store(now_millis().max(0) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_recent_browser_poll(&self) -> bool {
-        let last = self.last_browser_poll_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return false;
-        }
-        let now = now_millis().max(0) as u64;
-        now.saturating_sub(last) <= BROWSER_POLL_LIVENESS_WINDOW_MS
-    }
-
     pub fn note_mcp_bridge_activity(&self) {
         self.last_mcp_activity_ms
             .store(now_millis().max(0) as u64, Ordering::Relaxed);
@@ -540,15 +528,6 @@ impl NativeRoutes {
 
     pub(crate) fn has_ever_seen_desktop_poll(&self) -> bool {
         self.last_desktop_poll_ms.load(Ordering::Relaxed) != 0
-    }
-
-    pub fn note_browser_poll_attempt(&self) {
-        self.last_browser_poll_attempt_ms
-            .store(now_millis().max(1) as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_ever_seen_browser_poll_attempt(&self) -> bool {
-        self.last_browser_poll_attempt_ms.load(Ordering::Relaxed) != 0
     }
 
     pub fn note_vlm_parse_start(&self) {
@@ -873,6 +852,9 @@ impl NativeRoutes {
     /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
     /// limits); JSON routes keep the 2 MiB ceiling.
     pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
+        if *method == Method::POST && path == "/api/browser/poll" {
+            return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
+        }
         if (*method == Method::POST
             && matches!(
                 path,

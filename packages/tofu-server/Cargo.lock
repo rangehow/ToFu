@@ -1389,17 +1389,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-channels-router"
+name = "tofu-browser"
 version = "0.1.0"
 dependencies = [
  "base64",
  "chrono",
  "hex",
+ "hmac",
  "regex",
- "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1421,10 +1423,12 @@ dependencies = [
  "serde_json",
  "sha1_smol",
  "sha2",
+ "tofu-browser",
  "tofu-contracts",
  "tofu-db",
  "tofu-storage-client",
  "tofu-tools",
+ "url",
  "webpki-roots",
 ]
 
@@ -1463,7 +1467,7 @@ name = "tofu-execution-host"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "sha2",
+ "tofu-browser",
  "tofu-core-rs",
  "tofu-storage-client",
 ]
@@ -1481,12 +1485,11 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "sha2",
- "tofu-channels-router",
+ "tofu-browser",
  "tofu-contracts",
  "tofu-front-push",
  "tofu-licensing",
  "tofu-orchestration",
- "tofu-project",
  "tofu-storage-client",
  "tokio",
  "url",
@@ -1534,25 +1537,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "tofu-project"
-version = "0.1.0"
-dependencies = [
- "base64",
- "hex",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "url",
-]
-
-[[package]]
 name = "tofu-server"
 version = "0.1.0"
 dependencies = [
  "fs2",
  "http",
  "serde_json",
+ "tofu-browser",
+ "tofu-core-rs",
  "tofu-db",
  "tofu-execution-host",
  "tofu-front-host",
@@ -1574,6 +1566,19 @@ dependencies = [
  "sha2",
  "tofu-db",
  "uuid",
+]
+
+[[package]]
+name = "tofu-tools"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde_json",
+ "sha2",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -1627,19 +1632,6 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "tofu-tools"
-version = "0.1.0"
-dependencies = [
- "base64",
- "hex",
- "percent-encoding",
- "regex",
- "serde_json",
- "sha2",
- "unicode-general-category",
 ]
 
 [[package]]

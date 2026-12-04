@@ -76,6 +76,7 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>) {
                     "tools_config": {"search": true},
                 }),
                 Some("command") => json!({"task_type": "command"}),
+                Some("legacy") => json!({"name": "Legacy task"}),
                 _ => Value::Null,
             },
             "conversation.get" => json!({
@@ -271,7 +272,12 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
 fn scheduler_manual_trigger_reaches_the_authority_through_the_standalone_server() {
     let authority = fake_authority();
     let server = start_server("scheduler-trigger", authority.port);
-    for (task, status) in [("missing", 404), ("command", 400), ("scheduled", 200)] {
+    for (task, status) in [
+        ("missing", 404),
+        ("command", 400),
+        ("legacy", 400),
+        ("scheduled", 200),
+    ] {
         let path = format!("/api/v4/scheduler/tasks/{task}/trigger");
         let response = request(server.address, "POST", &path);
         assert!(

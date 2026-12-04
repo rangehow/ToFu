@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -33,7 +33,7 @@ test: ## Run the root Cargo workspace tests
 
 test-full: test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project ## Run the standalone runtime suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio ## Run the standalone runtime suites
 
 test-unit: test ## Run the root workspace tests
 
@@ -61,6 +61,12 @@ test-sql-authority: ## Run the SQL authority suite
 
 test-project: ## Run native Git workspace and publication tests
 	$(RUST_TEST) --manifest-path packages/tofu-project/Cargo.toml
+
+test-contracts: ## Verify generated HTTP and event wire contracts
+	$(RUST_TEST) --manifest-path packages/tofu-contracts/Cargo.toml
+
+test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
+	$(RUST_TEST) --manifest-path packages/tofu-channel-stdio/Cargo.toml
 
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 

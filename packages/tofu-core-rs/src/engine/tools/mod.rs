@@ -16,6 +16,7 @@
 //!   `spawn_agents` / `spawn_subagent`, `manage_agents` / `terminate_subagent`,
 //!   and `store_artifact`.
 
+pub mod browser;
 pub mod command;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
@@ -83,6 +84,7 @@ pub struct ProductionToolPort {
     pub web_config: WebToolConfig,
     pub search_cli: Option<Arc<SearchCliClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
+    pub browser: Option<browser::BrowserTools>,
     pub pyhost: Option<Arc<PyHostClient>>,
     pub checklist: Arc<Mutex<Vec<Value>>>,
     pub tool_schemas: HashMap<String, Value>,
@@ -113,6 +115,7 @@ impl ProductionToolPort {
             web_config: WebToolConfig::default(),
             search_cli: None,
             domain_cli: None,
+            browser: None,
             pyhost: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
             tool_schemas: builtin_tool_schemas(),
@@ -550,6 +553,10 @@ impl ToolPort for ProductionToolPort {
                 &args,
                 cancel,
             ),
+            ToolRoute::Browser => match &self.browser {
+                Some(browser) => browser.run(self.owner_user_id, &call.name, &args, cancel),
+                None => ToolRun::RefusedBeforeEntry { reason: "Browser tools are unavailable for this Turn.".into() },
+            },
             ToolRoute::Interactive => self.run_interactive(call, &args, cancel),
             ToolRoute::DomainCli { domain, op } => {
                 let Some(ref pool) = self.domain_cli else {

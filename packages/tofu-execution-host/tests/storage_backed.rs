@@ -309,6 +309,22 @@ fn start_writes_task_events_and_the_turn_projection_through_storage_v2() {
     let _ = provider.join();
 }
 
+fn seed_direct_wallet(client: &StorageV2Client, wallet: &str) -> u64 {
+    let account = client
+        .command(
+            "tenant.user.create",
+            json!({
+                "user_id":wallet,"email":format!("{wallet}@example.test"),
+                "password_hash":"fixture","display_name":"Direct Wallet","role":"user","created_at":100,
+            })
+            .as_object(),
+            Some("create-wallet-owner"),
+            None,
+        )
+        .unwrap();
+    account["owner_user_id"].as_u64().unwrap()
+}
+
 #[test]
 fn direct_billing_recovers_a_frozen_invoice_after_tofudb_restart() {
     use tofu_business_domains::billing::native_ops::request_invoice_encode_op;
@@ -319,19 +335,7 @@ fn direct_billing_recovers_a_frozen_invoice_after_tofudb_restart() {
     let authority = IsolatedTofuDb::start(&db_dir);
     let client = authority.client();
     let wallet = "direct-wallet";
-    let account = client
-        .command(
-            "tenant.user.create",
-            json!({
-                "user_id":wallet,"email":"direct-wallet@example.test",
-                "password_hash":"fixture","display_name":"Direct Wallet","role":"user","created_at":100,
-            })
-            .as_object(),
-            Some("create-wallet-owner"),
-            None,
-        )
-        .unwrap();
-    let owner = account["owner_user_id"].as_u64().unwrap();
+    let owner = seed_direct_wallet(&client, wallet);
     let write_ledger = |request: &str, kind: &str, amount, note: &str| {
         let id = format!("{request}:{kind}");
         let result = client
@@ -433,4 +437,134 @@ fn direct_billing_recovers_a_frozen_invoice_after_tofudb_restart() {
         )
         .unwrap();
     assert_eq!(balance["balance_micro"], 837);
+}
+
+#[test]
+fn direct_billing_admits_one_physical_request_and_binds_its_route() {
+    use tofu_execution_host::direct_billing::{
+        DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let db_dir = directory.path().join("direct-admission-db");
+    let authority = IsolatedTofuDb::start(&db_dir);
+    let client = authority.client();
+    let wallet = "admission-wallet";
+    let owner = seed_direct_wallet(&client, wallet);
+    let request_id = "racing-direct-request";
+    let billing = DirectRequestBilling::new(&client, owner, wallet, request_id, 100);
+    assert_eq!(
+        billing.admit("charged-model", "provider-account").unwrap(),
+        DirectRequestAdmission::InsufficientFunds
+    );
+    assert_eq!(
+        billing.recover().unwrap(),
+        DirectRequestRecovery::NoAdmission
+    );
+
+    client
+        .command(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"topup","amount_micro":1000,"ref_type":"deposit",
+                "ref_id":"admission-fixture-funds","ledger_id":"admission-fixture-topup",
+            })
+            .as_object(),
+            Some("admission-fixture-topup"),
+            None,
+        )
+        .unwrap();
+    assert!(
+        DirectRequestBilling::new(&client, owner + 1, wallet, request_id, 100)
+            .admit("charged-model", "provider-account")
+            .is_err()
+    );
+
+    let barrier = std::sync::Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let admit = || {
+            barrier.wait();
+            billing.admit("charged-model", "provider-account").unwrap()
+        };
+        let first = scope.spawn(admit);
+        let second = scope.spawn(admit);
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert!(
+        results.contains(&DirectRequestAdmission::Granted),
+        "{results:?}"
+    );
+    assert!(
+        results.contains(&DirectRequestAdmission::AlreadyAdmitted),
+        "{results:?}"
+    );
+    let wallet_balance = |client: &StorageV2Client| {
+        client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()["balance_micro"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(wallet_balance(&client), 900);
+    assert!(client
+        .command(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"reserve_release","amount_micro":100,"ref_type":"reserve",
+                "ref_id":request_id,"ledger_id":"reclaim-admitted-test",
+            })
+            .as_object(),
+            Some("reclaim-admitted-test"),
+            None
+        )
+        .is_err());
+    let other_kind = client.command(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"native_admission","amount_micro":0,"ref_type":"reserve",
+            "ref_id":request_id,"ledger_id":"native-admission-on-direct-hold",
+        }).as_object(),
+        Some("native-admission-on-direct-hold"), None,
+    );
+    assert!(other_kind.is_err(), "{other_kind:?}");
+    drop(client);
+    drop(authority);
+
+    let _authority = IsolatedTofuDb::start(&db_dir);
+    let client = _authority.client();
+    let billing = DirectRequestBilling::new(&client, owner, wallet, request_id, 100);
+    assert_eq!(
+        billing.admit("charged-model", "provider-account").unwrap(),
+        DirectRequestAdmission::AlreadyAdmitted
+    );
+    assert_eq!(
+        billing.recover().unwrap(),
+        DirectRequestRecovery::PendingUsage
+    );
+    let mut invoice = json!({
+        "version":1,"request_id":request_id,"owner_user_id":owner,"wallet_user_id":wallet,
+        "reserved_micro":100,"prepared_attempt_count":1,"cost_micro":40,
+        "quotes":[{
+            "model":"charged-model","provider_id":"different-provider",
+            "usage":{"prompt_tokens":12,"completion_tokens":4},
+            "cost_micro":40,"snapshot":{"source":"provider"},
+        }],
+    });
+    assert!(billing.persist_and_settle(&invoice).is_err());
+    invoice["quotes"][0]["provider_id"] = json!("provider-account");
+    invoice["prepared_attempt_count"] = json!(2);
+    assert!(billing.persist_and_settle(&invoice).is_err());
+    assert_eq!(wallet_balance(&client), 900);
+
+    invoice["prepared_attempt_count"] = json!(1);
+    assert_eq!(
+        billing.persist_and_settle(&invoice).unwrap(),
+        DirectRequestRecovery::Settled { cost_micro: 40 }
+    );
+    assert_eq!(wallet_balance(&client), 960);
 }

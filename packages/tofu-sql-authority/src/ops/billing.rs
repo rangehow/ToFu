@@ -148,6 +148,18 @@ fn guard_native_reservation(
         if rejected {
             return fail("database_conflict", "Native admission requires an unreleased reservation");
         }
+        let other_admission = match kind {
+            NATIVE_ADMISSION_KIND => Some(REQUEST_ADMISSION_KIND),
+            REQUEST_ADMISSION_KIND => Some(NATIVE_ADMISSION_KIND),
+            _ => None,
+        };
+        if let Some(other) = other_admission {
+            if ledger_find_row(session, user_id, kind, "reserve", ref_id)?.is_none()
+                && ledger_find_row(session, user_id, other, "reserve", ref_id)?.is_some()
+            {
+                return fail("database_conflict", "Reservation already admits a different execution path");
+            }
+        }
         if kind == REQUEST_INVOICE_KIND
             && ledger_find_row(session, user_id, REQUEST_ADMISSION_KIND, "reserve", ref_id)?.is_none()
         {

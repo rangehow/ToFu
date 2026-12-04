@@ -8,7 +8,19 @@ use serde_json::{json, Map, Value};
 pub const TASK_PREFIX: &str = "orchestration-role-step:";
 pub const JOB_KIND: &str = "orchestration-text-role-chain";
 pub const FIRST_EDGE_JOB_KIND: &str = "orchestration-first-edge-role-chain";
+pub const CHECKLIST_JOB_KIND: &str = "orchestration-checklist-role-chain";
 pub const JOB_CONTRACT: &str = "tofu.orchestration-text-role-job/v2";
+pub const CHECKLIST_TOOL: &str = "todo_write";
+
+pub fn permits_checklist_tools(tools: &Value) -> bool {
+    tools
+        .as_array()
+        .is_some_and(|tools| tools.len() <= 1 && tools.iter().all(|tool| tool == CHECKLIST_TOOL))
+}
+
+fn without_checklist(value: &bool) -> bool {
+    !*value
+}
 
 pub fn task_id(run_id: &str, index: usize) -> String {
     format!("{TASK_PREFIX}{run_id}:{index}")
@@ -29,6 +41,8 @@ pub struct Cursor {
     node_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     branch_picks: BTreeMap<usize, Vec<BranchPick>>,
+    #[serde(default, skip_serializing_if = "without_checklist")]
+    checklist: bool,
     pub index: usize,
     pub entered: bool,
 }
@@ -42,17 +56,31 @@ struct BranchPick {
 
 impl Cursor {
     pub fn new(definition: &Map<String, Value>) -> Option<Self> {
-        let cursor = selected_roles(definition, false)?;
+        let cursor = selected_roles(definition, false, false)?;
         (cursor.node_ids.len() > 1).then_some(cursor)
     }
 
     pub fn first_edge(definition: &Map<String, Value>) -> Option<Self> {
-        let cursor = selected_roles(definition, true)?;
+        let cursor = selected_roles(definition, true, false)?;
         (!cursor.node_ids.is_empty() && !cursor.branch_picks.is_empty()).then_some(cursor)
     }
 
+    pub fn with_checklist(definition: &Map<String, Value>) -> Option<Self> {
+        let cursor = selected_roles(definition, false, true)?;
+        let has_tool = definition["nodes"].as_array()?.iter().any(|node| {
+            node["type"] == "role" && node["params"]["tools"] == json!([CHECKLIST_TOOL])
+        });
+        (!cursor.node_ids.is_empty() && has_tool).then_some(cursor)
+    }
+
+    pub fn uses_checklist(&self) -> bool {
+        self.checklist
+    }
+
     pub fn job_kind(&self) -> &'static str {
-        if self.branch_picks.is_empty() {
+        if self.checklist {
+            CHECKLIST_JOB_KIND
+        } else if self.branch_picks.is_empty() {
             JOB_KIND
         } else {
             FIRST_EDGE_JOB_KIND
@@ -101,9 +129,10 @@ impl Cursor {
 
     pub fn matches_definition(&self, definition: &Map<String, Value>) -> bool {
         self.node_id().is_some()
-            && selected_roles(definition, !self.branch_picks.is_empty()).is_some_and(|cursor| {
-                cursor.node_ids == self.node_ids && cursor.branch_picks == self.branch_picks
-            })
+            && selected_roles(definition, !self.branch_picks.is_empty(), self.checklist)
+                .is_some_and(|cursor| {
+                    cursor.node_ids == self.node_ids && cursor.branch_picks == self.branch_picks
+                })
     }
 
     pub fn advance(&mut self) -> Option<()> {
@@ -116,7 +145,11 @@ impl Cursor {
 
 /// Verify the role order from the saved edges at the storage boundary.
 /// The public planner also validates invocation policies and typed inputs.
-fn selected_roles(definition: &Map<String, Value>, allow_branch: bool) -> Option<Cursor> {
+fn selected_roles(
+    definition: &Map<String, Value>,
+    allow_branch: bool,
+    checklist: bool,
+) -> Option<Cursor> {
     let nodes = definition.get("nodes")?.as_array()?;
     let edges = definition.get("edges")?.as_array()?;
     if !allow_branch && edges.len() != nodes.len().checked_sub(1)? {
@@ -155,6 +188,7 @@ fn selected_roles(definition: &Map<String, Value>, allow_branch: bool) -> Option
     let mut result = Cursor {
         node_ids: Vec::new(),
         branch_picks: BTreeMap::new(),
+        checklist,
         index: 0,
         entered: false,
     };
@@ -169,7 +203,9 @@ fn selected_roles(definition: &Map<String, Value>, allow_branch: bool) -> Option
         match (node["type"].as_str(), node["kind"].as_str()) {
             (Some("control"), Some("start")) if index == 0 && outgoing.len() == 1 => {}
             (Some("control"), Some("barrier")) if outgoing.len() == 1 => {}
-            (Some("role"), _) if role_model(node).is_some() && outgoing.len() == 1 => {
+            (Some("role"), _)
+                if authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
+            {
                 result.node_ids.push(id.to_owned());
             }
             (Some("control"), Some("branch"))
@@ -203,11 +239,14 @@ fn node_id(node: &Value) -> Option<&str> {
     node["id"].as_str().filter(|id| !id.is_empty())
 }
 
-pub fn role_model(node: &Value) -> Option<&str> {
+pub fn authorized_role_model(node: &Value, checklist: bool) -> Option<&str> {
+    let tools = &node["params"]["tools"];
     if node["type"] != "role"
-        || !node["params"]["tools"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
+        || (if checklist {
+            !permits_checklist_tools(tools)
+        } else {
+            !tools.as_array().is_some_and(Vec::is_empty)
+        })
     {
         return None;
     }
@@ -215,6 +254,13 @@ pub fn role_model(node: &Value) -> Option<&str> {
         .as_str()
         .map(str::trim)
         .filter(|model| !model.is_empty())
+}
+
+pub fn is_role_tool_projection(kind: &str) -> bool {
+    matches!(
+        kind,
+        "tool_start" | "tool_progress" | "tool_result" | "tool_complete" | "tool_compacted"
+    )
 }
 
 pub fn step_completion_status(checkpoint_status: &Value) -> Option<&'static str> {

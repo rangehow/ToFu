@@ -286,8 +286,10 @@ impl Dispatch<'_> {
         {
             return Err(refusal());
         }
+        let created_at = attempt["createdAt"].as_u64().ok_or_else(refusal)?;
         let queued = self.routes.command("turn.attempt.dispatch_worker", object(json!({
             "user_id":self.principal.owner, "attempt_id":attempt_id,
+            "now_ms":created_at,
             "principal":{
                 "kind":"user", "subject_id":self.principal.owner.to_string(),
                 "owner_user_id":self.principal.owner,"tenant_id":self.principal.tenant,"scopes":[],

@@ -87,7 +87,10 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
             let result = admit_request(&request, protocol, scope, now)
                 .map_err(|error| error.code())
                 .and_then(|admitted| execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
-                    .map_err(|error| error.code()));
+                    .map_err(|error| {
+                        eprintln!("fixture authority failed to execute {}: {error:?}", request.operation);
+                        error.code()
+                    }));
             let (status, payload, error_code) = match result {
                 Ok(payload) => (0, payload, None),
                 Err(code) => (1, Vec::new(), Some(code.to_owned())),

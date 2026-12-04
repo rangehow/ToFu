@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tofu_contracts::research_discovery::{BUDGETS, JOURNAL, RUNS};
 use tofu_contracts::research_discovery_birth::{self as birth, INDEX, PLAN};
 use tofu_contracts::research_review_dispatch::scoped_task;
-use tofu_contracts::research_survey_map::{self as survey, Command, MapLedger, Transition, STATE};
+use tofu_contracts::research_survey_map::{self as survey, Command, MapLedger};
 
 fn hash(input: &[u8]) -> String {
     format!("{:x}", Sha256::digest(input))
@@ -37,9 +37,10 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
         return fail("database_protocol_error", "Invalid Research Survey command");
     };
     let proof = payload.get("worker_claim").unwrap_or(&Value::Null);
-    let job = claimed_job(session, &survey::job_id(owner, task), owner as i64, proof)?;
-    let settling = matches!(command.transition, Transition::Settle(_));
-    if job["taskKind"] != survey::JOB_KIND
+    let phase = command.transition.phase();
+    let job = claimed_job(session, &phase.job_id(owner, task), owner as i64, proof)?;
+    let settling = command.transition.is_settlement();
+    if job["taskKind"] != phase.kind()
         || job["payload"]["researchTaskId"] != task
         || (!settling && job["cancelRequestedAtMs"] != 0)
     {
@@ -70,10 +71,10 @@ pub(super) fn transition(session: &Session<'_>, payload: &Payload) -> OpResult<V
     if index != birth::index(&run) {
         return rejected();
     }
-    survey::record_progress(&mut run, task, settling, now);
-    run["checkpoint"][STATE] = json!(state);
+    survey::record_progress(&mut run, task, phase, settling, now);
+    run["checkpoint"][phase.state_key()] = json!(state);
     discovery_birth::put(session, JOURNAL, &write.key(&prefix), write.value, 0)?;
     discovery_birth::put(session, INDEX, &index_key, birth::index(&run), index_version)?;
     discovery_birth::put(session, RUNS, &key, run, version)?;
-    Ok(json!({"version":version+1,"changed":true,"attempt_ordinal":1}))
+    Ok(json!({"version":version+1,"changed":true,"attempt_ordinal":phase.ordinal()}))
 }

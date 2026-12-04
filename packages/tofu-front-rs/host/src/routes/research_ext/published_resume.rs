@@ -11,7 +11,7 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::research_review_dispatch::{review_job_id, JOB_KIND};
-use tofu_contracts::research_survey_map as survey_map;
+use tofu_contracts::research_survey_map::{self as survey_map, Phase as SurveyPhase};
 use tofu_research::research::evaluation_resume::{retained_review_progress, ReviewProgress};
 use tofu_research::research::published_resume::{
     prepare_atomic_publication, publication_write, published_discovery_result, PublishedResumeError,
@@ -94,7 +94,7 @@ pub(super) async fn resume(
         return conflict(method, path, request_id, "Research record identity changed");
     }
     if survey_map::admission(task, &record).is_some() {
-        return resume_survey_map(routes, method, path, request_id, owner, task, &record).await;
+        return resume_survey(routes, method, path, request_id, owner, task, &record).await;
     }
     match record["status"].as_str() {
         Some("error" | "aborted" | "interrupted" | "pending" | "running") => {}
@@ -366,7 +366,7 @@ pub(super) async fn resume(
     }
 }
 
-async fn resume_survey_map(
+async fn resume_survey(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -375,28 +375,46 @@ async fn resume_survey_map(
     task: &str,
     record: &Value,
 ) -> Response<BoxBody> {
-    let state = &record["checkpoint"][survey_map::STATE];
-    let map_recorded = |state: &Value| state["settlement"]["response"]["map_summary"].is_object();
+    let valid_synthesis_input = survey_map::synthesis_input(task, record).is_some_and(|input| {
+        let summaries = [input["summary"].clone()];
+        tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
+    });
+    let synthesis_state = &record["checkpoint"][survey_map::SYNTHESIS_STATE];
+    let synthesis_available = valid_synthesis_input && synthesis_state.is_null() && routes.task_execution()
+        .is_some_and(|port| port.supports_durable_research_survey_synthesis(owner));
+    let phase = if valid_synthesis_input
+        && (synthesis_available || !synthesis_state.is_null())
+    {
+        SurveyPhase::Synthesis
+    } else {
+        SurveyPhase::Map
+    };
+    let field = match phase {
+        SurveyPhase::Map => "survey_map",
+        SurveyPhase::Synthesis => "survey_synthesis",
+    };
+    let state = &record["checkpoint"][phase.state_key()];
+    let is_recorded = |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
     let recorded = || {
         v4_json_response(
             method,
             StatusCode::OK,
-            &json!({"task_id":task,"stage":"survey","survey_map":"recorded","deduped":true}),
+            &json!({"task_id":task,"stage":"survey",(field):"recorded","deduped":true}),
             request_id,
         )
     };
-    if map_recorded(state) {
+    if is_recorded(state) {
         return recorded();
     }
     let record_key = format!("{owner}:{task}");
     let reread_recorded = || async {
         routes.query("record.get", lookup(RUNS_NAMESPACE, &record_key)).await
-            .is_ok_and(|row| map_recorded(&row["value"]["checkpoint"][survey_map::STATE]))
+            .is_ok_and(|row| is_recorded(&row["value"]["checkpoint"][phase.state_key()]))
     };
-    let job_id = survey_map::job_id(owner as u64, task);
+    let job_id = phase.job_id(owner as u64, task);
     let queued = |deduped| v4_json_response(
         method, StatusCode::ACCEPTED,
-        &json!({"task_id":task,"stage":"survey","survey_map":"queued","queued":true,"deduped":deduped}),
+        &json!({"task_id":task,"stage":"survey",(field):"queued","queued":true,"deduped":deduped}),
         request_id,
     );
     if !state.is_null() {
@@ -406,16 +424,21 @@ async fn resume_survey_map(
             Ok(job) if matches!(job["status"].as_str(), Some("queued" | "running")) => queued(true),
             Err(error) => v4_storage_problem(method, &error, path, request_id, false),
             Ok(_) if reread_recorded().await => recorded(),
-            _ => conflict(method, path, request_id, "The Survey map cannot be retried from its retained model evidence"),
+            _ => conflict(method, path, request_id, "The Survey phase cannot be retried from its retained model evidence"),
         };
     }
-    if !routes.task_execution().is_some_and(|port| port.supports_durable_research_survey_map(owner)) {
+        let available = match phase {
+        SurveyPhase::Map => routes.task_execution()
+            .is_some_and(|port| port.supports_durable_research_survey_map(owner)),
+        SurveyPhase::Synthesis => synthesis_available,
+    };
+    if !available {
         return unsupported(method, path, request_id);
     }
-    let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":survey_map::JOB_KIND,
+    let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
         "idempotency_key":job_id,"now_ms":now_millis(),"payload":{"researchTaskId":task}});
     let command = match random_hex(16) {
-        Ok(nonce) => format!("research-survey-map-enqueue:{nonce}"),
+        Ok(nonce) => format!("{}-enqueue:{nonce}", phase.kind()),
         Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),
     };
     match routes.command("worker_job.enqueue", payload.as_object().cloned().expect("job payload"), Some(command)).await {
@@ -425,7 +448,7 @@ async fn resume_survey_map(
             queued(receipt["created"] == false)
         }
         Ok(_) if reread_recorded().await => recorded(),
-        Ok(_) => conflict(method, path, request_id, "The resident Survey map has no active job"),
+        Ok(_) => conflict(method, path, request_id, "The resident Survey phase has no active job"),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }

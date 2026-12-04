@@ -2237,7 +2237,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         research_harvest::execute(ctx, &job, task_id, &claim);
         return;
     }
-    if job["taskKind"] == tofu_contracts::research_survey_map::JOB_KIND {
+    if matches!(
+        job["taskKind"].as_str(),
+        Some(tofu_contracts::research_survey_map::JOB_KIND | tofu_contracts::research_survey_map::SYNTHESIS_JOB)
+    ) {
         research_survey_map::execute(ctx, &job, task_id, &claim);
         return;
     }
@@ -3339,6 +3342,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
         kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
         kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
+        kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {

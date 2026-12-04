@@ -33,11 +33,15 @@ fn fake_authority() -> FakeAuthority {
 }
 
 fn fake_authority_for_project(project: Option<PathBuf>) -> FakeAuthority {
+    let database = project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
+    authority_with_database(database)
+}
+
+fn authority_with_database(database: Option<Arc<Mutex<AuthorityDatabase>>>) -> FakeAuthority {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake authority");
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&seen);
-    let database = project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
@@ -91,7 +95,7 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
             let response = Message::Response(Response {
                 correlation_id: request.correlation_id,
                 schema_id: request.schema_id,
-                payload, status, error_code, error_message: None, retryable: false,
+                payload, status, error_message: error_code.clone(), error_code, retryable: false,
             });
             if write_frame(&mut writer, &response).is_err() { return; }
             continue;
@@ -749,4 +753,156 @@ cat "$src" > "$out"
     assert_eq!(revert["data"]["result"]["version"], 1);
     assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
     assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
+}
+
+#[test]
+fn public_project_consultation_queues_exact_association_and_isolates_batch_failures() {
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use sha2::{Digest, Sha256};
+    use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+    use tofu_project::dispatch_repo_core::{repo_batch_assignment_id, repo_batch_requests_derive};
+
+    let directory = scratch("public-project-consultation");
+    let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&directory.join("db")).unwrap()));
+    let project = directory.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let timestamp = now.as_secs_f64();
+    let call = |owner, operation: &str, body: Value, command: Option<&str>| {
+        let schema = STORAGE_SCHEMA_VERSION;
+        let request = Request {
+            correlation_id: [9; 16], deadline_unix_ms: now.as_millis() as u64 + 300_000,
+            owner_id: owner, tenant_id: Some(1), command_id: command.map(str::to_owned),
+            schema_id: schema, operation: operation.to_owned(), payload: serde_json::to_vec(&body).unwrap(),
+        };
+        let protocol = NegotiatedProtocol { protocol_version: PROTOCOL_VERSION, schema_id: schema };
+        let scope = AuthenticatedScope { owner_id: owner, tenant_id: Some(1) };
+        let admitted = admit_request(&request, protocol, scope, now.as_millis() as u64).unwrap();
+        let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now.as_millis() as u64)
+            .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two"] {
+        call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
+    }
+    let source = call(1, "turn.append_settled", json!({
+        "conversation_id":"lead","user_id":1,"command_id":"human-source",
+        "actor":"human","kind":"input","projection":{"content":"human"},"turn_id":"source",
+    }), Some("human-source"));
+    let project_key = format!("1:{:x}", Sha256::digest(project.to_str().unwrap().as_bytes()));
+    let route = |verb: &str| format!("/api/v4/project/coordination/{verb}/dispatch");
+    call(1, "record.put", json!({
+        "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":0,
+        "value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"},
+    }), Some("binding"));
+    let witness = json!({"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]});
+    let budget = json!({"deadline":timestamp+180.0,"maxTokens":800,"maxModelRequests":1});
+    let request = |recipient| json!({
+        "projectPath":project,"coordinatorId":"lead","recipientId":recipient,
+        "authorizationSource":witness,"brief":"Compare both choices","model":"frozen-model","budget":budget,
+    });
+    let grant = json!({
+        "owner":1,"tenant":null,"subject":"user:1","createdAt":timestamp-5.0,"revoked":false,
+        "revision":2,"bindingRevision":8,"lifecycleVersion":1,
+    });
+    let assignment = |id: &str, request: Value| json!({
+        "collection":"assignments","id":id,"expected_version":0,
+        "value":{"id":id,"request":request,"grant":grant,"execution":null},
+    });
+    let batch = |id: &str, recipients: &[&str], invalid: bool| {
+        let workers: Vec<Value> = recipients.iter().map(|recipient| {
+            json!({"recipientId":recipient,"brief":"Compare","model":"frozen-model","budget":budget})
+        }).collect();
+        let batch_request = json!({
+            "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
+            "objective":"Compare choices","workers":workers,
+            "budget":{"deadline":timestamp+180.0,"maxTokens":800*workers.len(),"maxModelRequests":workers.len()},
+        });
+        let children = repo_batch_requests_derive(&batch_request).unwrap();
+        let ids: Vec<_> = (0..children.len()).map(|index| repo_batch_assignment_id(id, index).unwrap()).collect();
+        let mut rows: Vec<_> = ids.iter().zip(children).map(|(id, request)| assignment(id, request)).collect();
+        if invalid {
+            rows[1]["value"]["grant"]["tenant"] = json!("foreign");
+        }
+        rows.push(json!({
+            "collection":"batches","id":id,"expected_version":0,
+            "value":{"id":id,"request":batch_request,"assignmentIds":ids},
+        }));
+        (ids, rows)
+    };
+    let batch_id = "64d8102b-0f79-44e5-a911-69af6ad32f12";
+    let (ids, children) = batch(batch_id, &["supported", "stopped"], false);
+    let invalid_id = "27fc9a43-5d1d-46a0-9f67-e0bb0986e019";
+    let (invalid_ids, invalid_children) = batch(invalid_id, &["invalid-one", "invalid-two"], true);
+    let mut too_many = request("unsupported");
+    too_many["budget"]["maxModelRequests"] = json!(2);
+    let mut changes = vec![assignment("single", request("worker")), assignment("unsupported", too_many)];
+    changes.extend(children);
+    changes.extend(invalid_children);
+    call(1, "project.dispatch.commit", json!({
+        "user_id":1,"project_path":project,"head":{},"expected_revision":0,"changes":changes,
+    }), Some("grants"));
+    let mut foreign = assignment("foreign", request("worker"));
+    foreign["value"]["grant"]["owner"] = json!(2);
+    call(2, "project.dispatch.commit", json!({
+        "user_id":2,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
+    }), Some("foreign-grant"));
+    // A genuine pre-existing pending Turn blocks its own batch child.
+    call(1, "turn.create_pair", json!({
+        "user_id":1,"conversation_id":"stopped","command_id":"busy",
+        "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
+        "input_projection":{"content":"human lane owner"},"config":{},
+    }), Some("busy"));
+    let authority = authority_with_database(Some(database.clone()));
+    let server = start_server("real-project-consultation", authority.port);
+    let post = |kind: &str, field: &str, id: &str, status: u16| {
+        let response = request_with_body(server.address, "POST", &route(kind), None,
+            &json!({"projectPath":project,field:id}).to_string());
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}\n{:?}", authority.seen.lock().unwrap());
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let read = |id: &str| call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"assignments","id":id,
+    }), None)["value"].clone();
+
+    let unsupported = post("assignments", "assignmentId", "unsupported", 501);
+    assert_eq!(unsupported["code"], "project_dispatch_scope_unavailable");
+    assert!(read("unsupported")["execution"].is_null());
+    post("assignments", "assignmentId", "foreign", 404);
+    post("batches", "batchId", invalid_id, 403);
+    assert!(read(&invalid_ids[0])["execution"].is_null());
+
+    let first = post("assignments", "assignmentId", "single", 200)["data"].clone();
+    assert_eq!(first["dispatch"], "accepted");
+    let replay = post("assignments", "assignmentId", "single", 200)["data"].clone();
+    assert_eq!(first, replay);
+    let attempt = first["execution"]["attemptId"].as_str().unwrap();
+    let task = format!("conversation-attempt:{attempt}");
+    let job = call(1, "worker_job.get", json!({"user_id":1,"task_id":task}), None);
+    assert_eq!(job["taskId"], task);
+    assert_eq!(job["payload"]["attemptId"], attempt);
+    assert_eq!(read("single")["execution"]["attemptId"], first["execution"]["attemptId"]);
+    assert_eq!(first["execution"]["status"], "pending");
+    assert_eq!(first["execution"]["taskId"], task);
+
+    let partial = post("batches", "batchId", batch_id, 200)["data"].clone();
+    assert_eq!(partial["dispatches"][0]["status"], "accepted");
+    assert_eq!(partial["dispatches"][1]["status"], "deferred");
+    assert_eq!(partial["assignments"][0]["execution"]["attemptId"], read(&ids[0])["execution"]["attemptId"]);
+    assert!(read(&ids[1])["execution"].is_null());
+    let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
+    assert_eq!(partial, replay);
+}
+
+#[test]
+fn public_project_dispatch_preserves_typed_refusal_on_an_authority_without_consultations() {
+    let authority = fake_authority();
+    let server = start_server("project-dispatch-unsupported", authority.port);
+    let response = request_with_body(server.address, "POST",
+        "/api/v4/project/coordination/assignments/dispatch", None,
+        r#"{"assignmentId":"one","projectPath":"/project"}"#);
+    assert!(response.starts_with("HTTP/1.1 501 "), "{response}");
+    assert!(response.contains("project_dispatch_scope_unavailable"), "{response}");
+    assert!(authority.seen.lock().unwrap().iter().all(|(operation, _)|
+        operation != "turn.create_pair" && operation != "turn.attempt.dispatch_worker"));
 }

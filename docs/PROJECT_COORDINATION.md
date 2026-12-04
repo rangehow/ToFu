@@ -8224,3 +8224,27 @@ into the office as extra teams (the leads already are the teams, so the office
 would show two kinds of team for one job); keeping the Chat exploration tools
 as the lead's long-horizon path (unused, and a lead's sustained work is a
 delegation with commitments and wakes, not a separate programme store).
+
+## Native dispatch for an existing tool-free consultation
+
+The Rust server accepts `POST /api/v4/project/coordination/assignments/dispatch`
+and `POST /api/v4/project/coordination/batches/dispatch` for existing grants on
+a TofuDB authority that advertises consultation dispatch. A supported grant
+freezes one model request, a finite token allowance, a deadline, a human source
+Turn, and the exact recipient. Explicit execution profiles, delegated work,
+attachments, acceptance checks, and dependencies require their own admission
+path. An authority or assignment outside this scope receives
+`project_dispatch_scope_unavailable`.
+
+The route validates the authenticated chat owner, tenant, project binding,
+owned participants, source revision, and Stop records. TofuDB commits the Turn,
+Attempt, association, and birth receipt together. The worker enqueue transaction
+matches the current Attempt against that receipt, frozen request, and grant.
+Retries reuse the Attempt and its deterministic worker job. The execution host
+reserves the frozen budget and rechecks authorization before the model request.
+The HTTP `accepted` status records durable queue admission.
+
+Batch dispatch validates the whole immutable manifest and every child owner
+before any child can enter the queue. It reports each child independently.
+A busy child can remain deferred while a sibling is durably queued. An
+unconfirmed queue response retains the existing association for an exact retry.

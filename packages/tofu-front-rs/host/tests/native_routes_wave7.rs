@@ -619,9 +619,9 @@ async fn audit_endpoint_coverage_inventory() {
             eprintln!("    {m:6} {p}  [{h}]");
         }
     }
-    assert!(
-        native_total >= 670,
-        "Wave 7 target requires >= 670 native /api/v4/ endpoints, got {native_total}/{total_v4}"
+    assert_eq!(
+        native_total, total_v4,
+        "every documented /api/v4 endpoint must answer natively; got {native_total}/{total_v4}: {unmigrated_by_owner:?}"
     );
 }
 

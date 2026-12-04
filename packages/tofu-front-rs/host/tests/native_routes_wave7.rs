@@ -1351,3 +1351,140 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     assert_eq!(gpu["online"], true);
     assert_eq!(gpu["compute"]["cpu_cores"], 32);
 }
+
+#[tokio::test]
+async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let tmp = new_temp_dir("browser-restart");
+    let supervisor = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let supervisor_port = supervisor.local_addr().unwrap().port();
+    let accepted = Arc::new(Mutex::new(None::<Value>));
+    let supervisor_task = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            while let Ok((socket, _)) = supervisor.accept().await {
+                let accepted = Arc::clone(&accepted);
+                tokio::spawn(async move {
+                    let handler = service_fn(
+                        move |request: http::Request<hyper::body::Incoming>| {
+                            let accepted = Arc::clone(&accepted);
+                            async move {
+                                let (parts, body) = request.into_parts();
+                                let (status, response) = if parts.uri.path() == "/restart-deferred"
+                                {
+                                    let bytes = body.collect().await.unwrap().to_bytes();
+                                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                                    assert_eq!(request["source"], "application-restart");
+                                    let mut accepted = accepted.lock().unwrap();
+                                    assert!(accepted.replace(request).is_none());
+                                    (202, json!({"ok": true, "accepted": true}))
+                                } else {
+                                    assert_eq!(parts.uri.path(), "/status");
+                                    let accepted = accepted.lock().unwrap();
+                                    (
+                                        200,
+                                        json!({"lastRestart": {
+                                            "source": "application-restart",
+                                            "requestedAt": accepted.as_ref().unwrap()["requestedAt"],
+                                            "outcome": "refused",
+                                            "message": "Candidate failed preflight."
+                                        }}),
+                                    )
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from(response.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), handler)
+                        .await;
+                });
+            }
+        }
+    });
+    let routes = NativeRoutes::with_store(Wave7MockStore::new())
+        .with_data_dir(tmp.0.join("data"))
+        .with_project_root(tmp.0.clone())
+        .with_restart_supervisor(supervisor_port);
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_admin".to_owned(),
+        make_principal(1, "key_admin", &["admin"], false),
+    );
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator { tokens }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        upstream: "http://127.0.0.1:1".parse().unwrap(),
+        static_root: tmp.0.clone(),
+        index_file: tmp.0.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_standalone(true)
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, host, shutdown_rx));
+    let headers = [
+        ("Cookie", "tofu_session=tofu_live_admin"),
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let restart = "/api/v4/update/restart";
+    let (status, _, pending) = send_raw(address, "POST", restart, &headers, b"{}").await;
+    assert_eq!(status, 202, "{pending}");
+    let id = pending["data"]["pendingApproval"]["id"].as_str().unwrap();
+    let receipt_path = format!("/api/v4/update/lifecycle-approvals/{id}");
+    let payload = json!({"approvalId": id}).to_string();
+    let (status, _, body) = send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(accepted.lock().unwrap().is_none());
+    let (status, _, approved) = send_raw(
+        address,
+        "POST",
+        &format!("{receipt_path}/decide"),
+        &headers,
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(approved["data"]["record"]["status"], "approved");
+    let (status, _, receipt) =
+        send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 202, "{receipt}");
+    assert_eq!(receipt["data"]["restartAccepted"], true);
+    assert!(receipt["data"]["previousBootId"].is_string());
+    let (status, _, _) = send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 409);
+    let (status, _, outcome) = send_raw(address, "GET", &receipt_path, &headers, b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(outcome["data"]["record"]["status"], "consumed");
+    assert_eq!(
+        outcome["data"]["record"]["previousBootId"],
+        receipt["data"]["previousBootId"]
+    );
+    assert_eq!(
+        outcome["data"]["record"]["restartFailure"],
+        "Candidate failed preflight."
+    );
+    let _ = shutdown.send(());
+    let _ = server.await;
+    supervisor_task.abort();
+}

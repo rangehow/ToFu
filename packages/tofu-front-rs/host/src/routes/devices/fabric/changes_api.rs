@@ -346,7 +346,19 @@ pub(in crate::routes::devices) async fn confirm(
         record.settlement = if revision != record.base_revision {
             Settlement::RevisionChanged { revision }
         } else {
-            if let ChangeIntent::RegisterWorkspace { workspace_root, .. } = &record.intent {
+            if let ChangeIntent::RegisterWorkspace {
+                workspace_root,
+                workspace_write,
+                native: Some(share),
+                ..
+            } = &record.intent
+            {
+                match super::verify_native_workspace(routes, owner, share, workspace_root.trim(), *workspace_write).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+                    Err(error) => return storage(error),
+                }
+            } else if let ChangeIntent::RegisterWorkspace { workspace_root, .. } = &record.intent {
                 let root = workspace_root.trim().to_owned();
                 let data = routes.data_dir();
                 let verified = tokio::task::spawn_blocking(move || {

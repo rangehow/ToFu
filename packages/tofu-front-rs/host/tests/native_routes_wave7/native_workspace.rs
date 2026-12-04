@@ -66,13 +66,8 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         );
         records.insert(("resource_fabric_config".into(), "1".into()), (json!({
             "home_roots":[{"resource_id":"home-workspace", "name":"Home", "path":source,"filesystem_id":"home-volume"}],
-            "native_roots":[{"node_id":"fixture-native","root":{
-                "resource_id":"fixture-native.destination", "name":"Native destination",
-                "path":target,"filesystem_id":"native-volume"
-            }}],
             "grants":[
-                {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.write"]},
-                {"id":"node-access","node_id":"fixture-native","resource_id":"fixture-native.destination","capabilities":["workspace.read","workspace.write"]}
+                {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.write"]}
             ],
             "workspaces":[{"id":"fixture-project","name":"Fixture","bindings":[
                 {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
@@ -172,6 +167,65 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         ("Content-Type", "application/json"),
     ];
     let collection = "/api/v4/resources/changes";
+    let adopt = json!({
+        "operation":"register_workspace", "name":"Project destination",
+        "workspace_root": target,
+        "workspace_write": true,
+        "native":{"node_id":"fixture-native", "root_id":"fixture-native.destination", "filesystem_id":"native-volume"},
+    });
+    let mut wrong = adopt.clone();
+    wrong["workspace_root"] = json!(scratch.path().join("other-share"));
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        wrong.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        send_raw(address, "POST", &confirm, &admin, b"{}").await.0,
+        400
+    );
+    assert!(
+        !store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
+            ["native_roots"]
+            .is_array()
+    );
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        adopt.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    assert_eq!(
+        draft["data"]["preview"]["resource_id"],
+        "fixture-native.destination"
+    );
+    assert_eq!(
+        draft["data"]["preview"]["intent"]["workspace_root"],
+        target.to_str().unwrap()
+    );
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+    let root = store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
+        ["native_roots"][0]
+        .clone();
+    assert_eq!(root["root"]["filesystem_id"], "native-volume");
+
     let (status, _, draft) = send_raw(address, "POST", collection, &admin, br#"{
         "operation":"move_workspace", "workspace_id":"fixture-project", "target_resource_id":"fixture-native.destination"
     }"#).await;

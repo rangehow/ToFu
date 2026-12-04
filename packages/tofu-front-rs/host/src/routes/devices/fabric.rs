@@ -83,7 +83,7 @@ impl ResourcePresence {
 }
 
 use tofu_resource_fabric::registered::{self, config_list, CONFIG_NAMESPACE};
-const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
+use tofu_resource_fabric::registered::NATIVE_MANIFEST_NAMESPACE as MANIFEST_NAMESPACE;
 const CONFIG_FIELDS: &[&str] = &[
     "home_roots",
     "native_roots",
@@ -310,6 +310,41 @@ pub(in crate::routes) async fn observe_manifest(
         .await?;
     routes.notify_devices_changed(owner);
     Ok(Some(false))
+}
+
+async fn verify_native_workspace(
+    routes: &NativeRoutes,
+    owner: i64,
+    share: &tofu_resource_fabric::changes::NativeShare,
+    path: &str,
+    write: bool,
+) -> Result<Result<(), String>, RouteStorageError> {
+    const MISSING: &str = "The paired node no longer advertises this exact workspace share.";
+    let id = share.node_id.as_str();
+    let Some((node, _)) = read_node_row(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    let Some((observed, _)) = read_observation(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    if node["state"] != "active" || node["credentialId"].as_str() != Some(&observed.credential_id) {
+        return Ok(Err(MISSING.into()));
+    }
+    let now = now_millis() as f64 / 1000.0;
+    let Some(root) = registered::declared_workspace_roots(&observed.manifest, now)
+        .iter().find(|root| root.id == share.root_id && root.path == path && root.filesystem_id == share.filesystem_id)
+    else {
+        return Ok(Err(MISSING.into()));
+    };
+    if write {
+        let (policy, _) = read_device_policy(routes, owner).await?;
+        if root.access != tofu_resource_fabric::discovery::RootAccess::ReadWrite
+            || ceiling_tiers(&policy, id)["write"] != true
+        {
+            return Ok(Err("The paired node and the Home must both allow writes to this workspace.".into()));
+        }
+    }
+    Ok(Ok(()))
 }
 
 async fn build_inventory(

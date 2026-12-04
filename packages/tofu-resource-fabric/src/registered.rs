@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
 pub const CONFIG_NAMESPACE: &str = "resource_fabric_config";
+pub const NATIVE_MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

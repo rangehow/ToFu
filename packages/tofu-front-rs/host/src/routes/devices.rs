@@ -9,15 +9,13 @@
 //!   a live desktop bridge poll is active within the liveness window)
 //! - `GET` / `HEAD` `/api/v4/desktop/device-waits`
 //! - `POST` `/api/v4/desktop/device-waits/{wait_id}/cancel`
-//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (falls through to Python while a
-//!   live desktop bridge poll is active within the liveness window)
-//! - `GET` / `HEAD` `/api/v4/desktop/devices` (falls through to Python while a
-//!   live desktop bridge poll is active within the liveness window)
+//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (registered nodes and native v3 presence)
+//! - `GET` / `HEAD` `/api/v4/desktop/devices` (native v3 agents and bridge credential metadata)
 //! - `GET` / `HEAD` `/api/v4/desktop/client-diag`
 //! - `POST` `/api/v4/desktop/client-diag`
 //! - `POST` `/api/v4/desktop/token`
 //! - `GET` / `HEAD` `/api/v4/desktop/build`
-//! - `GET` / `HEAD` `/api/v4/desktop/status` (local installer manifest)
+//! - `GET` / `HEAD` `/api/v4/desktop/status` (native presence and local installer manifest)
 //! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (RAW conditional/Range)
 //!
 //! Intentionally kept proxied to Python:
@@ -1305,98 +1303,14 @@ async fn handle_desktop_nodes(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let tenant_id = tenant_id_str(principal);
-
-    // Validate policy integrity identically to Python's `_node_listing`.
     if let Err(error) = read_device_policy(routes, owner).await {
         return v4_storage_problem(method, &error, path, request_id, false);
     }
-    let creds_raw = match list_bridge_credentials(routes, owner, &tenant_id).await {
-        Ok(items) => items,
+    let presence = match read_desktop_presence(routes, owner, &tenant_id_str(principal)).await {
+        Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let records = match list_node_records(routes, owner).await {
-        Ok(items) => items,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-
-    let mut cred_order: Vec<String> = Vec::new();
-    let mut cred_map: HashMap<String, Value> = HashMap::new();
-    for cred in creds_raw {
-        let Some(id) = cred.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let summary = json!({
-            "id": id,
-            "name": cred.get("name").cloned().unwrap_or(Value::Null),
-            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
-        });
-        if !cred_map.contains_key(id) {
-            cred_order.push(id.to_owned());
-        }
-        cred_map.insert(id.to_owned(), summary);
-    }
-
-    let by_id: HashMap<&str, &Map<String, Value>> = records
-        .iter()
-        .filter_map(|rec| {
-            rec.get("nodeId")
-                .and_then(Value::as_str)
-                .map(|id| (id, rec))
-        })
-        .collect();
-
-    let mut bound: HashSet<String> = HashSet::new();
-    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
-    for record in &records {
-        let predecessor = record
-            .get("predecessor")
-            .and_then(Value::as_str)
-            .and_then(|pred_id| by_id.get(pred_id))
-            .map(|pred| {
-                json!({
-                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
-                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
-                    "online": false,
-                })
-            });
-        let cred_id = record
-            .get("credentialId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !cred_id.is_empty() {
-            bound.insert(cred_id.to_owned());
-        }
-        if let Some(repl_cred_id) = record
-            .get("replacement")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("credentialId"))
-            .and_then(Value::as_str)
-        {
-            bound.insert(repl_cred_id.to_owned());
-        }
-        let credential = cred_map.get(cred_id);
-        let mut row = node_row_from_record(record, credential, predecessor);
-        if row["state"] == "active" {
-            if let Some(seen) = record["nodeId"].as_str().and_then(|node_id|
-                routes.resource_presence.last_seen(owner, node_id, cred_id)
-            ) {
-                row["last_seen"] = Value::from(seen as f64 / 1000.0);
-                row["online"] = Value::from(super::now_millis() - seen < LIVENESS_WINDOW_S * 1000);
-            }
-        }
-        nodes.push(row);
-    }
-
-    for cred_id in cred_order {
-        if !bound.contains(&cred_id) {
-            if let Some(cred) = cred_map.get(&cred_id) {
-                nodes.push(node_row_from_unbound_credential(cred));
-            }
-        }
-    }
-
-    v4_conditional_read_response(method, headers, &json!({"nodes": nodes}), request_id)
+    v4_conditional_read_response(method, headers, &json!({"nodes": presence.nodes}), request_id)
 }
 
 async fn handle_desktop_devices(
@@ -1410,14 +1324,12 @@ async fn handle_desktop_devices(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let tenant_id = tenant_id_str(principal);
-
-    let creds = match list_bridge_credentials(routes, owner, &tenant_id).await {
-        Ok(items) => items,
+    let presence = match read_desktop_presence(routes, owner, &tenant_id_str(principal)).await {
+        Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    let tokens: Vec<Value> = creds
+    let tokens: Vec<Value> = presence.credentials
         .into_iter()
         .map(|k| {
             let mut scopes: BTreeSet<String> = BTreeSet::new();
@@ -1442,7 +1354,7 @@ async fn handle_desktop_devices(
         method,
         headers,
         &json!({
-            "agents": [],
+            "agents": presence.agents,
             "tokens": tokens,
         }),
         request_id,
@@ -2839,82 +2751,143 @@ fn read_server_version(routes: &NativeRoutes) -> String {
         .unwrap_or_else(|| "0.0.0-dev".to_owned())
 }
 
-async fn collect_offline_nodes(
+struct DesktopPresence {
+    nodes: Vec<Value>,
+    agents: Vec<Value>,
+    credentials: Vec<Map<String, Value>>,
+    pending_commands: usize,
+    observed_at: f64,
+}
+
+async fn read_desktop_presence(
     routes: &NativeRoutes,
     owner: i64,
-    tenant_id: &str,
-) -> Result<(Vec<Value>, usize), RouteStorageError> {
-    let _ = read_device_policy(routes, owner).await?;
-    let creds_raw = list_bridge_credentials(routes, owner, tenant_id).await?;
-    let bridge_count = creds_raw.len();
-    let records = list_node_records(routes, owner).await?;
-
-    let mut cred_order: Vec<String> = Vec::new();
-    let mut cred_map: HashMap<String, Value> = HashMap::new();
-    for cred in creds_raw {
-        let Some(id) = cred.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let summary = json!({
-            "id": id,
-            "name": cred.get("name").cloned().unwrap_or(Value::Null),
-            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
-        });
-        if !cred_map.contains_key(id) {
-            cred_order.push(id.to_owned());
-        }
-        cred_map.insert(id.to_owned(), summary);
-    }
-
-    let by_id: HashMap<&str, &Map<String, Value>> = records
+    tenant: &str,
+) -> Result<DesktopPresence, RouteStorageError> {
+    let credentials = list_bridge_credentials(routes, owner, tenant).await?;
+    let credential_rows = credentials
         .iter()
-        .filter_map(|rec| {
-            rec.get("nodeId")
-                .and_then(Value::as_str)
-                .map(|id| (id, rec))
+        .filter_map(|credential| {
+            let id = credential.get("id")?.as_str()?;
+            Some((
+                id,
+                json!({
+                    "id": id,
+                    "name": credential.get("name"),
+                    "created_at": credential.get("created_at"),
+                }),
+            ))
         })
-        .collect();
+        .collect::<HashMap<_, _>>();
+    let records = list_node_records(routes, owner).await?;
+    // The retained node record is owner-keyed. Its current bridge credential
+    // is the tenant boundary, including for offline and pending nodes.
+    let records = records
+        .iter()
+        .filter(|record| {
+            record["credentialId"]
+                .as_str()
+                .is_some_and(|id| credential_rows.contains_key(id))
+        })
+        .collect::<Vec<_>>();
+    let observed_at = now_seconds();
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    let engine = &routes.desktop_commands.engine;
+    let mut by_binding = engine
+        .list_agents(observed_at, Some(&owner_scope))
+        .into_iter()
+        .filter_map(|agent| Some((agent["agent_id"].as_str()?.to_owned(), agent)))
+        .collect::<HashMap<_, _>>();
 
-    let mut bound: HashSet<String> = HashSet::new();
-    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
+    let mut live_by_node = HashMap::new();
+    let mut bindings = HashSet::new();
     for record in &records {
+        if record["state"] != "active"
+            || record
+                .get("conflict")
+                .is_some_and(|conflict| !conflict.is_null())
+        {
+            continue;
+        }
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        let binding = dispatch::CommandBinding::new(owner, tenant, node, credential);
+        if let Some(mut agent) = by_binding
+            .remove(&binding.agent_key)
+            .filter(|agent| agent["key_id"] == credential)
+        {
+            agent["agent_id"] = json!(node);
+            agent["user_id"] = json!(owner.to_string());
+            live_by_node.insert(node, agent);
+        }
+        bindings.insert(binding.agent_key);
+    }
+    let by_id = records
+        .iter()
+        .map(|record| {
+            (
+                record["nodeId"].as_str().expect("validated node identity"),
+                *record,
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut bound_credentials = HashSet::new();
+    let mut nodes = Vec::with_capacity(records.len());
+    let mut agents = Vec::new();
+    for record in records {
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        bound_credentials.insert(credential);
+        if let Some(replacement) = record
+            .get("replacement")
+            .and_then(|replacement| replacement["credentialId"].as_str())
+        {
+            bound_credentials.insert(replacement);
+        }
         let predecessor = record
             .get("predecessor")
             .and_then(Value::as_str)
-            .and_then(|pred_id| by_id.get(pred_id))
-            .map(|pred| {
-                json!({
-                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
-                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
-                    "online": false,
+            .and_then(|id| {
+                by_id.get(id).map(|record| {
+                    json!({"node_id":id,"name":record.get("name"),
+                    "online":live_by_node.get(id).is_some_and(|agent| agent["online"] == true)})
                 })
             });
-        let cred_id = record
-            .get("credentialId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !cred_id.is_empty() {
-            bound.insert(cred_id.to_owned());
-        }
-        if let Some(rep_cred) = record
-            .get("replacement")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("credentialId"))
-            .and_then(Value::as_str)
-        {
-            bound.insert(rep_cred.to_owned());
-        }
-        let cred = cred_map.get(cred_id);
-        nodes.push(node_row_from_record(record, cred, predecessor));
-    }
-    for id in cred_order {
-        if !bound.contains(&id) {
-            if let Some(cred) = cred_map.get(&id) {
-                nodes.push(node_row_from_unbound_credential(cred));
+        let mut row = node_row_from_record(record, credential_rows.get(credential), predecessor);
+        if let Some(agent) = live_by_node.get(node) {
+            for field in ["online", "last_seen", "version", "system", "share_roots"] {
+                row[field] = agent[field].clone();
             }
+            if agent["platform"]
+                .as_str()
+                .is_some_and(|platform| !platform.is_empty())
+            {
+                row["platform"] = agent["platform"].clone();
+            }
+            agents.push(agent.clone());
+        }
+        nodes.push(row);
+    }
+    for credential in &credentials {
+        let Some(id) = credential.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if bound_credentials.insert(id) {
+            nodes.push(node_row_from_unbound_credential(&credential_rows[id]));
         }
     }
-    Ok((nodes, bridge_count))
+
+    Ok(DesktopPresence {
+        nodes,
+        agents,
+        credentials,
+        pending_commands: engine.pending_commands_for_agents(&owner_scope, &bindings),
+        observed_at,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2947,10 +2920,17 @@ async fn handle_desktop_status(
     let visitor_arch = distribution::visitor_arch(ua, arch_hint);
 
     let tenant_id = tenant_id_str(principal);
-    let (nodes, bridge_count) = match collect_offline_nodes(routes, owner, &tenant_id).await {
-        Ok(pair) => pair,
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    }
+    let presence = match read_desktop_presence(routes, owner, &tenant_id).await {
+        Ok(presence) => presence,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
+    let connected = presence.agents.iter().any(|agent| agent["online"] == true);
+    let last_poll = presence.agents.iter().filter_map(|agent| agent["last_seen"].as_f64())
+        .reduce(f64::max);
+    let seconds_ago = last_poll.map(|last| ((presence.observed_at - last).max(0.0) * 10.0).round() / 10.0);
 
     let host = headers
         .get(http::header::HOST)
@@ -2985,21 +2965,21 @@ async fn handle_desktop_status(
         method,
         headers,
         &json!({
-            "connected": false,
-            "last_poll": 0.0,
+            "connected": connected,
+            "last_poll": last_poll.unwrap_or(0.0),
             "visitor_os": visitor_os,
-            "secondsAgo": Value::Null,
-            "pending_commands": 0,
-            "agents": [],
-            "nodes": nodes,
-            "setup_state": "pair",
+            "secondsAgo": seconds_ago,
+            "pending_commands": presence.pending_commands,
+            "agents": presence.agents,
+            "nodes": presence.nodes,
+            "setup_state": if connected { "connected" } else { "pair" },
             "download_url": desktop_download_url(),
             "downloads": downloads,
             "server_version": server_version,
             "installers_refreshing": false,
             "server_url": server_url,
             "server_url_reachability": reachability,
-            "bridge_tokens_issued": bridge_count,
+            "bridge_tokens_issued": presence.credentials.len(),
             "server_bind": server_bind_class(),
         }),
         request_id,

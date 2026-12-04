@@ -202,6 +202,13 @@ keeps a durable node registry in its selected storage authority
   poll's transport facts (`route`, `rtt_ms`, `running`; never stored). Every
   registry change publishes the `devices.changed` wake hint.
 
+The native v4 status, node directory and devices list share a read projection
+from the v3 bridge engine. It pairs each current node record with its active
+bridge credential in the caller's tenant, then looks up that exact connection.
+The status reports the most recent matching poll and counts unsettled commands
+addressed to those current bindings. Replacing or removing a credential drops
+the previous connection from these reads immediately.
+
 The node side stops a link Tofu refused for good: 401 (revoked) and 409
 conflict/unregistered end that link's loop (`stop_on_refusal`) and mark the
 attachment `revoked` / `conflict` (a refused `duplicate_boot` twin leaves the

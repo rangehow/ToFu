@@ -1066,6 +1066,19 @@ fn valid_searx_url(url: &str) -> bool {
 
 /// Parse SearXNG JSON search response (`engines/searxng.py::_searxng_parse_json`).
 pub fn parse_searxng_json(json_text: &str, max_results: usize) -> Result<SearxngParsed, String> {
+    parse_web_result_envelope(json_text, max_results, "SearXNG")
+}
+
+/// Parse the Mwmbl v2 search result envelope.
+pub fn parse_mwmbl_json(json_text: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
+    Ok(parse_web_result_envelope(json_text, max_results, "Mwmbl")?.rows)
+}
+
+fn parse_web_result_envelope(
+    json_text: &str,
+    max_results: usize,
+    source: &str,
+) -> Result<SearxngParsed, String> {
     let data = json_lite::parse(json_text).map_err(|_| "invalid_json".to_string())?;
     let Some(items) = data.get_array("results") else {
         return Err("invalid_json_envelope".to_string());
@@ -1117,7 +1130,7 @@ pub fn parse_searxng_json(json_text: &str, max_results: usize) -> Result<Searxng
             title: truncate_chars(&normalize_ws(title), 200),
             snippet: truncate_chars(&normalize_ws(content), 500),
             url: url.to_string(),
-            source: "SearXNG".to_string(),
+            source: source.to_owned(),
             upstream_engines: upstream,
             engine_count,
             ..Default::default()

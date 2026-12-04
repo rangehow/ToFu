@@ -2498,9 +2498,31 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = consultation.is_none().then(|| {
-        super::tools::browser::BrowserTools::for_turn(&ctx.browser, &Value::Object(attempt_config.clone()))
-    }).flatten();
+    let web_search_enabled =
+        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
+    if !web_search_enabled {
+        if let Some(specs) = attempt_config
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+        {
+            specs.retain(|spec| !super::tools::web::is_search_spec(spec));
+        }
+    } else if ctx.mcp_client.is_some() || ctx.web_config.search_endpoint.is_some() {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            super::tools::web::advertise_search(specs);
+        }
+    }
+
+    let browser = consultation
+        .is_none()
+        .then(|| {
+            super::tools::browser::BrowserTools::for_turn(
+                &ctx.browser,
+                &Value::Object(attempt_config.clone()),
+            )
+        })
+        .flatten();
     if let Some(browser) = &browser {
         let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
         browser.advertise(ctx.owner_user_id, &mut specs);
@@ -2549,6 +2571,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         None => &provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
+    turn_web_cfg.search_enabled = web_search_enabled;
     if let Some(endpoint) = attempt_config
         .get("searchEndpoint")
         .or_else(|| attempt_config.get("search_endpoint"))

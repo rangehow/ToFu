@@ -1,0 +1,167 @@
+//! The owner-bound resident route into the common public search pipeline.
+
+use std::{path::PathBuf, sync::Arc};
+
+use futures::future::BoxFuture;
+use reqwest::{Request, RequestBuilder, Response};
+use serde_json::{json, Value};
+use tofu_search_native::host_search::strict_saved_skip_domains;
+use tofu_search_native::http_fetch::{
+    RuntimeConfig, SearchHttpTransport, SearchRequest, SearchRuntime,
+};
+use tofu_search_native::json_lite;
+
+use crate::errors::CallError;
+use crate::network::{NetworkClient, NetworkError};
+
+struct SearchNetwork(NetworkClient);
+
+impl SearchHttpTransport for SearchNetwork {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, (String, String)>> {
+        Box::pin(async move {
+            self.0
+                .send_authorized(
+                    request.url().as_str(),
+                    || {
+                        std::future::ready(request.try_clone().ok_or_else(|| {
+                            NetworkError::Authority("search request cannot be cloned".into())
+                        }))
+                    },
+                    |client, request| RequestBuilder::from_parts(client.clone(), request),
+                )
+                .await
+                .map_err(|error| match error {
+                    NetworkError::Http(error) if error.is_timeout() => {
+                        ("timeout".into(), "Search source timed out".into())
+                    }
+                    _ => (
+                        "network_error".into(),
+                        "Search source could not be reached through the shared network".into(),
+                    ),
+                })
+        })
+    }
+}
+
+pub(crate) struct ManagedSearch {
+    config_dir: PathBuf,
+    network: Arc<SearchNetwork>,
+}
+
+impl ManagedSearch {
+    pub(crate) fn new(config_dir: PathBuf, network: NetworkClient) -> Self {
+        Self {
+            config_dir,
+            network: Arc::new(SearchNetwork(network)),
+        }
+    }
+
+    pub(crate) async fn run(&self, params: &Value) -> Result<Value, CallError> {
+        let query = params["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() {
+            return Err(CallError::Invalid("Web search requires a query".into()));
+        }
+        let policy_error = || CallError::Error("Web search settings cannot be verified".into());
+        let settings = std::fs::read_to_string(self.config_dir.join("server_config.json"))
+            .map_err(|_| policy_error())?;
+        let settings = json_lite::parse(&settings).map_err(|_| policy_error())?;
+        let mut config = RuntimeConfig::from_env();
+        config.safety.skip_domains =
+            strict_saved_skip_domains(&settings).map_err(|_| policy_error())?;
+        config.safety.block_private_addresses = true;
+        config.safety.allow_private_hosts.clear();
+        let runtime = SearchRuntime::with_transport(config, self.network.clone())
+            .map_err(|_| CallError::Error("Web search transport could not start".into()))?;
+        let result = runtime
+            .web_search(&SearchRequest {
+                query: query.into(),
+                freshness: params["freshness"].as_str().unwrap_or_default().into(),
+                max_results: params["max_results"].as_i64().unwrap_or(6).clamp(1, 20) as usize,
+                content_budget_chars: params["content_budget_chars"]
+                    .as_u64()
+                    .map(|n| n.clamp(256, 200_000) as usize),
+                // This transport is for search provider requests. Candidate pages
+                // use the separate public or owner-browser read tool.
+                fetch_pages: false,
+                fetch_tool_name: "web_fetch".into(),
+                ..SearchRequest::default()
+            })
+            .await;
+        Ok(json!({
+            "output": result.formatted,
+            "is_error": matches!(result.diagnostics.reason.as_str(), "network_error" | "query_too_long"),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn provider_requests_keep_query_scope_on_the_exact_native_route() {
+        let config_dir = tempfile::tempdir().unwrap();
+        std::fs::write(config_dir.path().join("server_config.json"), "{}").unwrap();
+        let binding = crate::network::native::NativeNetworkBinding::for_process(
+            7,
+            config_dir.path().to_path_buf(),
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let wire = String::from_utf8(request).unwrap();
+            assert!(
+                wire.starts_with("GET /search?q=urban+water+quality&format=json&time_range=month "),
+                "{wire}"
+            );
+            let body = r#"{"results":[{"title":"Urban water quality","url":"https://utility.example/report","content":"Public water quality measurements"},{"title":"Urban water quality","url":"https://blocked.example/report","content":"Public water quality measurements"}]}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let mut config = RuntimeConfig {
+            searxng_url: Some(url),
+            ..RuntimeConfig::default()
+        };
+        // The loopback provider belongs to the fixture, not tool input.
+        config.safety.skip_domains.push("blocked.example".into());
+        let runtime = SearchRuntime::with_transport(
+            config,
+            Arc::new(SearchNetwork(binding.exact_client(None))),
+        )
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.web_search(&SearchRequest {
+                query: "urban water quality".into(),
+                freshness: "month".into(),
+                engines: vec!["SearXNG".into()],
+                fetch_pages: false,
+                ..SearchRequest::default()
+            }),
+        )
+        .await
+        .unwrap();
+        fixture.await.unwrap();
+        assert!(result.formatted.contains("https://utility.example/report"));
+        assert!(!result.formatted.contains("blocked.example"));
+        binding.close();
+    }
+}

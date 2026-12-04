@@ -27,9 +27,11 @@ pub mod formatting;
 pub mod fusion;
 pub mod host_search;
 pub mod html;
+#[cfg(feature = "http-runtime")]
 pub mod http_fetch;
 pub mod json_lite;
 pub mod lexical;
+#[cfg(feature = "http-runtime")]
 pub mod mcp_server;
 pub mod passages;
 pub mod providers_api;

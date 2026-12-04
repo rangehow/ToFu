@@ -1219,11 +1219,14 @@ impl SwarmSessionRegistry {
     }
 }
 
+use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
+
 // ── Owner-scoped Pending Human-Gate Registry ─────────────────────────────────
 
-type HumanGateCommit = Box<dyn Fn(&str) -> Result<(), super::ports::StoreError> + Send + Sync>;
+type HumanGateCommit = Box<dyn Fn(&str, Option<&LiveGuidanceCommand>) -> Result<Value, super::ports::StoreError> + Send + Sync>;
 
 struct HumanGateSlot {
+    target: Option<LiveGuidanceTarget>,
     commit: Option<HumanGateCommit>,
     cancel: CancelToken,
     answer: Mutex<Option<String>>,
@@ -1250,7 +1253,7 @@ impl PendingHumanGateRegistry {
         guidance_id: impl Into<String>,
         cancel: &CancelToken,
     ) -> Option<HumanGateWaiter> {
-        self.register_gate(owner_user_id, guidance_id.into(), cancel, None)
+        self.register_gate(owner_user_id, guidance_id.into(), cancel, None, None)
     }
 
     pub(crate) fn open_scoped_gate(
@@ -1258,9 +1261,10 @@ impl PendingHumanGateRegistry {
         owner_user_id: u64,
         guidance_id: String,
         cancel: &CancelToken,
+        target: Option<LiveGuidanceTarget>,
         commit: HumanGateCommit,
     ) -> Option<HumanGateWaiter> {
-        self.register_gate(owner_user_id, guidance_id, cancel, Some(commit))
+        self.register_gate(owner_user_id, guidance_id, cancel, target, Some(commit))
     }
 
     fn register_gate(
@@ -1268,6 +1272,7 @@ impl PendingHumanGateRegistry {
         owner_user_id: u64,
         guidance_id: String,
         cancel: &CancelToken,
+        target: Option<LiveGuidanceTarget>,
         commit: Option<HumanGateCommit>,
     ) -> Option<HumanGateWaiter> {
         let key = (owner_user_id, guidance_id);
@@ -1276,6 +1281,7 @@ impl PendingHumanGateRegistry {
             return None;
         };
         let slot = Arc::new(HumanGateSlot {
+            target,
             commit,
             cancel: cancel.clone(),
             answer: Mutex::new(None),
@@ -1307,9 +1313,33 @@ impl PendingHumanGateRegistry {
         guidance_id: &str,
         response: &str,
     ) -> Result<Option<Value>, super::ports::StoreError> {
+        self.answer_gate(owner_user_id, guidance_id, response, None)
+    }
+
+    /// Only the exact tenant and Turn registered by the running ask_human can receive this command.
+    pub fn answer_attended(
+        &self,
+        owner_user_id: u64,
+        guidance_id: &str,
+        response: &str,
+        command: &LiveGuidanceCommand,
+    ) -> Result<Option<Value>, super::ports::StoreError> {
+        self.answer_gate(owner_user_id, guidance_id, response, Some(command))
+    }
+
+    fn answer_gate(
+        &self,
+        owner_user_id: u64,
+        guidance_id: &str,
+        response: &str,
+        command: Option<&LiveGuidanceCommand>,
+    ) -> Result<Option<Value>, super::ports::StoreError> {
         let key = (owner_user_id, guidance_id.to_owned());
         let slot = self.gates.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         let Some(slot) = slot else { return Ok(None) };
+        if command.is_some_and(|command| !command.is_valid() || slot.target.as_ref() != Some(&command.target)) {
+            return Ok(None);
+        }
         let mut answer = slot.answer.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.gates.lock().unwrap_or_else(|e| e.into_inner())
             .get(&key).is_some_and(|active| Arc::ptr_eq(active, &slot));
@@ -1320,13 +1350,15 @@ impl PendingHumanGateRegistry {
             self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             return Ok(None);
         }
-        if let Some(commit) = &slot.commit {
-            commit(response)?;
-        }
+        let receipt = slot.commit.as_ref().map(|commit| commit(response, command)).transpose()?;
         self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         *answer = Some(response.to_owned());
         slot.answered.notify_all();
-        Ok(Some(json!({"resolved": true})))
+        Ok(Some(if command.is_some() {
+            json!({"resolved": true, "acceptance":receipt})
+        } else {
+            json!({"resolved": true})
+        }))
     }
 }
 
@@ -1899,6 +1931,11 @@ impl ControlHandler for ResidentControlHandler {
                     .get("response")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(command) = request.params.get("liveCommand") {
+                    let command: LiveGuidanceCommand = serde_json::from_value(command.clone()).map_err(|_| "invalid_request")?;
+                    return self.human_gates.answer_attended(request.owner_id, &request.task_id, response, &command)
+                        .map(|answer| answer.unwrap_or(Value::Null)).map_err(|error| error.code);
+                }
                 if let Some(res) =
                     self.human_gates
                         .answer_owned(request.owner_id, &request.task_id, response)
@@ -2124,8 +2161,9 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                 })
         }
         "guidance_answer" => {
-            params.len() == 1
-                && params
+            (params.len() == 1 || (params.len() == 2 && params.get("liveCommand").is_some_and(|value| {
+                serde_json::from_value::<LiveGuidanceCommand>(value.clone()).is_ok_and(|command| command.is_valid())
+            }))) && params
                     .get("response")
                     .and_then(Value::as_str)
                     .is_some_and(|r| {
@@ -2509,6 +2547,18 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                                     "control_refused" | "control_unavailable" | "control_failed"
                                         | "invalid_browser_poll" | "browser_upgrade_required" | "browser_bridge_unavailable"
                                 ) =>
+                            {
+                                (Value::Null, Some(code))
+                            }
+                            Ok(Err(code))
+                                if req.method == "guidance_answer"
+                                    && req.params.get("liveCommand").is_some()
+                                    && matches!(
+                                        code.as_str(),
+                                        "database_not_found" | "database_invalid_payload"
+                                            | "database_forbidden" | "database_conflict"
+                                            | "turn_projection_stale"
+                                    ) =>
                             {
                                 (Value::Null, Some(code))
                             }
@@ -3189,7 +3239,7 @@ mod tests {
         let commits = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::clone(&commits);
         let cancel = CancelToken::new();
-        let waiter = gates.open_scoped_gate(7, "scoped".into(), &cancel, Box::new(move |_| {
+        let waiter = gates.open_scoped_gate(7, "scoped".into(), &cancel, None, Box::new(move |_, _| {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(super::super::ports::StoreError {
                     code: "database_unavailable".into(),
@@ -3198,7 +3248,7 @@ mod tests {
                     not_dispatched: true,
                 });
             }
-            Ok(())
+            Ok(Value::Null)
         })).unwrap();
         assert!(gates.answer_owned(9, "scoped", "foreign").unwrap().is_none());
         assert_eq!(commits.load(Ordering::SeqCst), 0);

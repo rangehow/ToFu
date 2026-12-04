@@ -19,6 +19,15 @@ use crate::pyurl;
 use crate::safety::{is_bot_extracted_text, is_bot_protection_html, looks_like_login_wall};
 use crate::vertical_parsers::{decode_bing_redirect_url, unwrap_ddg_url, EngineRow};
 
+/// Extract the declared character encoding from a Content-Type header.
+pub fn parse_charset_from_ct(ct: &str) -> Option<String> {
+    ct.split(';').skip(1).find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        let value = value.trim().trim_matches(['"', '\'']);
+        (key.trim().eq_ignore_ascii_case("charset") && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
 // ═══════════════════════════════════════════════════════
 //  Charset Decoding (`decode_html_bytes`)
 // ═══════════════════════════════════════════════════════

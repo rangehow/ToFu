@@ -147,6 +147,12 @@ impl McpHostClient {
         &self.binary
     }
 
+    pub(crate) fn has_native_network(&self, owner: u64) -> bool {
+        self.native_network
+            .as_ref()
+            .is_some_and(|launch| launch.owner == owner)
+    }
+
     /// Record verified read-only MCP tools for `owner_user_id` (e.g. from `tool_safety`).
     pub fn set_verified_read_only_tools(&self, owner_user_id: u64, names: HashSet<String>) {
         self.read_only_tools

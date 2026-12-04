@@ -274,7 +274,9 @@ pub fn sqlite_record(
                 text("prefix") == Some(prefix.as_str())
                     && ["after_key", "before_key"].into_iter().all(|cursor| {
                         payload.get(cursor).is_none_or(|value| {
-                            value.as_str().is_some_and(|key| key.is_empty() || owned_node(key))
+                            value
+                                .as_str()
+                                .is_some_and(|key| key.is_empty() || owned_node(key))
                         })
                     })
             }
@@ -339,4 +341,144 @@ pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
         next[field] = expected[field].clone();
     }
     next == *expected
+}
+
+pub const REPLACE: &str = "native_desktop_replacement";
+pub const DEVICE_POLICY: &str = "desktop.device_policy.v1";
+pub const DEVICE_KINDS: [&str; 3] = ["computer", "server", "browser"];
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    pub node_id: String,
+    pub node_version: u64,
+    pub old_credential: String,
+    pub pending_credential: String,
+    pub tenant: String,
+    pub name: Option<String>,
+}
+
+impl Replacement {
+    pub fn valid(&self) -> bool {
+        let credential_id = |id: &str| !id.is_empty() && id.chars().count() <= 128;
+        node_id(&self.node_id)
+            && self.node_version > 0
+            && credential_id(&self.old_credential)
+            && credential_id(&self.pending_credential)
+            && self.old_credential != self.pending_credential
+            && self.tenant.chars().count() <= 256
+            && self
+                .name
+                .as_ref()
+                .is_none_or(|name| !name.is_empty() && name.chars().count() <= 80)
+    }
+
+    pub fn activate(&self, owner: u64, row: &Value, now: f64) -> Option<Value> {
+        let mut node = row["value"].clone();
+        let pending = node["replacement"].as_object()?.clone();
+        if row["version"] != self.node_version
+            || node["owner"] != owner
+            || node["nodeId"] != self.node_id
+            || node["state"] != "active"
+            || node["credentialId"] != self.old_credential
+            || !node["predecessor"].is_null()
+            || pending.get("credentialId")?.as_str()? != self.pending_credential
+        {
+            return None;
+        }
+        for field in [
+            "credentialId",
+            "fingerprint",
+            "platform",
+            "kind",
+            "pairedAt",
+        ] {
+            node[field] = pending.get(field)?.clone();
+        }
+        if let Some(name) = self.name.as_deref().or_else(|| {
+            pending
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+        }) {
+            node["name"] = json!(name);
+        }
+        node["confirmedAt"] = json!(now);
+        node["origin"] = json!("pairing");
+        node["replacement"] = Value::Null;
+        node["conflict"] = Value::Null;
+        Some(node)
+    }
+
+    pub fn bound(&self, owner: u64, id: &str, row: &Value) -> bool {
+        let binding = &row["value"];
+        binding["version"] == 1
+            && binding["owner"] == owner
+            && binding["credentialId"] == id
+            && binding["nodeId"] == self.node_id
+    }
+
+    pub fn usable_pending_credential(&self, value: &Value, now: f64) -> bool {
+        value["id"] == self.pending_credential
+            && value["scopes"] == json!(["agents:bridge"])
+            && value["disabled"] == false
+            && value["revoked_at"].is_null()
+            && (value["expires_at"].is_null()
+                || value["expires_at"]
+                    .as_f64()
+                    .is_some_and(|until| until > now))
+            && value["metadata"]["origin"] == "desktop_pairing"
+            && value["metadata"]["node_id"] == self.node_id
+    }
+
+    pub fn next_policy(&self, owner: u64, row: &Value) -> Option<(u64, Value)> {
+        let (version, mut policy) = if row.is_null() {
+            let defaults = DEVICE_KINDS
+                .into_iter()
+                .map(|kind| (kind.to_owned(), Value::Null))
+                .collect();
+            (
+                0,
+                json!({"version":1, "owner":owner, "ceilings":{}, "defaults":Value::Object(defaults)}),
+            )
+        } else {
+            (row["version"].as_u64()?, row["value"].clone())
+        };
+        if policy["version"] != 1
+            || policy["owner"] != owner
+            || !policy["ceilings"].is_object()
+            || !policy["defaults"].is_object()
+        {
+            return None;
+        }
+        reset_node_policy(policy.as_object_mut()?, &self.node_id);
+        Some((version, policy))
+    }
+}
+
+pub fn reset_node_policy(policy: &mut serde_json::Map<String, Value>, node_id: &str) {
+    if let Some(ceilings) = policy.get_mut("ceilings").and_then(Value::as_object_mut) {
+        ceilings.remove(node_id);
+    }
+    if let Some(defaults) = policy.get_mut("defaults").and_then(Value::as_object_mut) {
+        for target in defaults.values_mut() {
+            if target.as_str() == Some(node_id) {
+                *target = Value::Null;
+            }
+        }
+    }
+    policy.remove("last_ceiling_write");
+}
+
+pub fn sqlite_replacement(payload: &serde_json::Map<String, Value>, owner: u64) -> bool {
+    payload.get("namespace").and_then(Value::as_str) == Some(RECORDS)
+        && payload
+            .get("user_id")
+            .is_none_or(|id| id.as_u64() == Some(owner))
+        && payload
+            .keys()
+            .all(|key| matches!(key.as_str(), "namespace" | "user_id" | REPLACE))
+        && payload
+            .get(REPLACE)
+            .is_some_and(|value| value["tenant"] == "")
 }

@@ -510,7 +510,7 @@ ORDER BY created_at DESC, id DESC"
     Ok(Value::Array(rows.iter().map(credential_document).collect::<OpResult<_>>()?))
 }
 
-fn credential_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let credential_id = required_text(payload, "credential_id", 128)?;
     let row = session.fetch_one(

@@ -133,3 +133,113 @@ pub(crate) fn redeem(
     serde_json::to_vec(&json!({"owner_id": owner, "fingerprint": fingerprint}))
         .map_err(io::Error::other)
 }
+
+pub(crate) fn replace(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    input: &tofu_contracts::desktop_pairing::Replacement,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    use tofu_contracts::desktop_pairing::DEVICE_POLICY;
+    let conflict = || io::Error::new(io::ErrorKind::WouldBlock, "Desktop replacement changed");
+    let tenant = transaction.tenant_id();
+    let owner = transaction.owner_user_id();
+    let get = |transaction: &mut AuthorityTransaction,
+               namespace: &str,
+               logical_key: &str|
+     -> io::Result<Value> {
+        let key = record_key(tenant, owner, namespace, logical_key)?;
+        match versioned_document::get(database, transaction, &key, namespace, logical_key)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            None => Ok(Value::Null),
+        }
+    };
+    let put = |transaction: &mut AuthorityTransaction,
+               namespace: &str,
+               logical_key: &str,
+               value: &Value,
+               version| {
+        versioned_document::put(
+            database,
+            transaction,
+            PutRequest {
+                key: record_key(tenant, owner, namespace, logical_key)?,
+                namespace: namespace.to_owned(),
+                logical_key: logical_key.to_owned(),
+                value_json: serde_json::to_vec(value).map_err(io::Error::other)?,
+                expected_version: Some(version),
+                updated_at_ms: now_ms,
+            },
+        )
+    };
+    let node_key = format!("{owner}:{}", input.node_id);
+    let policy_key = owner.to_string();
+    let now = now_ms as f64 / 1000.0;
+    let node = input
+        .activate(owner, &get(transaction, NODES, &node_key)?, now)
+        .ok_or_else(conflict)?;
+    let (policy_version, policy) = input
+        .next_policy(owner, &get(transaction, DEVICE_POLICY, &policy_key)?)
+        .ok_or_else(conflict)?;
+    let old_key = format!("{owner}:{}", input.old_credential);
+    let pending_key = format!("{owner}:{}", input.pending_credential);
+    let old_binding = get(transaction, NODE_CREDENTIALS, &old_key)?;
+    if (!old_binding.is_null() && !input.bound(owner, &input.old_credential, &old_binding))
+        || !input.bound(
+            owner,
+            &input.pending_credential,
+            &get(transaction, NODE_CREDENTIALS, &pending_key)?,
+        )
+    {
+        return Err(conflict());
+    }
+    let boundary = Boundary {
+        owner_user_id: owner,
+        tenant_label: input.tenant.clone(),
+    };
+    let pending = credential::get(database, transaction, &boundary, &input.pending_credential)?
+        .ok_or_else(conflict)?;
+    let pending = serde_json::from_slice(&pending).map_err(io::Error::other)?;
+    if !input.usable_pending_credential(&pending, now) {
+        return Err(conflict());
+    }
+    let old = credential::get(database, transaction, &boundary, &input.old_credential)?
+        .ok_or_else(conflict)?;
+    let old: Value = serde_json::from_slice(&old).map_err(io::Error::other)?;
+    if !old["scopes"]
+        .as_array()
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
+    {
+        return Err(conflict());
+    }
+    let revoked = credential::revoke(database, transaction, &boundary, &input.old_credential, now)?;
+    let revoked: Value = serde_json::from_slice(&revoked).map_err(io::Error::other)?;
+    if revoked["revoked"] != true {
+        return Err(conflict());
+    }
+    put(transaction, NODES, &node_key, &node, input.node_version)?;
+    put(
+        transaction,
+        DEVICE_POLICY,
+        &policy_key,
+        &policy,
+        policy_version,
+    )?;
+    if !old_binding.is_null() {
+        let deleted = versioned_document::delete(
+            database,
+            transaction,
+            record_key(tenant, owner, NODE_CREDENTIALS, &old_key)?,
+            NODE_CREDENTIALS,
+            &old_key,
+            Some(old_binding["version"].as_u64().ok_or_else(conflict)?),
+        )?;
+        let deleted: Value = serde_json::from_slice(&deleted).map_err(io::Error::other)?;
+        if deleted["deleted"] != true {
+            return Err(conflict());
+        }
+    }
+    serde_json::to_vec(&json!({
+        "node_id":input.node_id, "state":"active", "revoked_credentials":[input.old_credential], "disconnected":[]
+    })).map_err(io::Error::other)
+}

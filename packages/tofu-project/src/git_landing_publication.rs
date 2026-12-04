@@ -243,7 +243,11 @@ fn finish(
     // path again immediately before its atomic replacement.
     for (step, expected) in current_steps {
         let path = string(step, "path")?;
-        if cl_read_current(top, path, false)?["fingerprint"] != expected["fingerprint"] {
+        let observed = cl_read_current(top, path, false)?;
+        // Installing one new file may create the missing directory observed
+        // for a later sibling. The sibling is still safe while its leaf is absent.
+        let still_missing = expected["kind"] == "missing" && observed["kind"] == "missing";
+        if !still_missing && observed["fingerprint"] != expected["fingerprint"] {
             return Ok(conflicts(vec![path.into()]));
         }
         cl_apply_steps(top, std::slice::from_ref(step), std::process::id())?;
@@ -651,6 +655,25 @@ mod tests {
         assert!(!top.join(".git").join(PENDING).exists());
         let retry = land(top, "topic", &std::env::vars().collect()).unwrap();
         assert_eq!(retry["status"], "already-merged", "{retry}");
+    }
+
+    #[test]
+    fn landing_creates_multiple_files_in_a_new_directory() {
+        let dir = fixture();
+        let top = dir.path();
+        git(top, &["switch", "topic"]);
+        fs::create_dir_all(top.join("created/nested")).unwrap();
+        fs::write(top.join("created/nested/first"), "one").unwrap();
+        fs::write(top.join("created/nested/second"), "two").unwrap();
+        git(top, &["add", "created"]);
+        git(top, &["commit", "-qm", "create new files"]);
+        git(top, &["switch", "main"]);
+
+        let receipt = land(top, "topic", &std::env::vars().collect()).unwrap();
+        assert_eq!(receipt["status"], "landed", "{receipt}");
+        assert_eq!(fs::read_to_string(top.join("created/nested/first")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(top.join("created/nested/second")).unwrap(), "two");
+        assert!(!top.join(".git").join(PENDING).exists());
     }
 
     #[test]

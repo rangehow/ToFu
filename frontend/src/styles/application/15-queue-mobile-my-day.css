@@ -865,14 +865,21 @@
   .modal .modal-actions{flex-wrap:wrap}
   .modal .btn{padding:var(--space-3) var(--space-5);font-size:var(--font-size-lg);flex:1;min-width:0}
 
-  /* Settings panel — stack tabs on top for mobile */
+  /* Settings panel — use the same named destinations in a native picker. */
   .settings-panel{width:100%;max-width:100%;max-height:var(--vh100,100dvh);height:var(--vh100,100dvh);box-shadow:none;border-width:0;padding-bottom:env(safe-area-inset-bottom,0px)}
   .settings-body{flex-direction:column}
-  .settings-tabs{flex-direction:row;width:100%;min-width:0;border-right:none;border-bottom:1px solid var(--s-line);padding:var(--space-2);overflow-x:auto;overflow-y:hidden}
-  .settings-tab-group{display:none}
-  .settings-tab{padding:7px 10px;font-size:var(--font-size-xs)}
-  .settings-tab span{display:none}
-  .settings-tab svg{margin:0}
+  .settings-tabs{
+    width:100%;min-width:0;flex-shrink:0;border-right:0;
+    border-bottom:var(--control-edge-inset) solid var(--s-line);
+    padding:var(--space-2) var(--space-4);overflow:visible
+  }
+  .settings-tab-group,.settings-tab{display:none}
+  .settings-tab-select{
+    display:block;width:100%;min-height:var(--control-h-lg);
+    padding:0 var(--space-3);border:var(--s-border);border-radius:var(--s-radius);
+    background:var(--s-white);color:var(--s-ink);font:inherit;font-size:var(--font-size-xl)
+  }
+  .settings-tab-select:focus-visible{outline:none;box-shadow:var(--focus-ring)}
   .settings-content{padding:var(--space-4)}
   .settings-panel .theme-picker{grid-template-columns:repeat(3,1fr)}
     .stg-field-grid{grid-template-columns:1fr}

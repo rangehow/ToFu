@@ -261,13 +261,18 @@ try {
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) resolve
  * through the eager registry; every target entry point lazy-loads itself. */
 registerAction('jumpToPage', jumpToPage);
-/* Classic welcome Studio Launchpad cards lazy-load their declarative lit-html surface on new-chat mount. */
-const loadStudio = () => import('./application-shell/studio-launchpad');
-const loadStudioSurface = () => import('./surfaces/studio-launchpad');
-registerAction('launchStudioCard', (cardId: unknown) => { void loadStudio().then(m => m.launchStudioCard(cardId)); });
-setRuntimeService('mountStudioLaunchpad', (host: HTMLElement | null) => {
-  if (host) void loadStudioSurface().then(m => { if (host.isConnected) m.mountStudioLaunchpadSurface(host); });
-});
+/* The welcome shortcuts share one lazy surface for the life of the shell. */
+const mountStudioLaunchpad = (host: HTMLElement | null) => {
+  if (host && !host.dataset.surface) {
+    void import('./surfaces/studio-launchpad').then(m => {
+      if (host.isConnected) m.mountStudioLaunchpadSurface(host);
+    });
+  }
+};
+setRuntimeService('mountStudioLaunchpad', mountStudioLaunchpad);
+if (document.getElementById('welcome')?.getClientRects().length) {
+  mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
+}
 /* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
 let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
 const loadConvRefs = () => (convRefsPromise ??= import('./surfaces/conv-refs'));

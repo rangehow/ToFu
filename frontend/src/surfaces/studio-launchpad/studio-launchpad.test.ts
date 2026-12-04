@@ -13,11 +13,9 @@ describe('StudioLaunchpadSurface', () => {
     document.body.appendChild(host);
 
     const onLaunchCard = vi.fn();
-    const onOpenEdition = vi.fn();
     const handle = mountStudioLaunchpadSurface(host, {
       t: key => `[${key}]`,
       onLaunchCard,
-      onOpenEdition,
       language: 'zh',
     });
 
@@ -34,8 +32,7 @@ describe('StudioLaunchpadSurface', () => {
     cards[1].click();
     expect(onLaunchCard).toHaveBeenCalledWith('paper');
 
-    host.querySelector<HTMLButtonElement>('.welcome-studio-edition-link')!.click();
-    expect(onOpenEdition).toHaveBeenCalledTimes(1);
+    expect(cards[1].textContent?.trim()).toBe('[topbar.paper]');
 
     // Re-mounting same host patches incrementally without rebuilding card DOM identity
     const firstCardNode = cards[0];

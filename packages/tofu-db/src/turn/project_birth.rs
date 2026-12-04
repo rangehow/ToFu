@@ -484,3 +484,49 @@ fn request_brief(row: &Value) -> io::Result<&str> {
         .filter(|brief| !brief.trim().is_empty())
         .ok_or_else(|| conflict("Missing project consultation brief"))
 }
+
+/// Fence a public queue operation to the immutable owner-bound birth receipt.
+pub(super) fn check_queue_association(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attempt: &Map<String, Value>,
+    conversation_id: &str,
+    expected_assignment: &str,
+    tenant: &Value,
+) -> io::Result<()> {
+    let refusal = || conflict("Project consultation is no longer the staged association");
+    let config = attempt.get("_config").ok_or_else(refusal)?;
+    let admission = &config[ADMISSION];
+    let owner = transaction.owner_user_id();
+    let project = admission["projectPath"].as_str().ok_or_else(refusal)?;
+    if admission["assignmentId"] != expected_assignment
+        || admission["owner"] != owner
+        || admission["tenant"] != *tenant
+        || admission["recipientId"] != conversation_id
+        || config[CONSULTATION].as_str().is_none()
+    {
+        return Err(refusal());
+    }
+    let key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    let assignment_key = format!("{key}:assignments:{expected_assignment}");
+    let receipt_key = format!("{key}:birth_receipts:{expected_assignment}");
+    let (row, _) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
+        .ok_or_else(refusal)?;
+    let (receipt, _) = record(database, transaction, contract::DOCUMENTS, &receipt_key)?
+        .ok_or_else(refusal)?;
+    let execution = json!({"turnId":attempt["turnId"],"attemptId":attempt["attemptId"]});
+    if receipt["execution"] != execution
+        || row["execution"] != execution
+        || row["id"] != expected_assignment
+        || row["grant"]["owner"] != owner
+        || row["grant"]["tenant"] != *tenant
+        || row["grant"]["revision"] != admission["revision"]
+        || row["grant"]["revoked"] != false
+        || row["request"]["projectPath"] != project
+        || row["request"]["recipientId"] != conversation_id
+        || config[CONSULTATION] != request_fingerprint(&row["request"])
+    {
+        return Err(refusal());
+    }
+    Ok(())
+}

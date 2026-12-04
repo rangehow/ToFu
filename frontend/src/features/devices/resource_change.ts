@@ -46,6 +46,10 @@ export function openResourceChange(
       renderWorkspaceMigration(current);
       return;
     }
+    if (intent.operation === 'move_service' || intent.operation === 'rollback_service') {
+      renderServiceEndpoint(current);
+      return;
+    }
     body.append(el('h3', '', intent.operation === 'register_ssh'
       ? t('devicesPage.fabric.addSshTitle') : t('devicesPage.change.registerService')));
     const facts = el('dl', 'devices-drawer__facts');
@@ -66,21 +70,8 @@ export function openResourceChange(
     }
     fact(t('devicesPage.wizard.name'), intent.name || (intent.operation === 'register_ssh' ? intent.host : ''));
     body.append(facts);
-    const status = el('p', 'devices-muted', t(settlementLabel[current.state]));
-    status.setAttribute('role', 'status');
-    body.append(status);
-    const reviewable = current.state === 'awaiting_confirmation' || current.state === 'applying';
-    if (!reviewable) return;
-    body.append(el('p', 'devices-muted', t(intent.operation === 'register_ssh' && intent.workspace_root
-      ? 'devicesPage.change.readOnly' : 'devicesPage.change.registrationOnly')));
-    if (current.can_confirm && store.client.confirmResourceChange) {
-      body.append(createButton({
-        label: t(current.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
-        variant: 'primary', disabled: busy, onClick: () => void confirm(),
-      }));
-    } else {
-      body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
-    }
+    renderApproval(current, t(intent.operation === 'register_ssh' && intent.workspace_root
+      ? 'devicesPage.change.readOnly' : 'devicesPage.change.registrationOnly'));
   }
 
   function renderWorkspaceMigration(change: ResourceChange): void {
@@ -105,6 +96,40 @@ export function openResourceChange(
     } else {
       rows.push([t('devicesPage.change.workspaceMoveId'), intent.change_id]);
     }
+    renderFacts(rows);
+    if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
+    renderApproval(change, t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview'));
+  }
+
+  function renderServiceEndpoint(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_service' && intent.operation !== 'rollback_service') return;
+    const movement = change.service_endpoint;
+    const moving = intent.operation === 'move_service';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveService' : 'devicesPage.change.rollbackService')));
+    const rows: [string, string][] = [];
+    if (movement) {
+      rows.push(
+        [t('devicesPage.resources.service'), movement.service_id],
+        [t('devicesPage.change.workspaceSource'), movement.source],
+        [t('devicesPage.change.workspaceTarget'), movement.target],
+        [t('devicesPage.change.serviceReadiness'), movement.readiness_endpoint],
+      );
+    } else if (moving) {
+      rows.push(
+        [t('devicesPage.resources.service'), intent.service_id],
+        [t('devicesPage.change.serviceUrl'), intent.endpoint],
+      );
+      if (intent.health_endpoint) rows.push([t('devicesPage.change.serviceReadiness'), intent.health_endpoint]);
+    } else {
+      rows.push([t('devicesPage.change.serviceMoveId'), intent.change_id]);
+      if (intent.health_endpoint) rows.push([t('devicesPage.change.serviceReadiness'), intent.health_endpoint]);
+    }
+    renderFacts(rows);
+    renderApproval(change, t('devicesPage.change.serviceMoveReview'));
+  }
+
+  function renderFacts(rows: readonly [string, string][]): void {
     const facts = el('dl', 'devices-drawer__facts');
     for (const [label, value] of rows) {
       const row = el('div', 'devices-drawer__fact');
@@ -112,12 +137,14 @@ export function openResourceChange(
       facts.append(row);
     }
     body.append(facts);
+  }
+
+  function renderApproval(change: ResourceChange, description: string): void {
     const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
-    if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
     if (change.state !== 'awaiting_confirmation' && change.state !== 'applying') return;
-    body.append(el('p', 'devices-muted', t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview')));
+    body.append(el('p', 'devices-muted', description));
     if (change.can_confirm && store.client.confirmResourceChange) {
       body.append(createButton({
         label: t(change.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),

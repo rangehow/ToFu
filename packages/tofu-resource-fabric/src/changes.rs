@@ -7,7 +7,8 @@ use crate::{
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     migration::{TreeVersion, WorkspaceMove},
     path::RootPath,
-    ResourceId, WorkspaceId,
+    service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
+    ResourceId, ServiceId, WorkspaceId,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,17 @@ pub enum ChangeIntent {
     },
     RollbackWorkspace {
         change_id: String,
+    },
+    MoveService {
+        service_id: ServiceId,
+        endpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        health_endpoint: Option<String>,
+    },
+    RollbackService {
+        change_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        health_endpoint: Option<String>,
     },
     RegisterService {
         name: String,
@@ -90,6 +102,28 @@ pub enum Settlement {
     },
     WorkspaceMigration {
         migration: WorkspaceMigration,
+    },
+    ServiceEndpoint {
+        change: ServiceEndpointChange,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum ServiceEndpointChange {
+    Switching {
+        approver: String,
+        cutover: ServiceCutover,
+        config: Map<String, Value>,
+    },
+    Applied {
+        approver: String,
+        cutover: ServiceCutover,
+        revision: i64,
+    },
+    Conflict {
+        approver: String,
+        cutover: ServiceCutover,
     },
 }
 
@@ -203,6 +237,9 @@ impl ChangeIntent {
             Self::MoveWorkspace { .. } | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
             }
+            Self::MoveService { .. } | Self::RollbackService { .. } => {
+                Err("A service cutover uses the readiness and config authority.".into())
+            }
             Self::RegisterSsh {
                 host,
                 user,
@@ -257,18 +294,7 @@ impl ChangeIntent {
             }
             Self::RegisterService { name, endpoint } => {
                 let name = validate_name(name)?;
-                let url = url::Url::parse(endpoint.trim())
-                    .map_err(|_| "Provide an absolute HTTP(S) service URL.")?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || url.as_str().len() > 2048
-                {
-                    return Err("Provide an HTTP(S) endpoint without credentials, query parameters or a fragment.".into());
-                }
+                let url = service_endpoint(endpoint)?;
                 let id = id_for("service", url.as_str());
                 Ok(Registration {
                     field: "service_nodes",
@@ -293,6 +319,30 @@ impl ChangeIntent {
             return Ok(json!({"intent": self}));
         }
         match self {
+            Self::MoveService {
+                service_id,
+                endpoint,
+                health_endpoint,
+            } => {
+                ServiceId::parse(service_id.as_str()).map_err(|error| error.message)?;
+                let target = ServiceTarget::new(endpoint, health_endpoint.as_deref())?;
+                return Ok(json!({"resource_id":service_id, "intent":{
+                    "operation":"move_service", "service_id":service_id, "endpoint":target.endpoint,
+                    "health_endpoint":target.readiness,
+                }}));
+            }
+            Self::RollbackService {
+                change_id,
+                health_endpoint,
+            } if valid_change_id(change_id) => {
+                if let Some(health) = health_endpoint {
+                    service_endpoint(health)?;
+                }
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackService { .. } => {
+                return Err("Use the ID of an applied service cutover.".into())
+            }
             Self::MoveWorkspace {
                 workspace_id,
                 alias,
@@ -333,7 +383,9 @@ impl ChangeIntent {
             }
             Self::PrepareColab { .. }
             | Self::MoveWorkspace { .. }
-            | Self::RollbackWorkspace { .. } => unreachable!("handled before registration"),
+            | Self::RollbackWorkspace { .. }
+            | Self::MoveService { .. }
+            | Self::RollbackService { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -413,6 +465,11 @@ impl ChangeRecord {
                 WorkspaceMigration::Applied { revision, .. } => ("applied", Some(revision)),
                 WorkspaceMigration::Conflict { .. } => ("needs_reconciliation", None),
             },
+            Settlement::ServiceEndpoint { change } => match change {
+                ServiceEndpointChange::Switching { .. } => ("applying", None),
+                ServiceEndpointChange::Applied { revision, .. } => ("applied", Some(revision)),
+                ServiceEndpointChange::Conflict { .. } => ("needs_reconciliation", None),
+            },
             Settlement::Colab { allocation } => (
                 match allocation {
                     ColabAllocation::Offered { .. } => "colab_offered",
@@ -470,6 +527,17 @@ impl ChangeRecord {
                 "target_resource":placement.target.resource,
                 "version":version,
                 "reason":reason,
+            });
+        }
+        if let Settlement::ServiceEndpoint { change } = &self.settlement {
+            let cutover = match change {
+                ServiceEndpointChange::Switching { cutover, .. }
+                | ServiceEndpointChange::Applied { cutover, .. }
+                | ServiceEndpointChange::Conflict { cutover, .. } => cutover,
+            };
+            response["service_endpoint"] = json!({
+                "service_id":cutover.service, "source":cutover.before.endpoint,
+                "target":cutover.after.endpoint, "readiness_endpoint":cutover.after.readiness,
             });
         }
         Ok(response)

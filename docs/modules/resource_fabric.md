@@ -7,8 +7,10 @@ chat, `resource_query` reads registered resource identities and
 `resource_change` prepares reviews. Approved Colab allocations support isolated
 execution and transfers through `resource_execute`. Workspace bindings whose
 source and target are registered directories mounted on Home can be moved
-through the same resource review. Node-native transfer and service migration
-still require their own runtime wiring.
+through the same resource review. A registered external HTTP service can
+switch to a prepared endpoint and roll back under this review. Native-node
+transfer, OCI deployment, and model registry cutover have separate runtime
+owners.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -501,6 +503,32 @@ stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
 leave a private `.tofu-migration-*` directory beside the target.
+
+### Switching a prepared external service endpoint
+
+Ask in chat to move the existing service ID to the new HTTP(S) URL.
+`move_service` accepts the destination and an optional `health_endpoint` on
+the same origin. The review displays both addresses. The owner confirms
+before Home performs a GET readiness check. The shared outbound authority
+uses its owner-scoped route, sends no service credential, and returns any
+redirect as an unready result. A successful response allows the existing
+resource config CAS to publish the new endpoint. The service and node IDs,
+grants, and dependency links retain their identities. A failed check leaves
+the current endpoint active, and repeating confirmation checks the same URL.
+
+`rollback_service` takes the applied change ID, with an optional readiness URL
+on the original origin. It checks that the applied endpoint is still current,
+probes the original destination, and publishes the original URL. A later
+cutover requires its own rollback review. The operation manages references
+to already-running services. Deploying an image or stopping a running service
+requires its runtime owner.
+
+Replacing the registration was rejected because it would change resource
+identity and dependent references. Accepting operator-reported readiness
+alone was rejected in favor of a real request through the same outbound
+authority. The persisted record contains the approved source and destination
+and the cutover revision. The exact candidate config is retained while the
+cutover awaits settlement, and a replay recovers its receipt by command ID.
 
 ## Verification and limits
 

@@ -60,7 +60,7 @@ impl RouteSpec {
 
 /// Original process values, before the Settings override. This is a snapshot
 /// so a plan never combines incompatible settings and environment decisions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProxyEnvironment {
     http: Option<String>,
     https: Option<String>,
@@ -120,10 +120,21 @@ impl NetworkRoutePolicy {
         registered_direct_hosts: impl IntoIterator<Item = String>,
         topology_generation: u64,
     ) -> Result<Self, RoutePolicyError> {
-        let bytes = std::fs::read(config_dir.join("server_config.json"))
-            .map_err(|_| RoutePolicyError::SettingsUnavailable)?;
-        let settings: Value =
-            serde_json::from_slice(&bytes).map_err(|_| RoutePolicyError::InvalidSettings)?;
+        let settings = read_settings(config_dir)?;
+        Self::from_settings(
+            &settings,
+            environment,
+            registered_direct_hosts,
+            topology_generation,
+        )
+    }
+
+    pub(super) fn from_settings(
+        settings: &Value,
+        environment: ProxyEnvironment,
+        registered_direct_hosts: impl IntoIterator<Item = String>,
+        topology_generation: u64,
+    ) -> Result<Self, RoutePolicyError> {
         let settings = settings
             .as_object()
             .ok_or(RoutePolicyError::InvalidSettings)?;
@@ -297,6 +308,12 @@ impl NetworkRoutePolicy {
         }
         Ok(routes)
     }
+}
+
+pub(super) fn read_settings(config_dir: &Path) -> Result<Value, RoutePolicyError> {
+    let bytes = std::fs::read(config_dir.join("server_config.json"))
+        .map_err(|_| RoutePolicyError::SettingsUnavailable)?;
+    serde_json::from_slice(&bytes).map_err(|_| RoutePolicyError::InvalidSettings)
 }
 
 fn text(value: Option<&Value>) -> Result<Option<&str>, RoutePolicyError> {

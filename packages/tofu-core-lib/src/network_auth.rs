@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod route_health;
+pub mod route_service;
 pub mod route_specs;
 
 use std::collections::{BTreeMap, HashSet};

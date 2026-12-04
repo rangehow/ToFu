@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -76,8 +77,14 @@ pub struct ScheduledProbe<'a> {
 
 impl ScheduledProbe<'_> {
     pub fn response(&self, status: u16, latency_ms: Option<f64>) -> RouteObservation {
+        self.method.response(status, latency_ms)
+    }
+}
+
+impl ProbeMethod {
+    pub(super) fn response(self, status: u16, latency_ms: Option<f64>) -> RouteObservation {
         match status {
-            403 if self.method == ProbeMethod::SubscriptionPost => {
+            403 if self == Self::SubscriptionPost => {
                 RouteObservation::Failed(RouteFailure::PolicyBlocked)
             }
             407 => RouteObservation::Failed(RouteFailure::ProxyAuthentication),
@@ -95,11 +102,20 @@ pub struct AdmittedRoute<'a> {
     pub ticket: RequestTicket,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub struct RequestTicket {
-    origin: String,
-    id: String,
+    pub(super) origin: String,
+    pub(super) id: String,
     identity: [u8; 32],
     generation: u64,
+    binding_epoch: u64,
+    sequence: u64,
+}
+
+impl RequestTicket {
+    pub(super) fn matches_proxy_url(&self, proxy_url: Option<&str>) -> bool {
+        self.identity == proxy_identity(proxy_url)
+    }
 }
 
 pub struct ProbeTicket {
@@ -111,6 +127,8 @@ pub struct ProbeTicket {
 #[derive(Default)]
 struct Health {
     identity: [u8; 32],
+    binding_epoch: u64,
+    last_report_sequence: u64,
     reachable: bool,
     quality: u32,
     ewma_ms: Option<f64>,
@@ -189,7 +207,7 @@ struct OriginHealth {
 pub struct RouteHealth {
     origins: HashMap<String, OriginHealth>,
     generation: u64,
-    next_probe_id: u64,
+    next_sequence: u64,
     jitter: fn(Duration) -> Duration,
 }
 
@@ -199,7 +217,7 @@ impl RouteHealth {
         Self {
             origins: HashMap::new(),
             generation,
-            next_probe_id: 0,
+            next_sequence: 0,
             jitter,
         }
     }
@@ -260,21 +278,30 @@ impl RouteHealth {
             .iter()
             .filter(|route| distinct.insert(route.id.as_str()))
         {
-            let ticket = RequestTicket {
+            let mut ticket = RequestTicket {
                 origin: origin.clone(),
                 id: route.id.clone(),
                 identity: route_identity(route),
                 generation,
+                binding_epoch: 0,
+                sequence: 0,
             };
             let state = entry.routes.entry(route.id.clone()).or_default();
-            if state.identity != ticket.identity {
+            if state.identity != ticket.identity || state.binding_epoch == 0 {
+                self.next_sequence = self.next_sequence.checked_add(1).expect("route sequence");
                 *state = Health {
                     identity: ticket.identity,
+                    binding_epoch: self.next_sequence,
                     ..Health::default()
                 };
                 if entry.preferred == route.id {
                     entry.preferred.clear();
                 }
+            }
+            ticket.binding_epoch = state.binding_epoch;
+            if fixed || (state.reachable && !state.circuit_open(now)) {
+                self.next_sequence = self.next_sequence.checked_add(1).expect("route sequence");
+                ticket.sequence = self.next_sequence;
             }
             if fixed {
                 admission.routes.push(AdmittedRoute { route, ticket });
@@ -288,7 +315,7 @@ impl RouteHealth {
                 );
                 admission.routes.push(AdmittedRoute {
                     route,
-                    ticket: copy_ticket(&ticket),
+                    ticket: ticket.clone(),
                 });
             }
             let due = force_probe
@@ -298,11 +325,11 @@ impl RouteHealth {
                             now.saturating_duration_since(last) >= HEALTH_REFRESH
                         })));
             if due && state.inflight.is_none() {
-                self.next_probe_id = self
-                    .next_probe_id
+                self.next_sequence = self
+                    .next_sequence
                     .checked_add(1)
                     .expect("route probe ticket identity");
-                let probe_id = self.next_probe_id;
+                let probe_id = self.next_sequence;
                 state.inflight = Some(probe_id);
                 admission.probes.push(ScheduledProbe {
                     route,
@@ -357,6 +384,10 @@ impl RouteHealth {
         let Some((entry, state)) = self.report_target(&ticket) else {
             return false;
         };
+        if ticket.sequence <= state.last_report_sequence {
+            return false;
+        }
+        state.last_report_sequence = ticket.sequence;
         state.request_revision = state.request_revision.saturating_add(1);
         state.observe(observation, false, now, jitter);
         if !state.reachable && *entry == ticket.id {
@@ -403,7 +434,8 @@ impl RouteHealth {
         }
         let origin = self.origins.get_mut(&ticket.origin)?;
         let route = origin.routes.get_mut(&ticket.id)?;
-        (route.identity == ticket.identity).then_some((&mut origin.preferred, route))
+        (route.identity == ticket.identity && route.binding_epoch == ticket.binding_epoch)
+            .then_some((&mut origin.preferred, route))
     }
 
     fn evict_idle(&mut self, current: &str, now: Instant) {
@@ -428,15 +460,10 @@ impl RouteHealth {
     }
 }
 
-fn copy_ticket(ticket: &RequestTicket) -> RequestTicket {
-    RequestTicket {
-        origin: ticket.origin.clone(),
-        id: ticket.id.clone(),
-        identity: ticket.identity,
-        generation: ticket.generation,
-    }
+fn route_identity(route: &RouteSpec) -> [u8; 32] {
+    proxy_identity(route.proxy_url().map(Url::as_str))
 }
 
-fn route_identity(route: &RouteSpec) -> [u8; 32] {
-    Sha256::digest(route.proxy_url().map_or("", Url::as_str)).into()
+fn proxy_identity(proxy_url: Option<&str>) -> [u8; 32] {
+    Sha256::digest(proxy_url.unwrap_or_default()).into()
 }

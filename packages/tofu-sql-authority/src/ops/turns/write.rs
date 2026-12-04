@@ -1350,6 +1350,7 @@ fn attended_continue_checkpoint(
     anchor: &Obj,
     source_id: &Value,
     source: Option<&Row>,
+    principal: &Value,
 ) -> OpResult<String> {
     let unavailable = || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for Continue");
     let (Some(source_id), Some(source)) = (source_id.as_str(), source) else {
@@ -1363,6 +1364,19 @@ fn attended_continue_checkpoint(
         || public["projection"]["usageComplete"] == false
         || truthy(&public["settlement"]["error"]["unknownEffects"])
         || truthy(&public["projection"]["error"]["unknownEffects"])
+    {
+        return unavailable();
+    }
+    let Some(source_row) = fetch_attempt(session, &SqlValue::Text(source_id.into()))? else {
+        return unavailable();
+    };
+    let source_config = load(source_row.get("config_json"))?;
+    let source_identity = &source_config["_conversationExecutionIdentity"];
+    if source_identity["attended"] != true
+        || source_identity["principal"]["kind"] != "user"
+        || source_identity["principal"]["owner_user_id"] != principal["owner_user_id"]
+        || source_identity["principal"]["tenant_id"] != principal["tenant_id"]
+        || source_config.get("_projectDispatchAdmission").is_some()
     {
         return unavailable();
     }
@@ -1684,8 +1698,8 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
-    let checkpoint = if dispatch_principal.is_some() && operation == "continue" {
-        Some(attended_continue_checkpoint(session, &turn, &public, &anchor, &current_id, current.as_ref())?)
+    let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation == "continue") {
+        Some(attended_continue_checkpoint(session, &turn, &public, &anchor, &current_id, current.as_ref(), principal)?)
     } else {
         None
     };

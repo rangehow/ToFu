@@ -41,8 +41,9 @@ owned by `packages/tofu-front-rs/host/src/routes/`.
   fallback store or switch backends.
 - `src/manager.rs` reports the external `tofu-manager` supervisor; in-process
   restart/rollback is not implemented and must not be implied.
-- `TOFU_PUSH_SECRET` is refused because the WS `/api/push` door requires the
-  Python publish bridge; only the in-process `PushHub` wake path is composed.
+- The native `/api/push` socket authenticates through the front-host gate and
+  shares the in-process `PushHub` with the native routes. The composition
+  reports the current JSON-RPC lane availability in its boot report.
 
 ## Verification
 

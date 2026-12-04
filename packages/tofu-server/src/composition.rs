@@ -5,8 +5,7 @@
 //! - the storage-backed auth gate, conversation SSE owner and native domain
 //!   routes when an authority is configured, or fail-closed ports when it is
 //!   not;
-//! - one shared `PushHub` for native wake hints (the WS socket door needs the
-//!   Python publish bridge and is not composed);
+//! - one shared `PushHub` for native wake hints and authenticated WebSockets;
 //! - the [`ExecutionGate`] before native routing, backed by the composed
 //!   `tofu-execution-host` native owner;
 //! - an in-process [`Lifecycle`] and an explicit [`ManagerPort`] whose default
@@ -40,13 +39,6 @@ use tofu_execution_host::{
 };
 use tofu_front_host::routes::execution::TaskExecutionPort;
 use tofu_storage_client::StorageV2Client;
-
-/// Push truth for this composition: native wake delivery exists, the WS socket
-/// door does not (its only publisher bridge is Python).
-pub const PUSH_SOCKET_DOOR_REASON: &str =
-    "the WS /api/push socket door subscribes and publishes through the Python \
-     `tofu.push-bridge/v1`; this Rust-only composition keeps only the in-process \
-     wake hub, so TOFU_PUSH_SECRET is refused instead of silently ignored";
 
 /// Everything one server process owns, assembled and ready to bind.
 pub struct Composition {
@@ -148,6 +140,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host
         .with_standalone(true)
+        .with_native_push(Arc::clone(&push_hub))
         .with_auth(Arc::new(AuthGate::new(storage::auth_owner(
             &storage, owner_id,
         ))))
@@ -238,8 +231,8 @@ impl BootReport {
             "conversationSse": { "mounted": self.conversation_sse },
             "push": {
                 "wakeHub": true,
-                "socketDoor": false,
-                "reason": PUSH_SOCKET_DOOR_REASON,
+                "socketDoor": true,
+                "controlRpc": false,
             },
             "execution": {
                 "available": self.execution.available,
@@ -290,7 +283,7 @@ mod tests {
         assert_eq!(json["nativeRoutes"]["mounted"], true);
         assert_eq!(json["conversationSse"]["mounted"], false);
         assert_eq!(json["push"]["wakeHub"], true);
-        assert_eq!(json["push"]["socketDoor"], false);
+        assert_eq!(json["push"]["socketDoor"], true);
         assert_eq!(json["execution"]["available"], true);
         assert_eq!(json["execution"]["owner"], "native-core");
         assert_eq!(json["engine"]["available"], false);

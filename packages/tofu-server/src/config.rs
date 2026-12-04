@@ -3,9 +3,7 @@
 //! Every value is read from a named environment variable the retained
 //! application already publishes, or supplied by the binary's explicit CLI
 //! flag. There is intentionally no "proxy to Python" switch: a named upstream
-//! is a configuration error because this binary never proxies. Likewise a push
-//! socket secret is refused: the WS `/api/push` door requires the Python
-//! publish bridge, which this composition does not own.
+//! is a configuration error because this binary never proxies.
 //!
 //! Production launchers (`tofu-manager`, `tofu ctl`, `supervisor.sh`, the
 //! system-supervisord template and the Docker image) speak `PORT` /
@@ -50,8 +48,6 @@ pub enum ConfigError {
     InvalidBindHost(String),
     /// `PORT` is not a TCP port.
     InvalidPort(String),
-    /// `TOFU_FRONT_UPSTREAM` carried a URL this server must not imply it uses.
-    PushSocketRequiresBridge,
     /// This composition has no TLS listener; a TLS request must not silently
     /// become plaintext HTTP.
     TlsUnsupported(String),
@@ -86,12 +82,6 @@ impl std::fmt::Display for ConfigError {
                 formatter,
                 "{detail}; tofu-server composes plaintext HTTP only, and silently serving \
                  plaintext after a TLS request would downgrade the deployment"
-            ),
-            Self::PushSocketRequiresBridge => write!(
-                formatter,
-                "TOFU_PUSH_SECRET is set, but the WS /api/push socket door requires the Python \
-                 publish bridge, which this Rust-only composition does not own; unset the secret \
-                 until a native push publisher exists"
             ),
             Self::InvalidOwnerId(value) => {
                 write!(
@@ -145,12 +135,6 @@ impl ServerConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         if let Ok(raw) = std::env::var("TOFU_FRONT_UPSTREAM") {
             validate_upstream(&raw)?;
-        }
-        if std::env::var("TOFU_PUSH_SECRET")
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            return Err(ConfigError::PushSocketRequiresBridge);
         }
         validate_no_tls()?;
         let listen = resolve_listen()?;

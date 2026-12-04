@@ -111,7 +111,7 @@ builds one process from the existing owners:
 tofu-server
   ├─ tofu-front-host      HTTP transport, auth gate, native routes, conversation SSE
   ├─ tofu-storage-client  one loopback storage.v2 client shared by auth/SSE/routes
-  ├─ tofu-front-push      in-process PushHub for native wake hints
+  ├─ tofu-front-push      authenticated WebSockets and in-process PushHub
   ├─ tofu-execution-host  resident native task owner over the tofu-core-rs agent loop
   ├─ lifecycle            starting → ready → draining → stopped (monotonic)
   ├─ manager port         explicit external-supervisor boundary
@@ -175,10 +175,12 @@ cancel token and settle the Turn through its normal terminal path. The
 `ExecutionPort` preflight admits start/abort and returns a typed
 `501 execution_operation_unsupported` for the other execution routes; it never
 falls back to `503 execution_host_unavailable` once the native owner is
-composed, and no Python child is spawned. `/api/push` keeps only the
-in-process wake hub: the WS socket door needs the Python
-`tofu.push-bridge/v1`, so a configured `TOFU_PUSH_SECRET` is refused instead of
-being ignored. Restart/rollback remains with the external `tofu-manager`
+composed, and no Python child is spawned. The independent server upgrades
+`/api/push` after authenticating the owner in the front host. The socket
+shares the producers' in-process hub, routes subscriptions by owner and uses
+the native task port for chat aborts. The boot report exposes `controlRpc:
+false`; requests for JSON-RPC methods receive method-not-found until that
+session is composed. Restart/rollback remains with the external `tofu-manager`
 supervisor; the process reports `restartSupported: false` instead of acquiring
 manager duties it does not implement.
 

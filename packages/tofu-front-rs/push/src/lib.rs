@@ -1,12 +1,7 @@
-//! tofu-front-push: Phase 1e of `docs/RUST_REWRITE_EVIDENCE.md`, a standalone
-//! Rust `WS /api/push` multiplex library. No parent executable host or manifest
-//! is tracked under `packages/tofu-front-rs`; historical scratch-host integration
-//! does not establish current routing or runtime qualification.
-//!
-//! Responsibility when called by a host: manage the sockets passed to this
-//! library (subscriptions, lanes, keepalive, backpressure, release codes) with
-//! `PushHub` semantics. Python publishers use `hub.push_event` over the bridge;
-//! the tracked Python `/api/push` handler remains in `routes/push.py`.
+//! WebSocket multiplexing for `/api/push`: subscription routing, lanes,
+//! keepalive and release codes. The standalone host authenticates owners and
+//! passes them to `PushFrontDoor::handle_native`. The bridge variant can
+//! still run against an external peer speaking the original bridge protocol.
 //!
 //! Modules:
 //! - [`hub`]: subscription routing (`PushHub`).
@@ -17,7 +12,7 @@
 //! - [`python_json`]: byte-compatible `json.dumps` for Rust-built frames.
 //!
 //! Caller contract: a host integrating [`PushFrontDoor`] routes a request to
-//! [`PushFrontDoor::handle`] when [`PushFrontDoor::accepts`] holds and calls
+//! its configured admission path when [`PushFrontDoor::accepts`] holds and calls
 //! [`PushFrontDoor::shutdown`] when its shutdown trigger fires, before
 //! waiting for connections. Runs on the caller's tokio runtime; it spawns
 //! one task per socket and one for the bridge, and sizes no pool.
@@ -39,8 +34,11 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use rpc::{BridgeRpcLane, RpcLane};
-use socket::{admit, admit_request, serve_socket, websocket_config, PushTiming, PUSH_PATH};
+use rpc::{BridgeRpcLane, RpcLane, UnavailableRpcLane};
+use socket::{
+    admit, admit_request, serve_socket, websocket_config, AbortTask, Admitted, PushTiming,
+    PUSH_PATH,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -51,7 +49,7 @@ pub type PushBody = BoxBody<Bytes, hyper::Error>;
 
 pub struct PushFrontDoor {
     hub: Arc<PushHub>,
-    bridge: Arc<Bridge>,
+    bridge: Option<Arc<Bridge>>,
     rpc: Arc<dyn RpcLane>,
     timing: PushTiming,
     queue_capacity: usize,
@@ -87,7 +85,7 @@ impl PushFrontDoor {
     pub fn new(upstream: &str, secret_key: &str) -> Self {
         let hub = Arc::new(PushHub::new());
         Self {
-            bridge: Bridge::new(upstream, secret_key, Arc::clone(&hub)),
+            bridge: Some(Bridge::new(upstream, secret_key, Arc::clone(&hub))),
             hub,
             rpc: Arc::new(BridgeRpcLane),
             timing: PushTiming::default(),
@@ -99,7 +97,26 @@ impl PushFrontDoor {
         }
     }
 
-    /// Replace the default (Python-relayed) control-RPC lane.
+    /// Serve authenticated sockets backed by the existing in-process hub.
+    pub fn native(hub: Arc<PushHub>) -> Self {
+        Self {
+            hub,
+            bridge: None,
+            rpc: Arc::new(UnavailableRpcLane),
+            timing: PushTiming::default(),
+            queue_capacity: client::resolve_event_queue_capacity(
+                std::env::var("TOFU_PUSH_EVENT_QUEUE_CAPACITY")
+                    .ok()
+                    .as_deref(),
+            ),
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.bridge.is_none()
+    }
+
+    /// Replace the default control-RPC lane.
     pub fn with_rpc_lane(mut self, rpc: Arc<dyn RpcLane>) -> Self {
         self.rpc = rpc;
         self
@@ -134,18 +151,63 @@ impl PushFrontDoor {
                 .is_some_and(|version| version == "13")
     }
 
-    pub async fn handle(
-        &self,
-        mut request: Request<Incoming>,
-        peer: SocketAddr,
-    ) -> Response<PushBody> {
+    pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<PushBody> {
+        let Some(bridge) = &self.bridge else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
         let snapshot = admit_request(request.headers(), request.uri().query(), peer);
-        let admitted = match admit(&self.hub, &self.bridge, snapshot, self.queue_capacity).await {
+        let admitted = match admit(&self.hub, bridge, snapshot, self.queue_capacity).await {
             Ok(admitted) => admitted,
             Err(status) => {
                 return empty(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
             }
         };
+        self.upgrade(request, admitted)
+    }
+
+    /// The host supplies a validated owner and its permitted task-abort port.
+    pub fn handle_native(
+        &self,
+        request: Request<Incoming>,
+        owner: i64,
+        request_id: String,
+        abort_task: Option<AbortTask>,
+    ) -> Response<PushBody> {
+        if !self.is_native() || owner <= 0 {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        let subprotocol = request
+            .headers()
+            .get_all(SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|value| value.trim() == "tofu.push.v1")
+            .then(|| "tofu.push.v1".to_owned());
+        let client = Arc::new(client::PushClient::new(
+            owner.to_string(),
+            request_id,
+            self.queue_capacity,
+        ));
+        let Ok(id) = self
+            .hub
+            .register(Arc::clone(&client), self.hub.generation())
+        else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        self.upgrade(
+            request,
+            Admitted {
+                id,
+                client,
+                link: None,
+                abort_task,
+                subprotocol,
+            },
+        )
+    }
+
+    fn upgrade(&self, mut request: Request<Incoming>, admitted: Admitted) -> Response<PushBody> {
         let key = request
             .headers()
             .get("sec-websocket-key")
@@ -167,7 +229,7 @@ impl PushFrontDoor {
         }
         let upgrade = hyper::upgrade::on(&mut request);
         let hub = Arc::clone(&self.hub);
-        let bridge = Arc::clone(&self.bridge);
+        let bridge = self.bridge.clone();
         let rpc = Arc::clone(&self.rpc);
         let timing = self.timing;
         tokio::spawn(async move {
@@ -185,12 +247,13 @@ impl PushFrontDoor {
                     // The client vanished during the upgrade: release the
                     // registration exactly as a closed socket would.
                     admitted.client.disconnect();
-                    for change in hub.unregister(admitted.id) {
-                        admitted.link.send_mirror(&change);
+                    let changes = hub.unregister(admitted.id);
+                    if let Some(link) = admitted.link {
+                        for change in changes {
+                            link.send_mirror(&change);
+                        }
+                        link.send(serde_json::json!({"op": "close", "socket": admitted.id}));
                     }
-                    admitted
-                        .link
-                        .send(serde_json::json!({"op": "close", "socket": admitted.id}));
                 }
             }
         });

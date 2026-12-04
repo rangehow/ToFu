@@ -309,6 +309,91 @@ fn request_with_body(
 }
 
 #[test]
+fn debug_messages_projects_owned_storage_without_an_execution_host() {
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+
+    let directory = scratch("debug-messages");
+    let mut database = AuthorityDatabase::initialize(&directory.join("db")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let storage_protocol = NegotiatedProtocol {
+        protocol_version: PROTOCOL_VERSION,
+        schema_id: STORAGE_SCHEMA_VERSION,
+    };
+    let mut seed = |owner_id, operation: &str, command_id: &str, payload: Value| {
+        let request = Request {
+            correlation_id: [11; 16],
+            deadline_unix_ms: now + 60_000,
+            owner_id,
+            tenant_id: Some(1),
+            command_id: Some(command_id.to_owned()),
+            schema_id: STORAGE_SCHEMA_VERSION,
+            operation: operation.to_owned(),
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let scope = AuthenticatedScope { owner_id, tenant_id: Some(1) };
+        let admitted = admit_request(&request, storage_protocol, scope, now).unwrap();
+        execute_admitted_request(&mut database, admitted, now).unwrap();
+    };
+    seed(1, "turn.append_settled", "owned-debug-message", json!({
+        "conversation_id":"owned-debug","user_id":1,"command_id":"owned-debug-message",
+        "actor":"human","turn_id":"owned-debug-message",
+        "projection":{"content":"A saved owner message.","images":[{
+            "mediaType":"image/png","base64":"HIDDEN_IMAGE_BYTES"
+        }]},
+        "conversation_defaults":{"allowCreate":true,"settings":{"systemPrompt":"HIDDEN_OWNED_SETTING"}}
+    }));
+    seed(2, "turn.append_settled", "foreign-debug-message", json!({
+        "conversation_id":"foreign-debug","user_id":2,"command_id":"foreign-debug-message",
+        "actor":"human","turn_id":"foreign-debug-message",
+        "projection":{"content":"HIDDEN_FOREIGN_TRANSCRIPT"},
+        "conversation_defaults":{"allowCreate":true}
+    }));
+    seed(1, "conversation.create", "owned-empty-debug", json!({
+        "conv_id":"owned-empty-debug","user_id":1
+    }));
+    let authority = authority_with_database(Some(Arc::new(Mutex::new(database))));
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let url = "/api/v4/conversations/owned-debug/debug-messages?systemPrompt=Owner%20request";
+    let response = get(server.address, url);
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.to_ascii_lowercase().contains("cache-control: private, no-cache"));
+    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let snapshot = &body["data"];
+    assert_eq!(snapshot["approx"], true);
+    assert_eq!(snapshot["count"], 2);
+    assert_eq!(snapshot["messages"][0], json!({"role":"system","content":"Owner request"}));
+    assert_eq!(snapshot["messages"][1]["role"], "user");
+    assert!(snapshot["messages"][1]["content"].to_string().contains("A saved owner message."));
+    assert!(!response.contains("HIDDEN_"));
+
+    let head = request(server.address, "HEAD", url);
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
+    let empty = get(server.address, "/api/v4/conversations/owned-empty-debug/debug-messages");
+    assert!(empty.starts_with("HTTP/1.1 200 "), "{empty}");
+    let empty_body: Value = serde_json::from_str(empty.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(empty_body["data"]["messages"], json!([]));
+    assert_eq!(empty_body["data"]["count"], 0);
+    let foreign = get(server.address, "/api/v4/conversations/foreign-debug/debug-messages");
+    assert!(foreign.starts_with("HTTP/1.1 404 "), "{foreign}");
+    assert!(!foreign.contains("HIDDEN_FOREIGN_TRANSCRIPT"));
+    let seen = authority.seen.lock().unwrap();
+    assert!(seen.iter().any(|(operation, payload)| {
+        operation == "conversation.get"
+            && payload["conv_id"] == "owned-debug"
+            && payload["user_id"] == 1
+            && payload["derive_messages"] == true
+    }));
+    assert!(seen.iter().all(|(operation, _)| !matches!(
+        operation.as_str(), "turn.append_settled" | "turn.create_pair" | "record.put"
+    )));
+}
+
+#[test]
 fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
     let authority = fake_authority();
     let server = start_server("licensing", authority.port);

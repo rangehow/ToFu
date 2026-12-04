@@ -434,6 +434,14 @@ part of the generated foreground command retry policy. See
 
 Request Inspector discovers retained evidence through `GET /api/v4/tasks/by-conv/{conversationId}`. New turn-native rows come from the owner-filtered, metadata-only `turn.timing_trace.list` operation before any limit; its cursor query never selects trace JSON or message content and returns at most 100 attempts plus `hasMore`. Durable `task_results` remains the fallback for legacy/non-attempt tasks. Task detail is then read through `GET /api/v4/tasks/{taskId}/trace`, where a matching attempt is sufficient even after hot task-registry and event-retention expiry. Private task-result field-codec envelopes never cross this API: full legacy reads hydrate the original value, while compact replay may decode only the metadata/error or explicitly requested terminal fields it returns. `GET /api/v4/tasks/{taskId}/requests` folds ONE run's request rounds; a delegating run (Goal mode workers run as swarm agents) merges each `{taskId}#agent:{agentId}` child's rounds into the parent list. Merged rows carry `sourceTaskId`, and child request-list plus per-round payload/state/raw-archive reads MUST address that child task id — the parent's own event log holds no snapshots for rounds it delegated. Every inspector child route first verifies the authenticated owner against the durable parent and then verifies the exact child against persisted structural snapshot metadata; a string-shaped or foreign child ID is 404. Child merging is bounded to 32 streams per fold; if more valid children exist the response explicitly reports `coverage:partial` with `coverageReason:child-limit` rather than presenting the truncated list as complete. A run whose flow markers exist but whose round list is empty reports `coverage:full` (nothing ambiguous to disclose); `flow-untagged` requires actual untagged rows. The per-round endpoint matches the exact `(taskId, roundNum, turn, kind)` address. It restores one proxy-added percent-encoding layer only for minted `<phase>:<32-hex-token>` turns and `parent#agent:child` inspector streams; it never drops the turn filter to guess a different attempt. A confirmed absent or expired snapshot returns 404; an event-store read failure returns retryable 503. The browser must keep those outcomes distinct.
 
+`GET /api/v4/conversations/{id}/debug-messages` provides a read-only
+approximation from the owner's saved transcript and an optional explicit
+`systemPrompt` query parameter. It returns `messages`, `count`, `approx: true`
+and an empty `contextManifest`. The projection uses the shared wire
+normalization, masks inline media and credential fields in tool arguments,
+and omits provider replay data. Request Inspector owns captured per-round
+wires and manifests.
+
 The per-round payload may include `rawArchives` metadata for provider-bound
 request/response evidence. Bodies remain lazy: consumers read one bounded
 window through
@@ -1052,6 +1060,8 @@ the request body or resolving authentication. The worker job carries the
 admitted owner and tenant. Project and Worker
 bindings, external runtimes, media inputs, and active-lane injection have
 separate admission rules.
+Both storage authorities return an aborted receipt when Stop wins before
+Turn birth, without publishing a replay event or enqueuing a worker.
 
 The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
 the same authority while a resident job is queued or running. The reference

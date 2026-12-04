@@ -200,13 +200,29 @@ model request is bounded and honest about partial coverage:
 - `GET /api/v4/knowledge/documents/:id/content` — bounded parsed chunks; accepts
   `offset` and `limit`
 - `POST /api/v4/knowledge/documents/:id/reindex` — rerun the current parser
-- `DELETE /api/v4/knowledge/documents/:id` — remove index and stored source
+- `DELETE /api/v4/knowledge/documents/:id` — remove a library-only document or
+  remove the library membership of a shared document
 
 All endpoints require the normal API authentication policy.
 
 Upload, reindex, and delete return bounded metadata projections only; parsed
 body text is always read back through the bounded content endpoint. Composer
 attachment previews fetch it on demand instead of holding client-side copies.
+
+Native batch upload accepts the multipart fields `file` and `files` within
+the existing 32 MiB request limit. The response includes a metadata-only
+success or error for each file and the current library view. Repeated
+source bytes reuse the owner's existing index and original. Uploading an
+existing draft publishes it in the library. A previously submitted
+attachment becomes shared so its conversation keeps access. The original
+can be downloaded through the returned owner-scoped `sourceUrl`.
+
+A document used in an ordinary Turn becomes shared in the submission
+transaction if it already belongs to the library. Removing a shared document
+from the library preserves its source, index and Turn references. Deleting a
+library-only document checks its scope again inside storage before removing
+the index and stored files. Drafts and attachment-only documents have no
+library membership to delete.
 
 Native reindex reopens the original within the selected user's source
 directory and checks the saved byte length and SHA-256 before parsing. The

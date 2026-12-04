@@ -3,7 +3,9 @@
 use super::*;
 use crate::routes::optional_str;
 use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
-use tofu_orchestration::engine_runtime::{execute_control_flow, plan_text_role_flow, ControlFlowRunError};
+use tofu_orchestration::engine_runtime::{
+    execute_control_flow, plan_text_role_chain, plan_text_role_flow, ControlFlowRunError,
+};
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
 use tofu_orchestration::specs::MAX_RUN_INPUT_LENGTH;
@@ -75,17 +77,26 @@ pub(super) async fn handle(
             return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
         }
         Err(ControlFlowRunError::RequiresResidentExecutor) => {
-            if let Ok(role) = plan_text_role_flow(&definition, &input) {
-                let response = if durable {
-                    super::durable_role::start(
+            let single_role = plan_text_role_flow(&definition, &input).ok();
+            if durable {
+                use super::durable_role::RolePlan;
+                let plan = single_role.map(RolePlan::Single).or_else(|| {
+                    plan_text_role_chain(&definition, &input).ok()
+                        .filter(|chain| chain.has_branches() || chain.node_ids().len() > 1)
+                        .map(RolePlan::Chain)
+                });
+                if let Some(plan) = plan {
+                    if let Some(response) = super::durable_role::start(
                         routes, method, path, owner_id, tenant, &source, &orch_id, &input,
-                        created_by, role, request_id,
-                    ).await
-                } else {
-                    super::text_role::start(
-                        routes, method, path, owner_id, tenant, &source, role, request_id,
-                    ).await
-                };
+                        created_by, plan, request_id,
+                    ).await {
+                        return response;
+                    }
+                }
+            } else if let Some(role) = single_role {
+                let response = super::text_role::start(
+                    routes, method, path, owner_id, tenant, &source, role, request_id,
+                ).await;
                 if let Some(response) = response {
                     return response;
                 }

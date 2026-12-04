@@ -777,6 +777,9 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let Some(row) = row else { return Ok(Value::Null) };
     let status = col_str(&row, "status")?;
     let job_kind = col_str(&row, "task_kind")?;
+    let chain_role = matches!(job_kind.as_str(), tofu_contracts::orchestration_role_chain::JOB_KIND
+        | tofu_contracts::orchestration_role_chain::FIRST_EDGE_JOB_KIND)
+        && tofu_contracts::orchestration_role_chain::task_identity(&task_id).is_some();
     let role = job_kind == crate::ops::workflows::text_role::TASK_KIND
         && crate::ops::workflows::text_role::is_task_id(&task_id);
     if role {
@@ -797,7 +800,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && (job_kind == "conversation-attempt" || role);
+    let domain_cancel = queued && (job_kind == "conversation-attempt" || role || chain_role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;
@@ -830,6 +833,15 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
 }
 
 fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| {
+        task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
+    }) {
+        return fail("database_protocol_error", "Orchestration role chain jobs finish with graph settlement");
+    }
+    complete_job(session, payload)
+}
+
+pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;

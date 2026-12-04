@@ -74,6 +74,14 @@ pub trait TaskExecutionPort: Send + Sync {
         false
     }
 
+    fn supports_durable_orchestration_role_chain(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn supports_durable_orchestration_first_edge_branch(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
         _billing: Option<&CompactionBilling>,

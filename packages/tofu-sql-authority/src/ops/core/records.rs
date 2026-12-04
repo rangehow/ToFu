@@ -1678,7 +1678,8 @@ pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) 
     }
     let row = session.fetch_one(
         "SELECT 1 AS x FROM storage_records WHERE namespace=? \
-         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
+         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+         AND record_key NOT LIKE 'orchestration-role-step:%' AND \
          json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') LIMIT 1",
         &params!["task_results"],
     )?;
@@ -1702,7 +1703,8 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
         let rows = session.fetch_all(
             "SELECT record_key, value_json, version FROM storage_records \
              WHERE namespace=? AND record_key>? \
-             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
+             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+             AND record_key NOT LIKE 'orchestration-role-step:%' AND \
              json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') ORDER BY record_key LIMIT ?",
             &params!["task_results", &after_key, 8i64.min(scan_limit - scanned)],
         )?;

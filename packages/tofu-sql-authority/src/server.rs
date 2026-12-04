@@ -449,6 +449,8 @@ impl Server {
                     if !self.read_only_preview {
                         health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
                         health["ownerScopedOrchestrationRoleExecution"] = json!(1);
+                        health["ownerScopedOrchestrationRoleChain"] = json!(1);
+                        health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
                     }
                 }
                 if let Some(pipeline) = self.backend.logical_outbox() {

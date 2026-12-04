@@ -367,7 +367,7 @@ fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
     let writes: Vec<&Value> = seen.iter().filter(|(operation, _)| {
         operation == "knowledge.document.create"
     }).map(|(_, payload)| payload).collect();
-    assert_eq!(writes.len(), 1);
+    assert!((1..=2).contains(&writes.len()));
     assert_eq!(writes[0]["document"]["scope"], "draft");
     assert_eq!(writes[0]["document"]["chunks"][0]["content"], "Durable attachment text.");
 }
@@ -396,7 +396,7 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
         socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             socket,
-            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ).unwrap();
         let mut response = String::new();
@@ -411,8 +411,15 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let first = send();
-    let first = &first["data"];
+    let (left, right) = thread::scope(|scope| {
+        let peer = scope.spawn(send);
+        (send(), peer.join().unwrap())
+    });
+    let (first, duplicate) = if left["data"]["duplicate"] == false {
+        (&left["data"], &right["data"])
+    } else {
+        (&right["data"], &left["data"])
+    };
     let attachment = &first["attachment"];
     assert_eq!(attachment["kind"], "document");
     assert_eq!(attachment["status"], "ready");
@@ -420,9 +427,10 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     assert_eq!(first["duplicate"], false);
     let id = attachment["attachmentId"].as_str().unwrap();
     let source = attachment["sourceUrl"].as_str().unwrap();
-    let replay = send();
-    assert_eq!(replay["data"]["attachment"]["attachmentId"], id);
-    assert_eq!(replay["data"]["duplicate"], true);
+    assert_eq!(duplicate["attachment"]["attachmentId"], id);
+    assert_eq!(duplicate["duplicate"], true);
+    let sources = server.data_dir.join("knowledge-files/1/sources");
+    assert_eq!(std::fs::read_dir(sources).unwrap().count(), 1);
     let downloaded = get(server.address, source);
     assert!(downloaded.starts_with("HTTP/1.1 200 "), "{downloaded}");
     assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, original);

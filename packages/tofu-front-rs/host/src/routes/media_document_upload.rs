@@ -11,8 +11,8 @@ use tofu_knowledge_studio::knowledge::{chunking::chunk_document, ingest, tokeniz
 use super::media::{attachment_ref, is_safe_basename, knowledge_source_root};
 use super::multipart::parse_multipart;
 use super::{
-    http_idempotency_command_id, now_seconds, random_hex, sha256_hex, v4_bad_request,
-    v4_internal_error, v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRoutes,
+    now_seconds, random_hex, sha256_hex, v4_bad_request, v4_internal_error, v4_json_response,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 
@@ -172,13 +172,9 @@ pub(super) async fn upload(
             request_id,
         );
     };
-    let receipt = http_idempotency_command_id(
-        "knowledge.document.media.create",
-        owner,
-        &digest,
-        headers,
-        request_id,
-    );
+    // Storage deduplicates independent uploads by owner and content digest.
+    // Transport retries replay the same candidate, including its source path.
+    let receipt = format!("composer-document:{id}");
     let document_id = id.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         prepare_document(&root, &name, &part.data, &digest, &document_id)

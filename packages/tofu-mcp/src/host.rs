@@ -195,7 +195,7 @@ impl Host {
                 }
             }
             #[cfg(feature = "native-network")]
-            "channel_pending_delivery_plan" => {
+            "channel_pending_delivery_plan" | "channel_pending_observations_append" => {
                 if params
                     .as_object()
                     .is_none_or(|fields| fields.keys().any(|key| key != "owner_user_id"))
@@ -208,7 +208,7 @@ impl Host {
                     CallError::Error("Channel delivery plan requires an owner-bound worker".into())
                 })?;
                 worker
-                    .pending_delivery_plan()
+                    .pending_delivery_plan(method == "channel_pending_observations_append")
                     .await
                     .map_err(|_| CallError::Error("Pending channel delivery unavailable".into()))
             }

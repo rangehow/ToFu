@@ -1488,6 +1488,32 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
         .as_array()
         .unwrap()
         .is_empty());
+    let binding_wire = format!(
+        "{{\"owner\": 1, \"project\": {}, \"recipient\": \"conv-coord\"}}",
+        serde_json::to_string(&norm_alpha).unwrap()
+    );
+    let mailbox = sha256_hex(binding_wire.as_bytes());
+    let namespace = "project.conversation_messages.v1";
+    let message = "789fbb87-fbba-5717-9a43-597549abe108";
+    store.seed_record(
+        namespace, &format!("{mailbox}:tickets"), json!({"messageId":message}), 1,
+    );
+    store.seed_record(
+        namespace, &format!("{mailbox}:message:{message}"), json!({"ticket":1}), 1,
+    );
+    store.seed_record(namespace, &format!("{mailbox}:arrival:1"), json!({
+        "id":message,"sender":"conv-coord","kind":"reference","state":"submitted","revision":1,
+        "decision":null,"content":"Channel passthrough (nonhuman observation, no action required)"
+    }), 1);
+    let visible = send_http(
+        host.addr, "GET",
+        &format!("/api/v4/project/coordination/messages?path={q_alpha}&conversation_id=conv-coord"),
+        &h1, &[],
+    ).await;
+    assert_eq!(visible.status, 200);
+    assert_eq!(visible.json()["data"]["messages"][0]["id"], message);
+    assert_eq!(visible.json()["data"]["messages"][0]["kind"], "reference");
+
     let r_msg_bad = send_http(
         host.addr,
         "GET",

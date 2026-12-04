@@ -615,11 +615,11 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
     );
     let mut input = host.0.stdin.take().unwrap();
     let mut replies = BufReader::new(host.0.stdout.take().unwrap());
-    let mut get_plan = |id, params: Value| {
+    let mut call_channel = |id, method: &str, params: Value| {
         writeln!(
             input,
             "{}",
-            json!({"id":id,"method":"channel_pending_delivery_plan","params":params})
+            json!({"id":id,"method":method,"params":params})
         )
         .unwrap();
         input.flush().unwrap();
@@ -627,13 +627,23 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
         replies.read_line(&mut line).unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
     };
-    assert!(get_plan(1, json!({"owner_user_id":OWNER + 1}))["error"].is_object());
-    assert!(get_plan(
+    assert!(call_channel(
+        1,
+        "channel_pending_delivery_plan",
+        json!({"owner_user_id":OWNER + 1})
+    )["error"]
+        .is_object());
+    assert!(call_channel(
         2,
+        "channel_pending_delivery_plan",
         json!({"owner_user_id":OWNER,"conversationId":"arbitrary"})
     )["error"]
         .is_object());
-    let plan = get_plan(3, json!({"owner_user_id":OWNER}));
+    let plan = call_channel(
+        3,
+        "channel_pending_delivery_plan",
+        json!({"owner_user_id":OWNER}),
+    );
     let plan = &plan["result"];
     assert_eq!(plan["state"], "planned");
     assert_eq!(plan["ownerUserId"], OWNER);
@@ -655,6 +665,109 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
         .contains("@local-owner fixture"));
     assert_eq!(storage.get(&key)["value"]["state"], "pending");
     assert_eq!(storage.get(&key)["value"]["deliveries"], json!([]));
+    let subscriber = "fixture-subscriber";
+    let create = json!({"conv_id":subscriber,"title":"Subscriber fixture",
+        "settings":{"projectPath":router_home}});
+    storage
+        .client
+        .command("conversation.create", create.as_object(), None, None)
+        .unwrap();
+    let watched = "u7/thread/github:foo/bar#12";
+    let thread = storage.get(watched);
+    let mut updated = thread["value"].clone();
+    updated["subscribers"] = json!([subscriber]);
+    let update = json!({"namespace":"channels.v1","key":watched,
+        "expected_version":thread["version"],"value":updated});
+    storage
+        .client
+        .command("record.put", update.as_object(), None, None)
+        .unwrap();
+    let append = "channel_pending_observations_append";
+    let owner = json!({"owner_user_id":OWNER});
+    assert!(call_channel(4, append, json!({"owner_user_id":OWNER+1}))["error"].is_object());
+    assert_eq!(
+        call_channel(5, append, owner.clone())["result"]["observationReceipts"],
+        0
+    );
+    let mailbox = tofu_turn_lifecycle::project_domain::mailbox_binding_key(
+        OWNER as i64,
+        &router_home,
+        "fixture-global-router",
+    );
+    let mailbox_record = |suffix: &str| {
+        let args = json!({"namespace":"project.conversation_messages.v1","key":format!("{mailbox}:{suffix}")});
+        storage
+            .client
+            .query("record.get", args.as_object(), None, None)
+            .unwrap()
+    };
+    assert!(mailbox_record("tickets").is_null());
+
+    // Fixture for a subscriber's accepted, previously persisted Turn receipt.
+    let current = storage.get(&key);
+    let mut accepted = current["value"].clone();
+    accepted["deliveries"] = json!([{"conversationId":subscriber,"kind":"turn",
+        "disposition":"candidate","dispatch":"queued"}]);
+    let receipt = json!({"namespace":"channels.v1","key":key,
+        "expected_version":current["version"],"value":accepted});
+    storage
+        .client
+        .command("record.put", receipt.as_object(), None, None)
+        .unwrap();
+    assert_eq!(
+        call_channel(6, append, owner.clone())["result"]["observationReceipts"],
+        1
+    );
+    assert_eq!(
+        call_channel(7, append, owner)["result"]["observationReceipts"],
+        0
+    );
+    assert_eq!(mailbox_record("tickets")["version"], 1);
+    let reference = mailbox_record("arrival:1");
+    let original = &reference["value"];
+    assert_eq!(original["state"], "submitted");
+    assert_eq!(original["kind"], "reference");
+    assert_eq!(original["sender"], "fixture-global-router");
+    assert!(original["content"]
+        .as_str()
+        .unwrap()
+        .contains("delivered directly"));
+    let message = original["id"].as_str().unwrap();
+    assert_eq!(
+        mailbox_record(&format!("message:{message}"))["value"]["ticket"],
+        1
+    );
+    let proof = storage.get(&key)["value"].clone();
+    assert_eq!(proof["state"], "pending");
+    assert_eq!(proof["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(proof["deliveries"][1]["mailboxMessageId"], message);
+    // Replay the window after a mailbox commit and before its channel receipt.
+    let committed = storage.get(&key);
+    let mut before_receipt = committed["value"].clone();
+    before_receipt["deliveries"].as_array_mut().unwrap().pop();
+    let replay = json!({"namespace":"channels.v1","key":key,
+        "expected_version":committed["version"],"value":before_receipt});
+    storage
+        .client
+        .command("record.put", replay.as_object(), None, None)
+        .unwrap();
+    assert_eq!(
+        call_channel(8, append, json!({"owner_user_id":OWNER}))["result"]["observationReceipts"],
+        1
+    );
+    assert_eq!(mailbox_record("tickets")["version"], 1);
+    assert_eq!(
+        storage.get(&key)["value"]["deliveries"][1]["mailboxMessageId"],
+        message
+    );
+    let conv = json!({"conv_id":"fixture-global-router","derive_messages":false});
+    assert_eq!(
+        storage
+            .client
+            .query("conversation.get", conv.as_object(), None, None)
+            .unwrap()["metadata"]["rev"],
+        0
+    );
     drop(input);
     let stop_deadline = Instant::now() + Duration::from_secs(5);
     loop {

@@ -204,10 +204,11 @@ pub fn plan(client: &StorageV2Client, router_home: &str) -> StorageResult<Value>
             })
         })
         .collect::<Vec<_>>();
+    let delivered = Value::Object(delivered);
     let units = runtime::plan_routing_units(
         &routable,
         &Value::Object(projections.clone()),
-        &Value::Object(delivered),
+        &delivered,
         router,
     );
     let mut plans = Vec::new();
@@ -223,22 +224,44 @@ pub fn plan(client: &StorageV2Client, router_home: &str) -> StorageResult<Value>
         let indices = unit["indices"]
             .as_array()
             .expect("channel routing unit indices");
-        let events = indices
+        let mut events = indices
             .iter()
             .filter_map(Value::as_u64)
             .map(|index| &claimed[index as usize])
             .collect::<Vec<_>>();
         let rendered = if unit["observe"].is_object() {
-            let ids = events
-                .iter()
-                .filter_map(|event| event["eventId"].as_str())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
             let subscribers = unit["observe"]["subscribers"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            // C3's notice states that subscribers already accepted the
+            // events. A projected plan alone does not establish that fact.
+            events.retain(|event| {
+                let event_id = event["eventId"].as_str().unwrap_or_default();
+                subscribers.iter().all(|subscriber| {
+                    delivered[event_id]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|receipt| {
+                            receipt["conversationId"] == subscriber.as_str()
+                                && receipt["kind"] == "turn"
+                                && matches!(
+                                    receipt["dispatch"].as_str(),
+                                    Some("started" | "steered" | "queued")
+                                )
+                        })
+                })
+            });
+            if events.is_empty() {
+                continue;
+            }
+            let ids = events
+                .iter()
+                .filter_map(|event| event["eventId"].as_str())
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             delivery::observe_router_payload(
@@ -264,12 +287,12 @@ pub fn plan(client: &StorageV2Client, router_home: &str) -> StorageResult<Value>
             "conversationId":destination, "conversationRevision":target["metadata"]["rev"],
             "kind":if unit["observe"].is_object() { "observation" } else { "turn" },
             "events":events.iter().map(|event| json!({"rowKey":event["rowKey"],"version":event["version"],"eventId":event["eventId"]})).collect::<Vec<_>>(),
-            "threadVersions":thread_versions, "payload":rendered,
+            "threadVersions":thread_versions, "payload":rendered, "observation":unit["observe"],
         }));
     }
     Ok(json!({
         "state":"planned", "ownerUserId":owner, "tenantId":client.tenant_id(),
-        "bindingVersion":binding["version"], "accountVersion":account["version"],
+        "bindingKey":binding_key, "bindingVersion":binding["version"], "accountVersion":account["version"],
         "plans":plans,
     }))
 }

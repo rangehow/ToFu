@@ -159,6 +159,22 @@ pub fn require_conversation_publication_claim(
     terminal: bool,
     drain_entered: bool,
 ) -> OpResult<()> {
+    require_publication_claim(session, attempt_id, task_id, user_id, proof, terminal, drain_entered, false)
+}
+
+/// The typed SQL connection owns an owner-only worker session. Tenant jobs
+/// cannot publish through that session, even with their exact lease witness.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn require_publication_claim(
+    session: &Session<'_>,
+    attempt_id: &str,
+    task_id: &str,
+    user_id: i64,
+    proof: &Value,
+    terminal: bool,
+    drain_entered: bool,
+    owner_only: bool,
+) -> OpResult<()> {
     let parsed = match proof {
         Value::Null => None,
         Value::Object(map) => {
@@ -181,7 +197,7 @@ pub fn require_conversation_publication_claim(
         _ => return fail("database_protocol_error", "Invalid worker publication claim"),
     };
     if task_id != format!("conversation-attempt:{attempt_id}") {
-        if parsed.is_some() {
+        if parsed.is_some() || owner_only {
             return fail("database_conflict", "Attempt has no durable worker binding");
         }
         return Ok(());
@@ -189,10 +205,13 @@ pub fn require_conversation_publication_claim(
     let Some((worker_id, fence)) = parsed else {
         return fail("database_conflict", "Durable attempt requires a worker claim");
     };
-    let row = session.fetch_one(
-        "SELECT task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, request_digest, status, priority, available_at_ms, claim_owner, lease_deadline_ms, lease_authority_epoch, fencing_token, attempt_no, heartbeat_at_ms, cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms FROM storage_worker_jobs WHERE task_id=? AND user_id=?",
-        &params![task_id, user_id],
-    )?;
+    let sql = "SELECT task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, request_digest, status, priority, available_at_ms, claim_owner, lease_deadline_ms, lease_authority_epoch, fencing_token, attempt_no, heartbeat_at_ms, cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms FROM storage_worker_jobs WHERE task_id=? AND user_id=?";
+    let parameters = params![task_id, user_id];
+    let row = if owner_only {
+        session.fetch_one_for_update(sql, &parameters)?
+    } else {
+        session.fetch_one(sql, &parameters)?
+    };
     let lease = session.worker_lease_authority()?;
     let epoch_ok =
         lease.epoch.len() == 32 && lease.epoch.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
@@ -204,7 +223,8 @@ pub fn require_conversation_publication_claim(
     }
     let admitted = match &row {
         Some(row) => {
-            live_claim(row, &worker_id, fence, &lease.epoch, lease.lease_now_ms)?
+            (!owner_only || row.text("tenant_id").is_empty())
+                && live_claim(row, &worker_id, fence, &lease.epoch, lease.lease_now_ms)?
                 && row.text("task_kind") == "conversation-attempt"
                 && {
                     let payload = load(row.get("payload_json"))?;

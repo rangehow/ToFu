@@ -1,0 +1,349 @@
+//! Atomic draft birth for an existing finite, tool-free project consultation.
+
+use super::*;
+use crate::generated_project_dispatch_storage as contract;
+use crate::versioned_document::{self, PutRequest};
+
+pub(crate) const MODE: &str = "project_dispatch_birth_v1";
+const BINDINGS: &str = "project.coordination.binding.v1";
+const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pending_abort.v1"];
+const ADMISSION: &str = "_projectDispatchAdmission";
+
+fn put(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    logical_key: String,
+    version: u64,
+    value: &Value,
+    now_ms: u64,
+) -> io::Result<()> {
+    let owner = transaction.owner_user_id();
+    let key = versioned_document::record_key(
+        transaction.tenant_id(),
+        owner,
+        contract::DOCUMENTS,
+        &logical_key,
+    )?;
+    versioned_document::put_with_blob_owner_bounded(
+        database,
+        transaction,
+        PutRequest {
+            key,
+            namespace: contract::DOCUMENTS.into(),
+            logical_key,
+            value_json: encode_response(value)?,
+            expected_version: Some(version),
+            updated_at_ms: now_ms,
+        },
+        owner,
+        contract::DOCUMENT_BYTES,
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
+    assignment_id: String,
+    project: String,
+    tenant: Value,
+    assignment_version: u64,
+}
+
+impl Request {
+    pub(crate) fn parse(payload: &Map<String, Value>) -> Option<Self> {
+        if payload.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "dispatch_mode"
+                    | "project_birth"
+                    | "user_id"
+                    | "conversation_id"
+                    | "command_id"
+                    | "expected_conversation_revision",
+            )
+        }) || payload
+            .get("expected_conversation_revision")
+            .and_then(Value::as_u64)
+            .is_none()
+        {
+            return None;
+        }
+        let body = payload.get("project_birth")?.as_object()?;
+        if body.len() != 4 {
+            return None;
+        }
+        let id = body.get("assignment_id")?.as_str()?;
+        let project = body.get("project_path")?.as_str()?;
+        let tenant = body.get("tenant")?;
+        let assignment_version = body.get("assignment_version")?.as_u64()?;
+        if id.is_empty()
+            || id.len() > 256 - "project-dispatch:".len()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            || project.trim().is_empty()
+            || project.chars().count() > contract::PROJECT_PATH_CHARACTERS
+            || project.contains('\0')
+            || assignment_version == 0
+            || !tenant.is_null()
+                && !tenant
+                    .as_str()
+                    .is_some_and(|tenant| tenant.chars().count() <= 256)
+            || payload.get("command_id")?.as_str()? != format!("project-dispatch:{id}")
+        {
+            return None;
+        }
+        Some(Self {
+            assignment_id: id.to_owned(),
+            project: project.to_owned(),
+            tenant: tenant.clone(),
+            assignment_version,
+        })
+    }
+}
+
+fn record(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    namespace: &str,
+    logical_key: &str,
+) -> io::Result<Option<(Value, u64)>> {
+    let key = versioned_document::record_key(
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        namespace,
+        logical_key,
+    )?;
+    versioned_document::get_value_with_version_bounded(
+        database,
+        transaction,
+        &key,
+        namespace,
+        logical_key,
+        contract::DOCUMENT_BYTES,
+    )?
+    .map(|(bytes, version)| {
+        let value = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid_data("malformed project birth evidence"))?;
+        Ok((value, version))
+    })
+    .transpose()
+}
+
+fn assigned_path(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    id: &str,
+    project: &str,
+) -> io::Result<()> {
+    let value =
+        crate::conversation_header::get(database, transaction, id, false, 0, None, &mut || false)?
+            .ok_or_else(|| conflict("Project participant conversation disappeared"))?;
+    let conversation: Value = serde_json::from_slice(&value)
+        .map_err(|_| invalid_data("malformed project participant"))?;
+    let metadata = &conversation["metadata"];
+    let settings = &metadata["settings"];
+    if settings["projectPath"] != project
+        || [metadata, settings]
+            .iter()
+            .any(|row| row["archived"] == true || row["readOnly"] == true)
+    {
+        return Err(conflict("Project participant conversation changed"));
+    }
+    Ok(())
+}
+
+pub(super) fn create_pair(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &CreatePairRequest,
+    birth: &Request,
+) -> io::Result<Vec<u8>> {
+    let owner = transaction.owner_user_id();
+    let project_key = format!("{owner}:{:x}", Sha256::digest(birth.project.as_bytes()));
+    let assignment_key = format!("{project_key}:assignments:{}", birth.assignment_id);
+    let receipt_key = format!("{project_key}:birth_receipts:{}", birth.assignment_id);
+    let identity = json!({
+        "assignment_version":birth.assignment_version, "tenant":birth.tenant,
+        "conversation":request.conversation_id, "conversation_revision":request.expected_conversation_revision,
+    });
+    if let Some((receipt, _)) = record(database, transaction, contract::DOCUMENTS, &receipt_key)? {
+        if receipt["request"] != identity {
+            return Err(conflict(
+                "Project birth command differs from the original receipt",
+            ));
+        }
+        return encode_response(&json!({
+            "projectExecution":receipt["execution"], "_needsStart":false, "idempotentReplay":true
+        }));
+    }
+    let (mut row, version) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
+        .filter(|(_, version)| *version == birth.assignment_version)
+        .ok_or_else(|| conflict("Project assignment version changed"))?;
+    let grant = &row["grant"];
+    let frozen = &row["request"];
+    let source = &frozen["authorizationSource"];
+    let budget = &frozen["budget"];
+    let coordinator = frozen["coordinatorId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid_input("Missing Coordinator conversation"))?;
+    let created = grant["createdAt"]
+        .as_f64()
+        .filter(|time| *time > 0.0)
+        .ok_or_else(|| invalid_input("Invalid project grant date"))?;
+    let deadline = budget["deadline"]
+        .as_f64()
+        .filter(|deadline| {
+            *deadline > created && *deadline > request.committed_at_ms as f64 / 1000.0
+        })
+        .ok_or_else(|| conflict("Project grant expired"))?;
+    let caps = ["maxTokens", "maxModelRequests"].map(|field| {
+        budget[field]
+            .as_u64()
+            .filter(|cap| (1..=i32::MAX as u64).contains(cap))
+    });
+    let [Some(tokens), Some(requests)] = caps else {
+        return Err(invalid_input(
+            "Project birth requires finite positive budget caps",
+        ));
+    };
+    let model = frozen["model"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_input("Missing project grant model"))?;
+    let brief = frozen["brief"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid_input("Missing project grant brief"))?;
+    if row["id"] != birth.assignment_id
+        || row.get("execution") != Some(&Value::Null)
+        || grant["owner"] != owner
+        || grant.get("tenant") != Some(&birth.tenant)
+        || grant["revoked"] != false
+        || grant["revision"].as_u64().is_none_or(|rev| rev == 0)
+        || frozen["projectPath"] != birth.project
+        || frozen["recipientId"] != request.conversation_id
+        || coordinator == request.conversation_id
+        || source["conversationId"] != coordinator
+        || !source.as_object().is_some_and(|source| source.len() == 3)
+        || ["profile", "delegation", "coordinatorWake"]
+            .iter()
+            .any(|field| !frozen[*field].is_null())
+        || ["dependencies", "attachments", "acceptance"]
+            .iter()
+            .any(|field| {
+                frozen
+                    .get(*field)
+                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            })
+    {
+        return Err(conflict(
+            "Project grant does not admit a new tool-free consultation",
+        ));
+    }
+    let (binding, _) = record(database, transaction, BINDINGS, &project_key)?
+        .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
+    if binding["projectPath"] != birth.project
+        || binding["conversationId"] != coordinator
+        || binding["availability"] != "available"
+        || binding["revision"] != grant["bindingRevision"]
+        || binding["revision"].as_u64().is_none_or(|rev| rev == 0)
+    {
+        return Err(conflict("Project coordination binding changed"));
+    }
+    for participant in [coordinator, &request.conversation_id] {
+        assigned_path(database, transaction, participant, &birth.project)?;
+        let key = format!("{owner}:{:x}", Sha256::digest(participant.as_bytes()));
+        for namespace in STOP_RECORDS {
+            if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
+                if stop["owner"] != owner
+                    || stop["conversationId"] != participant
+                    || stop["occurredAt"]
+                        .as_f64()
+                        .is_none_or(|time| time >= created || time < 0.0)
+                {
+                    return Err(conflict("Project participant stopped after grant"));
+                }
+            }
+        }
+    }
+    let source_id = source["turnId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid_input("Missing project source Turn"))?;
+    let actual = get_with_projection(database, transaction, coordinator, source_id, false, None)?
+        .ok_or_else(|| conflict("Project source Turn disappeared"))?;
+    let actual: Value = serde_json::from_slice(&actual)
+        .map_err(|_| invalid_data("malformed project source Turn"))?;
+    if actual["actor"] != "human"
+        || actual["projectionRevision"] != source["projectionRevision"]
+        || source["projectionRevision"]
+            .as_u64()
+            .is_none_or(|revision| revision == 0)
+    {
+        return Err(conflict("Project human source Turn changed"));
+    }
+
+    let mut pair = request.clone();
+    pair.project_birth = None;
+    pair.defaults.allow_create = false;
+    pair.require_lane_idle = true;
+    pair.reject_if_human_queued = true;
+    pair.input_actor = "virtual_user".into();
+    pair.input_attempt_id = Some(uuid::Uuid::new_v4().to_string());
+    pair.input_projection = json!({
+        "role":"user", "content":brief, "_initiator":"brain",
+        "_projectAssignmentId":birth.assignment_id, "_projectAuthorizationSource":source,
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    pair.config = json!({
+        (ADMISSION): {
+            "version":1,"owner":owner,"tenant":birth.tenant,"projectPath":birth.project,
+            "assignmentId":birth.assignment_id,"revision":grant["revision"],"recipientId":request.conversation_id
+        },
+        "model":model,"executionLimits":{
+            "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
+        },
+    }).as_object().unwrap().clone();
+
+    let response = super::create_pair(database, transaction, &pair)?;
+    let mut response: Value = serde_json::from_slice(&response)
+        .map_err(|_| invalid_data("malformed project Turn birth response"))?;
+    if response["aborted"] == true {
+        return encode_response(&response);
+    }
+    if response["idempotentReplay"] == true
+        || response["turn"]["turnId"] != pair.output_turn_id
+        || response["attempt"]["attemptId"] != pair.output_attempt_id
+    {
+        return Err(conflict(
+            "Project Turn command has a different birth association",
+        ));
+    }
+    let execution = json!({"turnId":pair.output_turn_id,"attemptId":pair.output_attempt_id});
+    row["execution"] = execution.clone();
+    put(
+        database,
+        transaction,
+        assignment_key,
+        version,
+        &row,
+        request.committed_at_ms,
+    )?;
+    put(
+        database,
+        transaction,
+        receipt_key,
+        0,
+        &json!({
+            "request":identity,"execution":execution
+        }),
+        request.committed_at_ms,
+    )?;
+    response["projectExecution"] = execution;
+    response["_needsStart"] = json!(false);
+    encode_response(&response)
+}

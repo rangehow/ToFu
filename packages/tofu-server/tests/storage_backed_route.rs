@@ -163,11 +163,13 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn start_server(name: &str, authority_port: u16) -> RunningServer {
-    start_server_with_integration(name, authority_port, None)
+    start_server_with(name, authority_port, |_, _| {})
 }
 
-fn start_server_with_integration(
-    name: &str, authority_port: u16, integration: Option<&Path>,
+fn start_server_with(
+    name: &str,
+    authority_port: u16,
+    configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
     let root = scratch(name);
     let connection = root.join("storage-connection.json");
@@ -178,11 +180,9 @@ fn start_server_with_integration(
     .expect("write connection document");
     let data_dir = root.join("data");
     let mut command = Command::new(binary());
-    command.env_remove("TOFU_INTEGRATION_CHECKOUT");
-    if let Some(path) = integration {
-        command.env("TOFU_INTEGRATION_CHECKOUT", path);
-    }
-    let mut child = command.arg("serve")
+    command
+        .arg("serve")
+        .env_remove("TOFU_INTEGRATION_CHECKOUT")
         .env_remove("TOFU_FRONT_UPSTREAM")
         .env_remove("TOFU_PUSH_SECRET")
         .env_remove("TOFU_TLS")
@@ -197,9 +197,9 @@ fn start_server_with_integration(
         .env("TOFU_AUTH_MODE", "open")
         .env("HOME", &root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn tofu-server");
+        .stderr(Stdio::piped());
+    configure(&root, &mut command);
+    let mut child = command.spawn().expect("spawn tofu-server");
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -266,6 +266,16 @@ fn request_with_token(
     path: &str,
     token: Option<&str>,
 ) -> String {
+    request_with_body(address, method, path, token, "")
+}
+
+fn request_with_body(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> String {
     let mut stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
     stream
@@ -276,7 +286,7 @@ fn request_with_token(
         .unwrap_or_default();
     stream
         .write_all(format!(
-            "{method} {path} HTTP/1.1\r\nHost: test\r\n{authorization}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: test\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
         ).as_bytes())
         .unwrap();
     let mut response = Vec::new();
@@ -466,7 +476,9 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     git(&ready, &["commit", "-qm", "independent"]);
 
     let authority = fake_authority_for_project(Some(fixture.join("authority")));
-    let server = start_server_with_integration("native-integration-driver", authority.port, Some(&target));
+    let server = start_server_with("native-integration-driver", authority.port, |_, command| {
+        command.env("TOFU_INTEGRATION_CHECKOUT", &target);
+    });
     assert!(get(server.address, "/api/health").starts_with("HTTP/1.1 200"));
     let storage = tofu_front_host::storage_auth::open_storage_client(
         &server.data_dir.parent().unwrap().join("storage-connection.json"), 1,
@@ -511,4 +523,148 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
 
     drop(server);
     std::fs::remove_dir_all(fixture).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn subtitle_revision_uses_native_http_replay_and_cancels_the_codec() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let authority = fake_authority();
+
+    fn executable(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn seeded_job(root: &Path, name: &str, owner: i64) {
+        let job = root.join("data/motion_video/jobs").join(name);
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join("job.json"),
+            json!({
+                "user_id": owner, "state": "done", "burn_in": true, "width": 640, "height": 360,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(job.join("final.mp4"), "previous film").unwrap();
+        std::fs::write(job.join("final_silent.mp4"), "silent master").unwrap();
+        std::fs::write(
+            job.join("final.srt"),
+            "1\n00:00:00,000 --> 00:00:01,500\nCaption text\n",
+        )
+        .unwrap();
+    }
+
+    fn decoded(response: &str, status: u16) -> Value {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (_, payload) = response.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(payload).unwrap()
+    }
+
+    let server = start_server_with("motion-subtitle", authority.port, |root, command| {
+        for (job, owner) in [("film", 1), ("slow", 1), ("foreign", 2)] {
+            seeded_job(root, job, owner);
+        }
+        let ffprobe = root.join("probe-fixture");
+        let ffmpeg = root.join("codec-fixture");
+        executable(
+            &ffprobe,
+            r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":640,"height":360,"duration":"1.5"},{"codec_type":"audio","codec_name":"aac","duration":"1.5"}]}'
+"#,
+        );
+        executable(
+            &ffmpeg,
+            r#"#!/bin/sh
+for out do :; done
+case "$out" in
+    */subtitle-master.gray)
+        head -c 230400 /dev/zero > "$out" ;;
+    */subtitle-candidate.gray)
+        head -c 230400 /dev/zero > "$out"
+        printf '\377' | dd of="$out" bs=1 seek=320 conv=notrunc 2>/dev/null ;;
+    */slow/*)
+        printf '%s\n' "$$" > ../codec.pid
+        sleep 30
+        exit 1 ;;
+    *)
+        printf '%s' 'revised film' > "$out" ;;
+esac
+"#,
+        );
+        command
+            .env("TOFU_FFMPEG", ffmpeg)
+            .env("TOFU_FFPROBE", ffprobe);
+    });
+    let submit = |parent| {
+        request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/motion/videos/{parent}/subtitle-style"),
+            None,
+            r#"{"style":{"font_px":20}}"#,
+        )
+    };
+    let poll = |id, cursor| format!("/api/v4/motion/videos/poll/{id}?cursor={cursor}");
+    let abort = |id| format!("/api/v4/motion/videos/abort/{id}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let await_result = |id| loop {
+        let view = decoded(&get(server.address, &poll(id, 0)), 200);
+        if view["data"]["done"] == true {
+            break view["data"].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "subtitle worker did not settle: {view}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    decoded(&submit("foreign"), 404);
+    let receipt = decoded(&submit("film"), 200);
+    let id = receipt["data"]["task_id"].as_str().unwrap();
+    assert_eq!(receipt["data"]["edit_of"], "film");
+    let replay = await_result(id);
+    assert_eq!(replay["status"], "done");
+    assert_eq!(replay["result"]["applied"], true);
+    assert_eq!(replay["events"][1]["type"], "final");
+    assert_eq!(replay["next_cursor"], 3);
+    let incremental = decoded(&get(server.address, &poll(id, 2)), 200);
+    assert_eq!(incremental["data"]["events"].as_array().unwrap().len(), 1);
+    decoded(&request(server.address, "POST", &abort(id)), 409);
+    assert_eq!(
+        std::fs::read_to_string(server.data_dir.join("motion_video/jobs/film/final.mp4")).unwrap(),
+        "revised film"
+    );
+
+    let receipt = decoded(&submit("slow"), 200);
+    let id = receipt["data"]["task_id"].as_str().unwrap();
+    let slow = server.data_dir.join("motion_video/jobs/slow");
+    let pid = loop {
+        if let Ok(value) = std::fs::read_to_string(slow.join("codec.pid")) {
+            if !value.trim().is_empty() {
+                break value;
+            }
+        }
+        assert!(Instant::now() < deadline, "codec did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    decoded(&request(server.address, "POST", &abort(id)), 200);
+    let stopped = await_result(id);
+    assert_eq!(stopped["status"], "aborted");
+    assert_eq!(
+        std::fs::read_to_string(slow.join("final.mp4")).unwrap(),
+        "previous film"
+    );
+    assert!(!slow.join("subtitle_style.json").exists());
+    assert!(!slow.join(format!(".{id}")).exists());
+    #[cfg(target_os = "linux")]
+    assert!(
+        !Path::new("/proc").join(pid.trim()).exists(),
+        "codec child was not reaped"
+    );
 }

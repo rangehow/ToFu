@@ -227,7 +227,6 @@ const EXECUTION_ROUTES: &[(&str, &str)] = &[
         "POST",
         "/api/v4/motion/videos/{task_id}/scenes/{scene_id}/revert",
     ),
-    ("POST", "/api/v4/motion/videos/{task_id}/subtitle-style"),
     ("POST", "/api/v4/project/coordination/assignments/dispatch"),
     ("POST", "/api/v4/project/coordination/batches/dispatch"),
     ("POST", "/api/v4/agents/swarm/abort/{task_id}"),

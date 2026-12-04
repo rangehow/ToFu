@@ -60,6 +60,7 @@ pub fn publish_subtitle_revision(
 ) -> io::Result<PublishedSubtitleRevision> {
     let (job, stage) = paths(revision)?;
     let _lock = locked_job(&job, revision.owner)?;
+    super::scene_publication::recover(&job, revision.owner)?;
     finish_pending(&job, revision.owner)?;
     if SourceState::capture(&job)? != revision.source {
         return Err(conflict(
@@ -105,6 +106,7 @@ pub fn recover_subtitle_publication(
 ) -> io::Result<Option<PublishedSubtitleRevision>> {
     let job = workdir.canonicalize()?;
     let _lock = locked_job(&job, owner)?;
+    super::scene_publication::recover(&job, owner)?;
     finish_pending(&job, owner)
 }
 
@@ -133,7 +135,7 @@ fn paths(revision: &SubtitleRevision) -> io::Result<(PathBuf, PathBuf)> {
     Ok((job, stage))
 }
 
-fn locked_job(job: &Path, owner: u64) -> io::Result<File> {
+pub(super) fn locked_job(job: &Path, owner: u64) -> io::Result<File> {
     owned_manifest(job, owner)?;
     let path = job.join(".subtitle_publication.lock");
     match fs::symlink_metadata(&path) {
@@ -172,7 +174,7 @@ fn sync_candidate(stage: &Path, receipt: &Publication) -> io::Result<()> {
     sync_directory(stage)
 }
 
-fn finish_pending(job: &Path, owner: u64) -> io::Result<Option<PublishedSubtitleRevision>> {
+pub(super) fn finish_pending(job: &Path, owner: u64) -> io::Result<Option<PublishedSubtitleRevision>> {
     let pending = job.join(PENDING);
     let retired = job.join(RETIRED);
     // Detaching the directory first protects the receipt from a restart during cleanup.
@@ -242,7 +244,7 @@ fn finish_pending(job: &Path, owner: u64) -> io::Result<Option<PublishedSubtitle
     }))
 }
 
-fn needs_install(
+pub(super) fn needs_install(
     target: &Path,
     staged: &Path,
     prior: Option<&str>,
@@ -267,7 +269,7 @@ fn required_digest(path: &Path) -> io::Result<String> {
     digest(path)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing motion artifact"))
 }
 
-fn digest(path: &Path) -> io::Result<Option<String>> {
+pub(super) fn digest(path: &Path) -> io::Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => sha256_file(path).map(Some),
         Ok(_) => Err(invalid(
@@ -278,7 +280,7 @@ fn digest(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 

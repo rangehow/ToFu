@@ -24,6 +24,7 @@ default = ["provider-json-order"]
 provider-json-order = ["serde_json/preserve_order"]
 
 [dependencies]
+tofu-process-identity = { path = "../tofu-process-identity" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["float_roundtrip", "raw_value"] }
 reqwest = { version = "=0.12.28", path = "../vendor/reqwest", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "stream"] }

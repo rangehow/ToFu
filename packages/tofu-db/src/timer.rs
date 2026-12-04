@@ -757,6 +757,7 @@ fn deliver(
         }
         let id = || uuid::Uuid::new_v4().to_string();
         let pair = crate::turn::CreatePairRequest {
+            project_birth: None,
             dispatch_worker: true,
             conversation_id: conversation.to_owned(),
             command_id: command.clone(),

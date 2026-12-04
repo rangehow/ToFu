@@ -19,6 +19,7 @@ name = "tofu-sql-authority"
 path = "src/main.rs"
 
 [dependencies]
+tofu-process-identity = { path = "../tofu-process-identity" }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"

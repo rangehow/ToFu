@@ -57,10 +57,15 @@ report to the admitted origin, route and one-use ticket.
 `tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest
 probe transport and read-only proxy vault when built with `native-network`.
 The exact request client requires an admitted route, validates the requested
-URL against the route query, and returns redirects to its caller. A host
-still supplies the authenticated owner, settings directory and runtime and
-installs this binding in its callback composition. Machine-egress listener
-registration remains a separate lifecycle operation.
+URL against the route query, and returns redirects to its caller. The
+resident execution host passes its authenticated storage owner and settings
+directory when launching `tofu-mcp-host`. The child installs the native
+binding for outbound callbacks, rejects a different owner on its private
+control pipe, and continues to forward unrelated callbacks over that pipe.
+The resident replies to unbound network callbacks from older binaries with
+a handled error so they cannot silently fall back to direct egress.
+Machine-egress listener registration and GitHub outbox delivery registration
+remain separate lifecycle operations.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with
 `cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml`.

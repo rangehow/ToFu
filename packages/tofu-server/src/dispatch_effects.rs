@@ -22,6 +22,13 @@ use tofu_front_host::project_dispatch_service::{DispatchEffectPort, WorkerProbe}
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
 use tofu_storage_client::StorageV2Client;
 
+pub struct PreparedDispatchTurn {
+    turn_id: String,
+    attempt_id: String,
+    base_revision: u64,
+    terminal: bool,
+}
+
 pub struct DispatchTurn<'a> {
     pub owner: i64,
     pub conversation: &'a str,
@@ -54,8 +61,13 @@ pub trait WorkerConversationPort: Send + Sync {
         Err("Project coordinator model unavailable".into())
     }
 
-    fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<(String, String, bool), String> {
-        Ok((turn.task.to_owned(), turn.task.to_owned(), false))
+    fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
+        Ok(PreparedDispatchTurn {
+            turn_id: turn.task.to_owned(),
+            attempt_id: turn.task.to_owned(),
+            base_revision: 0,
+            terminal: false,
+        })
     }
 }
 
@@ -182,7 +194,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .ok_or_else(|| "Project coordinator has no selected model".to_owned())
     }
 
-    fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<(String, String, bool), String> {
+    fn prepare_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
         let DispatchTurn {
             owner,
             conversation,
@@ -234,7 +246,15 @@ impl WorkerConversationPort for StorageWorkerConversations {
             current["status"].as_str(),
             Some("completed" | "failed" | "interrupted" | "truncated" | "superseded" | "cancelled")
         );
-        Ok((turn_id.to_owned(), attempt_id.to_owned(), terminal))
+        let base_revision = current["projectionRevision"]
+            .as_u64()
+            .ok_or("Missing dispatch Turn projection revision")?;
+        Ok(PreparedDispatchTurn {
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            base_revision,
+            terminal,
+        })
     }
 }
 
@@ -384,7 +404,12 @@ impl DispatchEffectPort for NativeDispatchEffects {
             "projectPath": project, "workspace": project, "model": model,
             "sessionRole": "project_coordinator_l1", "dagCoordinatorWake":true,
         });
-        let (turn_id, attempt_id, terminal) = turns.prepare_turn(DispatchTurn {
+        let PreparedDispatchTurn {
+            turn_id,
+            attempt_id,
+            base_revision,
+            terminal,
+        } = turns.prepare_turn(DispatchTurn {
             owner,
             conversation,
             task: key,
@@ -408,7 +433,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 auto_turn_retry_max: 0,
                 messages: vec![Message::text(Role::System, brief.to_owned())],
                 content: String::new(),
-                base_revision: 0,
+                base_revision,
                 context,
             })
             .map(|_| ())
@@ -481,6 +506,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
         let workspace = self.workspace(owner, project_path, &logical_attempt, command)?;
         let mut context = json!({
             "workspace": workspace,
+            "model": model,
             "dagSpawnAttempt": logical_attempt,
             "projectPath": project_path,
             "dagNodeId": command.node_id,
@@ -490,7 +516,12 @@ impl DispatchEffectPort for NativeDispatchEffects {
             "writeScopes": command.write_scopes,
             "acceptanceChecks": command.acceptance_checks,
         });
-        let (turn_id, attempt_id, terminal) = conversations.prepare_turn(DispatchTurn {
+        let PreparedDispatchTurn {
+            turn_id,
+            attempt_id,
+            base_revision,
+            terminal,
+        } = conversations.prepare_turn(DispatchTurn {
             owner: owner_user_id,
             conversation: &conversation_id,
             task: &task_id,
@@ -528,7 +559,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                     command.frozen_task_prompt.clone(),
                 )],
                 content: String::new(),
-                base_revision: 0,
+                base_revision,
                 context,
             })
             .map(|_| ())

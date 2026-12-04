@@ -103,7 +103,7 @@ impl DispatchStore {
         );
         self.conversations.lock().unwrap().insert(
             conversation_id.to_owned(),
-            json!({"settings": {"projectPath": project}}),
+            json!({"settings": {"projectPath": project}, "metadata":{"settings":{"projectPath":project}}}),
         );
     }
 }

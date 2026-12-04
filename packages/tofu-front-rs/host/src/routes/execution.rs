@@ -71,6 +71,18 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    /// Confirm the resident owner's signal against a swarm or an exact live agent.
+    fn control_swarm(
+        &self, _owner: i64, _swarm: &str, _agent: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Execution host unavailable",
+            "The resident execution owner did not confirm the swarm control.",
+        ))
+    }
+
     fn answer_client_tool(&self, _owner: i64, _task: &str, _body: &Value)
         -> Result<Value, TaskExecutionFailure>
     {

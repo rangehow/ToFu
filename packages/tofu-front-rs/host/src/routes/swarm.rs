@@ -11,10 +11,10 @@
 //! owner, the status route falls through cleanly to Python so the resident
 //! execution host's live in-memory swarm progress answers without lag.
 //!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/swarm/abort/{task_id}`, `POST /api/v4/agents/swarm/abort/{task_id}`,
-//!   `POST /api/v4/swarm/runs/{swarm_id}/agents/{agent_id}/stop` (send live abort/stop
-//!   signals to the resident execution host via command control).
+//! The composed API sends abort and per-agent stop to the authenticated
+//! resident execution owner through the native command-control port.
+
+mod control;
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -61,8 +61,8 @@ enum SwarmRoute {
     Config,
     UiStatus(String),
     AgentsStatus(String),
-    UiAbort,
-    AgentStop,
+    UiAbort(String),
+    AgentStop { swarm: String, agent: String },
 }
 
 fn match_route(path: &str) -> Option<SwarmRoute> {
@@ -76,10 +76,11 @@ fn match_route(path: &str) -> Option<SwarmRoute> {
         }
         return None;
     }
-    if let Some(rest) = path.strip_prefix("/api/v4/swarm/abort/") {
+        if let Some(rest) = path.strip_prefix("/api/v4/swarm/abort/")
+        .or_else(|| path.strip_prefix("/api/v4/agents/swarm/abort/"))
+    {
         if !rest.is_empty() && !rest.contains('/') {
-            let _ = percent_decode_segment(rest)?;
-            return Some(SwarmRoute::UiAbort);
+            return Some(SwarmRoute::UiAbort(percent_decode_segment(rest)?));
         }
         return None;
     }
@@ -87,9 +88,10 @@ fn match_route(path: &str) -> Option<SwarmRoute> {
         let parts: Vec<&str> = rest.split('/').collect();
         if let [raw_swarm, "agents", raw_agent, "stop"] = parts.as_slice() {
             if !raw_swarm.is_empty() && !raw_agent.is_empty() {
-                let _ = percent_decode_segment(raw_swarm)?;
-                let _ = percent_decode_segment(raw_agent)?;
-                return Some(SwarmRoute::AgentStop);
+                return Some(SwarmRoute::AgentStop {
+                    swarm: percent_decode_segment(raw_swarm)?,
+                    agent: percent_decode_segment(raw_agent)?,
+                });
             }
         }
         return None;
@@ -107,7 +109,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(
             match_route(path),
-            Some(SwarmRoute::UiAbort | SwarmRoute::AgentStop)
+            Some(SwarmRoute::UiAbort(_) | SwarmRoute::AgentStop { .. })
         )
 }
 
@@ -154,7 +156,10 @@ pub(crate) async fn handle(
             )
             .await
         }
-        SwarmRoute::UiAbort => {
+        SwarmRoute::UiAbort(task) => {
+            if *method == Method::POST && routes.task_execution().is_some() {
+                return Some(control::dispatch(routes, method, path, &task, None, principal, request_id).await);
+            }
             if *method != Method::POST {
                 return None;
             }
@@ -166,7 +171,10 @@ pub(crate) async fn handle(
             }
             Some(v4_not_found(method, "Swarm not found", path, request_id))
         }
-        SwarmRoute::AgentStop => {
+        SwarmRoute::AgentStop { swarm, agent } => {
+            if *method == Method::POST && routes.task_execution().is_some() {
+                return Some(control::dispatch(routes, method, path, &swarm, Some(&agent), principal, request_id).await);
+            }
             if *method != Method::POST {
                 return None;
             }

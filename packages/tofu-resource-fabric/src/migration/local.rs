@@ -2,6 +2,8 @@
 //! The source is preserved and the target is published as one directory rename.
 
 use super::TreeVersion;
+
+mod stream;
 use rustix::fs::{
     fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, AtFlags, Dir,
     FileType, Mode, OFlags,
@@ -18,6 +20,7 @@ use std::{
     },
     path::{Component, Path},
 };
+pub use stream::{export_tree, import_tree, transport_tree_version};
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -49,12 +52,39 @@ pub fn copy_verified(
         return Err(invalid("The source and target workspace paths overlap."));
     }
     let source = open_absolute(&source_path)?;
-    let parent = open_absolute(&target_parent)?;
+    install(
+        &target_parent,
+        target_name,
+        expected,
+        || {
+            if measure(&source, None)? != *expected {
+                return Err(drift());
+            }
+            Ok(())
+        },
+        |stage| {
+            if measure(&source, Some(stage))? != *expected || measure(&source, None)? != *expected {
+                return Err(drift());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn install(
+    target_parent: &Path,
+    target_name: &OsStr,
+    expected: &TreeVersion,
+    verify_replay: impl FnOnce() -> io::Result<()>,
+    populate: impl FnOnce(&OwnedFd) -> io::Result<()>,
+) -> io::Result<TreeVersion> {
+    let parent = open_absolute(target_parent)?;
     let target_mode = match openat(&parent, target_name, DIRECTORY, Mode::empty()) {
         Ok(target) if names(&target)?.is_empty() => permissions(fstat(&target)?.st_mode),
         Ok(target) => {
             let installed = measure(&target, None)?;
-            if &installed == expected && measure(&source, None)? == *expected {
+            if &installed == expected {
+                verify_replay()?;
                 return Ok(installed);
             }
             return Err(io::Error::new(
@@ -71,14 +101,11 @@ pub fn copy_verified(
     let staging = tempfile::Builder::new()
         .prefix(".tofu-migration-")
         .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(&target_parent)?;
+        .tempdir_in(target_parent)?;
     let staging_name = staging.path().file_name().expect("staging basename");
     let stage = openat(&parent, staging_name, DIRECTORY, Mode::empty())?;
-    let copied = measure(&source, Some(&stage))?;
-    if &copied != expected
-        || measure(&stage, None)? != *expected
-        || measure(&source, None)? != *expected
-    {
+    populate(&stage)?;
+    if measure(&stage, None)? != *expected {
         return Err(drift());
     }
 
@@ -89,7 +116,7 @@ pub fn copy_verified(
     renameat(&parent, staging_name, &parent, target_name)?;
     let _ = staging.keep();
     File::from(parent).sync_all()?;
-    Ok(copied)
+    Ok(expected.clone())
 }
 
 fn open_absolute(path: &Path) -> io::Result<OwnedFd> {
@@ -140,7 +167,7 @@ struct Measure {
 
 fn measure(source: &OwnedFd, target: Option<&OwnedFd>) -> io::Result<TreeVersion> {
     let mut counts = Measure::default();
-    let digest = directory_digest(source, target, &mut counts)?;
+    let digest = directory_digest(source, target, &mut counts, &mut None)?;
     Ok(TreeVersion {
         sha256: format!("{:x}", digest),
         files: counts.files,
@@ -165,6 +192,7 @@ fn directory_digest(
     source: &OwnedFd,
     target: Option<&OwnedFd>,
     counts: &mut Measure,
+    wire: &mut Option<&mut dyn Write>,
 ) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut digest = Sha256::new();
     digest.update(b"tofu-workspace-tree-v1");
@@ -172,10 +200,16 @@ fn directory_digest(
         let stat = statat(source, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         let file_type = FileType::from_raw_mode(stat.st_mode);
         digest_bytes(&mut digest, name.to_bytes());
+        if let Some(wire) = wire.as_deref_mut() {
+            stream::write_name(wire, name.to_bytes())?;
+        }
         match file_type {
             FileType::Directory => {
                 reject_special_modes(stat.st_mode)?;
                 digest.update(b"d");
+                if let Some(wire) = wire.as_deref_mut() {
+                    stream::write_mode(wire, b'd', stat.st_mode)?;
+                }
                 let source_node = openat(source, &name, DIRECTORY, Mode::empty())?;
                 let target_node = target
                     .map(|target| -> io::Result<_> {
@@ -183,7 +217,7 @@ fn directory_digest(
                         Ok(openat(target, &name, DIRECTORY, Mode::empty())?)
                     })
                     .transpose()?;
-                let subtree = directory_digest(&source_node, target_node.as_ref(), counts)?;
+                let subtree = directory_digest(&source_node, target_node.as_ref(), counts, wire)?;
                 if let Some(target_node) = target_node {
                     fchmod(&target_node, permissions(stat.st_mode))?;
                     File::from(target_node).sync_all()?;
@@ -195,7 +229,7 @@ fn directory_digest(
             FileType::RegularFile => {
                 reject_special_modes(stat.st_mode)?;
                 digest.update(b"f");
-                let bytes = file_digest(source, target, &name, &mut digest)?;
+                let bytes = file_digest(source, target, &name, &mut digest, wire)?;
                 counts.files += 1;
                 counts.bytes = counts.bytes.checked_add(bytes).ok_or_else(drift)?;
             }
@@ -204,6 +238,9 @@ fn directory_digest(
                 let link = readlinkat(source, &name, Vec::new())?;
                 verify_relative_link(&link)?;
                 digest_bytes(&mut digest, link.to_bytes());
+                if let Some(wire) = wire.as_deref_mut() {
+                    stream::write_link(wire, link.to_bytes())?;
+                }
                 if let Some(target) = target {
                     symlinkat(&link, target, &name)?;
                 }
@@ -211,6 +248,9 @@ fn directory_digest(
             }
             _ => return Err(invalid("The workspace contains a socket, pipe, or device.")),
         }
+    }
+    if let Some(wire) = wire.as_deref_mut() {
+        stream::write_name(wire, &[])?;
     }
     Ok(digest.finalize())
 }
@@ -243,6 +283,7 @@ fn file_digest(
     target: Option<&OwnedFd>,
     name: &CStr,
     tree: &mut Sha256,
+    wire: &mut Option<&mut dyn Write>,
 ) -> io::Result<u64> {
     let source = openat(
         source,
@@ -251,6 +292,14 @@ fn file_digest(
         Mode::empty(),
     )?;
     let initial = fstat(&source)?;
+    if FileType::from_raw_mode(initial.st_mode) != FileType::RegularFile {
+        return Err(drift());
+    }
+    reject_special_modes(initial.st_mode)?;
+    if let Some(wire) = wire.as_deref_mut() {
+        stream::write_mode(wire, b'f', initial.st_mode)?;
+        wire.write_all(&(initial.st_size as u64).to_be_bytes())?;
+    }
     if FileType::from_raw_mode(initial.st_mode) != FileType::RegularFile {
         return Err(drift());
     }
@@ -280,6 +329,12 @@ fn file_digest(
         }
         let length = bytes.len();
         size += length as u64;
+        if size > initial.st_size as u64 {
+            return Err(drift());
+        }
+        if let Some(wire) = wire.as_deref_mut() {
+            wire.write_all(bytes)?;
+        }
         source.consume(length);
     }
     let finished = fstat(source.get_ref())?;

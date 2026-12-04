@@ -18,16 +18,25 @@ pub struct TreeVersion {
 mod local;
 
 #[cfg(unix)]
-pub use local::{copy_verified, tree_version};
+pub use local::{copy_verified, export_tree, import_tree, transport_tree_version, tree_version};
+
+#[cfg(unix)]
+mod transfer;
+#[cfg(unix)]
+pub use transfer::{
+    endpoint_version, run_workspace_transport, transfer_verified, WORKSPACE_TRANSPORT,
+};
 
 use crate::{
-    access::AccessKind,
+    access::{AccessKind, SshAccess},
     capability::{capability, WORKSPACE_WRITE},
+    ids::AccessId,
     registered::config_list,
     workspace::{resolve_uri, DistributedWorkspace, WorkspaceBinding, WorkspaceMode},
     Inventory, NodeId, ResourceId, WorkspaceId,
 };
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 /// Registered authority at one end of the move. Paths are captured in the
 /// immutable approval and re-resolved against current grants before use.
@@ -38,6 +47,50 @@ pub struct WorkspaceEndpoint {
     pub resource: ResourceId,
     pub root: String,
     pub filesystem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh: Option<SshEndpoint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshEndpoint {
+    access_id: AccessId,
+    settings_sha256: String,
+}
+
+impl WorkspaceEndpoint {
+    pub fn is_home_path(&self) -> bool {
+        self.ssh.is_none()
+    }
+
+    pub fn ssh_access<'a>(
+        &self,
+        inventory: &'a Inventory,
+    ) -> Result<Option<&'a SshAccess>, String> {
+        let Some(pinned) = &self.ssh else {
+            return Ok(None);
+        };
+        inventory
+            .node(&self.node)
+            .and_then(|node| {
+                node.usable_access()
+                    .into_iter()
+                    .find(|path| path.id == pinned.access_id)
+            })
+            .and_then(|path| path.ssh.as_ref())
+            .filter(|access| ssh_settings_version(access) == pinned.settings_sha256)
+            .map(Some)
+            .ok_or_else(|| {
+                "The registered SSH connection changed during the workspace move.".into()
+            })
+    }
+}
+
+fn ssh_settings_version(access: &SshAccess) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(access).expect("serializable SSH settings"))
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -84,6 +137,13 @@ impl WorkspaceMove {
             copy || before.mode == WorkspaceMode::ReadWrite,
             now,
         )?;
+        if source.node == target.node || source.filesystem == target.filesystem {
+            let source_root = std::path::Path::new(&source.root);
+            let target_root = std::path::Path::new(&target.root);
+            if source_root.starts_with(target_root) || target_root.starts_with(source_root) {
+                return Err("The source and target workspace paths overlap.".into());
+            }
+        }
         if source.node != before.node_id {
             return Err(
                 "The source resource no longer matches the selected workspace binding.".into(),
@@ -166,13 +226,34 @@ fn endpoint(
         now,
     )
     .map_err(|error| error.message)?;
-    if !path
+    let ssh = if path
         .access
         .iter()
         .any(|access| access.kind == AccessKind::Local)
     {
-        return Err("This move requires both registered directories to be mounted on Home.".into());
-    }
+        None
+    } else {
+        let route = path
+            .access
+            .iter()
+            .find(|access| access.kind == AccessKind::Ssh)
+            .and_then(|access| {
+                node.usable_access()
+                    .into_iter()
+                    .find(|path| path.id == access.id)
+            })
+            .ok_or(
+                "Choose a Home directory or a registered SSH workspace with tofu-fabric installed.",
+            )?;
+        let settings = route
+            .ssh
+            .as_ref()
+            .ok_or("The SSH connection is unavailable.")?;
+        Some(SshEndpoint {
+            access_id: route.id.clone(),
+            settings_sha256: ssh_settings_version(settings),
+        })
+    };
     if write {
         let granted = inventory
             .usable_capabilities_for_path(resource, "", now)
@@ -186,5 +267,6 @@ fn endpoint(
         resource: path.resource_id,
         root: path.absolute,
         filesystem: path.filesystem_id,
+        ssh,
     })
 }

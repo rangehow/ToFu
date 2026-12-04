@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "結果の照合が必要です。先にリソース構成を確認してください。",
   "devicesPage.change.defaultTrust": "Home の既定の信頼ファイル",
   "devicesPage.change.readOnly": "ワークスペースは読み取り専用で登録されます。",
+  "devicesPage.change.readWrite": "ワークスペースは読み書き可能な状態で登録されます。",
   "devicesPage.change.registrationOnly": "リソースを登録します。サービスやシェルへの新しい権限は付与されません。",
   "devicesPage.change.adminOnly": "管理者がこの変更を確認できます。",
   "devicesPage.resources.inventory": "リソース一覧",

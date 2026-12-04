@@ -1726,14 +1726,20 @@ fn event_write(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
-    let sequence = integer(p, "sequence", None)?;
-    let event = Value::Object(object(p, "event")?);
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "orchestration run does not exist",
         ));
     };
+    if let Some(progress) = p.get("native_text_role_progress") {
+        if request.operation != "orchestration.event.project" {
+            return Err(invalid_input("invalid orchestration role projection operation"));
+        }
+        return text_role::progress(database, tx, &core, state, progress, request.now_ms);
+    }
+    let sequence = integer(p, "sequence", None)?;
+    let event = Value::Object(object(p, "event")?);
     if text_role::has_resident_role(database, tx, &core, false)? {
         return Err(invalid_input(
             "orchestration role replay requires the role authority",

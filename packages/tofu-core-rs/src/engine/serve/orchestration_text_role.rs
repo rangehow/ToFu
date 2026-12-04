@@ -121,7 +121,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                 bounds["next_cursor"].as_u64().unwrap_or_default(),
             )
         })
-        .map_err(|error| error.code)?;
+        .map_err(|error| error.code)?
+        .with_role_progress(run_id, &step, &plan.model_route);
 
         let cancelled = || worker_is_cancelled(&ctx.client, task_id, claim);
         if cancelled()? {

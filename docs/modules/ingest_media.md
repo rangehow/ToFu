@@ -423,8 +423,14 @@ render, checks cancellation at each codec invocation and removes its staging
 files after settlement. The renderer honors the saved font directory and refuses
 to publish when the codec reports missing glyph fallback. Frame extraction compares
 sampled cue pixels against the silent master and requires visible ink within the
-horizontal safe box before publication. The HTTP restyle route still awaits the resident task
-that owns submission, cancellation and replay.
+horizontal safe box before publication. The HTTP restyle route returns a child
+task ID and uses the motion poll and abort routes. The Rust composition starts
+the configured FFmpeg and FFprobe through the shared process-group executor.
+The caller can cancel until the publisher begins its durable commit. An
+unconfigured codec chain returns a service-unavailable response before accepting
+a task. Live replay is scoped to the authenticated owner and tenant and stays
+process-local for the original one-hour retention window. The film and style
+use the durable recovery receipt independently of live replay.
 
 **Media toolchain — Problem:** rendering and frame extraction need FFmpeg with libx264 and libass, but a mandatory dependency taxes every chat-only install and adds a failure surface unrelated to chat. **Decision:** development and isolated verification resolve the declared persistent `ffmpeg` project toolchain, which tracks the current conda-forge release; released builds bootstrap a pinned `imageio-ffmpeg` wheel (`PINNED_IMAGEIO_FFMPEG`, bundled FFmpeg recorded beside it) on first use, so a future FFmpeg release cannot change shipped behavior by removing an option the code still passes. **Alternatives considered:** a mandatory `install.sh` dependency (larger install, new failure surface) and an unpinned `pip install imageio-ffmpeg` (the wheel already drifted to an FFmpeg release that removed `-vsync`, breaking real extraction until the code used `-fps_mode`).
 

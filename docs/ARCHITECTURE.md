@@ -182,6 +182,13 @@ manager still recognizes existing Python process records during drain so it
 can release their leases during an upgrade. An explicitly selected external
 storage endpoint supplies its own readiness evidence.
 
+The manager drains its `tofu-db` child by closing the recorded stdin pipe.
+That lets the daemon finish its shutdown path and report an exit status.
+The manager verifies the exact child incarnation, including after an in-place
+manager reload, and removes the matching connection document under the service
+lease. A nonzero exit remains a failed close on retry. Explicit replacement
+can retire that incarnation and report the unclean exit.
+
 Both storage authorities enforce the conversation startup Stop fence for
 submissions carrying the authenticated front door's request clock. They check
 the owner-scoped record before creating a new Turn pair and again in the

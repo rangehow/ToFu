@@ -466,16 +466,13 @@
       "rust": []
     },
     "tests/server/test_native_storage_service.py": {
-      "category": "parity-black-box",
+      "category": "rust-unit",
       "rust": [
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_an_unknown_holder_of_the_storage_lease_is_never_duplicated",
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_manager_death_drains_its_storage_host",
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_a_successor_manager_restores_storage_for_the_preserved_worker",
-        "tests/server/rust_manager_parity/test_manager_policy_parity.py::test_project_dotenv_values_reach_the_worker_and_its_hosts",
-        "tests/server/rust_manager_parity/test_storage_rollback_parity.py::test_without_a_known_good_engine_the_failed_host_is_replaced_and_bounded",
-        "tests/server/rust_manager_parity/test_reload_parity.py::test_reload_reexecs_in_place_and_keeps_the_worker_and_storage_host"
+        "packages/tofu-manager/src/resident.rs::tests::storage_plan_targets_the_managed_engine_and_private_paths",
+        "packages/tofu-manager/src/resident.rs::tests::storage_connection_document_carries_the_private_attachment",
+        "packages/tofu-manager/src/resident.rs::tests::managed_storage_shutdown_checks_exit_status_after_stdin_eof_and_manager_exec"
       ],
-      "note": "Manager-side resident storage policy is owned by Rust tofu-manager (test_manager_policy_parity.py, test_storage_rollback_parity.py, test_reload_parity.py). test_native_storage_service.py retains tests for the Python NativeStorageService / native_storage_host / StorageSupervisor runtime."
+      "note": "Rust manager coverage includes native storage preparation, private attachment metadata, stdin EOF drain after manager exec, and nonzero child exit handling."
     },
     "tests/server/test_oob_alert.py": {
       "category": "python-owner-retained",

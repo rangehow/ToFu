@@ -25325,6 +25325,17 @@ fn research_publication_pair_handles_conflicts_without_partial_artifacts() {
 #[cfg(all(target_os = "linux", feature = "native-runtime-checkpoints"))]
 #[test]
 fn research_manuscript_requires_executor_exit_and_commits_workspace_with_terminal() {
+    verify_research_action_settlement(false);
+}
+
+#[cfg(all(target_os = "linux", feature = "native-runtime-checkpoints"))]
+#[test]
+fn research_analysis_requires_prior_owned_evidence_and_commits_workspace_with_terminal() {
+    verify_research_action_settlement(true);
+}
+
+#[cfg(all(target_os = "linux", feature = "native-runtime-checkpoints"))]
+fn verify_research_action_settlement(analysis: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
     let kernel = tofu_runtime::checkpoint_writer::capture().unwrap();
@@ -25339,13 +25350,29 @@ fn research_manuscript_requires_executor_exit_and_commits_workspace_with_termina
     let mut call = |name: &str, payload: Value, id: Option<&str>| {
         execute(&mut database, &request(name, 11, payload, id), 1_000)
     };
-    let workspace = json!({"revision":1,"stage":"writing","manuscript":{"title":"Recovered"}});
     let paper = "0123456789abcdef0123456789abcdef";
+    let run = json!({"id":"run-owned","task_id":"experiment","execution_status":"completed",
+        "artifact_refs":["owned.csv"],"tool_receipts":[{"status":"done","artifact_ref":"owned.csv","result_digest":"b".repeat(64)}]});
+    let (action, kind, revision, workspace) = if analysis {
+        let initial = json!({"revision":1,"stage":"experiment","runs":[run]});
+        call("research.workspace.put", json!({"user_id":11,"paper_hash":paper,"lang":"en",
+            "expected_revision":0,"updated_at":1,"workspace":initial}), Some("analysis-initial")).unwrap();
+        let key = format!("11:{:x}:", <Sha256 as sha2::Digest>::digest(json!({"task_id":"experiment"}).to_string()));
+        call("record.put", json!({"namespace":"research.action_terminal.v1","key":key,"value":{
+            "user_id":11,"task_id":"experiment","schema_version":1,"action":"experiment","status":"done",
+            "direction_hash":paper,"lang":"en","replay_allowed":false,"result":{"action":"experiment","workspace":initial},
+        }}), Some("prior-experiment-terminal")).unwrap();
+        ("analyze", "analysis", 1, json!({"revision":2,"stage":"evidence","runs":[run],
+            "claims":[{"evidence_refs":["owned.csv"]}]}))
+    } else {
+        ("manuscript", "manuscript", 0, json!({"revision":1,"stage":"writing","manuscript":{"title":"Recovered"}}))
+    };
+    let request_digest = "c".repeat(64);
     for (task, actor, succeeds) in [("live", legacy, false), ("expired", old, true)] {
         let hash = serde_json::to_vec(&json!({"task_id":task})).unwrap();
         let prefix = format!("11:{:x}:", <Sha256 as sha2::Digest>::digest(hash));
         let binding =
-            json!({"user_id":11,"task_id":task,"direction_hash":paper,"lang":"en","revision":0});
+            json!({"user_id":11,"task_id":task,"direction_hash":paper,"lang":"en","revision":revision});
         let usage = json!({"calls":1});
         for (namespace, key, value) in [
             (
@@ -25357,7 +25384,8 @@ fn research_manuscript_requires_executor_exit_and_commits_workspace_with_termina
                 "research.model_call_usage.v1",
                 format!("{prefix}1"),
                 json!({
-                    "binding":binding,"usage_snapshot":usage,"response_digest":"a".repeat(64),
+                    "schema_version":1,"binding":binding,"usage_snapshot":usage,"response_digest":"a".repeat(64),
+                    "usage_mapping_received":true,"ordinal":1,"admission_id":"call",
                 }),
             ),
         ] {
@@ -25369,16 +25397,42 @@ fn research_manuscript_requires_executor_exit_and_commits_workspace_with_termina
             )
             .unwrap();
         }
+        if analysis {
+            for (namespace, key, value) in [
+                ("research.model_call_intents.v1", format!("{prefix}1"), json!({
+                    "schema_version":1,"binding":binding,"ordinal":1,"round_index":0,"admission_id":"call","request_digest":request_digest
+                })),
+                ("research.model_responses.v1", format!("{prefix}1"), json!({
+                    "schema_version":1,"binding":binding,"ordinal":1,"admission_id":"call","response_digest":"a".repeat(64)
+                })),
+                ("research.request_contexts.v1", format!("{prefix}{request_digest}"), json!({
+                    "schema_version":1,"binding":binding,"request_digest":request_digest,
+                    "action_definition":{"action":"analyze","confirm_external_writes":false,"expected_revision":revision,"lang":"en"}
+                })),
+            ] {
+                call("record.put", json!({"namespace":namespace,"key":key,"value":value}),
+                    Some(&format!("{task}:{namespace}"))).unwrap();
+            }
+        }
         let terminal = json!({
-            "schema_version":1, "user_id":11, "task_id":task,"action":"manuscript","status":"done",
-            "direction_hash":paper,"lang":"en","expected_revision":0,"committed_workspace_revision":1,
-            "replay_allowed":false,"result":{"workspace":workspace},"usage_snapshot":usage,
+            "schema_version":1, "user_id":11, "task_id":task,"action":action,"status":"done",
+            "direction_hash":paper,"lang":"en","expected_revision":revision,"committed_workspace_revision":revision+1,
+            "replay_allowed":false,"result":{"action":action,"workspace":workspace,"tool_receipts":[],"usage_snapshot":usage},
+            "usage_snapshot":usage,
         });
-        let command = json!({
-            "user_id":11,"paper_hash":paper,"lang":"en","expected_revision":"research-manuscript-resume/v1",
-            "manuscript_expected_revision":0,"updated_at":1,"workspace":workspace,
-            "manuscript_settlement":{"terminal":terminal,"response_digest":"a".repeat(64)},
+        let mut command = json!({
+            "user_id":11,"paper_hash":paper,"lang":"en","expected_revision":format!("research-{kind}-resume/v1"),
+            "updated_at":1,"workspace":workspace,
         });
+        let field = format!("{kind}_settlement");
+        command[format!("{kind}_expected_revision")] = json!(revision);
+        command[&field] = json!({"terminal":terminal,"response_digest":"a".repeat(64)});
+        if analysis {
+            command[&field]["evidence"] = json!({"request_digest":request_digest,"experiment_task":"experiment","run_id":"run-owned"});
+            let mut wrong = command.clone();
+            wrong[&field]["evidence"]["run_id"] = json!("unowned");
+            assert!(call("research.workspace.put", wrong, Some(&format!("{task}:wrong"))).is_err());
+        }
         let result = call("research.workspace.put", command, Some(task));
         assert_eq!(result.is_ok(), succeeds);
         let record = call(
@@ -25396,10 +25450,14 @@ fn research_manuscript_requires_executor_exit_and_commits_workspace_with_termina
         if succeeds {
             assert_eq!(record["value"]["result"]["workspace"], workspace);
             assert_eq!(saved["workspace"], workspace);
-            assert_eq!(saved["revision"], 1);
+            assert_eq!(saved["revision"], revision + 1);
         } else {
             assert!(record.is_null());
-            assert!(saved.is_null());
+            if analysis {
+                assert_eq!(saved["revision"], revision);
+            } else {
+                assert!(saved.is_null());
+            }
         }
     }
 }

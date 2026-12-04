@@ -1,10 +1,11 @@
-//! Owner-scoped settlement of a final Research manuscript provider response.
-//! The NativeDB authority proves the original executor is gone and performs
+//! Owner-scoped settlement of final Research manuscript and analysis responses.
+//! The storage authority proves the original executor is gone and performs
 //! the workspace CAS and terminal insert in a single transaction.
 
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use tofu_research::json_util::canonical_digest;
+use tofu_research::research::analysis_resume::{candidate_runs, prepare_analysis_settlement};
 use tofu_research::research::manuscript_resume::{
     prepare_manuscript_settlement, ManuscriptJournal, ManuscriptResumeError, RetainedMaterial,
 };
@@ -80,7 +81,12 @@ fn acknowledged(row: &Value, owner: i64, task: &str) -> bool {
         && terminal["schema_version"] == 1
         && terminal["user_id"] == owner
         && terminal["task_id"] == task
-        && terminal["action"] == "manuscript"
+        && (terminal["action"] == "manuscript"
+            || (terminal["action"] == "analyze"
+                && terminal["result"]["tool_receipts"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)))
+        && terminal["result"]["action"] == terminal["action"]
         && terminal["status"] == "done"
         && terminal["replay_allowed"] == false
         && terminal["result_digest"] == canonical_digest(&terminal["result"])
@@ -134,9 +140,10 @@ async fn settle(routes: &NativeRoutes, owner: i64, task: &str) -> Result<bool, R
     )
     .await?;
     let definition = &request["value"]["action_definition"];
-    if definition["action"] != "manuscript" {
-        return Err(ResumeError::Unsupported);
-    }
+    let action = definition["action"]
+        .as_str()
+        .filter(|action| matches!(*action, "manuscript" | "analyze"))
+        .ok_or(ResumeError::Unsupported)?;
     let (request_parts, response_parts) = tokio::try_join!(
         parts(routes, &prefix, &request),
         parts(routes, &prefix, &response),
@@ -168,56 +175,100 @@ async fn settle(routes: &NativeRoutes, owner: i64, task: &str) -> Result<bool, R
     let workspace = normalize_workspace(direction, lang, &saved["workspace"], revision)
         .map_err(|_| ResumeError::InvalidJournal)?;
     let now = now_millis().max(0) / 1000;
-    let result = prepare_manuscript_settlement(
-        &ManuscriptJournal {
-            admission: &admission,
-            basis: &basis,
-            intent: &intent,
-            usage: &usage,
-            request: RetainedMaterial {
-                manifest: &request,
-                parts: &request_parts,
-            },
-            response: RetainedMaterial {
-                manifest: &response,
-                parts: &response_parts,
-            },
+    let journal = ManuscriptJournal {
+        admission: &admission,
+        basis: &basis,
+        intent: &intent,
+        usage: &usage,
+        request: RetainedMaterial {
+            manifest: &request,
+            parts: &request_parts,
         },
-        owner as u64,
-        task,
-        &workspace,
-        now,
-    )
-    .map_err(|error| match error {
+        response: RetainedMaterial {
+            manifest: &response,
+            parts: &response_parts,
+        },
+    };
+    let map_error = |error| match error {
         ManuscriptResumeError::Unsupported => ResumeError::Unsupported,
         ManuscriptResumeError::WorkspaceChanged => ResumeError::Conflict,
         ManuscriptResumeError::InvalidJournal | ManuscriptResumeError::InvalidManuscript(_) => {
             ResumeError::InvalidJournal
         }
-    })?;
+    };
+    let (result, analysis_evidence) = if action == "analyze" {
+        let mut experiments = Vec::new();
+        let mut candidates = std::collections::HashSet::new();
+        for run in candidate_runs(&workspace) {
+            let Some(experiment) = run["task_id"]
+                .as_str()
+                .filter(|experiment| *experiment != task)
+                .and_then(|experiment| {
+                    crate::routes::research::task_prefix(owner, experiment).ok()
+                })
+            else {
+                continue;
+            };
+            if candidates.insert(experiment.clone()) {
+                experiments.push(read(routes, TERMINAL, &experiment).await?);
+            }
+        }
+        let analysis = prepare_analysis_settlement(
+            &journal,
+            owner as u64,
+            task,
+            &workspace,
+            &experiments,
+            now,
+        )
+        .map_err(map_error)?;
+        (
+            analysis.result,
+            Some(json!({
+                "experiment_task":analysis.experiment_task, "run_id":analysis.run_id, "request_digest":digest,
+            })),
+        )
+    } else {
+        (
+            prepare_manuscript_settlement(&journal, owner as u64, task, &workspace, now)
+                .map_err(map_error)?,
+            None,
+        )
+    };
     let terminal = json!({
         "schema_version":1,"user_id":owner,"task_id":task,
-        "direction_hash":paper_hash,"lang":lang,"action":"manuscript",
+        "direction_hash":paper_hash,"lang":lang,"action":action,
         "expected_revision":revision,"status":"done",
         "committed_workspace_revision":result["workspace"]["revision"],
         "result_digest":canonical_digest(&result),"error_kind":"","finished_at":now,
         "replay_allowed":false,"artifact_quality":null,"result":result,"error":null,
         "usage_snapshot":result["usage_snapshot"]
     });
+    let mut payload = fields(json!({
+        "user_id":owner,"paper_hash":paper_hash,"lang":lang,
+        "workspace":result["workspace"],"updated_at":now,
+    }));
+    let mut settlement = json!({
+        "terminal":terminal,"response_digest":usage["value"]["response_digest"]
+    });
+    let kind = if let Some(evidence) = analysis_evidence {
+        settlement["evidence"] = evidence;
+        "analysis"
+    } else {
+        "manuscript"
+    };
+    payload.insert(
+        "expected_revision".into(),
+        json!(format!("research-{kind}-resume/v1")),
+    );
+    payload.insert(format!("{kind}_expected_revision"), json!(revision));
+    payload.insert(format!("{kind}_settlement"), settlement);
     let id = random_hex(16).map_err(|_| ResumeError::InvalidJournal)?;
     let receipt = routes
         .command(
             "research.workspace.put",
-            fields(json!({
-                "user_id":owner,"paper_hash":paper_hash,"lang":lang,
-                "expected_revision":"research-manuscript-resume/v1",
-                "manuscript_expected_revision":revision,
-                "workspace":result["workspace"], "updated_at":now,
-                "manuscript_settlement":{
-                    "terminal":terminal, "response_digest":usage["value"]["response_digest"]
-                }
-            })),
-            Some(format!("research-manuscript-resume:{id}")),
+            payload,
+            Some(format!("research-{kind}-resume:{id}")),
         )
         .await;
     match receipt {
@@ -342,14 +393,28 @@ mod tests {
             id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
             assert_eq!(operation, "research.workspace.put");
-            assert!(id.unwrap().starts_with("research-manuscript-resume:"));
-            assert_eq!(
-                payload["expected_revision"],
-                "research-manuscript-resume/v1"
-            );
-            assert_eq!(payload["manuscript_expected_revision"], 7);
-            let terminal = &payload["manuscript_settlement"]["terminal"];
-            assert_eq!(terminal["result"]["summary"], "Acknowledged draft");
+            let terminal = if let Some(analysis) = payload.get("analysis_settlement") {
+                assert!(id.unwrap().starts_with("research-analysis-resume:"));
+                assert_eq!(payload["expected_revision"], "research-analysis-resume/v1");
+                assert_eq!(payload["analysis_expected_revision"], 7);
+                assert_eq!(analysis["evidence"]["experiment_task"], "experiment");
+                assert_eq!(analysis["evidence"]["run_id"], "run-owned");
+                assert_eq!(
+                    analysis["terminal"]["result"]["summary"],
+                    "Recovered analysis"
+                );
+                &analysis["terminal"]
+            } else {
+                assert!(id.unwrap().starts_with("research-manuscript-resume:"));
+                assert_eq!(
+                    payload["expected_revision"],
+                    "research-manuscript-resume/v1"
+                );
+                assert_eq!(payload["manuscript_expected_revision"], 7);
+                let terminal = &payload["manuscript_settlement"]["terminal"];
+                assert_eq!(terminal["result"]["summary"], "Acknowledged draft");
+                terminal
+            };
             assert_eq!(terminal["usage_snapshot"]["agent_tokens"], 47);
             let key = crate::routes::research::task_prefix(11, "action").unwrap();
             self.rows.lock().unwrap().insert(
@@ -361,9 +426,19 @@ mod tests {
         }
     }
 
-    fn store() -> Store {
+    fn store(action: &str, attest_run: bool) -> Store {
         let prefix = crate::routes::research::task_prefix(11, "action").unwrap();
-        let workspace = normalize_workspace("Evidence", "en", &json!({}), 7).unwrap();
+        let deps = tofu_research::research::program::dependency_digests(&json!({})).unwrap();
+        let run = json!({"id":"run-owned","task_id":"experiment","execution_status":"completed",
+            "protocol_digest":deps.protocol_digest,"hypothesis_digest":deps.hypothesis_digest,
+            "artifact_ref":"owned.csv","artifact_refs":["owned.csv"],
+            "tool_receipts":[{"status":"done","artifact_ref":"owned.csv","result_digest":"a".repeat(64)}]});
+        let initial = if action == "analyze" {
+            json!({"runs":[run]})
+        } else {
+            json!({})
+        };
+        let workspace = normalize_workspace("Evidence", "en", &initial, 7).unwrap();
         let basis = json!({"hypothesis":workspace["hypothesis"],"protocol":workspace["protocol"]});
         let binding = json!({
             "user_id":11,"task_id":"action","direction_hash":research_direction_hash(&json!("Evidence")),
@@ -379,14 +454,18 @@ mod tests {
             );
         };
         let definition = json!({
-            "action":"manuscript","confirm_external_writes":false,"direction":"Evidence","lang":"en",
+            "action":action,"confirm_external_writes":false,"direction":"Evidence","lang":"en",
             "expected_revision":7,"tool_epoch_hash":"epoch",
             "logical_budget":{"token_budget":1000,"dispatch_budget":2}, "model_override":"test",
         });
         let request = json!({"action_definition":definition,"max_output":100,
             "messages":[{"role":"user","content":"Write"}],"tools":[]});
-        let content =
-            json!({"summary":"Acknowledged draft","manuscript":{"title":"Draft"}}).to_string();
+        let content = if action == "analyze" {
+            json!({"summary":"Recovered analysis","claims":[{"id":"claim-1","text":"Observed result","status":"draft",
+                "evidence_refs":["owned.csv","made-up.csv"]}]})
+        } else {
+            json!({"summary":"Acknowledged draft","manuscript":{"title":"Draft"}})
+        }.to_string();
         let response = json!({"finish":"stop","message":{"role":"assistant","content":content,
         "_responses_items":[
             {"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque","summary":[]},
@@ -453,6 +532,17 @@ mod tests {
             &response_id,
             json!({"content_digest":response_id,"content":response_body}),
         );
+        if attest_run {
+            let key = crate::routes::research::task_prefix(11, "experiment").unwrap();
+            let result = json!({"action":"experiment","workspace":workspace});
+            let terminal = json!({"schema_version":1,"user_id":11,"task_id":"experiment",
+                "direction_hash":binding["direction_hash"],"lang":"en","action":"experiment","status":"done",
+                "replay_allowed":false,"result":result,"result_digest":canonical_digest(&result)});
+            rows.insert(
+                (TERMINAL.into(), key),
+                json!({"version":1,"value":terminal}),
+            );
+        }
         Store {
             rows: Mutex::new(rows),
             workspace: json!({"workspace":workspace,"revision":7}),
@@ -498,7 +588,7 @@ mod tests {
 
     #[tokio::test]
     async fn manuscript_resume_commits_once_and_exposes_the_normal_terminal_result() {
-        let store = Arc::new(store());
+        let store = Arc::new(store("manuscript", false));
         let routes = NativeRoutes::with_store(store.clone());
         let endpoint = "/api/v4/research/actions/action/resume";
         assert_eq!(
@@ -527,5 +617,41 @@ mod tests {
         assert_eq!(body["data"]["result"]["summary"], "Acknowledged draft");
         assert_eq!(body["data"]["readSource"], "durable");
         assert_eq!(*store.commands.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn analysis_recovers_only_claims_linked_to_an_owned_experiment_receipt() {
+        let endpoint = "/api/v4/research/actions/action/resume";
+        for proven in [false, true] {
+            let store = Arc::new(store("analyze", proven));
+            let routes = NativeRoutes::with_store(store.clone());
+            let (status, body) = request(&routes, Method::POST, endpoint, 11).await;
+            if !proven {
+                assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+                assert_eq!(*store.commands.lock().unwrap(), 0);
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"]["deduped"], false);
+            let (status, body) = request(
+                &routes,
+                Method::GET,
+                "/api/v4/research/actions/action/terminal",
+                11,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let terminal = &body["data"]["terminal"];
+            assert_eq!(terminal["action"], "analyze");
+            assert_eq!(
+                terminal["result"]["workspace"]["claims"][0]["evidence_refs"],
+                json!(["owned.csv"])
+            );
+            assert_eq!(terminal["result"]["tool_receipts"], json!([]));
+            assert_eq!(terminal["usage_snapshot"]["agent_tokens"], 47);
+            let (_, body) = request(&routes, Method::POST, endpoint, 11).await;
+            assert_eq!(body["data"]["deduped"], true);
+            assert_eq!(*store.commands.lock().unwrap(), 1);
+        }
     }
 }

@@ -1122,6 +1122,16 @@ source leaves a failed harvest without a model charge. The cached harvest record
 model tokens and stops at Survey. The fixture pins three source witnesses in
 841 JSON bytes and adds their single digest to the harvest artifact.
 
+Resuming a native cached-harvest record can queue the first Survey map batch.
+The resident worker matches the full parsed-text hashes before extracting
+grounded spans with the existing Paper planner. The selected authority checks
+the frozen source list, budget binding, current worker claim and empty physical
+journal when it records the model intent. The worker sends one metered Chat
+Completions request for that intent. The raw response, admitted summary and
+provider token receipt commit together. A repeated resume returns the retained
+map or holds an unconfirmed intent without replay. The Survey checkpoint stays
+open for later batches, reduction, synthesis and evidence verification.
+
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission
 returns HTTP 202 and repeated requests observe the same active job. The worker

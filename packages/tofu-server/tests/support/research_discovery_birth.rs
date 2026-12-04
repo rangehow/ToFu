@@ -8,16 +8,50 @@ const SEEDS: [&str; 3] = ["2210.00001", "2210.00002", "2210.00003"];
 
 #[test]
 fn sqlite_public_produce_research_creates_and_harvests_a_frozen_run() {
-    verify(true);
+    verify(true, None);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_public_produce_research_creates_and_harvests_a_frozen_run() {
-    verify(false);
+    verify(false, None);
 }
 
-fn verify(sqlite: bool) {
+#[derive(Clone, Copy)]
+enum SurveyFixture {
+    Complete,
+    MissingUsage,
+    SettlementFault,
+}
+
+#[test]
+fn sqlite_survey_map_settles_the_first_batch_without_replaying_it() {
+    verify(true, Some(SurveyFixture::Complete));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_map_settles_the_first_batch_without_replaying_it() {
+    verify(false, Some(SurveyFixture::Complete));
+}
+
+#[test]
+fn sqlite_survey_map_preserves_an_unconfirmed_charge_without_replaying_it() {
+    verify(true, Some(SurveyFixture::MissingUsage));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_map_preserves_an_unconfirmed_charge_without_replaying_it() {
+    verify(false, Some(SurveyFixture::MissingUsage));
+}
+
+#[test]
+fn sqlite_survey_map_rolls_back_a_partial_settlement() {
+    verify(true, Some(SurveyFixture::SettlementFault));
+}
+
+fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let root = scratch("research-public-birth");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -150,8 +184,9 @@ fn verify(sqlite: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let (seen, captured) = mpsc::channel();
+    let (release_map, wait_for_intent) = mpsc::channel();
     let mock = thread::spawn(move || {
-        for first in [true, false] {
+        for call_index in 0..(2 + usize::from(survey.is_some())) {
             let (socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -171,14 +206,24 @@ fn verify(sqlite: bool) {
             reader.read_exact(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             seen.send(body).unwrap();
-            let data = if first {
+            let data = if call_index == 0 {
                 let args = json!({"direction":"Compare toy methods","seed_arxiv_ids":SEEDS});
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"research-tool",
                     "type":"function","function":{"name":"produce_research","arguments":args.to_string()}}]},
                     "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}})
-            } else {
+            } else if call_index == 1 {
                 json!({"choices":[{"index":0,"delta":{"content":"Research accepted."},"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})
+            } else {
+                wait_for_intent.recv_timeout(Duration::from_secs(20)).unwrap();
+                let map = json!({"summary":"Compared saved methods","support":"Three sources",
+                    "counterevidence":"Limited coverage","method_matrix":[{"paper":SEEDS[0],"method":"toy"}]});
+                let mut data = json!({"choices":[{"index":0,"delta":{"content":map.to_string()},
+                    "finish_reason":"stop"}]});
+                if !matches!(survey, Some(SurveyFixture::MissingUsage)) {
+                    data["usage"] = json!({"prompt_tokens":137,"completion_tokens":41,"total_tokens":178});
+                }
+                data
             };
             let stream = format!("data: {data}\n\ndata: [DONE]\n\n");
             write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
@@ -328,6 +373,79 @@ fn verify(sqlite: bool) {
         index.starts_with("HTTP/1.1 200 ") && index.contains(task),
         "{index}"
     );
+    if let Some(survey) = survey {
+        let route = format!("/api/v4/research/records/{task}/resume");
+        let response = request_with_body(server.address, "POST", &route, None, "{}");
+        assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+        let request = captured.recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
+        assert_eq!(request["model"], "fixture");
+        assert_eq!(request["stream_options"]["include_usage"], true);
+        let sent = request["messages"][1]["content"].as_str().unwrap();
+        let prompt: Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(prompt["cards"].as_array().unwrap().len(), 3);
+        assert_eq!(prompt["cards"][0]["quote"], text.replacen("Toy", "Two", 1));
+        assert_eq!(prompt["cards"][0]["entailment"], "unverified");
+
+        let journal_rows = || {
+            let payload = json!({"namespace":"research.physical_model_attempts.v1",
+                "prefix":format!("{budget_key}-"),"limit":10,"user_id":1});
+            match &sql {
+                Some(sidecar) => sidecar.query_fixture("record.list", payload),
+                None => query("record.list", payload),
+            }
+        };
+        let intent = journal_rows();
+        assert_eq!(intent.as_array().unwrap().len(), 1, "{intent}");
+        assert_eq!(intent[0]["value"]["phase"], "dispatch_intent");
+        assert_eq!(intent[0]["value"]["usage_complete"], false);
+        assert!(intent[0]["value"]["reserved_tokens"].as_u64().unwrap() >= 4_000);
+        let dup = request_with_body(server.address, "POST", &route, None, "{}");
+        assert!(dup.starts_with("HTTP/1.1 202 ") && dup.contains("\"deduped\":true"), "{dup}");
+        if matches!(survey, SurveyFixture::SettlementFault) {
+            sql.as_ref().unwrap().execute_fixture_sql(
+                "CREATE TRIGGER fail_survey_settlement BEFORE UPDATE ON storage_records
+                 WHEN NEW.namespace='research.runs.v1'
+                 BEGIN SELECT RAISE(ABORT, 'forced Survey settlement failure'); END",
+            );
+        }
+        release_map.send(()).unwrap();
+
+        let completed = matches!(survey, SurveyFixture::Complete);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let job = query("worker_job.get", json!({
+                "task_id":format!("research-survey-map:1:{task}"),"user_id":1
+            }));
+            if matches!(job["status"].as_str(), Some("succeeded" | "failed")) {
+                assert_eq!(job["status"], if completed {"succeeded"} else {"failed"}, "{job}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{job}: {}", std::fs::read_to_string(&log).unwrap());
+            thread::sleep(Duration::from_millis(20));
+        }
+        let run = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
+        let checkpoint = &run["value"]["checkpoint"];
+        assert_eq!(run["version"], if completed {4} else {3});
+        assert!(checkpoint["stages"]["survey"].is_null());
+        assert!(checkpoint["stages"]["ideate"].is_null());
+        let evidence = &checkpoint["survey_map_v1"];
+        assert_eq!(evidence["intent"]["paper_ids"], json!(SEEDS));
+        let rows = journal_rows();
+        assert_eq!(rows.as_array().unwrap().len(), if completed {2} else {1});
+        if completed {
+            assert_eq!(rows[1]["value"]["reported_tokens"], 178);
+            assert_eq!(rows[1]["value"]["account_observed_tokens"], 178);
+            assert_eq!(evidence["settlement"]["response"]["map_summary"]["summary"]["paper_ids"], json!(SEEDS));
+        } else {
+            assert!(evidence["settlement"].is_null());
+        }
+        resident.child.kill().unwrap();
+        resident.child.wait().unwrap();
+        let replay = request_with_body(server.address, "POST", &route, None, "{}");
+        assert!(replay.starts_with(if completed {"HTTP/1.1 200 "} else {"HTTP/1.1 409 "}), "{replay}");
+        assert_eq!(journal_rows(), rows);
+    }
     assert_eq!(
         mock.join().unwrap().accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

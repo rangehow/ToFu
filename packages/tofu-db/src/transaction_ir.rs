@@ -1112,6 +1112,13 @@ pub enum TransactionIrStep {
         updated_at_ms: u64,
         slot: usize,
     },
+    ResearchSurveyMap {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        command: tofu_contracts::research_survey_map::Command,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     ResearchReviewTransition {
         task: String,
         command: tofu_contracts::research_review_dispatch::DispatchCommand,
@@ -3326,6 +3333,13 @@ impl TransactionIr {
                 TransactionIrStep::ResearchDiscoveryHarvest { task, claim, slot, .. } => {
                     if self.operation != "record.put" || !task.starts_with("research-") || task.len() > 160 {
                         return Err(invalid_input("Invalid Research discovery harvest"));
+                    }
+                    claim.validate()?;
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchSurveyMap { task, claim, slot, .. } => {
+                    if self.operation != "record.put" || !task.starts_with("research-") || task.len() > 160 {
+                        return Err(invalid_input("Invalid Research Survey map"));
                     }
                     claim.validate()?;
                     validate_worker_job_slot(&mut initialized_slots, *slot)?;
@@ -5557,6 +5571,9 @@ impl TransactionIr {
                 TransactionIrStep::ResearchDiscoveryHarvest { task, claim, .. } => {
                     task.len() + claim.worker_id.len()
                 }
+                TransactionIrStep::ResearchSurveyMap { task, claim, command, .. } => {
+                    task.len() + claim.worker_id.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+                }
                 TransactionIrStep::ResearchReviewTransition { task, command, .. } => {
                     task.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
                 }
@@ -6518,6 +6535,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::WorkerJobEnqueue { .. }
                 | TransactionIrStep::ResearchDiscoveryBirth { .. }
                 | TransactionIrStep::ResearchDiscoveryHarvest { .. }
+                | TransactionIrStep::ResearchSurveyMap { .. }
                 | TransactionIrStep::WorkerJobGet { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobClaimHorizon { .. }
@@ -8600,6 +8618,11 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::ResearchDiscoveryHarvest { task, claim, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::research::discovery_birth::harvest(
                     database, &mut transaction, task, claim, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchSurveyMap { task, claim, command, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::survey_map::transition(
+                    database, &mut transaction, task, claim, command.clone(), *updated_at_ms,
                 )?));
             }
             TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {

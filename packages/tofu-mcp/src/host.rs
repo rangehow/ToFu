@@ -179,6 +179,22 @@ impl Host {
         }
         match method {
             #[cfg(feature = "native-network")]
+            "channel_github_account_probe" => {
+                if self.bound_owner.is_none() {
+                    return Err(CallError::Invalid(
+                        "GitHub probe requires an owner-bound child".into(),
+                    ));
+                }
+                let network = crate::network::NetworkClient::exact(
+                    self.binding.clone(),
+                    Some("global".into()),
+                );
+                match crate::network::github_account::prepare(&network, params).await {
+                    Ok(account) => Ok(account),
+                    Err(code) => Ok(json!({"error": code})),
+                }
+            }
+            #[cfg(feature = "native-network")]
             "channel_outbox_wake" => {
                 let worker = self.github.as_ref().ok_or_else(|| {
                     CallError::Error("GitHub outbox worker is unavailable".into())

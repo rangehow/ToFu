@@ -3,7 +3,9 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
+use tofu_storage_client::{
+    read_connection_file, ClientConfig, KnownCredentialRedactor, StorageV2Client,
+};
 
 const BRIDGE_TOKEN: &str = "tofu_live_desktop_registry_read_fixture";
 
@@ -204,6 +206,44 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
     ));
     let authority = authority_with_database(Some(database));
     let server = start_server_in(root, authority.port, |_, _| {});
+    let reader = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    verify_paired_revocation(&server, |namespace, key| {
+        reader
+            .query(
+                "record.get",
+                json!({"namespace":namespace,"key":key,"user_id":1}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    });
+}
+
+#[test]
+fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
+    let root = scratch("desktop-revoke-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    verify_paired_revocation(&server, |namespace, key| {
+        sidecar.query_fixture(
+            "record.get",
+            json!({"namespace":namespace,"key":key,"user_id":1}),
+        )
+    });
+}
+
+fn verify_paired_revocation(server: &RunningServer, read_record: impl Fn(&str, &str) -> Value) {
     let pair_code = json_response(
         &request_with_body(
             server.address,
@@ -238,6 +278,16 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
     );
     let key = paired["data"]["id"].as_str().unwrap();
     let token = paired["data"]["token"].as_str().unwrap();
+    let node_key = format!("1:{node}");
+    let credential_key = format!("1:{key}");
+    assert_eq!(
+        read_record("desktop.node.v1", &node_key)["value"]["credentialId"],
+        key
+    );
+    assert_eq!(
+        read_record("desktop.node.credential.v1", &credential_key)["value"]["nodeId"],
+        node
+    );
     assert_eq!(
         json_response(&desktop_poll(server.address, token, node), 200)["protocol_version"],
         3
@@ -254,6 +304,14 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
         json!({"revoked":key,"disconnected":[node]}),
     );
     json_response(&desktop_poll(server.address, token, node), 401);
+    assert!(
+        read_record("desktop.node.v1", &node_key).is_null(),
+        "revoked node is still registered"
+    );
+    assert!(
+        read_record("desktop.node.credential.v1", &credential_key).is_null(),
+        "revoked credential is still bound"
+    );
 }
 
 fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {

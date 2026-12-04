@@ -2696,7 +2696,7 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
     // Every single native path above must have zero upstream hits!
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. Verify dynamic fallthroughs proxy transparently with buffered body intact!
+    // 6. Ordinary compaction still uses the configured upstream in this fixture.
     let cmp_ord = send_body(
         srv.addr,
         "POST",
@@ -2711,6 +2711,7 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
         Some("upstream")
     );
 
+    // Scene regeneration stays on the native route when the worker is unavailable.
     let mv_regen_done = send_body(
         srv.addr,
         "POST",
@@ -2719,15 +2720,10 @@ async fn wave6_batch_d_swarm_agents_tasks_conversations_orch_motion_and_fallthro
         b"{}",
     )
     .await;
-    assert_eq!(mv_regen_done.status, 200);
-    assert_eq!(
-        mv_regen_done
-            .headers
-            .get("x-proxied-by")
-            .map(String::as_str),
-        Some("upstream")
-    );
-    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(mv_regen_done.status, 503);
+    assert_eq!(mv_regen_done.json()["code"], "motion_worker_unavailable");
+    assert_eq!(mv_regen_done.headers.get("x-proxied-by"), None);
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]

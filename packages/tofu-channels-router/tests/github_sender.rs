@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tofu_channels_router::channels::github::{marker_suffix, outbox_marker};
 use tofu_channels_router::channels::github_sender::{
-    GitHubOutbound, GitHubOutbox, GitHubRequest, GitHubRequestError, GitHubResponse,
+    GitHubOutbound, GitHubOutbox, GitHubRequest, GitHubRequestError, GitHubResponse, GitHubVault,
 };
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
@@ -22,10 +22,14 @@ const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const FIRST: &str = "ob0123456789abcdef0123456789abcdef";
 const SECOND: &str = "ob0123456789abcdef0123456789abcde0";
 const THIRD: &str = "ob0123456789abcdef0123456789abcde1";
+// Deterministic, encrypted fake credentials with a public test key.
+const VAULT_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const TOKEN_ONE: &str = "gAAAAABlU_EAAAECAwQFBgcICQoLDA0OD5VMxsr9elVxDA1r_k9V1uVi9MmX_kyz2LHW8Y-3z-fROVNMSA0Yx-N6hDt_dB9SnPrt3tYEZRnCFIxTnnadml4=";
+const TOKEN_TWO: &str = "gAAAAABlU_EAAAECAwQFBgcICQoLDA0OD5VMxsr9elVxDA1r_k9V1uXeDGOyiugP1KUddpU8tAIhlhu_FcE4LnST9xYsNkp8RjsTQcYTmscDC0vHS2RKGoY=";
 const THREAD: &str = "github:foo/bar#12";
 
 struct Store {
-    _dir: TempDir,
+    dir: TempDir,
     lease: Option<UnixStream>,
     daemon: Option<JoinHandle<()>>,
     client: Arc<StorageV2Client>,
@@ -51,7 +55,7 @@ impl Store {
         );
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
         let store = Self {
-            _dir: dir,
+            dir,
             lease: Some(lease),
             daemon: Some(daemon),
             client,
@@ -94,6 +98,22 @@ impl Drop for Store {
         self.lease.take();
         self.daemon.take().unwrap().join().unwrap();
     }
+}
+
+fn write_vault(config_dir: &std::path::Path, encrypted: &str) {
+    std::fs::write(
+        config_dir.join("credentials_vault.json"),
+        json!({
+            "entries": {
+                "channel.u7.github.token": {"ct": encrypted},
+                "channel.u8.github.token": {"ct": TOKEN_TWO},
+                "skill.reserved": {"ct": TOKEN_TWO},
+                "existing": {"ct": TOKEN_TWO}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
 
 fn index_key(owner: &str, id: &str, thread: &str, seq: u64) -> String {
@@ -162,6 +182,10 @@ fn storage_claim_precedes_loopback_comment_and_receipt_survives_a_fresh_runner()
     store.queue(FIRST, THREAD, 1, "queued");
     store.queue_for("u8", SECOND, THREAD, 1, "queued");
     store.queue(THIRD, "dx:gid:12", 1, "queued");
+    let config_dir = store.dir.path();
+    std::fs::write(config_dir.join(".credentials_vault.key"), VAULT_KEY).unwrap();
+    write_vault(config_dir, TOKEN_ONE);
+    let vault = GitHubVault::new(store.client.clone(), config_dir);
     let authority = store.client.clone();
     let mock = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = mock.local_addr().unwrap();
@@ -182,6 +206,7 @@ fn storage_claim_precedes_loopback_comment_and_receipt_survives_a_fresh_runner()
         }
         assert!(request.starts_with("POST /repos/foo/bar/issues/12/comments HTTP/1.1\r\n"));
         assert!(request.contains("X-GitHub-Api-Version: 2022-11-28"));
+        assert!(request.contains("Authorization: Bearer native-mock-github-token-one"));
         let length = request
             .lines()
             .find_map(|line| line.strip_prefix("Content-Length: "))
@@ -212,12 +237,17 @@ fn storage_claim_precedes_loopback_comment_and_receipt_survives_a_fresh_runner()
         transport
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
+        let token = vault
+            .resolve(&request)
+            .unwrap()
+            .expect("enabled account credential");
         let body = request.body.unwrap().to_string();
         write!(
             transport,
-            "POST {} HTTP/1.1\r\nX-GitHub-Api-Version: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nX-GitHub-Api-Version: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
             request.url.path(),
             request.api_version,
+            token.as_str(),
             body.len(),
             body
         )
@@ -378,4 +408,69 @@ fn invalid_reply_and_missing_rendition_send_no_comment() {
     assert_eq!(reply["state"], "failed");
     assert_eq!(reply["error"], "invalid_input");
     assert_eq!(item(&store.client, SECOND)["state"], "queued");
+}
+
+#[test]
+fn vault_reads_the_current_credential_only_for_the_enabled_owner_and_origin() {
+    let store = Store::new();
+    let config_dir = store.dir.path();
+    let vault = GitHubVault::new(store.client.clone(), config_dir);
+    let base = url::Url::parse("https://api.github.com").unwrap();
+    let approved = base.join("/repos/foo/bar/issues/12/comments").unwrap();
+    let wrong_origin = url::Url::parse("https://evil.example").unwrap();
+    let mut request = GitHubRequest {
+        owner_id: 7,
+        credential_name: "channel.u7.github.token",
+        github_user_id: "19",
+        api_base_url: &base,
+        url: &approved,
+        api_version: "2022-11-28",
+        body: None,
+    };
+    write_vault(config_dir, TOKEN_ONE);
+    assert!(vault.resolve(&request).unwrap().is_none());
+    assert!(!config_dir.join(".credentials_vault.key").exists());
+    std::fs::write(config_dir.join(".credentials_vault.key"), VAULT_KEY).unwrap();
+    assert_eq!(
+        vault.resolve(&request).unwrap().unwrap().as_str(),
+        "native-mock-github-token-one"
+    );
+    write_vault(config_dir, TOKEN_TWO);
+    assert_eq!(
+        vault.resolve(&request).unwrap().unwrap().as_str(),
+        "native-mock-github-token-two"
+    );
+    request.owner_id = 8;
+    assert!(vault.resolve(&request).unwrap().is_none());
+    request.owner_id = 7;
+    request.github_user_id = "4";
+    assert!(vault.resolve(&request).unwrap().is_none());
+    request.github_user_id = "19";
+    request.url = &wrong_origin;
+    assert!(vault.resolve(&request).unwrap().is_none());
+    request.url = &approved;
+
+    for (name, allowed) in [
+        ("channel.u8.github.token", false),
+        ("skill.reserved", false),
+        ("existing", true),
+    ] {
+        put(
+            &store.client,
+            "u7/account/github",
+            json!({
+                "enabled": true, "identity": {"uid": "19"}, "credential": {"name": name}
+            }),
+        );
+        request.credential_name = name;
+        assert_eq!(vault.resolve(&request).unwrap().is_some(), allowed);
+    }
+    put(
+        &store.client,
+        "u7/account/github",
+        json!({
+            "enabled": false, "identity": {"uid": "19"}, "credential": {"name": "existing"}
+        }),
+    );
+    assert!(vault.resolve(&request).unwrap().is_none());
 }

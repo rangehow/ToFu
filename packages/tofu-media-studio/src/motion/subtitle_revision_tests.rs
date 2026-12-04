@@ -128,3 +128,49 @@ fn stages_verified_subtitles_without_modifying_the_published_film() {
         }
     }
 }
+
+#[test]
+fn admitted_revision_cleans_staging_and_settles_only_a_verified_candidate() {
+    let job = Job::new();
+    for cancel_after_probe in [true, false] {
+        let candidate_dir = job.0.join(".candidate");
+        let overrides = json!({"font_px":20});
+        let request = SubtitleRevisionRequest {
+            workdir: &job.0,
+            candidate_dir: &candidate_dir,
+            task_id: "film-1",
+            owner_user_id: 1,
+            overrides: &overrides,
+            font_name: "Sans",
+            ffmpeg: Path::new("render-fixture"),
+            ffprobe: Path::new("probe-fixture"),
+        };
+        let cancelled = std::cell::Cell::new(false);
+        let mut run = |command: &mut Command| {
+            let output = Path::new(command.get_args().last().unwrap());
+            if command.get_program() == "probe-fixture" {
+                if cancel_after_probe && output.starts_with(&candidate_dir) {
+                    cancelled.set(true);
+                }
+                return Ok(probe_output(true));
+            }
+            fs::write(output, "revised film")?;
+            Ok(success(Vec::new()))
+        };
+        let outcome = revise_subtitles(&request, &mut run, || cancelled.get());
+        assert!(!candidate_dir.exists());
+        if cancel_after_probe {
+            assert_eq!(outcome.err().unwrap().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(
+                fs::read_to_string(job.0.join("final.mp4")).unwrap(),
+                "published"
+            );
+            assert!(!job.0.join("subtitle_style.json").exists());
+        } else {
+            let film = outcome.unwrap();
+            assert_eq!(fs::read_to_string(film.media).unwrap(), "revised film");
+            let style: Value = serde_json::from_slice(&fs::read(film.style).unwrap()).unwrap();
+            assert_eq!(style, json!({"overrides":overrides,"edit_of":"film-1"}));
+        }
+    }
+}

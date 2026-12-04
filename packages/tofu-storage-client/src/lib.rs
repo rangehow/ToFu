@@ -56,4 +56,5 @@ pub use policy::{
 pub use pool::PoolSnapshot;
 pub use redaction::{
     CredentialFiles, CredentialRedactor, KnownCredentialRedactor, OwnerCredentialSource,
+    VaultReadError,
 };

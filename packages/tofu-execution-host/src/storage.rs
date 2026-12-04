@@ -57,6 +57,7 @@ pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
     command_registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
+    browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
 }
 
 impl NativeEnginePortsFactory {
@@ -65,7 +66,27 @@ impl NativeEnginePortsFactory {
             config,
             command_registry: ActiveTurnRegistry::new(),
             human_gates: PendingHumanGateRegistry::new(),
+            browser: None,
         }
+    }
+
+    pub fn with_browser(mut self, browser: Arc<tofu_browser::bridge::BrowserBridge>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    fn browser_tools(&self, task: &StartRequest) -> Option<tofu_core_rs::engine::tools::browser::BrowserTools> {
+        self.browser.as_ref().and_then(|bridge|
+            tofu_core_rs::engine::tools::browser::BrowserTools::for_turn(bridge, &task.context))
+    }
+
+    fn headless_engine_ports(
+        &self,
+        provider: Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+        tools: Arc<dyn tofu_core_rs::engine::ports::ToolPort>,
+        store: Arc<dyn tofu_core_rs::engine::ports::DurableStore>,
+    ) -> EnginePorts {
+        EnginePorts { provider, tools, store, redactor: self.redactor() }
     }
 
     pub fn human_gates(&self) -> &Arc<PendingHumanGateRegistry> {
@@ -185,12 +206,20 @@ impl NativeEnginePortsFactory {
                 detail: format!("provider transport: {error:?}"),
             }
         })?);
+        let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
+        if task.context.get("headlessCheckpoint").is_none() {
+            if let Some(browser) = self.browser_tools(task) {
+                let mut specs = tools.take().unwrap_or_default();
+                browser.advertise(task.identity.owner_user_id, &mut specs);
+                if !specs.is_empty() { tools = Some(specs); }
+            }
+        }
         Ok(Arc::new(ResilientStreamingProvider {
             routes,
             transport,
             retry: RetryBackoffConfig::default(),
             temperature: provider.get("temperature").and_then(Value::as_f64),
-            tools: provider.get("tools").and_then(Value::as_array).cloned(),
+            tools,
             reasoning: provider.get("reasoning").cloned(),
             lineage: task.identity.conversation_id.clone(),
             working_dir: self.workspace(task).to_string_lossy().into_owned(),
@@ -303,6 +332,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
+        tools.browser = self.browser_tools(task);
         if ProductionToolPort::permits_conversation_input(task.context.as_object())
             && !task.identity.conversation_id.is_empty()
         {

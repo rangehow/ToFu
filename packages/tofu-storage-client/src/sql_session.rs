@@ -646,7 +646,8 @@ impl SessionTransport for SqlSession {
         let desktop_confirmation = operation == "record.device_policy_commit"
             && self.desktop_confirmation
             && (desktop::sqlite_confirmation(self.owner, payload).is_some()
-                || desktop::sqlite_rename(self.owner, payload).is_some());
+                || desktop::sqlite_rename(self.owner, payload).is_some()
+                || desktop::sqlite_ceiling(self.owner, payload).is_some());
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
         let kind = if resource_kind.is_some() {

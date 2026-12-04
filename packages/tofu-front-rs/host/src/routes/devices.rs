@@ -46,6 +46,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use tofu_contracts::desktop_pairing::CEILING_TIERS;
 
 mod distribution;
 mod dispatch;
@@ -75,7 +76,6 @@ const DIAG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
 const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
 
-const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
 const DEFAULT_KINDS: [&str; 3] = tofu_contracts::desktop_pairing::DEVICE_KINDS;
 
 enum DevicesRoute {

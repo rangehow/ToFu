@@ -18,7 +18,7 @@
 //! `verify_and_adopt_checkpoint`) talks exclusively through
 //! `tofu_storage_client::StorageV2Client` via `engine::storage_v2`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use serde_json::{Map, Value};
@@ -224,6 +224,7 @@ pub struct SourceLogSummary {
     pub saw_deltas: bool,
     /// Folded `(content, thinking)` snapshot at each settled tool-round count boundary.
     pub presentation_at_tool_round: HashMap<usize, (String, String)>,
+    empty_checkpoint_boundaries: BTreeSet<usize>,
 }
 
 /// Authenticated expectations supplied by the host/policy authority when
@@ -264,6 +265,7 @@ pub struct AdoptedRecoveryView {
     pub settled_tools: Vec<SettledToolEvidence>,
     pub announced_without_entry: Vec<AnnouncedTool>,
     pub source_events: Vec<Value>,
+    pub rolled_back: Vec<Value>,
     pub projection_revision: u64,
 }
 
@@ -614,6 +616,7 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
     let mut saw_deltas = false;
     let mut presentation_at_tool_round: HashMap<usize, (String, String)> = HashMap::new();
     presentation_at_tool_round.insert(0, (String::new(), String::new()));
+    let mut empty_checkpoint_boundaries = BTreeSet::new();
 
     for row in task_events {
         let event = row.get("event").unwrap_or(row);
@@ -707,6 +710,9 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
             }
             Some("round_end") => {
                 announced_in_round.clear();
+                if !settled_tools.is_empty() && content.is_empty() && thinking.is_empty() {
+                    empty_checkpoint_boundaries.insert(settled_tools.len());
+                }
                 presentation_at_tool_round
                     .insert(settled_tools.len(), (content.clone(), thinking.clone()));
             }
@@ -737,6 +743,7 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
         committed_thinking: thinking,
         saw_deltas,
         presentation_at_tool_round,
+        empty_checkpoint_boundaries,
     })
 }
 
@@ -770,6 +777,19 @@ pub fn validate_checkpoint_view(
     source_summary: &SourceLogSummary,
     turn_projection: Option<&Map<String, Value>>,
     expectations: &CheckpointPolicyExpectations,
+) -> Result<ValidatedCheckpointView, RecoveryError> {
+    validate_checkpoint_view_for_recovery(lineage, archive_id, archive_response, source_summary,
+        turn_projection, expectations, false)
+}
+
+fn validate_checkpoint_view_for_recovery(
+    lineage: &AcceptedRecoveryLineage,
+    archive_id: &str,
+    archive_response: &Value,
+    source_summary: &SourceLogSummary,
+    turn_projection: Option<&Map<String, Value>>,
+    expectations: &CheckpointPolicyExpectations,
+    rewound: bool,
 ) -> Result<ValidatedCheckpointView, RecoveryError> {
     if archive_id.is_empty() {
         return Err(RecoveryError::new(
@@ -1007,7 +1027,11 @@ pub fn validate_checkpoint_view(
             .is_some_and(|(boundary_content, boundary_thinking)| {
                 resume_execution_digest(boundary_content, boundary_thinking) == execution_digest
             });
-    if execution_digest != frontier_digest && !boundary_matches {
+    let matches_rewind_boundary = rewound && execution_digest == resume_execution_digest("", "")
+        && source_summary.empty_checkpoint_boundaries.contains(&tool_round_count);
+    if (rewound && !matches_rewind_boundary)
+        || (!rewound && execution_digest != frontier_digest && !boundary_matches)
+    {
         return Err(RecoveryError::new(
             RecoveryRefusalCode::CheckpointPresentationMismatch,
             "checkpoint executionDigest disagrees with committed durable presentation prefix",
@@ -1025,6 +1049,32 @@ pub fn validate_checkpoint_view(
         settled_tools: source_summary.settled_tools.clone(),
         announced_without_entry: source_summary.announced_without_entry.clone(),
     })
+}
+
+// A prose rewind is already committed by Attempt admission. Verify the saved
+// source presentation, then continue from the proven empty checkpoint lanes.
+fn validate_attended_rewind(
+    projection: &Map<String, Value>,
+    lineage: &AcceptedRecoveryLineage,
+    summary: &SourceLogSummary,
+) -> Result<(), RecoveryError> {
+    let refused = || RecoveryError::new(RecoveryRefusalCode::CheckpointPresentationMismatch,
+        "The successor's rolledBack entry does not match the source Attempt's committed prose");
+    if projection.get("content").and_then(Value::as_str) != Some("")
+        || projection.get("thinking").and_then(Value::as_str) != Some("")
+        || !summary.saw_deltas || summary.committed_content.is_empty()
+    {
+        return Err(refused());
+    }
+    let rolled = projection.get("rolledBack").and_then(Value::as_array)
+        .and_then(|entries| entries.last()).and_then(Value::as_object).ok_or_else(refused)?;
+    if str_field(rolled, "attemptId") != Some(&lineage.source_attempt_id)
+        || str_field(rolled, "content") != Some(&summary.committed_content)
+        || str_field(rolled, "thinking").unwrap_or_default() != summary.committed_thinking
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Request parameters for retiring or verifying a dead source Attempt.
@@ -1500,13 +1550,23 @@ pub fn verify_and_adopt_checkpoint(
         &req.archive_id,
     )?;
     let turn_projection = current_turn.get("projection").and_then(Value::as_object);
-    let validated = validate_checkpoint_view(
+    let rewound = lineage.successor_operation == "checkpoint_resume"
+        && successor_attempt["config"]["_attendedCheckpointRewind"] == true;
+    if rewound {
+        validate_attended_rewind(turn_projection.ok_or_else(|| RecoveryError::new(
+            RecoveryRefusalCode::CheckpointPresentationMismatch, "The successor has no Turn projection",
+        ))?, &lineage, &source_summary)?;
+    }
+    let rolled_back = turn_projection.and_then(|projection| projection.get("rolledBack"))
+        .and_then(Value::as_array).cloned().unwrap_or_default();
+    let validated = validate_checkpoint_view_for_recovery(
         &lineage,
         &req.archive_id,
         &archive_response,
         &source_summary,
-        turn_projection,
+        if rewound { None } else { turn_projection },
         &req.expectations,
+        rewound,
     )?;
 
     let projection_revision = current_turn
@@ -1520,11 +1580,12 @@ pub fn verify_and_adopt_checkpoint(
         archive_id: validated.archive_id,
         checkpoint_receipt: validated.receipt,
         messages: validated.messages,
-        committed_content: validated.committed_content,
-        committed_thinking: validated.committed_thinking,
+        committed_content: if rewound { String::new() } else { validated.committed_content },
+        committed_thinking: if rewound { String::new() } else { validated.committed_thinking },
         settled_tools: validated.settled_tools,
         announced_without_entry: validated.announced_without_entry,
         source_events,
+        rolled_back,
         projection_revision,
     })
 }
@@ -1617,6 +1678,42 @@ mod tests {
         assert_eq!(validated.messages.len(), 3);
         assert_eq!(validated.settled_tools.len(), 1);
         assert_eq!(validated.committed_content, "");
+    }
+
+    #[test]
+    fn rewound_checkpoint_revalidates_archived_boundary_and_source_draft() {
+        let lineage = sample_lineage();
+        let mut events = sample_source_events();
+        events.extend([
+            json!({"type":"round_start","roundNum":2}),
+            json!({"type":"delta","content":"Draft after checkpoint","thinking":"unfinished reasoning"}),
+            json!({"type":"round_end","roundNum":2,"reason":"complete"}),
+        ]);
+        let summary = summarize_source_task_log(&events).unwrap();
+        let rolled = json!({"content":"","thinking":"","rolledBack":[{
+            "attemptId":"att-1","content":"Draft after checkpoint","thinking":"unfinished reasoning",
+        }]});
+        validate_attended_rewind(rolled.as_object().unwrap(), &lineage, &summary).unwrap();
+        for change in ["different text", ""] {
+            let mut wrong = rolled.clone();
+            wrong["rolledBack"][0]["content"] = json!(change);
+            assert_eq!(validate_attended_rewind(wrong.as_object().unwrap(), &lineage, &summary)
+                .unwrap_err().code, RecoveryRefusalCode::CheckpointPresentationMismatch);
+        }
+        let mut wrong_source = rolled.clone();
+        wrong_source["rolledBack"][0]["attemptId"] = json!("another-attempt");
+        assert!(validate_attended_rewind(wrong_source.as_object().unwrap(), &lineage, &summary).is_err());
+        let expectations = CheckpointPolicyExpectations {
+            policy_digest: Some("policy-abc".into()),
+            history_digest: Some("history-xyz".into()),
+            tool_prefix_digest: None,
+            forbid_uncertain_effects: true,
+        };
+        assert_eq!(validate_checkpoint_view_for_recovery(&lineage, "arch-1", &sample_archive("", "WROTE"),
+            &summary, None, &expectations, true).unwrap().tool_round_count, 1);
+        assert_eq!(validate_checkpoint_view_for_recovery(&lineage, "arch-1",
+            &sample_archive("Draft after checkpoint", "WROTE"), &summary, None, &expectations, true)
+            .unwrap_err().code, RecoveryRefusalCode::CheckpointPresentationMismatch);
     }
 
     #[test]

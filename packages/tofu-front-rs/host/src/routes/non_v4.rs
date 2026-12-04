@@ -524,14 +524,10 @@ async fn handle_inline_artifact(
         }
     }
     let mut row =
-        match owned_inline_artifact(routes, method, owner_id, artifact_id, None, !pdf_export).await
-        {
+        match owned_inline_artifact(routes, method, owner_id, artifact_id, None, true).await {
             Ok(row) => row,
             Err(response) => return response,
         };
-    if pdf_export {
-        return plain_json_error(method, StatusCode::SERVICE_UNAVAILABLE, "pdf_render_failed");
-    }
     let format = row["format"].clone();
     let Some(Value::String(mut content)) = row.remove("content") else {
         return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
@@ -546,7 +542,7 @@ async fn handle_inline_artifact(
         );
     }
     let preview = action == "view";
-    let mime = if preview {
+    let mime = if preview || pdf_export {
         let mut state = tofu_core_utils::rpc::RpcState;
         let render_failed = || {
             plain_json_error(
@@ -577,6 +573,10 @@ async fn handle_inline_artifact(
     } else {
         "text/plain; charset=utf-8"
     };
+    if pdf_export {
+        return inline_artifact_pdf(routes, method, artifact_id, row["title"].as_str(), content)
+            .await;
+    }
     let mut response = text_body_response(
         method,
         StatusCode::OK,
@@ -595,6 +595,51 @@ async fn handle_inline_artifact(
     response
         .headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+async fn inline_artifact_pdf(
+    routes: &NativeRoutes,
+    method: &Method,
+    artifact_id: &str,
+    title: Option<&str>,
+    html: String,
+) -> Response<BoxBody> {
+    let root = routes.project_root();
+    let (print, _cancel) = tofu_browser::pdf_print::pdf_print();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let executable =
+            tofu_browser::pdf_print::managed_chromium(&root).ok_or(std::io::ErrorKind::NotFound)?;
+        print.render(&executable, html)
+    })
+    .await;
+    let Ok(Ok(pdf)) = rendered else {
+        return plain_json_error(method, StatusCode::SERVICE_UNAVAILABLE, "pdf_render_failed");
+    };
+    let mut filename = title
+        .filter(|title| !title.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("artifact-{artifact_id}"));
+    if !filename.to_ascii_lowercase().ends_with(".pdf") {
+        filename.push_str(".pdf");
+    }
+    let mut response = text_body_response(
+        method,
+        StatusCode::OK,
+        "application/pdf",
+        "private, no-store",
+        pdf,
+    );
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_DISPOSITION,
+        attachment_content_disposition(&filename),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 

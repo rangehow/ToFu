@@ -7,6 +7,18 @@ const ARTIFACTS: &str = "/api/v4/artifacts";
 
 #[test]
 fn artifact_reads_filter_before_limiting_through_sqlite() {
+    verify_artifacts_through_sqlite(None);
+}
+
+#[test]
+#[ignore = "certifies installed, network-isolated Chromium via the actual artifact HTTP route"]
+fn artifact_pdf_renders_through_sqlite() {
+    let browser = tofu_browser::pdf_print::managed_chromium(Path::new("."))
+        .expect("install managed Chromium before running PDF certification");
+    verify_artifacts_through_sqlite(Some(&browser));
+}
+
+fn verify_artifacts_through_sqlite(browser: Option<&Path>) {
     let root = scratch("artifact-owner-sqlite");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     seed_other(|op, body, id| sidecar.seed(op, body, id));
@@ -38,7 +50,7 @@ fn artifact_reads_filter_before_limiting_through_sqlite() {
     sidecar.execute_fixture_sql(
         "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
     );
-    verify_reads(root, owner, foreign);
+    verify_reads(root, owner, foreign, browser);
     verify_response_snapshot(&owner_storage, &foreign_storage);
     // The historical producer supplied a task ID but left msg_id empty. Its
     // business metadata alone cannot replace the SQLite authority's ownership marker.
@@ -64,6 +76,18 @@ fn artifact_reads_filter_before_limiting_through_sqlite() {
 
 #[test]
 fn artifact_reads_filter_before_limiting_through_tofu_db() {
+    verify_artifacts_through_tofu_db(None);
+}
+
+#[test]
+#[ignore = "certifies installed, network-isolated Chromium via the actual artifact HTTP route"]
+fn artifact_pdf_renders_through_tofu_db() {
+    let browser = tofu_browser::pdf_print::managed_chromium(Path::new("."))
+        .expect("install managed Chromium before running PDF certification");
+    verify_artifacts_through_tofu_db(Some(&browser));
+}
+
+fn verify_artifacts_through_tofu_db(browser: Option<&Path>) {
     let root = scratch("artifact-owner-tofudb");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -91,7 +115,7 @@ fn artifact_reads_filter_before_limiting_through_tofu_db() {
             .unwrap();
         assert_eq!(result["artifact"]["id"], id);
     }
-    verify_reads(root, owner, foreign);
+    verify_reads(root, owner, foreign, browser);
     verify_response_snapshot(&owner_storage, &foreign_storage);
 }
 
@@ -243,12 +267,37 @@ fn raw_fixture(id: &str) -> String {
     format!("# {id}\n\n产物原文 <b>retained source</b>\n")
 }
 
-fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
-    let server = start_server_at_connection(root, owner, |_, _| {});
+fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Path>) {
+    let browser_cache = root.join("pdf-browser-cache");
+    if let Some(browser) = browser {
+        let installed =
+            browser_cache.join("chromium_headless_shell-fixture/chrome-headless-shell-linux64");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::os::unix::fs::symlink(
+            browser.canonicalize().unwrap(),
+            installed.join("chrome-headless-shell"),
+        )
+        .unwrap();
+    }
+    let browser_env = |command: &mut Command| {
+        command
+            .env("PLAYWRIGHT_BROWSERS_PATH", &browser_cache)
+            .env("TOFU_PROJECT_PATH", &browser_cache)
+            .env(
+                "PATH",
+                if browser.is_some() {
+                    "/usr/bin:/bin"
+                } else {
+                    ""
+                },
+            );
+    };
+    let server = start_server_at_connection(root, owner, |_, command| browser_env(command));
     let other = start_server_at_connection(
         scratch(&format!("{}-foreign-artifacts", server.address.port())),
         foreign,
         |_, cmd| {
+            browser_env(cmd);
             cmd.env("TOFUDB_OWNER_ID", "2")
                 .env("TOFU_AUTH_MODE", "multi-user");
         },
@@ -320,15 +369,51 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
         assert_eq!(body, expected);
 
         let export = format!("/api/artifacts/{artifact}/export");
-        for path in [export.clone(), format!("{export}?format=pdf")] {
-            let error = json_response(&read(&path), 503);
-            assert_eq!(error["error"], "pdf_render_failed");
+        if browser.is_some() {
+            let response =
+                request_with_body_bytes(address, "GET", &format!("{export}?format=pdf"), token, "");
+            let header_end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            let pdf = &response[header_end + 4..];
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+            assert!(headers.contains("content-type: application/pdf"));
+            assert!(headers.contains("cache-control: private, no-store"));
+            assert!(headers.contains("x-content-type-options: nosniff"));
+            assert!(headers.contains(&format!("attachment; filename=\"{artifact}.pdf\"")));
+            assert!(headers.contains(&format!("content-length: {}", pdf.len())));
+            assert!(pdf.starts_with(b"%PDF-"));
+            let output = browser_cache.join(format!("{artifact}.pdf"));
+            std::fs::write(&output, pdf).unwrap();
+            let parsed = Command::new("pdftotext")
+                .arg(output)
+                .arg("-")
+                .output()
+                .unwrap();
+            assert!(parsed.status.success());
+            let text = String::from_utf8(parsed.stdout).unwrap();
+            if fixture_format(artifact) == "html" {
+                assert!(text.contains("preview"), "{text}");
+            } else {
+                assert!(text.contains("retained source"), "{text}");
+            }
+        } else {
+            for path in [export.clone(), format!("{export}?format=pdf")] {
+                let error = json_response(&read(&path), 503);
+                assert_eq!(error["error"], "pdf_render_failed");
+            }
         }
         let unsupported = json_response(&read(&format!("{export}?format=json")), 400);
         assert_eq!(unsupported["error"], "unsupported export format: json");
         let head = request_with_token(address, "HEAD", &export, token);
         let (headers, body) = head.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("HTTP/1.1 503 "), "{head}");
+        let expected_status = if browser.is_some() { "200" } else { "503" };
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{head}"
+        );
         assert!(body.is_empty());
         json_response(
             &read(&format!(

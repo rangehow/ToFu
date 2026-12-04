@@ -2224,10 +2224,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if job["taskKind"] == orchestration_text_role::KIND
-        || job["taskKind"] == orchestration_text_role::CHAIN_KIND
-        || job["taskKind"] == orchestration_text_role::FIRST_EDGE_KIND
-        || job["taskKind"] == orchestration_text_role::CHECKLIST_KIND
+    if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
         return;
@@ -3321,6 +3318,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
         if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
             kinds.push(orchestration_text_role::CHECKLIST_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_CHECKLIST_KIND);
         }
     }
     let kinds = kinds.as_slice();

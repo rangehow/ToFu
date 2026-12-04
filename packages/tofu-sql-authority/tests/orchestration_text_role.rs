@@ -272,15 +272,20 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
 
 #[test]
 fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
-    assert_role_chain_handoff_rolls_back_after_successor_birth(false);
+    assert_role_chain_handoff_rolls_back_after_successor_birth(false, false);
 }
 
 #[test]
 fn first_edge_handoff_rolls_back_if_the_branch_pick_cannot_commit() {
-    assert_role_chain_handoff_rolls_back_after_successor_birth(true);
+    assert_role_chain_handoff_rolls_back_after_successor_birth(true, false);
 }
 
-fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool) {
+#[test]
+fn first_edge_checklist_handoff_rolls_back_the_selected_tool_role() {
+    assert_role_chain_handoff_rolls_back_after_successor_birth(true, true);
+}
+
+fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool, checklist: bool) {
     let directory = tempfile::tempdir().unwrap();
     let config = || Config::for_data_dir(directory.path().to_path_buf());
     let deadline = || Instant::now() + Duration::from_secs(10);
@@ -333,7 +338,10 @@ fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool) {
     });
     if branch {
         let prepared = &mut admission["native_text_role"];
-        prepared["version"] = json!(3);
+        prepared["version"] = json!(if checklist { 5 } else { 3 });
+        if checklist {
+            prepared["definition"]["nodes"][2]["params"]["tools"] = json!(["todo_write"]);
+        }
         let nodes = prepared["definition"]["nodes"].as_array_mut().unwrap();
         nodes.push(json!({"id":"choose","type":"control","kind":"branch"}));
         nodes.push(json!({"id":"skip","type":"role","role":"general","params":{"tools":[],"model_override":"gpt-4.1"}}));
@@ -344,7 +352,8 @@ fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool) {
         ]);
     }
     issue("orchestration.run.create", "chain-admit", admission).unwrap();
-    let kind = if branch { chain::FIRST_EDGE_JOB_KIND } else { chain::JOB_KIND };
+    let kind = if checklist { chain::FIRST_EDGE_CHECKLIST_JOB_KIND }
+        else if branch { chain::FIRST_EDGE_JOB_KIND } else { chain::JOB_KIND };
     let claim_job = issue("worker_job.claim_next", "chain-claim", json!({
         "user_id":11,"worker_id":"chain-worker","task_kinds":[kind],
         "now_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,"lease_ms":60_000,
@@ -388,6 +397,7 @@ fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool) {
     assert_eq!(issue("orchestration.run.update_status", "chain-handoff", handoff).unwrap(), receipt);
     assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":first}))["status"], "succeeded");
     assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":next}))["status"], "queued");
+    assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":next}))["taskKind"], kind);
     assert_eq!(view("orchestration.run.get", json!({"user_id":11,"run_id":run_id}))["status"], "running");
     let page = page();
     let events = page["events"].as_array().unwrap();

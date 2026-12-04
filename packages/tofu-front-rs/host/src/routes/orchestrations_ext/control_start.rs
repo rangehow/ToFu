@@ -87,8 +87,16 @@ pub(super) async fn handle(
                         .map(RolePlan::Chain)
                         .or_else(|| {
                             use tofu_contracts::orchestration_role_chain::{permits_checklist_tools, Cursor};
-                            plan_text_role_chain_with_tools(&definition, &input, permits_checklist_tools)
-                                .ok().filter(|chain| chain.definition.as_object().and_then(Cursor::with_checklist).is_some())
+                            plan_text_role_chain_with_tools(&definition, &input, true, permits_checklist_tools)
+                                .ok().filter(|chain| {
+                                    chain.definition.as_object().and_then(|definition| {
+                                        if chain.has_branches() {
+                                            Cursor::first_edge_with_checklist(definition)
+                                        } else {
+                                            Cursor::with_checklist(definition)
+                                        }
+                                    }).is_some()
+                                })
                                 .map(RolePlan::Checklist)
                         })
                 });

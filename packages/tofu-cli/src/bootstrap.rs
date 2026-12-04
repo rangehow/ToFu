@@ -1,9 +1,5 @@
-//! Native Rust smart launcher with SIGKILL watchdog & LLM-guided dependency repair.
-//!
-//! Replaces `bootstrap_pkg/launcher.py` (575L) and `bootstrap.py` CLI natively
-//! inside `tofu bootstrap`.
+//! Foreground launcher for the native tofu-server with a local startup status page.
 
-use crate::bootstrap_install;
 use crate::bootstrap_providers;
 use crate::bootstrap_status::{self, EventBus, StatusServer, StatusServerOptions};
 use serde_json::{json, Value};
@@ -20,7 +16,6 @@ use tofu_manager::envpolicy::Env;
 use tofu_manager::log_retention;
 use tofu_manager::resource_policy;
 
-pub const MAX_REPAIR_ROUNDS: usize = 10;
 pub const MAX_EXTERNAL_KILL_RELAUNCHES: usize = 5;
 const STDERR_TAIL_BYTES: usize = 65536;
 
@@ -66,9 +61,7 @@ fn format_local_timestamp() -> String {
 /// Write durable SIGKILL evidence to stderr and `<project>/logs/watchdog.log` (0600).
 pub fn log_external_kill(project: &Path, rc: i32) {
     let line = format!(
-        "{} [bootstrap] tofu-server SIGKILLed (exit {rc}) — almost always the \
-         container OOM killer (shared cgroup, zero swap). See \
-         logs/cgroup_pressure.log for the pressure curve; restarting.",
+        "{} [bootstrap] tofu-server SIGKILLed (exit {rc}).",
         format_local_timestamp()
     );
     eprintln!("{line}");
@@ -101,28 +94,6 @@ fn truncate_tail_utf8(s: &str, max_bytes: usize) -> String {
 pub enum StartOutcome {
     CleanExit,
     Crashed { stderr_tail: String, rc: i32 },
-}
-
-fn resolve_server_python(project: &Path, explicit: Option<&str>) -> String {
-    if let Some(p) = explicit {
-        return p.to_owned();
-    }
-    if let Ok(text) = fs::read_to_string(project.join(".tofu_env.json")) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            if let Some(py) = doc.get("python").and_then(Value::as_str) {
-                if crate::dispatch::is_executable_file(Path::new(py)) {
-                    return py.to_owned();
-                }
-            }
-        }
-    }
-    for rel in [".venv/bin/python3", ".venv/bin/python"] {
-        let cand = project.join(rel);
-        if crate::dispatch::is_executable_file(&cand) {
-            return cand.to_string_lossy().into_owned();
-        }
-    }
-    "python3".into()
 }
 
 fn export_marker_env_paths(project: &Path, env: &mut Env) {
@@ -353,58 +324,38 @@ fn keep_alive_until_interrupt(
 fn print_help() {
     println!(
         "\
-usage: python bootstrap.py
+Usage: tofu bootstrap [--project <PATH>]
 
-Start Tofu with automatic dependency diagnosis and bounded repair.
+Start the native Tofu server in the foreground with a local status page on failure.
 Server configuration is read from the environment and project .env.
-This repair launcher does not accept server command-line options.
+This launcher does not accept server command-line options.
 
-For normal managed startup, prefer: tofu-server serve
-For lifecycle diagnostics, run:  python serverctl.py doctor
-For this help, run:              python bootstrap.py --help"
+For normal managed startup, use `tofu ctl start`.
+For lifecycle diagnostics, run `tofu doctor`."
     );
 }
 
-fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
+fn run_bootstrap_loop(project: &Path) -> i32 {
     loop {
         let env = match bootstrap_status::load_dotenv_into_env(project) {
             Ok(env) => env,
             Err(err) => {
                 eprintln!("[bootstrap] Invalid project .env: {err}");
-                eprintln!(
-                    "[bootstrap] Fix or replace the project .env, then run `python serverctl.py doctor`."
-                );
+                eprintln!("[bootstrap] Fix the project .env and run `tofu doctor`.");
                 return 2;
             }
         };
-        let cfg = match bootstrap_status::get_config(&env) {
-            Ok(c) => c,
+        let (host, port) = match bootstrap_status::get_config(&env) {
+            Ok(config) => config,
             Err(err) => {
-                eprintln!("[bootstrap] ❌ Invalid startup configuration: {err}");
-                eprintln!(
-                    "[bootstrap] Fix PORT in the project .env, then run `python serverctl.py doctor`."
-                );
+                eprintln!("[bootstrap] Invalid startup configuration: {err}");
+                eprintln!("[bootstrap] Fix PORT in the project .env and run `tofu doctor`.");
                 return 2;
             }
         };
-        let host = cfg.host.clone();
-        let port = cfg.port;
-        let has_llm = !cfg.api_keys.is_empty();
-        let python = resolve_server_python(project, python_override);
-        let prefix = bootstrap_install::python_sys_prefix(&python).unwrap_or_default();
-        // Pre-bind configured endpoint strictly: never shift ports implicitly.
-        if let Err(exc) = TcpListener::bind((host.as_str(), port)) {
-            let doctor = format!("{python} {} doctor", project.join("serverctl.py").display());
-            eprintln!("[bootstrap] ❌ Cannot bind configured endpoint {host}:{port}: {exc}");
-            eprintln!(
-                "[bootstrap] Refusing to switch ports implicitly. A running Tofu \
-                 instance or another process may own this endpoint."
-            );
-            eprintln!(
-                "[bootstrap] Diagnose ownership with: {doctor}\n\
-                 [bootstrap] To choose another endpoint, change PORT explicitly \
-                 in the project .env."
-            );
+        if let Err(err) = TcpListener::bind((host.as_str(), port)) {
+            eprintln!("[bootstrap] Cannot bind configured endpoint {host}:{port}: {err}");
+            eprintln!("[bootstrap] Refusing to switch ports implicitly. Run `tofu doctor` to diagnose endpoint ownership or change PORT explicitly in the project .env.");
             return 1;
         }
 
@@ -412,7 +363,7 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
             Some(binary) => binary,
             None => {
                 eprintln!(
-                    "[bootstrap] ❌ Rust serving binary 'tofu-server' not found. Build it with: {}",
+                    "[bootstrap] Rust serving binary 'tofu-server' not found. Build it with: {}",
                     tofu_manager::server_binary::BUILD_HINT
                 );
                 return 1;
@@ -422,479 +373,70 @@ fn run_bootstrap_loop(project: &Path, python_override: Option<&str>) -> i32 {
             match tofu_manager::server_binary::serve_argv(&format!("{host}:{port}"), &[]) {
                 Ok(argv) => argv,
                 Err(error) => {
-                    eprintln!("[bootstrap] ❌ {error}");
+                    eprintln!("[bootstrap] {error}");
                     return 2;
                 }
             };
 
-        eprintln!("[bootstrap] 🚀 Starting Tofu (host={host}, port={port})…");
+        eprintln!("[bootstrap] Starting Tofu (host={host}, port={port})…");
 
-        let (mut stderr_text, mut rc) =
+        let mut relaunches = 0;
+        let (stderr_tail, rc) = loop {
             match try_start_server(project, &server_binary, &server_argv, &env) {
                 StartOutcome::CleanExit => return 0,
-                StartOutcome::Crashed { stderr_tail, rc } => (stderr_tail, rc),
-            };
-
-        // SIGKILL (OOM / external reaper): log & auto-relaunch with linear capped backoff.
-        if is_external_kill(rc) {
-            let mut survived_to_repair = None;
-            for attempt in 1..=MAX_EXTERNAL_KILL_RELAUNCHES {
-                log_external_kill(project, rc);
-                let backoff = (5 * attempt).min(30);
-                eprintln!(
-                    "[bootstrap] 🔄 relaunching after SIGKILL \
-                     (attempt {attempt}/{MAX_EXTERNAL_KILL_RELAUNCHES}, backoff {backoff}s)…"
-                );
-                std::thread::sleep(Duration::from_secs(backoff as u64));
-                match try_start_server(project, &server_binary, &server_argv, &env) {
-                    StartOutcome::CleanExit => return 0,
-                    StartOutcome::Crashed {
-                        stderr_tail: next_err,
-                        rc: next_rc,
-                    } => {
-                        rc = next_rc;
-                        if is_external_kill(next_rc) {
-                            continue;
-                        }
-                        eprintln!(
-                            "[bootstrap] ⚠ relaunched server crashed differently \
-                             (exit {next_rc}) — entering repair mode."
-                        );
-                        survived_to_repair = Some((next_err, next_rc));
-                        break;
+                StartOutcome::Crashed { stderr_tail, rc } => {
+                    if !is_external_kill(rc) {
+                        break (stderr_tail, if rc < 0 { 128 - rc } else { rc });
                     }
+                    log_external_kill(project, rc);
+                    if relaunches == MAX_EXTERNAL_KILL_RELAUNCHES {
+                        eprintln!("[bootstrap] Stopping after {relaunches} SIGKILL relaunches. See logs/watchdog.log and run `tofu doctor`.");
+                        return 137;
+                    }
+                    relaunches += 1;
+                    let backoff = (5 * relaunches).min(30);
+                    eprintln!("[bootstrap] Relaunching after SIGKILL (attempt {relaunches}/{MAX_EXTERNAL_KILL_RELAUNCHES}, backoff {backoff}s)…");
+                    std::thread::sleep(Duration::from_secs(backoff as u64));
                 }
             }
-            match survived_to_repair {
-                Some((err, code)) => {
-                    stderr_text = err;
-                    rc = code;
-                }
-                None => {
-                    eprintln!(
-                        "[bootstrap] ❌ tofu-server SIGKILLed {MAX_EXTERNAL_KILL_RELAUNCHES}× in a row — \
-                         giving up. The container is under sustained memory pressure; \
-                         see logs/cgroup_pressure.log and lib/cgroup_guard.py."
-                    );
-                    return 137;
-                }
-            }
-        }
-
-        // Enter repair mode.
-        eprintln!(
-            "[bootstrap] ⚠ tofu-server crashed (exit code {rc}). Entering dependency repair mode…"
-        );
-
-        let mut bus = Arc::new(EventBus::new());
-        let restart_requested = Arc::new(AtomicBool::new(false));
-        let start_status = |b: &Arc<EventBus>| {
-            StatusServer::start(
-                &host,
-                port,
-                b.clone(),
-                restart_requested.clone(),
-                StatusServerOptions {
-                    project: project.to_path_buf(),
-                    skip_discovery: false,
-                    empty_templates: false,
-                },
-            )
         };
-        let mut status_server = start_status(&bus);
 
+        let reason = format!("tofu-server exited with code {rc}");
+        let hint = "Run `tofu doctor` from the project checkout to diagnose the startup failure.";
+        eprintln!("[bootstrap] {reason}. {hint}");
+        let bus = Arc::new(EventBus::new());
         bus.emit_json(
             "phase",
             &json!({
-                "id": "crash-0",
-                "label": "💥 Server crashed on startup",
+                "id": "startup",
+                "label": "Server failed to start",
                 "status": "error",
-                "detail": format!("Exit code {rc}"),
+                "detail": &reason,
             }),
         );
-        bus.emit("error_text", &truncate_tail_utf8(&stderr_text, 3000));
+        bus.emit(
+            "error_text",
+            &crate::bounded_exec::redact(&stderr_tail, Some(&env)),
+        );
+        bus.emit_json(
+            "done",
+            &json!({"success": false, "reason": reason, "hint": hint}),
+        );
 
-        // Fast path 1: mypyc broken extensions
-        if bootstrap_install::is_mypyc_error(&stderr_text)
-            && bootstrap_install::try_fix_mypyc(project, &python, &stderr_text, &bus)
-        {
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": "mypyc-retry",
-                    "label": "🔄 Retrying tofu-server after mypyc fix…",
-                    "status": "active",
-                }),
-            );
-            bus.emit("log", "Restarting tofu-server…");
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": "handoff-mypyc",
-                    "label": "🔄 Handing off to tofu-server — this may take a moment…",
-                    "status": "active",
-                    "detail": "The server is starting up (database init, migrations, etc.).",
-                }),
-            );
-            std::thread::sleep(Duration::from_millis(500));
-            if let Some(mut srv) = status_server.take() {
-                srv.shutdown();
-            }
-
-            match try_start_server(project, &server_binary, &server_argv, &env) {
-                StartOutcome::CleanExit => return 0,
-                StartOutcome::Crashed {
-                    stderr_tail: next_err,
-                    rc: next_rc,
-                } => {
-                    stderr_text = next_err;
-                    rc = next_rc;
-                }
-            }
-            bus = Arc::new(EventBus::new());
-            status_server = start_status(&bus);
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": "mypyc-retry",
-                    "label": "🔄 Still failing after mypyc fix",
-                    "status": "error",
-                    "detail": format!("Exit code {rc}"),
-                }),
-            );
-            bus.emit("error_text", &truncate_tail_utf8(&stderr_text, 3000));
-        }
-
-        // Fast path 2: requirements.txt (no LLM needed)
-        if bootstrap_install::is_import_or_package_error(&stderr_text)
-            && bootstrap_install::try_requirements_txt(project, &python, &prefix, &bus)
-        {
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": "reqtxt-retry",
-                    "label": "🔄 Retrying tofu-server after requirements.txt install…",
-                    "status": "active",
-                }),
-            );
-            bus.emit("log", "Restarting tofu-server…");
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": "handoff",
-                    "label": "🔄 Handing off to tofu-server — this may take a moment…",
-                    "status": "active",
-                    "detail": "The server is starting up (database init, migrations, etc.).",
-                }),
-            );
-            std::thread::sleep(Duration::from_millis(500));
-            if let Some(mut srv) = status_server.take() {
-                srv.shutdown();
-            }
-
-            match try_start_server(project, &server_binary, &server_argv, &env) {
-                StartOutcome::CleanExit => return 0,
-                StartOutcome::Crashed {
-                    stderr_tail: next_err,
-                    rc: next_rc,
-                } => {
-                    stderr_text = next_err;
-                    rc = next_rc;
-                }
-            }
-            bus = Arc::new(EventBus::new());
-            status_server = start_status(&bus);
-            if bootstrap_install::is_import_or_package_error(&stderr_text) {
-                eprintln!("[bootstrap] ⚠ Still failing after requirements.txt install.");
-                bus.emit_json(
-                    "phase",
-                    &json!({
-                        "id": "reqtxt-retry",
-                        "label": "🔄 Still failing after requirements.txt — trying LLM diagnosis…",
-                        "status": "error",
-                    }),
-                );
-                bus.emit("error_text", &truncate_tail_utf8(&stderr_text, 3000));
-            } else {
-                bus.emit_json(
-                    "phase",
-                    &json!({
-                        "id": "reqtxt-retry",
-                        "label": "🔄 Still failing (non-dependency error)",
-                        "status": "error",
-                        "detail": format!("Exit code {rc}"),
-                    }),
-                );
-                bus.emit("error_text", &truncate_tail_utf8(&stderr_text, 3000));
-                if !has_llm {
-                    bus.emit_json(
-                        "done",
-                        &json!({
-                            "success": false,
-                            "reason": "Server still crashing after installing requirements.txt. The error does not look like a missing-package issue.",
-                            "hint": "Check the error log above. You may also need to configure LLM API credentials in .env (LLM_API_KEY, LLM_BASE_URL) for smarter auto-diagnosis.",
-                        }),
-                    );
-                    eprintln!("[bootstrap] ❌ Non-dependency error and no LLM API configured.");
-                    if keep_alive_until_interrupt(status_server, &restart_requested) {
-                        continue;
-                    }
-                    return 0;
-                }
-            }
-        }
-
-        if !has_llm {
-            let hint = "No LLM API key configured — cannot auto-diagnose.\n\n\
-                        To fix manually:\n  1. pip install -r requirements.txt\n  \
-                        2. Configure LLM credentials in .env:\n     LLM_API_KEY=sk-your-key-here\n     \
-                        LLM_BASE_URL=https://api.openai.com/v1\n  3. Re-run: tofu-server serve";
-            bus.emit("log", hint);
-            bus.emit_json(
-                "done",
-                &json!({
-                    "success": false,
-                    "reason": "No LLM API key configured. Cannot auto-diagnose the error.",
-                    "hint": "Set LLM_API_KEY and LLM_BASE_URL in .env, then run \"pip install -r requirements.txt\" and \"tofu-server serve\".",
-                }),
-            );
-            eprintln!(
-                "[bootstrap] ❌ No LLM API key configured. Set LLM_API_KEY in .env and retry."
-            );
-            if keep_alive_until_interrupt(status_server, &restart_requested) {
-                continue;
-            }
-            return 0;
-        }
-
-        // LLM-guided repair loop
-        bus.emit_json("round", &json!({"current": 1, "max": MAX_REPAIR_ROUNDS}));
-        let mut installed_so_far: Vec<String> = Vec::new();
-        let mut prev_error = String::new();
-        let mut restart_loop = false;
-        let mut gave_up = true;
-
-        for round_num in 1..=MAX_REPAIR_ROUNDS {
-            bus.emit_json(
-                "round",
-                &json!({"current": round_num, "max": MAX_REPAIR_ROUNDS}),
-            );
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("llm-{round_num}"),
-                    "label": format!("🤖 Round {round_num}: Asking LLM to diagnose…"),
-                    "status": "active",
-                }),
-            );
-            bus.emit(
-                "log",
-                &format!("── Round {round_num}/{MAX_REPAIR_ROUNDS} ──"),
-            );
-
-            let mut context = stderr_text.clone();
-            if !installed_so_far.is_empty() {
-                context.push_str(&format!(
-                    "\n\n[CONTEXT] Already installed in previous rounds: {}",
-                    installed_so_far.join(", ")
-                ));
-            }
-            let result = bootstrap_status::call_llm_diagnosis(&context, &cfg, &env);
-            let diagnosis = if result.diagnosis.is_empty() {
-                "No diagnosis available.".to_owned()
-            } else {
-                result.diagnosis
-            };
-            let packages = result.packages;
-            let unresolvable = result.unresolvable;
-
-            bus.emit_json(
-                "diagnosis",
-                &json!({
-                    "diagnosis": diagnosis,
-                    "packages": packages,
-                    "unresolvable": unresolvable,
-                }),
-            );
-            let detail_preview: String = diagnosis.chars().take(200).collect();
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("llm-{round_num}"),
-                    "label": format!("🤖 Round {round_num}: Diagnosis complete"),
-                    "status": "done",
-                    "detail": detail_preview,
-                }),
-            );
-
-            if unresolvable {
-                bus.emit(
-                    "log",
-                    &format!("LLM says this error is not fixable via pip: {diagnosis}"),
-                );
-                bus.emit_json("done", &json!({"success": false, "reason": diagnosis}));
-                eprintln!("[bootstrap] ❌ Unresolvable error: {diagnosis}");
-                restart_loop = keep_alive_until_interrupt(status_server.take(), &restart_requested);
-                gave_up = false;
-                break;
-            }
-
-            if packages.is_empty() {
-                bus.emit(
-                    "log",
-                    "LLM did not suggest any packages. Retrying with raw error…",
-                );
-                if round_num >= 3 {
-                    bus.emit_json(
-                        "done",
-                        &json!({
-                            "success": false,
-                            "reason": "LLM could not determine which packages to install.",
-                        }),
-                    );
-                    restart_loop =
-                        keep_alive_until_interrupt(status_server.take(), &restart_requested);
-                    gave_up = false;
-                    break;
-                }
-                continue;
-            }
-
-            let new_pkgs: Vec<String> = packages
-                .iter()
-                .filter(|p| !installed_so_far.contains(p))
-                .cloned()
-                .collect();
-            if new_pkgs.is_empty() {
-                bus.emit(
-                    "log",
-                    &format!("All suggested packages already installed: {packages:?}"),
-                );
-                bus.emit_json(
-                    "done",
-                    &json!({
-                        "success": false,
-                        "reason": format!("Already installed {packages:?} but error persists. Manual intervention needed."),
-                    }),
-                );
-                restart_loop = keep_alive_until_interrupt(status_server.take(), &restart_requested);
-                gave_up = false;
-                break;
-            }
-
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("pip-{round_num}"),
-                    "label": format!("📦 Round {round_num}: Installing {}", new_pkgs.join(", ")),
-                    "status": "active",
-                }),
-            );
-            let (pip_ok, _pip_out) =
-                bootstrap_install::pip_install(project, &python, &new_pkgs, &bus);
-            if pip_ok {
-                installed_so_far.extend(new_pkgs.iter().cloned());
-                bus.emit_json(
-                    "phase",
-                    &json!({
-                        "id": format!("pip-{round_num}"),
-                        "label": format!("📦 Round {round_num}: Installed {}", new_pkgs.join(", ")),
-                        "status": "done",
-                    }),
-                );
-            } else {
-                bus.emit_json(
-                    "phase",
-                    &json!({
-                        "id": format!("pip-{round_num}"),
-                        "label": format!("📦 Round {round_num}: pip install failed"),
-                        "status": "error",
-                        "detail": "See log output for details.",
-                    }),
-                );
-                bus.emit_json(
-                    "done",
-                    &json!({
-                        "success": false,
-                        "reason": format!("pip install failed for: {}", new_pkgs.join(", ")),
-                    }),
-                );
-                restart_loop = keep_alive_until_interrupt(status_server.take(), &restart_requested);
-                gave_up = false;
-                break;
-            }
-
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("retry-{round_num}"),
-                    "label": format!("🔄 Round {round_num}: Retrying tofu-server…"),
-                    "status": "active",
-                }),
-            );
-            bus.emit("log", "Restarting tofu-server…");
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("handoff-{round_num}"),
-                    "label": format!("🔄 Round {round_num}: Handing off to tofu-server — this may take a moment…"),
-                    "status": "active",
-                    "detail": "The server is starting up (database init, migrations, etc.).",
-                }),
-            );
-            std::thread::sleep(Duration::from_millis(500));
-            if let Some(mut srv) = status_server.take() {
-                srv.shutdown();
-            }
-
-            match try_start_server(project, &server_binary, &server_argv, &env) {
-                StartOutcome::CleanExit => return 0,
-                StartOutcome::Crashed {
-                    stderr_tail: next_err,
-                    rc: next_rc,
-                } => {
-                    stderr_text = next_err;
-                    rc = next_rc;
-                }
-            }
-
-            bus = Arc::new(EventBus::new());
-            bus.emit_json(
-                "phase",
-                &json!({
-                    "id": format!("retry-{round_num}"),
-                    "label": format!("🔄 Round {round_num}: Still failing (exit code {rc})"),
-                    "status": "error",
-                }),
-            );
-            bus.emit("error_text", &truncate_tail_utf8(&stderr_text, 3000));
-            if !prev_error.is_empty() && stderr_text.trim() == prev_error.trim() {
-                bus.emit(
-                    "log",
-                    "⚠ Same error as last round — the installed packages did not help.",
-                );
-            }
-            prev_error = stderr_text.clone();
-            status_server = start_status(&bus);
-            if status_server.is_none() {
-                std::thread::sleep(Duration::from_secs(2));
-                status_server = start_status(&bus);
-            }
-        }
-
-        if gave_up {
-            bus.emit_json(
-                "done",
-                &json!({
-                    "success": false,
-                    "reason": format!("Exhausted {MAX_REPAIR_ROUNDS} repair rounds. Manual intervention needed."),
-                }),
-            );
-            eprintln!("[bootstrap] ❌ Gave up after {MAX_REPAIR_ROUNDS} rounds.");
-            restart_loop = keep_alive_until_interrupt(status_server.take(), &restart_requested);
-        }
-        if !restart_loop {
-            return 0;
+        let restart_requested = Arc::new(AtomicBool::new(false));
+        let status_server = StatusServer::start(
+            &host,
+            port,
+            bus,
+            restart_requested.clone(),
+            StatusServerOptions {
+                project: project.to_path_buf(),
+                skip_discovery: false,
+                empty_templates: false,
+            },
+        );
+        if !keep_alive_until_interrupt(status_server, &restart_requested) {
+            return rc;
         }
     }
 }
@@ -911,7 +453,6 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut project = crate::resolve_project_root(None);
-    let mut python_override: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -936,21 +477,13 @@ pub fn run(args: &[String]) -> i32 {
                 project = PathBuf::from(&s["--project=".len()..]);
                 i += 1;
             }
-            "--python" => {
-                let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: --python requires a path");
-                    return 2;
-                };
-                python_override = Some(v.clone());
-                i += 2;
-            }
-            s if s.starts_with("--python=") => {
-                python_override = Some(s["--python=".len()..].to_owned());
-                i += 1;
+            option if option == "--python" || option.starts_with("--python=") => {
+                eprintln!("tofu bootstrap: --python was removed. Start the native server with `tofu bootstrap`.");
+                return 2;
             }
             _ => {
                 eprintln!(
-                    "bootstrap.py: server command-line options are not supported; \
+                    "tofu bootstrap: server command-line options are not supported; \
                      use `tofu-server serve [OPTIONS]`, or put persistent \
                      settings such as PORT in the project .env."
                 );
@@ -960,7 +493,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let canonical = fs::canonicalize(&project).unwrap_or(project);
-    run_bootstrap_loop(&canonical, python_override.as_deref())
+    run_bootstrap_loop(&canonical)
 }
 
 #[cfg(test)]
@@ -1009,7 +542,7 @@ mod tests {
             format!("BIND_HOST=127.0.0.1\nPORT={busy_port}\n"),
         )
         .unwrap();
-        let rc = run_bootstrap_loop(&dir, Some("python3"));
+        let rc = run_bootstrap_loop(&dir);
         assert_eq!(rc, 1);
         drop(listener);
         let _ = fs::remove_dir_all(&dir);

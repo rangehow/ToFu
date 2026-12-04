@@ -266,9 +266,19 @@ pub fn sqlite_record(
                     _ => true,
                 }
         }
-        (Some(NODES), "record.get") => text("key")
-            .and_then(|key| key.strip_prefix(&prefix))
-            .is_some_and(node_id),
+        (Some(NODES), "record.get" | "record.list") => {
+            let owned_node = |key: &str| key.strip_prefix(&prefix).is_some_and(node_id);
+            if operation == "record.get" {
+                text("key").is_some_and(owned_node)
+            } else {
+                text("prefix") == Some(prefix.as_str())
+                    && ["after_key", "before_key"].into_iter().all(|cursor| {
+                        payload.get(cursor).is_none_or(|value| {
+                            value.as_str().is_some_and(|key| key.is_empty() || owned_node(key))
+                        })
+                    })
+            }
+        }
         _ => false,
     }
 }

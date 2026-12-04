@@ -10,9 +10,7 @@ export interface WorldEmptyProps {
   visible: boolean;
   loadFailed: boolean;
   activating?: boolean;
-  eyebrow: string;
   title: string;
-  description: string;
   classicLabel: string;
   retryLabel: string;
   activateLabel?: string;
@@ -33,12 +31,10 @@ export function renderWorldEmpty(
   props: WorldEmptyProps,
   ports: WorldEmptyPorts,
 ): TemplateResult {
-  const hasActivate = Boolean(ports.onActivate && props.activateLabel);
+  const hasActivate = Boolean(!props.loadFailed && ports.onActivate && props.activateLabel);
   return html`
-    <div class="w-empty-badge" data-part="eyebrow">${props.eyebrow}</div>
     <h2 class="w-empty-title" data-part="title">${props.title}</h2>
-    <p class="w-empty-copy" data-part="copy">${props.description}</p>
-    <div class="w-empty-actions" data-part="actions" ?hidden=${props.loadFailed}>
+    <div class="w-empty-actions" data-part="actions">
       ${hasActivate
         ? html`
             <button
@@ -56,13 +52,13 @@ export function renderWorldEmpty(
         : nothing}
       <button
         type="button"
-        class=${hasActivate ? 'ui-btn ui-btn--sm w-empty-retry' : 'ui-btn ui-btn--sm w-empty-primary'}
+        class=${hasActivate || props.loadFailed ? 'ui-btn ui-btn--sm w-empty-retry' : 'ui-btn ui-btn--sm w-empty-primary'}
         data-world-enter-chat
         @click=${() => ports.onClassic()}
       >
         ${props.classicLabel}
       </button>
-      ${ports.onOpenPaper && props.openPaperLabel
+      ${!props.loadFailed && ports.onOpenPaper && props.openPaperLabel
         ? html`
             <button
               type="button"
@@ -74,7 +70,7 @@ export function renderWorldEmpty(
             </button>
           `
         : nothing}
-      ${ports.onConnectSubs && props.connectSubsLabel
+      ${!props.loadFailed && ports.onConnectSubs && props.connectSubsLabel
         ? html`
             <button
               type="button"
@@ -86,15 +82,15 @@ export function renderWorldEmpty(
             </button>
           `
         : nothing}
+      <button
+        type="button"
+        class="ui-btn ui-btn--sm w-empty-primary"
+        data-office-discovery-retry
+        ?hidden=${!props.loadFailed}
+        @click=${() => ports.onRetry()}
+      >
+        ${props.retryLabel}
+      </button>
     </div>
-    <button
-      type="button"
-      class="ui-btn ui-btn--secondary ui-btn--sm w-empty-retry"
-      data-office-discovery-retry
-      ?hidden=${!props.loadFailed}
-      @click=${() => ports.onRetry()}
-    >
-      ${props.retryLabel}
-    </button>
   `;
 }

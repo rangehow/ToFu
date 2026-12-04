@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 20] = [
+pub const METHODS: [&str; 21] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -74,12 +74,13 @@ pub const METHODS: [&str; 20] = [
     "retained_source_fingerprint",
     "channel_outbox_wake",
     "channel_outbox_state",
+    "channel_github_account_probe",
     "browser_poll",
     "browser_status",
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 9] = [
+pub const OWNER_METHODS: [&str; 10] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -87,6 +88,7 @@ pub const OWNER_METHODS: [&str; 9] = [
     "retained_source_fingerprint",
     "channel_outbox_wake",
     "channel_outbox_state",
+    "channel_github_account_probe",
     "browser_poll",
     "browser_status",
 ];
@@ -1451,7 +1453,7 @@ impl StorageObserver for StorageRpcMetricsObserver {
 }
 
 /// Authenticated, contract-validated `command_control_v1` request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ControlRequest {
     pub request_id: String,
     pub owner_id: u64,
@@ -1459,6 +1461,18 @@ pub struct ControlRequest {
     pub task_id: String,
     pub params: Map<String, Value>,
     pub deadline_unix_ms: u64,
+}
+
+impl fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlRequest")
+            .field("request_id", &self.request_id)
+            .field("owner_id", &self.owner_id)
+            .field("method", &self.method)
+            .field("task_id", &self.task_id)
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Control execution port injected into [`CommandControlServer`].
@@ -1480,6 +1494,8 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShutdownCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ChannelWakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+pub type GitHubAccountProbe = Arc<dyn Fn(u64, Value) -> Result<Value, String> + Send + Sync>;
+
 struct OwnerChannelEntry {
     channel: String,
     wake: ChannelWakeCallback,
@@ -1496,6 +1512,7 @@ pub struct ResidentControlHandler {
     pub source_fingerprint: Option<RetainedSourceFingerprint>,
     pub hosted_channels: Mutex<Vec<String>>,
     owner_channels: Mutex<HashMap<u64, Vec<OwnerChannelEntry>>>,
+    github_account_probe: OnceLock<GitHubAccountProbe>,
     device_policy_cache: Mutex<HashMap<u64, Value>>,
     pub device_policy_invalidations: AtomicUsize,
     mcp_reconcile_log: Mutex<Vec<(u64, String, String)>>,
@@ -1520,6 +1537,7 @@ impl ResidentControlHandler {
             source_fingerprint: None,
             hosted_channels: Mutex::new(Vec::new()),
             owner_channels: Mutex::new(HashMap::new()),
+            github_account_probe: OnceLock::new(),
             device_policy_cache: Mutex::new(HashMap::new()),
             device_policy_invalidations: AtomicUsize::new(0),
             mcp_reconcile_log: Mutex::new(Vec::new()),
@@ -1547,6 +1565,7 @@ impl ResidentControlHandler {
             source_fingerprint: Some(fingerprint),
             hosted_channels: Mutex::new(Vec::new()),
             owner_channels: Mutex::new(HashMap::new()),
+            github_account_probe: OnceLock::new(),
             device_policy_cache: Mutex::new(HashMap::new()),
             device_policy_invalidations: AtomicUsize::new(0),
             mcp_reconcile_log: Mutex::new(Vec::new()),
@@ -1572,6 +1591,10 @@ impl ResidentControlHandler {
     /// `manual_detect`, metrics observer).
     pub fn bind_browser(&self, browser: Arc<tofu_browser::bridge::BrowserBridge>) {
         let _ = self.browser.set(browser);
+    }
+
+    pub fn bind_github_account_probe(&self, probe: GitHubAccountProbe) {
+        let _ = self.github_account_probe.set(probe);
     }
 
     pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
@@ -1924,6 +1947,13 @@ impl ControlHandler for ResidentControlHandler {
                     "applied": true,
                 }))
             }
+            "channel_github_account_probe" => {
+                let probe = self
+                    .github_account_probe
+                    .get()
+                    .ok_or("control_unavailable")?;
+                probe(request.owner_id, Value::Object(request.params.clone()))
+            }
             "channel_outbox_wake" => {
                 let wakes: Vec<ChannelWakeCallback> = {
                     let map = self
@@ -2097,6 +2127,18 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .get("action")
                     .and_then(Value::as_str)
                     .is_some_and(|a| matches!(a, "connect" | "disconnect" | "tools"))
+        }
+        "channel_github_account_probe" => {
+            params.len() == 2
+                && params.get("plan").is_some_and(Value::is_object)
+                && params
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| {
+                        !token.is_empty()
+                            && token.chars().count() <= 255
+                            && !token.contains(char::is_whitespace)
+                    })
         }
         "abort" | "shutdown" => {
             params.is_empty()
@@ -2490,6 +2532,24 @@ impl fmt::Display for ControlClientError {
 
 impl std::error::Error for ControlClientError {}
 
+fn reply_work_budget(method: &str) -> Duration {
+    match method {
+        "browser_poll" => tofu_browser::bridge::POLL_WAIT,
+        "channel_github_account_probe" => {
+            let schema: Value = serde_json::from_str(include_str!(
+                "../../../../contracts/channels_v1.schema.json"
+            ))
+            .expect("valid channel contract");
+            Duration::from_millis(
+                schema["x-github"]["accountProbeRequestTimeoutMs"]
+                    .as_u64()
+                    .expect("GitHub account probe timeout"),
+            ) * 2
+        }
+        _ => Duration::ZERO,
+    }
+}
+
 /// One-shot loopback `command_control_v1` client (no automatic replay).
 pub struct CommandControlClient;
 
@@ -2514,7 +2574,7 @@ impl CommandControlClient {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let budget_ms = ACKNOWLEDGEMENT_MS + if method == "browser_poll" { tofu_browser::bridge::POLL_WAIT.as_millis() as u64 } else { 0 };
+        let budget_ms = ACKNOWLEDGEMENT_MS + reply_work_budget(method).as_millis() as u64;
         let deadline = deadline_unix_ms.unwrap_or_else(|| now_unix_ms() + budget_ms);
         let payload = json!({
             "format": FORMAT,
@@ -2573,7 +2633,7 @@ impl CommandControlClient {
                 code: "control_unavailable".into(),
                 detail: format!("connect failed: {err}"),
             })?;
-        let reply_timeout = if payload["method"] == "browser_poll" { timeout + tofu_browser::bridge::POLL_WAIT } else { timeout };
+        let reply_timeout = timeout + reply_work_budget(payload["method"].as_str().unwrap_or(""));
         let _ = stream.set_read_timeout(Some(reply_timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_nodelay(true);

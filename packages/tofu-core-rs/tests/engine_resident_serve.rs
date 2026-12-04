@@ -3045,7 +3045,7 @@ fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provide
 }
 
 #[test]
-fn resident_github_wake_routes_only_the_authenticated_owner_to_its_child() {
+fn resident_github_wake_and_probe_route_only_the_authenticated_owner_to_its_child() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = unique_test_dir("github-outbox-wake");
@@ -3064,11 +3064,17 @@ test "$1" = "--native-network-owner" && test "$2" = "7" || exit 2
 test "$3" = "--native-network-config" && test -d "$4" || exit 3
 test "$5" = "--channel-storage-config" && test -r "$6" || exit 4
 while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$line" in
       *'"method":"channel_outbox_wake"'*'"owner_user_id":7'*)
         printf x >> "$4/wake-requests"
-        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
         printf '{"id":%s,"result":{"woken":true}}\n' "$id"
+        ;;
+      *'"method":"channel_github_account_probe"'*)
+        case "$line" in *'"owner_user_id":7'*) ;; *) exit 6 ;; esac
+        case "$line" in *'"token":"fixture-account-token"'*) ;; *) exit 7 ;; esac
+        printf x >> "$4/account-probe-requests"
+        printf '{"id":%s,"result":{"account":{"identity":{"uid":"19"}}}}\n' "$id"
         ;;
       *) exit 5 ;;
     esac
@@ -3137,6 +3143,21 @@ done
     wait_until("resident owner GitHub wake", || {
         (fs::read(&log).ok()?.len() == 2).then_some(())
     });
+    let probe = |owner| {
+        CommandControlClient::call(
+            &endpoint,
+            "channel_github_account_probe",
+            "",
+            owner,
+            json!({"token":"fixture-account-token","plan":{}}),
+            None,
+        )
+    };
+    let path = data.join("account-probe-requests");
+    assert_eq!(probe(OWNER_ID + 1).unwrap_err().code, "control_refused");
+    assert!(!path.exists());
+    assert_eq!(probe(OWNER_ID).unwrap()["account"]["identity"]["uid"], "19");
+    assert_eq!(fs::read(&path).unwrap(), b"x");
     child.terminate_and_expect_clean_exit();
     db.shutdown();
     let _ = fs::remove_dir_all(root);

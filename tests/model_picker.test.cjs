@@ -12,7 +12,7 @@ execFileSync(process.execPath, [path.join(root, 'scripts/vite_test_bundle.mjs'),
 const { createModelPicker, projectModelPickerCatalog, createModelPickerFilter, modelDisplayUnits } = require(built);
 test.after(() => fs.rmSync(temp, { recursive: true, force: true }));
 function fixture() {
-  const dom = new JSDOM('<body><div id="presetWrapper"><div id="presetDropdown"><div id="presetDropdownSearch">'
+  const dom = new JSDOM('<body><div id="presetWrapper"><button id="presetToggle">Model</button><div id="presetDropdown"><div id="presetDropdownSearch">'
     + '<input id="presetDropdownSearchInput"></div><div id="presetDropdownList"></div><footer id="thinkingDepthSection">Depth</footer></div></div></body>');
   const w = dom.window, d = w.document, picks = []; let selection = { modelId: 'a', preferredProviderId: '', modelRef: null };
   const ports = { window: w, document: d, list: d.getElementById('presetDropdownList'), selection: () => selection, hiddenModels: () => new Set(), isChatModel: () => true,
@@ -28,6 +28,24 @@ const v2 = creator => ({ model_id: 'a', creator_id: creator, creator_name: creat
   { provider_id: 'p1', provider_name: 'Provider One', offering_id: 'o1' },
   { provider_id: 'p2', provider_name: 'Provider Two', offering_id: 'o2' },
 ] });
+
+test('composer model trigger reflects menu visibility and regains focus on Escape', () => {
+  const f = fixture();
+  const picker = createModelPicker(f.ports);
+  const trigger = f.d.getElementById('presetToggle');
+  const search = f.d.getElementById('presetDropdownSearchInput');
+  try {
+    picker.toggle(new f.w.Event('click'));
+    assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+    search.focus();
+    search.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(f.d.activeElement, trigger);
+  } finally {
+    picker.destroy();
+    f.dom.window.close();
+  }
+});
 
 test('canonical projection unions capability metadata once and preserves distinct creator/model identities and pending offerings', () => {
   const value = { contract_version: 'tofu.model-routing/v2', creators: [{ creator_id: 'c1', name: 'Creator' }],

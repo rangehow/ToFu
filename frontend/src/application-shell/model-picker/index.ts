@@ -15,6 +15,7 @@ export type {
 export function createModelPicker(ports: ModelPickerPorts) {
   const document = ports.document, scope = createLifecycleScope(ports.window);
   const wrapper = document.getElementById('presetWrapper');
+  const trigger = document.getElementById('presetToggle');
   const root = ports.list;
   const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement | null;
   let filter = createModelPickerFilter(), views: ModelRowView[] = [], generation = 0, selectionKey: string | null = null;
@@ -32,13 +33,21 @@ export function createModelPicker(ports: ModelPickerPorts) {
   }
   function select(model: PickerModel) { if (!scope.signal.aborted) { ports.select(model); refreshSelection(); } }
   const providers = createProviderMenu(ports, select); scope.add(providers.close);
-  function close() { wrapper?.classList.remove('open'); providers.close(); }
+  function close() {
+    wrapper?.classList.remove('open');
+    trigger?.setAttribute('aria-expanded', 'false');
+    providers.close();
+  }
+  function closeFromKeyboard() {
+    close();
+    trigger?.focus();
+  }
   scope.add(() => { generation++; close(); views = []; catalog = null; filter = createModelPickerFilter(); });
   try {
     scope.listen(document, 'click', event => { if (wrapper?.classList.contains('open') && !wrapper.contains(event.target as Node)) close(); });
     scope.listen(document, 'keydown', event => {
       const key = event as KeyboardEvent;
-      if (key.key === 'Escape' && !key.defaultPrevented && wrapper?.classList.contains('open')) { key.preventDefault(); close(); }
+      if (key.key === 'Escape' && !key.defaultPrevented && wrapper?.classList.contains('open')) { key.preventDefault(); closeFromKeyboard(); }
     });
     if (search) {
       scope.listen(search, 'input', () => filter.apply(search.value));
@@ -46,7 +55,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
       scope.listen(search, 'keydown', event => {
         const key = event as KeyboardEvent; key.stopPropagation();
         if (key.key === 'Enter') { key.preventDefault(); filter.firstVisible()?.click(); }
-        else if (key.key === 'Escape') { key.preventDefault(); if (search.value) { search.value = ''; filter.apply(''); } else close(); }
+        else if (key.key === 'Escape') { key.preventDefault(); if (search.value) { search.value = ''; filter.apply(''); } else closeFromKeyboard(); }
       });
     }
   } catch (error) { scope.destroy(); throw error; }
@@ -83,6 +92,16 @@ export function createModelPicker(ports: ModelPickerPorts) {
   }
   return { populate, refreshSelection, filter: (query: string) => scope.signal.aborted ? 0 : filter.apply(query),
     closeProvider: providers.close, close,
-    toggle(event: Event) { event.stopPropagation(); if (scope.signal.aborted || !wrapper) return; if (wrapper.classList.contains('open')) close(); else { refreshOnOpen(); wrapper.classList.add('open'); } },
+    toggle(event: Event) {
+      event.stopPropagation();
+      if (scope.signal.aborted || !wrapper) return;
+      if (wrapper.classList.contains('open')) {
+        close();
+      } else {
+        refreshOnOpen();
+        wrapper.classList.add('open');
+        trigger?.setAttribute('aria-expanded', 'true');
+      }
+    },
     destroy() { scope.destroy(); } };
 }

@@ -5,13 +5,9 @@
  * renderer owns the SVG wrapper; callers select a semantic name and never
  * inject path markup.
  *
- * Responsibility: render trusted, generic UI glyphs and welcome capability
- * pills without reading DOM, globals, or retained runtime state.
- * Entry points: `iconHtml`, `statusDotIconHtml`, `hasIcon`, and
- * `welcomePillsHtml`. Dependencies: the injected generated i18n translator.
+ * Responsibility: render trusted, generic UI glyphs.
+ * Entry points: `iconHtml`, `statusDotIconHtml`, and `hasIcon`.
  */
-
-import type { Translator } from './i18n';
 
 // Name → inner SVG markup (paths/circles/etc., no <svg> wrapper).
 const ICON_PATHS: Readonly<Record<string, string>> = {
@@ -128,24 +124,4 @@ const ICON_PATHS: Readonly<Record<string, string>> = {
   /** Public capability probe for literal-callsite and feature-boundary checks. */
   export function hasIcon(name: string): boolean {
     return Object.prototype.hasOwnProperty.call(ICON_PATHS, name);
-  }
-
-  // Welcome-screen capability chips — icon + label. Shared by the three
-  // welcome render sites (index.html static markup and newChat()) so the pill
-  // set stays identical everywhere.
-  const WELCOME_PILLS = [
-    ['brain',    'welcome.extendedThinking'],
-    ['search',   'welcome.search'],
-    ['download', 'welcome.urlFetch'],
-    ['image',    'welcome.imageInput'],
-    ['zap',      'welcome.coPilot'],
-    ['compass',  'welcome.browser'],
-  ] as const;
-
-  /** Render the fixed welcome capability list through the injected translator. */
-  export function welcomePillsHtml(translate: Translator): string {
-    return WELCOME_PILLS.map(function (p) {
-      return '<span class="feature-pill">' + iconHtml(p[0], 13) +
-        '<span data-i18n="' + p[1] + '">' + translate(p[1]) + '</span></span>';
-    }).join('');
   }

@@ -178,6 +178,30 @@ function setVal(id: string, value: unknown, prop?: string): void {
 //  Tab switching & config loading
 // ══════════════════════════════════════════════════════
 
+function syncSettingsTabPicker(): void {
+  const picker = document.querySelector<HTMLSelectElement>('#settingsTabSelect');
+  if (!picker?.parentElement) return;
+
+  const options = document.createDocumentFragment();
+  let group: HTMLOptGroupElement | null = null;
+  let selected = '';
+  for (const item of picker.parentElement.querySelectorAll<HTMLElement>('.settings-tab-group, .settings-tab[data-tab]')) {
+    const label = item.textContent?.trim() ?? '';
+    if (item.classList.contains('settings-tab-group')) {
+      group = document.createElement('optgroup');
+      group.label = label;
+      options.append(group);
+      continue;
+    }
+    const tab = item.dataset.tab;
+    if (!tab || item.hidden) continue;
+    (group ?? options).append(new Option(label, tab));
+    if (item.classList.contains('active')) selected = tab;
+  }
+  picker.replaceChildren(options);
+  picker.value = selected;
+}
+
 function switchSettingsTab(tabId: string): void {
   // Chat platforms are sections of the 消息平台 tab; their old tab ids (deep links) open it there.
   if (isMessagingPlatform(tabId)) {
@@ -187,9 +211,13 @@ function switchSettingsTab(tabId: string): void {
   }
   const bridge = globals();
   bridge._deactivateKnowledgeSettingsTab?.(tabId);
-  document.querySelectorAll('.settings-tab').forEach((tab) => {
-    tab.classList.toggle('active', (tab as HTMLElement).dataset.tab === tabId);
+  document.querySelectorAll<HTMLElement>('.settings-tab').forEach((tab) => {
+    const active = tab.dataset.tab === tabId;
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
   });
+  setVal('settingsTabSelect', tabId);
   document.querySelectorAll('.settings-tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === 'settingsTab_' + tabId);
   });
@@ -317,6 +345,13 @@ function openSettings(): void {
   });
 
   switchSettingsTab('general');
+  syncSettingsTabPicker();
+  const tabPicker = document.querySelector<HTMLSelectElement>('#settingsTabSelect');
+  if (tabPicker) {
+    const options = {signal: session.scope.signal};
+    tabPicker.addEventListener('change', () => switchSettingsTab(tabPicker.value), options);
+    window.addEventListener('tofu:language-change', syncSettingsTabPicker, options);
+  }
   /* Degraded-section contract: hide the controls of any block whose JS
    * dependency is absent (stale bundle) and show its "needs restart" notice,
    * so no section can look usable while being dead. Runs AFTER the pickers

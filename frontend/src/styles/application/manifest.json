@@ -60,7 +60,7 @@
     },
     {
       "path": "40-welcome-studio-launchpad.css",
-      "responsibility": "Welcome screen Studio Launchpad 2x2 quick-start cards"
+      "responsibility": "Welcome workspace shortcuts with a responsive grid"
     },
     {
       "path": "01-message-surfaces.css",

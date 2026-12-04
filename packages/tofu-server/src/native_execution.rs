@@ -20,7 +20,7 @@ use tofu_execution_host::engine::{
 };
 use tofu_execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role,
-    StartRequest, TaskIdentity, ToolCall,
+    StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
     TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
@@ -704,6 +704,27 @@ impl TaskExecutionPort for NativeExecution {
             "alreadyCancelled": receipt.already_cancelled,
         }))
     }
+
+    fn remove_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner_user_id)
+            .map_err(|_| TaskExecutionFailure::not_found(task_id))?;
+        match self.host.remove_owned_task(owner, task_id) {
+            TaskRemoval::Removed => Ok(json!({"taskId": task_id, "status": "deleted"})),
+            TaskRemoval::Missing => Err(TaskExecutionFailure::not_found(task_id)),
+            TaskRemoval::Active => Err(TaskExecutionFailure::new(
+                StatusCode::CONFLICT,
+                "task_active",
+                "Task is still active",
+                "Cancellation was requested. Delete the task after it reaches a terminal state.",
+            )),
+            TaskRemoval::Settling => Err(TaskExecutionFailure::new(
+                StatusCode::CONFLICT,
+                "task_settling",
+                "Task is still settling",
+                "Retry deletion after terminal settlement.",
+            )),
+        }
+    }
 }
 
 fn swarm_control_target(path: &str) -> Option<(&str, Option<&str>)> {
@@ -974,6 +995,95 @@ mod tests {
     fn execution() -> NativeExecution {
         let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
         NativeExecution::new(host)
+    }
+
+    #[tokio::test]
+    async fn admin_can_cancel_then_remove_only_their_settled_task() {
+        use std::time::Duration;
+        use tofu_front_host::auth::AuthContext;
+        use tofu_front_host::routes::NativeRoutes;
+
+        struct CancellableLauncher;
+        impl SessionLauncher for CancellableLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "aborted",
+                    terminal_committed: true,
+                    finish_reason: Some("aborted".to_owned()),
+                    content: String::new(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 0,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(CancellableLauncher)));
+        let execution = Arc::new(NativeExecution::new(Arc::clone(&host)));
+        execution.start_task(7, &json!({
+            "kind": "native-turn",
+            "taskId": "remove-me",
+            "conversationId": "conv-7",
+            "turnId": "turn-7",
+            "attemptId": "attempt-7",
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}]
+        })).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
+            .with_task_execution(execution);
+        let delete = |owner, scope| {
+            let routes = Arc::clone(&routes);
+            async move {
+                let principal = AuthContext {
+                    key_id: "admin-test".into(),
+                    name: "admin-test".into(),
+                    scopes: [scope].into_iter().map(str::to_owned).collect(),
+                    rate_limit_rpm: 0,
+                    rate_limit_tpd: 0,
+                    via_open_mode: false,
+                    owner_user_id: Some(owner),
+                    account_user_id: String::new(),
+                    tenant_id: None,
+                }.validate().unwrap();
+                routes.handle(
+                    &Method::DELETE, "/api/v4/tasks/remove-me", None,
+                    &http::HeaderMap::new(), Default::default(),
+                    Some(&principal), "remove-request",
+                ).await.unwrap().status()
+            }
+        };
+        assert_eq!(delete(8, "admin").await, StatusCode::NOT_FOUND);
+        assert_eq!(delete(7, "tasks").await, StatusCode::FORBIDDEN);
+        assert_eq!(delete(7, "admin").await, StatusCode::CONFLICT);
+        let report = tofu_execution_host::wait_for_terminal(
+            host.as_ref(), 7, "remove-me", Duration::from_secs(5),
+        ).unwrap().unwrap();
+        assert_eq!(report.terminal, "aborted");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status = delete(7, "admin").await;
+                if status == StatusCode::OK {
+                    break;
+                }
+                assert_eq!(status, StatusCode::CONFLICT);
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(matches!(host.status(7, "remove-me"), Err(HostError::TaskNotFound { .. })));
+        assert_eq!(delete(7, "admin").await, StatusCode::NOT_FOUND);
     }
 
     #[test]

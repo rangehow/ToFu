@@ -75,13 +75,6 @@ pub(crate) fn wake_task_stream(task_id: &str) {
     }
 }
 
-pub(crate) fn cleanup_task_notifier(task_id: &str) {
-    task_stream_notifiers()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(task_id);
-}
-
 pub(crate) fn mark_task_abort_requested(owner: i64, task_id: &str) {
     task_abort_flags()
         .lock()
@@ -502,28 +495,24 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                cleanup_task_notifier(&task_id);
-                if let Some(owner_id) = require_owner_id(principal) {
-                    clear_task_abort_requested(owner_id, &task_id);
-                }
-                let mut payload = Map::new();
-                payload.insert("task_id".to_owned(), Value::String(task_id.clone()));
-                if let Ok(resp) = routes.query("task_results.replay_get", payload).await {
-                    if resp.get("row").and_then(Value::as_object).is_some() {
-                        let mut del = Map::new();
-                        del.insert("task_id".to_owned(), Value::String(task_id));
-                        let _ = routes.command("task_results.delete", del, None).await;
-                        let mut out = Map::new();
-                        out.insert("deleted".to_owned(), Value::Bool(true));
-                        return Some(v4_json_response(
-                            method,
-                            StatusCode::OK,
-                            &Value::Object(out),
-                            request_id,
-                        ));
-                    }
-                }
-                Some(v4_not_found(method, "Task not found", path, request_id))
+                let Some(owner_id) = require_owner_id(principal) else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                let Some(execution) = routes.task_execution() else {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                };
+                Some(match execution.remove_task(owner_id, &task_id) {
+                    Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+                    Err(error) => v4_problem(
+                        method,
+                        error.status,
+                        &error.code,
+                        &error.title,
+                        &error.detail,
+                        path,
+                        request_id,
+                    ),
+                })
             }
             _ => None,
         },

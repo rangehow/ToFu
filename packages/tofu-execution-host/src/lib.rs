@@ -37,7 +37,7 @@ pub use engine::{
     SessionLauncher, TeeSink,
 };
 pub use error::{HostError, OWNER};
-pub use host::{wait_for_terminal, NativeExecutionHost, HOST_REASON};
+pub use host::{wait_for_terminal, NativeExecutionHost, TaskRemoval, HOST_REASON};
 pub use ops::{
     is_supported, AbortReceipt, AbortRequest, BackgroundCommandRequest, EventRequest,
     ExecutionHostPort, HostCapability, Operation, StartReceipt, StartRequest, SteerReceipt,

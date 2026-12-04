@@ -172,6 +172,15 @@ pub trait TaskExecutionPort: Send + Sync {
     /// Abort one task. A `404` lets the route fall back to the durable task
     /// row path; any other error is rendered directly.
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure>;
+
+    /// Drop an owned task from the execution registry after it settles.
+    fn remove_task(
+        &self,
+        _owner_user_id: i64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::not_found(task_id))
+    }
 }
 
 /// Shared handle stored in `NativeRoutes`.

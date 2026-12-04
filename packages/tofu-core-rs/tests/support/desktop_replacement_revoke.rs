@@ -31,6 +31,23 @@ fn public_sqlite_revoke_active_desktop_with_pending_replacement_retires_both() {
     revoke_with_pending_replacement(true, true);
 }
 
+#[test]
+fn public_tofudb_remove_desktop_with_pending_replacement_disconnects_and_retires_both() {
+    exercise_desktop_detachment(false, Action::RemoveNode);
+}
+
+#[test]
+fn public_sqlite_remove_desktop_with_pending_replacement_rolls_back_and_retries() {
+    exercise_desktop_detachment(true, Action::RemoveNode);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Action {
+    RevokePending,
+    RevokeActive,
+    RemoveNode,
+}
+
 fn pair(app: &ComposedHttp, name: &str) -> Value {
     let minted = app.request(
         "POST",
@@ -64,6 +81,16 @@ fn poll(app: &ComposedHttp, token: &str, status: u16) -> Value {
 }
 
 fn revoke_with_pending_replacement(sqlite: bool, revoke_active: bool) {
+    let action = if revoke_active {
+        Action::RevokeActive
+    } else {
+        Action::RevokePending
+    };
+    exercise_desktop_detachment(sqlite, action);
+}
+
+fn exercise_desktop_detachment(sqlite: bool, action: Action) {
+    let revoke_active = action != Action::RevokePending;
     let root = unique_test_dir("desktop-revoke-replacement");
     let storage = root.join("storage.json");
     let mut native = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -125,10 +152,50 @@ fn revoke_with_pending_replacement(sqlite: bool, revoke_active: bool) {
         json!({"state":"pending_confirmation","fingerprint":pending["fingerprint"]}),
     );
 
-    let revoked_id = if revoke_active { active_id } else { pending_id };
-    let revoke = format!("/api/v4/desktop/token/{revoked_id}");
-    let response = app.request("DELETE", &revoke, OWNER_TOKEN, None, 200);
-    assert_eq!(response["data"]["revoked"], revoked_id);
+    if action == Action::RemoveNode {
+        let remove = format!("/api/v4/desktop/nodes/{NODE}");
+        if let Some(sidecar) = &sql {
+            let write_schema = |statement: &str| {
+                sidecar
+                    .backend
+                    .command(
+                        "test.desktop_removal_schema",
+                        "",
+                        None,
+                        &|session| {
+                            session.execute(statement, &[])?;
+                            Ok(Value::Null)
+                        },
+                        Instant::now() + WATCHDOG,
+                        false,
+                        None,
+                    )
+                    .unwrap();
+            };
+            write_schema(concat!(
+                "CREATE TRIGGER force_node_removal_failure BEFORE DELETE ON storage_records ",
+                "WHEN OLD.namespace = 'desktop.node.v1' BEGIN ",
+                "SELECT RAISE(ABORT, 'test-only failure retiring a desktop'); END",
+            ));
+            app.request("DELETE", &remove, OWNER_TOKEN, None, 500);
+            assert!(poll(&app, active_token, 200).get("node").is_none());
+            assert_eq!(
+                poll(&app, pending_token, 200)["node"]["fingerprint"],
+                pending["fingerprint"]
+            );
+            write_schema("DROP TRIGGER force_node_removal_failure");
+        }
+        let response = app.request("DELETE", &remove, OWNER_TOKEN, None, 200);
+        assert_eq!(response["data"]["removed"], NODE);
+        assert_eq!(response["data"]["credential"], active_id);
+        assert_eq!(response["data"]["disconnected"], json!([NODE]));
+        app.request("DELETE", &remove, OWNER_TOKEN, None, 404);
+    } else {
+        let revoked_id = if revoke_active { active_id } else { pending_id };
+        let revoke = format!("/api/v4/desktop/token/{revoked_id}");
+        let response = app.request("DELETE", &revoke, OWNER_TOKEN, None, 200);
+        assert_eq!(response["data"]["revoked"], revoked_id);
+    }
     poll(&app, pending_token, 401);
     if revoke_active {
         poll(&app, active_token, 401);

@@ -2029,11 +2029,11 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         .unwrap();
     assert_eq!(archive["messages"], original["messages"]);
     assert_eq!(
-        archive["summary"],
+        archive["archive"]["summary"],
         "Folded historical decisions and evidence."
     );
-    assert_eq!(archive["receipt"], success["receipt"]);
-    assert!(archive["post_messages"]
+    assert_eq!(archive["archive"]["receipt"], success["receipt"]);
+    assert!(archive["postMessages"]
         .as_array()
         .unwrap()
         .iter()

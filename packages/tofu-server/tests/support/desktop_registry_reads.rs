@@ -154,15 +154,20 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
         );
     }
 
-    sidecar.seed(
-        "credential.create",
-        json!({
-            "owner_user_id":1,"credential_id":"regular-key","name":"Regular key","prefix":"fixture-regular",
-            "secret_hash":"b".repeat(64),"scopes":["conversations"],
-            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
-        }),
-        "seed-regular-key",
-    );
+    for (key, scope, digest) in [
+        ("regular-key", "conversations", "b"),
+        ("unused-bridge", "agents:bridge", "c"),
+    ] {
+        sidecar.seed(
+            "credential.create",
+            json!({
+                "owner_user_id":1,"credential_id":key,"name":key,"prefix":"fixture",
+                "secret_hash":digest.repeat(64),"scopes":[scope],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
+            }),
+            &format!("seed-{key}"),
+        );
+    }
     let revoke = |id| {
         request(
             server.address,
@@ -172,6 +177,11 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     };
     json_response(&revoke("bridge-2"), 404);
     json_response(&revoke("regular-key"), 404);
+    assert_eq!(
+        json_response(&revoke("unused-bridge"), 200)["data"],
+        json!({"revoked":"unused-bridge","disconnected":[]})
+    );
+    assert_eq!(json_response(&poll(), 200)["protocol_version"], 3);
     assert_eq!(
         json_response(&revoke("bridge-1"), 200)["data"],
         json!({"revoked":"bridge-1","disconnected":["fixture-1"]})

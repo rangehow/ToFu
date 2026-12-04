@@ -2,6 +2,7 @@
 
 mod colab_allocation;
 mod model_endpoint;
+mod oci_service;
 mod service_endpoint;
 #[cfg(unix)]
 mod workspace_migration;
@@ -251,6 +252,20 @@ pub(in crate::routes::devices) async fn confirm(
         Ok(None) => return missing(),
         Err(error) => return storage(error),
     };
+    if matches!(&record.intent, ChangeIntent::DeployOciService { .. }) {
+        return oci_service::confirm(
+            routes,
+            &ReviewRequest {
+                method,
+                path,
+                request_id,
+            },
+            &principal.key_id,
+            record,
+            version,
+        )
+        .await;
+    }
     if record.intent.uses_model_routing() {
         return model_endpoint::confirm(
             routes,

@@ -486,7 +486,8 @@ export type ResourceChangeIntent =
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
   | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
   | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
-  | { operation: 'rollback_model_endpoint'; change_id: string };
+  | { operation: 'rollback_model_endpoint'; change_id: string }
+  | { operation: 'deploy_oci_service'; spec: { name: string; image: string; container_port: number; readiness_path?: string } };
 
 export interface ResourceChange {
   id: string;
@@ -495,6 +496,7 @@ export interface ResourceChange {
   revision: number | null;
   preview: { resource_id?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
+  oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {
     deployment: string; offering: string; wire_model: string;
     before: { id: string; target: { endpoint: string; readiness: string } };

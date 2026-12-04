@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "URL проверки готовности",
   "devicesPage.change.serviceMoveId": "Запись о переключении сервиса",
   "devicesPage.change.serviceMoveReview": "Сервис будет использовать указанный адрес после успешной проверки готовности.",
+  "devicesPage.change.registerWorkspace": "Зарегистрировать рабочую область",
   "devicesPage.change.moveWorkspace": "Перенести рабочую область",
   "devicesPage.change.rollbackWorkspace": "Отменить перенос рабочей области",
   "devicesPage.change.workspaceBinding": "Привязка рабочей области",

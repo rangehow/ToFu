@@ -63,6 +63,8 @@ mod daily_report_activity;
 mod conversation_search;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
+#[path = "support/paper_library_reads.rs"]
+mod paper_library_reads;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

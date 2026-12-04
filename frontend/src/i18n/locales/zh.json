@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "就绪检查地址",
   "devicesPage.change.serviceMoveId": "服务切换回执",
   "devicesPage.change.serviceMoveReview": "目标通过就绪检查后，使用新端点提供此服务。",
+  "devicesPage.change.registerWorkspace": "登记工作区",
   "devicesPage.change.moveWorkspace": "迁移工作区",
   "devicesPage.change.rollbackWorkspace": "回滚工作区迁移",
   "devicesPage.change.workspaceBinding": "工作区绑定",

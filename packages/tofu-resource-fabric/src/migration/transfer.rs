@@ -12,7 +12,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
     process::{Command, ExitStatus, Stdio},
 };
@@ -151,6 +151,56 @@ pub fn transfer_verified(
         ));
     }
     Ok(installed)
+}
+
+pub fn stream_workspace_from(
+    source: &Path,
+    ssh: Option<&SshAccess>,
+    expected: &TreeVersion,
+    mut stream: impl Write,
+) -> io::Result<()> {
+    let Some(ssh) = ssh else {
+        return export_tree(&source.canonicalize()?, expected, BufWriter::new(stream));
+    };
+    let pinned = pin(ssh)?;
+    let mut sender = remote(&pinned, Operation::Send, source, Some(expected))?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let copied = io::copy(
+        &mut sender.stdout.take().expect("piped workspace output"),
+        &mut stream,
+    );
+    drop(stream);
+    let status = sender.wait()?;
+    copied?;
+    check_status(status)
+}
+
+pub fn stream_workspace_to(
+    target: &Path,
+    ssh: Option<&SshAccess>,
+    expected: &TreeVersion,
+    mut stream: impl Read,
+) -> io::Result<TreeVersion> {
+    let Some(ssh) = ssh else {
+        let parent = target.parent().ok_or_else(bad_request)?.canonicalize()?;
+        let target = parent.join(target.file_name().ok_or_else(bad_request)?);
+        return import_tree(&target, expected, BufReader::new(stream));
+    };
+    let pinned = pin(ssh)?;
+    let mut receiver = remote(&pinned, Operation::Receive, target, Some(expected))?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let copied = io::copy(
+        &mut stream,
+        &mut receiver.stdin.take().expect("piped workspace input"),
+    );
+    let output = receiver.wait_with_output()?;
+    check_status(output.status)?;
+    copied?;
+    parse_version(&output.stdout)
 }
 
 fn pin(access: &SshAccess) -> io::Result<PinnedHost> {

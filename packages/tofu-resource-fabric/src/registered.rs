@@ -1,6 +1,10 @@
 //! Durable administrator-defined resource registrations, shared by the
 //! HTTP projection and conversation tools.
-use crate::{inventory, Inventory, NodeId, NodeManifest};
+use crate::{
+    capability::{capability, WORKSPACE_WRITE},
+    discovery::{DiscoveredRoot, RootAccess},
+    inventory, native_workspace, Inventory, NodeId, NodeManifest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -57,6 +61,24 @@ fn ssh_registration(host: &inventory::SshHostProjection) -> String {
     format!("{:x}", Sha256::digest(facts.to_string()))
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRootRegistration {
+    pub node_id: NodeId,
+    pub root: inventory::RootProjection,
+}
+
+pub fn declared_workspace_roots(manifest: &NodeManifest, now: f64) -> &[DiscoveredRoot] {
+    if manifest.is_expired(now) || !manifest.supports_feature(native_workspace::FEATURE) {
+        return &[];
+    }
+    manifest
+        .storage
+        .as_ref()
+        .map(|storage| storage.roots.as_slice())
+        .unwrap_or_default()
+}
+
 pub fn config_list<T: serde::de::DeserializeOwned>(
     config: &Map<String, Value>,
     key: &str,
@@ -77,7 +99,7 @@ pub fn project(
 
 pub fn project_with_ssh_observations(
     config: &Map<String, Value>,
-    native_nodes: Vec<inventory::NativeNodeProjection>,
+    mut native_nodes: Vec<inventory::NativeNodeProjection>,
     native_manifests: Vec<NodeManifest>,
     ssh_observations: Vec<SshObservation>,
     now: f64,
@@ -98,6 +120,34 @@ pub fn project_with_ssh_observations(
         host.online = manifests
             .iter()
             .any(|manifest| manifest.node.id == host.node_id && !manifest.is_expired(now));
+    }
+    let roots: Vec<NativeRootRegistration> = config_list(config, "native_roots")?;
+    for registration in &roots {
+        if registration.root.resource_id.is_none() {
+            return Err(
+                "A registered native root requires the node’s advertised resource ID.".into(),
+            );
+        }
+        let node = if let Some(index) = native_nodes
+            .iter()
+            .position(|node| node.node_id == registration.node_id)
+        {
+            &mut native_nodes[index]
+        } else {
+            native_nodes.push(inventory::NativeNodeProjection {
+                node_id: registration.node_id.clone(),
+                name: registration.node_id.to_string(),
+                online: false,
+                labels: Default::default(),
+                roots: Vec::new(),
+                model_services: Vec::new(),
+                compute: Vec::new(),
+                tiers: Default::default(),
+                read_write: false,
+            });
+            native_nodes.last_mut().expect("registered native node")
+        };
+        node.roots.push(registration.root.clone());
     }
     manifests.extend(native_manifests);
     let network_observations = manifests
@@ -126,5 +176,42 @@ pub fn project_with_ssh_observations(
         network_exports: config_list(config, "network_exports")?,
         task_network_grants: config_list(config, "task_network_grants")?,
     };
-    inventory::build(&projection).map_err(|error| error.message)
+    let mut inventory = inventory::build(&projection).map_err(|error| error.message)?;
+    for registration in &roots {
+        let declared = inventory
+            .manifest(&registration.node_id)
+            .and_then(|manifest| {
+                declared_workspace_roots(manifest, now)
+                    .iter()
+                    .find(|root| {
+                        Some(&root.id) == registration.root.resource_id.as_ref()
+                            && root.path == registration.root.path
+                            && registration
+                                .root
+                                .filesystem_id
+                                .as_ref()
+                                .is_none_or(|id| id == &root.filesystem_id)
+                    })
+                    .map(|root| root.access)
+            });
+        if declared != Some(RootAccess::ReadWrite) {
+            if let Some(resource) = inventory
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == registration.node_id)
+                .and_then(|node| {
+                    node.resources.iter_mut().find(|resource| {
+                        Some(&resource.id) == registration.root.resource_id.as_ref()
+                    })
+                })
+            {
+                if declared.is_some() {
+                    resource.available.remove(&capability(WORKSPACE_WRITE));
+                } else {
+                    resource.available.clear();
+                }
+            }
+        }
+    }
+    Ok(inventory)
 }

@@ -1637,6 +1637,46 @@ async fn resource_change_requires_owner_approval_and_recovers_a_lost_apply_reply
 }
 
 #[tokio::test]
+async fn home_workspace_registration_publishes_a_path_binding_and_explicit_access() {
+    let scratch = tempfile::tempdir().unwrap();
+    let data = scratch.path().join("data");
+    let root = scratch.path().join("project");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
+    let author = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "owner", &["admin"], false);
+    let collection = "/api/v4/resources/changes";
+    let (status, bad) = resource_change_request(&routes, Method::POST, collection, &author,
+        json!({"operation":"register_workspace","name":"Storage","workspace_root":data})).await;
+    assert_eq!(status, StatusCode::CREATED, "{bad}");
+    let bad = format!("{collection}/{}/confirm", bad["data"]["id"].as_str().unwrap());
+    let (status, refused) = resource_change_request(&routes, Method::POST, &bad, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &author,
+        json!({"operation":"register_workspace","name":"Project","workspace_root":root,"workspace_write":true})).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    let preview = &draft["data"]["preview"];
+    let id = draft["data"]["id"].as_str().unwrap();
+    let confirm = format!("{collection}/{id}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
+    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied");
+    let records = store.records.lock().unwrap();
+    let config = &records[&("resource_fabric_config".into(), "1".into())].0;
+    assert_eq!(config["home_roots"][0]["resource_id"], preview["resource_id"]);
+    assert_eq!(config["home_roots"][0]["read_only"], false);
+    assert_eq!(config["workspaces"][0]["id"], preview["workspace_id"]);
+    assert_eq!(config["workspaces"][0]["bindings"][0]["mode"], "read_write");
+    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
+    let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    eprintln!("Settled Home workspace registration: {bytes} JSON bytes");
+}
+
+#[tokio::test]
 async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate() {
     let store = Wave7MockStore::new();
     let routes = NativeRoutes::with_store(store.clone());
@@ -2342,3 +2382,7 @@ async fn oci_service_starts_after_confirmation_and_registers_only_when_ready() {
     let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
     eprintln!("Settled OCI service record: {bytes} JSON bytes");
 }
+
+#[cfg(unix)]
+#[path = "native_routes_wave7/native_workspace.rs"]
+mod native_workspace;

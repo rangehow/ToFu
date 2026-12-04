@@ -538,6 +538,29 @@ fn plan_forget_credential(payload: &Value) -> OpsResult<Value> {
     Ok(json!({ "action": "unbind_only" }))
 }
 
+fn pending_poll_credential<'a>(
+    node: &'a Map<String, Value>,
+    credential_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    if node.get("credentialId").and_then(Value::as_str) == Some(credential_id) {
+        (node.get("state").and_then(Value::as_str) == Some("pending")).then_some(node)
+    } else {
+        node.get("replacement").and_then(Value::as_object)
+            .filter(|binding| binding.get("credentialId").and_then(Value::as_str) == Some(credential_id))
+    }
+}
+
+/// Project the fingerprint of the presented credential's pending binding.
+pub fn pending_poll_fingerprint<'a>(
+    node: &'a Map<String, Value>,
+    credential_id: &str,
+) -> Option<&'a str> {
+    pending_poll_credential(node, credential_id)?
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|fingerprint| super::schemas::is_valid_fingerprint_str(fingerprint))
+}
+
 fn plan_admit_poll(payload: &Value) -> OpsResult<Value> {
     let credential_id = payload
         .get("credential_id")
@@ -562,40 +585,25 @@ fn plan_admit_poll(payload: &Value) -> OpsResult<Value> {
     }
     let value = payload.get("node_value").and_then(Value::as_object);
     if let Some(val) = value {
+        if let Some(pending) = pending_poll_credential(val, credential_id) {
+            return Ok(json!({
+                "action": "return",
+                "admission": {
+                    "state": "pending",
+                    "node_id": agent_id,
+                    "fingerprint": pending.get("fingerprint").cloned().unwrap_or(Value::Null),
+                    "reason": "",
+                    "restarted": false,
+                    "kind": Value::Null,
+                }
+            }));
+        }
         if val.get("credentialId").and_then(Value::as_str) == Some(credential_id) {
-            if val.get("state").and_then(Value::as_str) == Some("pending") {
-                return Ok(json!({
-                    "action": "return",
-                    "admission": {
-                        "state": "pending",
-                        "node_id": agent_id,
-                        "fingerprint": val.get("fingerprint").cloned().unwrap_or(Value::Null),
-                        "reason": "",
-                        "restarted": false,
-                        "kind": Value::Null,
-                    }
-                }));
-            }
             return Ok(json!({
                 "action": "observe_boot",
                 "fingerprint": val.get("fingerprint").cloned().unwrap_or(Value::Null),
                 "kind": val.get("kind").cloned().unwrap_or(Value::Null),
             }));
-        }
-        if let Some(rep) = val.get("replacement").and_then(Value::as_object) {
-            if rep.get("credentialId").and_then(Value::as_str) == Some(credential_id) {
-                return Ok(json!({
-                    "action": "return",
-                    "admission": {
-                        "state": "pending",
-                        "node_id": agent_id,
-                        "fingerprint": rep.get("fingerprint").cloned().unwrap_or(Value::Null),
-                        "reason": "",
-                        "restarted": false,
-                        "kind": Value::Null,
-                    }
-                }));
-            }
         }
     }
     if let Some(bound) = payload.get("bound_value").and_then(Value::as_object) {

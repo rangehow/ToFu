@@ -1,26 +1,50 @@
 //! Authenticated desktop poll transport for the Home command engine.
 
+use super::dispatch::CommandBinding;
 use super::{
     ceiling_tiers, fabric::observe_manifest, read_device_policy, read_node_row, require_owner_id,
-    sha256_hex, tenant_id_str, AuthContext, NativeRoutes, RouteStorageError,
+    tenant_id_str, AuthContext, NativeRoutes, RouteStorageError, BRIDGE_SCOPE,
 };
 use serde_json::{json, Map, Value};
 use tofu_desktop::state::AgentRegistration;
 
-struct CommandBinding {
-    owner_scope: String,
-    agent_key: String,
+pub(in crate::routes) struct DevicePollReply {
+    pub(in crate::routes) manifest_resync_required: bool,
+    pub(in crate::routes) commands: Value,
+    pub(in crate::routes) pending_fingerprint: Option<String>,
 }
 
-impl CommandBinding {
-    fn new(owner: i64, tenant: &str, node_id: &str, credential_id: &str) -> Self {
-        let owner_scope = json!([owner, tenant]).to_string();
-        let key = json!([owner, tenant, node_id, credential_id]).to_string();
+impl DevicePollReply {
+    fn ready(manifest_resync_required: bool, commands: Value) -> Self {
         Self {
-            owner_scope,
-            agent_key: sha256_hex(key.as_bytes()),
+            manifest_resync_required,
+            commands,
+            pending_fingerprint: None,
         }
     }
+}
+
+async fn pending_fingerprint(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    frame: &Map<String, Value>,
+) -> Result<Option<String>, RouteStorageError> {
+    if !principal.scopes.contains(BRIDGE_SCOPE) {
+        return Ok(None);
+    }
+    let (Some(owner), Some(node_id)) = (
+        require_owner_id(Some(principal)),
+        frame.get("agent_id").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
+        return Ok(None);
+    };
+    if node.get("nodeId").and_then(Value::as_str) != Some(node_id) {
+        return Ok(None);
+    }
+    Ok(tofu_desktop::pending_poll_fingerprint(&node, &principal.key_id).map(ToOwned::to_owned))
 }
 
 pub(in crate::routes) async fn poll_device(
@@ -29,24 +53,33 @@ pub(in crate::routes) async fn poll_device(
     frame: &Map<String, Value>,
     batches: Option<(&[Value], &[Value])>,
     now: f64,
-) -> Result<(bool, Value), RouteStorageError> {
-    let observed = observe_manifest(routes, principal, frame).await?;
+) -> Result<DevicePollReply, RouteStorageError> {
+    let observed = observe_manifest(routes, principal, frame, batches.is_some()).await?;
+    if observed.is_none() && batches.is_some() {
+        if let Some(fingerprint) = pending_fingerprint(routes, principal, frame).await? {
+            return Ok(DevicePollReply {
+                manifest_resync_required: false,
+                commands: json!([]),
+                pending_fingerprint: Some(fingerprint),
+            });
+        }
+    }
     let (Some(resync), Some((results, streams))) = (observed, batches) else {
-        return Ok((observed.unwrap_or(false), json!([])));
+        return Ok(DevicePollReply::ready(observed.unwrap_or(false), json!([])));
     };
     let (Some(owner), Some(node_id)) = (
         require_owner_id(Some(principal)),
         frame.get("agent_id").and_then(Value::as_str),
     ) else {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     };
     let (policy, _) = read_device_policy(routes, owner).await?;
     // Re-read the binding after awaiting manifest and policy I/O.
     let Some((node, _)) = read_node_row(routes, owner, node_id).await? else {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     };
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
-        return Ok((resync, json!([])));
+        return Ok(DevicePollReply::ready(resync, json!([])));
     }
     let binding = CommandBinding::new(
         owner,
@@ -54,7 +87,7 @@ pub(in crate::routes) async fn poll_device(
         node_id,
         &principal.key_id,
     );
-    let engine = &routes.desktop_engine;
+    let engine = &routes.desktop_commands.engine;
     let engine_unavailable = |_| {
         RouteStorageError::new(
             "desktop_engine_unavailable",
@@ -81,7 +114,10 @@ pub(in crate::routes) async fn poll_device(
             .map_err(engine_unavailable)?;
     }
     if !results.is_empty() {
-        engine.resolve_results(results, &binding.agent_key, &binding.owner_scope);
+        let settled = engine.resolve_results(results, &binding.agent_key, &binding.owner_scope);
+        if settled["count"].as_u64().is_some_and(|count| count > 0) {
+            routes.desktop_commands.completed.notify_waiters();
+        }
     }
     let mut commands = engine
         .take_pending_commands(
@@ -96,7 +132,7 @@ pub(in crate::routes) async fn poll_device(
             command["target_agent_id"] = Value::from(node_id);
         }
     }
-    Ok((resync, commands))
+    Ok(DevicePollReply::ready(resync, commands))
 }
 
 #[cfg(test)]
@@ -148,8 +184,8 @@ mod tests {
         }
     }
 
-    async fn poll(routes: &NativeRoutes, key: &str, tenant: &str, batches: Value) -> Value {
-        let principal = AuthContext {
+    fn principal(key: &str, tenant: &str) -> AuthContext {
+        AuthContext {
             key_id: key.to_owned(),
             name: "test bridge".to_owned(),
             scopes: ["agents:bridge".to_owned()].into_iter().collect(),
@@ -159,16 +195,26 @@ mod tests {
             owner_user_id: Some(1),
             account_user_id: String::new(),
             tenant_id: Some(tenant.to_owned()),
-        };
+        }
+    }
+
+    async fn poll(routes: &NativeRoutes, key: &str, tenant: &str, batches: Value) -> Value {
+        let principal = principal(key, tenant);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-        let envelope = json!({
+        let mut envelope = json!({
             "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
                 "protocol_features":{"resource_manifest":1}, "capabilities":{"exec":true,"codex_login":true},
                 "active_command_ids":batches["active"].as_array().cloned().unwrap_or_default()},
             "results": batches["results"].as_array().cloned().unwrap_or_default(),
             "streams": batches["streams"].as_array().cloned().unwrap_or_default(),
         });
+        if batches["without_manifest_feature"] == true {
+            envelope["agent"]
+                .as_object_mut()
+                .unwrap()
+                .remove("protocol_features");
+        }
         let response = routes
             .handle(
                 &Method::POST,
@@ -199,7 +245,7 @@ mod tests {
         });
         let routes = NativeRoutes::with_store(store.clone());
         let binding = CommandBinding::new(1, "tenant-1", "gpu-01", "bridge-1");
-        let engine = &routes.desktop_engine;
+        let engine = &routes.desktop_commands.engine;
         for (id, cmd_type) in [
             ("cmd-1", "project_run_command"),
             ("cmd-2", "codex_login_read"),
@@ -227,7 +273,14 @@ mod tests {
             poll(&routes, "bridge-1", "tenant-2", json!({})).await["commands"],
             json!([])
         );
-        let first = poll(&routes, "bridge-1", "tenant-1", json!({})).await;
+        let first = poll(
+            &routes,
+            "bridge-1",
+            "tenant-1",
+            json!({"without_manifest_feature":true}),
+        )
+        .await;
+        assert_eq!(first["manifest_resync_required"], false);
         assert_eq!(first["commands"].as_array().unwrap().len(), 1);
         let command = &first["commands"][0];
         assert_eq!(command["id"], "cmd-1");
@@ -278,6 +331,54 @@ mod tests {
         assert_eq!(
             engine.stream_frames("cmd-1", 0, now_seconds()).unwrap(),
             streams
+        );
+        engine.retire_command("cmd-1");
+        let mut owner = principal("user-key", "tenant-1");
+        owner.scopes = ["admin".to_owned()].into_iter().collect();
+        let headers = HeaderMap::new();
+        let inspect = |method, who| {
+            routes.handle(
+                method,
+                "/api/v4/desktop/streams/cmd-1",
+                None,
+                &headers,
+                Bytes::new(),
+                Some(who),
+                "stream-inspect-test",
+            )
+        };
+        let response = inspect(&Method::GET, &owner).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["data"]["stdout"], "complete");
+        assert_eq!(reply["data"]["stderr"], "");
+        assert_eq!(reply["data"]["done"], true);
+        assert_eq!(reply["data"]["last_seq"], 2);
+        let response = inspect(&Method::HEAD, &owner).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let mut other = owner.clone();
+        other.tenant_id = Some("tenant-2".to_owned());
+        assert_eq!(
+            inspect(&Method::GET, &other).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut other = owner.clone();
+        other.owner_user_id = Some(2);
+        assert_eq!(
+            inspect(&Method::GET, &other).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 }

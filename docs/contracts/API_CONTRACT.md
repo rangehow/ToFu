@@ -1514,10 +1514,11 @@ or deleted conversations are unavailable. Private bytes are never browser-cached
 for owned inline Markdown, HTML and SVG. Markdown uses the escaped-source
 fallback when no rendered body is available. Default previews are private,
 sandboxed HTML with scripts blocked.
-`GET /api/artifacts/{id}/download` is a raw attachment carve-out: verified original
-bytes, safe filename, `nosniff`, and `private, no-store`. HTML/SVG download defaults
-to inert text; `interactive=1` explicitly selects the original executable format
-and carries a warning. Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
+The Rust `GET /api/artifacts/{id}/download` handler serves the original bytes of
+owned inline Markdown, HTML and SVG under a safe attachment filename with
+`nosniff` and `private, no-store`. HTML/SVG downloads use inert text by default.
+`interactive=1` selects the original executable media type and carries a warning.
+Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
 `GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
 inert text after checking the current conversation owner.
 Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the

@@ -388,6 +388,20 @@ no durable writes. External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 
+### Registering a Home workspace in chat
+
+Specify the workspace name and its existing Home directory in the
+conversation. `register_workspace` returns a review with the directory and
+the requested access. Approval checks the canonical directory and saves its
+resource, root grant, and primary logical binding together. The default is
+read-only. An explicit write request appears in the review. The Home server’s
+own storage is excluded.
+
+An automatically registered current directory was rejected because a
+conversation may use an unintended working directory. The saved logical ID
+survives a later move and can be used in resource placement queries.
+The settled route fixture used a 265-byte approval record.
+
 ### Google Colab discovery and allocation
 
 The Google Colab action in Resources opens the account connection and
@@ -521,7 +535,7 @@ side contains newer work, the copies remain available and the receipt
 reports the conflict. Existing conversation project paths that name an
 absolute filesystem folder continue to refer to that folder. Linux Home can
 move a mounted workspace or stream the same files between owner-registered
-SSH roots, with Home relaying the stream for an SSH-to-SSH move. Place the
+SSH roots and paired POSIX nodes. Home relays cross-node streams. Place the
 target beneath a directory that permits atomic sibling publication.
 
 An SSH workspace uses its registered account and exact pinned host key.
@@ -531,8 +545,19 @@ that account’s PATH for
 `workspace-transport-v1`. SSH discovery remains available without the binary.
 The source and destination use descriptor-relative I/O and verify the same
 content version on both ends. Only the data stream traverses Home. The
-approved move retains the SSH access ID and a digest of its settings. Native
-client bridge transfers require their own transport.
+approved move retains the SSH access ID and a digest of its settings. A paired POSIX node can use its locally declared share once the owner adds
+the advertised resource ID and exact path to `native_roots` and grants access.
+The node must advertise `workspace_transfer`. The Home device policy and
+the node’s own write switch must both allow a target write. The Home sends
+the request through the existing authenticated desktop command queue. The
+paired credential and one-time transfer ID bind a separate binary stream
+to the active move. Registration and verification results contain only
+content stamps. The native route can reuse the original copy procedure
+after an interrupted transfer.
+
+Putting files in desktop poll results was rejected because the poll has
+bounded JSON messages. The native path reuses the descriptor-based tree
+format and atomic installation used by mounted and SSH workspaces.
 
 Writing the destination tree in place was rejected because interruption could
 make a partially populated tree available under a switched binding. The
@@ -646,8 +671,9 @@ The HTTP tests exercise scoped projections and version conflicts plus a bound
 node's manifest, stale delta, and a different credential's poll. The
 `workspace_ssh` integration test uses a loopback SSH server with an ephemeral
 key and verifies Home↔SSH and SSH↔SSH copy, replay, and target preservation.
-Native bridge command delivery and authentic Google Colab execution are
-separate runtime exercises. The
+The native route fixture launches a real paired POSIX client and moves a
+3 MiB file in both directions, including a rollback. Authentic Google Colab
+execution is a separate runtime exercise. The
 workspace migration fixture copies binary files on disk and tests lost-reply
 recovery, conflicting rollback, and a successful rollback.
 

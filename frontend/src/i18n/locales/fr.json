@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "URL de vérification",
   "devicesPage.change.serviceMoveId": "Reçu du changement de service",
   "devicesPage.change.serviceMoveReview": "Le service utilisera le point de terminaison demandé après vérification de sa disponibilité.",
+  "devicesPage.change.registerWorkspace": "Enregistrer l’espace de travail",
   "devicesPage.change.moveWorkspace": "Déplacer l’espace de travail",
   "devicesPage.change.rollbackWorkspace": "Annuler le déplacement",
   "devicesPage.change.workspaceBinding": "Liaison de l’espace de travail",

@@ -482,6 +482,7 @@ export type ResourceChangeIntent =
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
+  | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }

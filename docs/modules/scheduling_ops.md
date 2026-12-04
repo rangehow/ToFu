@@ -704,6 +704,12 @@ he checks items off himself.
   its module, so no request imports a module on the serving loop: a first
   import there stalled the API host for 5.9 s on 2026-11-09 (a DolphinFS stat
   in the pinned import source).
+- For a personal deployment with a saved desktop Codex reference, native
+  decomposition reads the access snapshot from that exact paired device via
+  the Home command queue. The existing five-second pickup and result deadline
+  applies. The outbound provider authorization rechecks the saved reference,
+  active device credential, Home ceiling, access expiry, and bearer account.
+  The access snapshot lives in memory for that request.
 
 **Migration: archive.** The generated reports stay byte-identical under
 `data/config/daily_reports/<owner>/` and render read-only as a past day's

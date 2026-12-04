@@ -46,6 +46,8 @@ pub mod daily_report;
 pub mod database_panel;
 pub(crate) mod deflate;
 pub mod devices;
+#[cfg(unix)]
+pub(crate) mod desktop_workspace;
 pub mod dispatch;
 pub mod execution;
 pub(crate) mod fernet;
@@ -287,7 +289,9 @@ pub struct NativeRoutes {
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
     resource_presence: devices::ResourcePresence,
-    desktop_engine: tofu_desktop::DesktopEngine,
+    #[cfg(unix)]
+    pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
+    desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
@@ -394,7 +398,9 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
-            desktop_engine: tofu_desktop::DesktopEngine::new(),
+            #[cfg(unix)]
+            workspace_bridge: Default::default(),
+            desktop_commands: Arc::new(devices::DesktopCommands::default()),
             colab_transport: None,
             resource_endpoint_probe: None,
             resource_oci_runtime: None,

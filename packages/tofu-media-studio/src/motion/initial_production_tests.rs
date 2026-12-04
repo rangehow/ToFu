@@ -49,6 +49,10 @@ fn render(job: &InitialVideoAcceptance) -> InitialVideoRender<'_> {
 }
 
 fn mock_codec(command: &mut Command) -> io::Result<Output> {
+    mock_codec_with_ink(command, true)
+}
+
+fn mock_codec_with_ink(command: &mut Command, visible: bool) -> io::Result<Output> {
     let mut stdout = Vec::new();
     let out = Path::new(command.get_args().last().unwrap());
     match command.get_program().to_str().unwrap() {
@@ -64,12 +68,26 @@ fn mock_codec(command: &mut Command) -> io::Result<Output> {
             write_new(out, b"mock scene video")?;
         }
         "ffmpeg" => {
-            assert!(command.get_args().any(|arg| arg == "-filter_complex"));
-            write_new(out, b"mock combined video")?;
+            if command.get_args().any(|arg| arg == "rawvideo") {
+                let mut frame = vec![32; 1080 * 1440];
+                if visible && out.ends_with("subtitle-candidate.gray") {
+                    frame[800 * 1080 + 540] = 96;
+                }
+                write_new(out, &frame)?;
+            } else if command.get_args().any(|arg| arg == "ass=subtitles.ass") {
+                assert!(command.get_args().any(|arg| arg == "-an"));
+                let ass =
+                    fs::read_to_string(command.get_current_dir().unwrap().join("subtitles.ass"))?;
+                assert!(ass.contains("Second card."));
+                write_new(out, b"mock burned video")?;
+            } else {
+                assert!(command.get_args().any(|arg| arg == "-filter_complex"));
+                write_new(out, b"mock combined video")?;
+            }
         }
         "ffprobe" => {
             require_file(out)?;
-            let duration = if out.ends_with("final_silent.mp4") {
+            let duration = if out.ends_with("final_silent.mp4") || out.ends_with("final.mp4") {
                 "12.000"
             } else {
                 "6.000"
@@ -87,6 +105,103 @@ fn mock_codec(command: &mut Command) -> io::Result<Output> {
         stdout,
         stderr: Vec::new(),
     })
+}
+
+#[test]
+fn unburned_request_keeps_legacy_encoding_and_task_namespace_is_exact() {
+    #[derive(Serialize)]
+    struct OriginalRequest {
+        version: u64,
+        tenant_id: u64,
+        owner_user_id: u64,
+        spec: InitialVideoSpec,
+    }
+    let root = Scratch::new();
+    let original = serde_json::to_vec(&OriginalRequest {
+        version: 1,
+        tenant_id: 11,
+        owner_user_id: 23,
+        spec: spec(),
+    })
+    .unwrap();
+    let existing = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    let expected = format!("{INITIAL_TASK_PREFIX}{:x}", Sha256::digest(&original));
+    assert_eq!(existing.task_id, expected);
+    assert_eq!(fs::read(existing.workdir.join(REQUEST)).unwrap(), original);
+    let again = accept_initial_video_with_subtitles(&root.0, 11, 23, &spec(), false).unwrap();
+    assert_eq!(again.task_id, expected);
+    assert!(again.deduped);
+    assert!(is_initial_task_id(&expected));
+    let lowercase = "a".repeat(64);
+    assert!(is_initial_task_id(&format!(
+        "{INITIAL_TASK_PREFIX}{lowercase}"
+    )));
+    for invalid in [
+        lowercase.clone(),
+        format!("{INITIAL_TASK_PREFIX}{}", "a".repeat(63)),
+        format!("{INITIAL_TASK_PREFIX}{}", "a".repeat(65)),
+        format!("{INITIAL_TASK_PREFIX}{}", "A".repeat(64)),
+        format!("{INITIAL_TASK_PREFIX}{}g", "a".repeat(63)),
+        format!("{INITIAL_TASK_PREFIX}{}é", "a".repeat(62)),
+        format!("{INITIAL_TASK_PREFIX}/{}", "a".repeat(63)),
+    ] {
+        assert!(!is_initial_task_id(&invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn burns_verified_subtitles_and_publishes_the_style_beside_the_silent_master() {
+    let root = Scratch::new();
+    let plain = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    let accepted = accept_initial_video_with_subtitles(&root.0, 11, 23, &spec(), true).unwrap();
+    assert_ne!(plain.task_id, accepted.task_id);
+    let recovered = accept_initial_video_with_subtitles(&root.0, 11, 23, &spec(), true).unwrap();
+    assert!(recovered.deduped && !recovered.terminal);
+    let result =
+        render_initial_video(&render(&recovered), &mut mock_codec, || false, || true).unwrap();
+    assert_eq!(fs::read(result.path).unwrap(), b"mock burned video");
+    assert_eq!(
+        fs::read(recovered.workdir.join("final_silent.mp4")).unwrap(),
+        b"mock combined video"
+    );
+    let style: Value =
+        serde_json::from_slice(&fs::read(recovered.workdir.join("subtitle_style.json")).unwrap())
+            .unwrap();
+    let default = subtitle::style_geometry(1080, 1440, "", "");
+    assert_eq!(
+        subtitle::apply_style_overrides(&default, &style["overrides"]).unwrap(),
+        default
+    );
+    assert_eq!(
+        job_manifest(&recovered.workdir, 11, 23).unwrap()["burn_in"],
+        true
+    );
+    super::super::subtitle_revision::admit_subtitle_revision(&recovered.workdir, 23, &json!({}))
+        .unwrap();
+}
+
+#[test]
+fn invisible_burn_in_keeps_the_movie_and_style_unpublished() {
+    let root = Scratch::new();
+    let accepted = accept_initial_video_with_subtitles(&root.0, 11, 23, &spec(), true).unwrap();
+    let error = render_initial_video(
+        &render(&accepted),
+        &mut |command| mock_codec_with_ink(command, false),
+        || false,
+        || panic!("verified captions are required for publication"),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("subtitle cue did not render"),
+        "{error}"
+    );
+    assert_eq!(
+        job_manifest(&accepted.workdir, 11, 23).unwrap()["state"],
+        "failed"
+    );
+    for file in ["final.mp4", "final_silent.mp4", "subtitle_style.json"] {
+        assert!(!accepted.workdir.join(file).exists());
+    }
 }
 
 #[test]

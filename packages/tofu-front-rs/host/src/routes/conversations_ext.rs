@@ -165,7 +165,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    _query: Option<&str>,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
@@ -396,7 +396,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let system_prompt = query_param(query, "systemPrompt").unwrap_or_default();
+            let system_prompt = super::query_param(query, "systemPrompt").unwrap_or_default();
             let snapshot = tokio::task::spawn_blocking(move || {
                 debug_messages::reconstruct(&messages, owner, &system_prompt)
             })

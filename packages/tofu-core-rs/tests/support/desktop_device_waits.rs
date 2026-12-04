@@ -134,6 +134,26 @@ fn public_sqlite_desktop_device_waits_list_and_cancel_by_owner() {
             )
             .unwrap()
     };
+    let own_key = format!("{OWNER_ID}:wait-own");
+    let mut forged = read(WAITS, own_key.clone())["value"].clone();
+    forged["state"] = json!("cancelled");
+    forged["closeReason"] = json!("owner_cancelled");
+    forged["closedAt"] = json!(now_unix_ms());
+    forged["reason"] = json!("Changed outside the cancellation contract");
+    let put = json!({"namespace":WAITS, "key":own_key, "expected_version":1, "value":forged});
+    assert_eq!(
+        client
+            .command(
+                "record.put",
+                put.as_object(),
+                Some("forged-desktop-wait-cancel"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    assert_eq!(list(LIST), own);
     let write_schema = |sql: &str| {
         sidecar
             .backend
@@ -195,5 +215,23 @@ fn public_sqlite_desktop_device_waits_list_and_cancel_by_owner() {
     drop(client);
     drop(app);
     drop(sidecar);
+    let reopened = SqlSidecar::start(&root, &storage);
+    let app = ComposedHttp::start(&root, &storage);
+    assert_eq!(
+        app.request(
+            "POST",
+            &format!("{LIST}/wait-own/cancel"),
+            OWNER_TOKEN,
+            Some(json!({})),
+            200
+        )["data"],
+        cancelled,
+    );
+    assert_eq!(
+        app.request("GET", LIST, OWNER_TOKEN, None, 200)["data"]["waits"][0]["waitId"],
+        "wait-newer",
+    );
+    drop(app);
+    drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }

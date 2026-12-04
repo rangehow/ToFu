@@ -3671,47 +3671,142 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
-    use tofu_sql_authority::backend::{Backend, Config};
-    use tofu_sql_authority::server::Server;
+struct SqlSidecar {
+    server: Arc<tofu_sql_authority::server::Server>,
+    backend: Arc<tofu_sql_authority::backend::Backend>,
+    accept: Option<JoinHandle<()>>,
+    port: u16,
+}
 
-    struct SqlSidecar {
-        server: Arc<Server>,
-        backend: Arc<Backend>,
-        accept: Option<JoinHandle<()>>,
-        port: u16,
-    }
+impl SqlSidecar {
+    fn start(root: &Path, storage: &Path) -> Self {
+        use tofu_sql_authority::backend::{Backend, Config};
+        use tofu_sql_authority::server::Server;
 
-    impl Drop for SqlSidecar {
-        fn drop(&mut self) {
-            self.server.stop();
-            let _ = TcpStream::connect(("127.0.0.1", self.port));
-            if let Some(accept) = self.accept.take() {
-                accept.join().unwrap();
-            }
-            self.backend.close();
+        let backend = Arc::new(Backend::start(Config::for_data_dir(root.join("db"))).unwrap());
+        let secret = std::str::from_utf8(AUTH_SECRET).unwrap();
+        let server = Server::new(Arc::clone(&backend), secret.to_owned(), false);
+        let listener = Server::bind().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = {
+            let owner = Arc::clone(&server);
+            thread::spawn(move || owner.serve(listener))
+        };
+        let config = json!({
+            "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1","port":port,
+            "ownerId":OWNER_ID,"token":secret,
+        });
+        fs::write(storage, config.to_string()).unwrap();
+        Self {
+            server,
+            backend,
+            accept: Some(accept),
+            port,
         }
     }
 
+    fn client(&self, storage: &Path) -> Arc<StorageV2Client> {
+        let config = tofu_storage_client::read_connection_file(storage).unwrap();
+        Arc::new(StorageV2Client::new(config).unwrap())
+    }
+}
+
+impl Drop for SqlSidecar {
+    fn drop(&mut self) {
+        self.server.stop();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(accept) = self.accept.take() {
+            accept.join().unwrap();
+        }
+        self.backend.close();
+    }
+}
+
+#[test]
+fn sql_orchestration_role_is_durable_but_resident_does_not_advertise_execution() {
+    let root = unique_test_dir("sql-orchestration-role-wire");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let client = sidecar.client(&storage);
+    let run_id = "sql-role-wire";
+    let task_id = "orchestration-role:sql-role-wire";
+    let input = json!({
+        "user_id":OWNER_ID,"run_id":run_id,"tenant_id":"",
+        "native_text_role":{
+            "version":1,"node_id":"role","model":"gpt-4.1",
+            "definition":{"name":"Summary","nodes":[
+                {"id":"start","type":"control","kind":"start"},
+                {"id":"role","type":"role","role":"general",
+                 "params":{"tools":[],"model_override":"gpt-4.1"}},
+                {"id":"stop","type":"control","kind":"stop"}
+            ],"edges":[{"from":"start","to":"role"},{"from":"role","to":"stop"}]},
+            "messages":[{"role":"system","content":"Role policy"},{"role":"user","content":"Draft"}],
+            "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
+        }
+    });
+    let accept = || {
+        client.command(
+            "orchestration.run.create",
+            input.as_object(),
+            Some(run_id),
+            None,
+        )
+    };
+    assert_eq!(accept().unwrap()["native_text_role"], true);
+    assert_eq!(accept().unwrap()["taskId"], task_id);
+    let job = read_worker_job(&client, task_id);
+    assert_eq!(job["status"], "queued");
+
+    let state = root.join("execution-state.json");
+    fs::create_dir_all(root.join("data")).unwrap();
+    let child = ResidentChild::spawn_with_state(
+        &storage,
+        &root.join("data"),
+        &root.join("control.json"),
+        "",
+        "sqlite-orchestration-lane",
+        root.join("engine.stderr"),
+        Some(&state),
+    );
+    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+    let health =
+        CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).unwrap();
+    assert_eq!(health["state"], "ready");
+    assert_eq!(
+        health["durableJobs"]["kinds"],
+        json!(["conversation-attempt"])
+    );
+    assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
+
+    let token = "tofu_live_sql_orchestration_role_scope";
+    client.command("credential.create", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"orch-role-wire-key","name":"scope",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    }).as_object(), Some("orch-role-wire-key"), None).unwrap();
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let refusal = app.request(
+        "POST",
+        "/api/v4/orchestrations/tasks",
+        token,
+        Some(json!({
+            "definition":input["native_text_role"]["definition"],"input":"Draft",
+        })),
+        501,
+    );
+    assert_eq!(refusal["code"], "execution_operation_unsupported");
+    drop(app);
+    child.terminate_and_expect_clean_exit();
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
     let root = unique_test_dir("sql-project-consultation-execution");
     let storage_cfg = root.join("storage.json");
-    let backend = Arc::new(Backend::start(Config::for_data_dir(root.join("db"))).unwrap());
-    let secret = std::str::from_utf8(AUTH_SECRET).unwrap();
-    let server = Server::new(backend.clone(), secret.to_owned(), false);
-    let listener = Server::bind().unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let accept = {
-        let listener_owner = server.clone();
-        thread::spawn(move || listener_owner.serve(listener))
-    };
-    let sidecar = SqlSidecar { server, backend, accept: Some(accept), port };
-    fs::write(&storage_cfg, json!({
-        "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1","port":port,
-        "ownerId":OWNER_ID,"token":secret,
-    }).to_string()).unwrap();
-    let config = tofu_storage_client::read_connection_file(&storage_cfg).unwrap();
-    let client = Arc::new(StorageV2Client::new(config).unwrap());
+    let sidecar = SqlSidecar::start(&root, &storage_cfg);
+    let client = sidecar.client(&storage_cfg);
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
     let execution = exercise_fenced_project_consultation(

@@ -106,6 +106,14 @@ checkpoint, its replacement records an interrupted role. Usage received
 before settlement is projected from the committed task replay into the
 step completion event.
 
+The SQL authority also accepts the prepared role command in one Session.
+The run, its journal opening, the initial task checkpoint and replay event,
+and the worker job share the run creation receipt. The boot recovery scans
+leave those accepted records for the eventual resident. The SQLite resident
+currently advertises conversation attempts. Durable model starts over the SQL
+authority return 501 until the resident's fenced execution and settlement
+operations are available.
+
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
 Use-case routes live in `orchestration_{definition,authoring,runtime,task,

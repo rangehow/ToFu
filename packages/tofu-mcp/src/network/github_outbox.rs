@@ -219,6 +219,44 @@ impl GitHubMount {
         Ok(())
     }
 
+    pub(crate) async fn pending_delivery_plan(&self) -> std::io::Result<Value> {
+        let client = {
+            let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state
+                .worker
+                .as_ref()
+                .map(|worker| worker.storage.clone())
+                .ok_or_else(|| std::io::Error::other("Channel worker unavailable"))?
+        };
+        let data_dir = self
+            .config_dir
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Channel config has no data root"))?;
+        let router_home = data_dir.join("router").join(self.owner.to_string());
+        let (done, wait) = oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("tofu-channel-delivery-plan".into())
+            .spawn(move || {
+                let result = match router_home.canonicalize() {
+                    Ok(path) => tofu_channels_router::channels::pending_delivery::plan(
+                        &client,
+                        &path.to_string_lossy(),
+                    )
+                    .map_err(|_| std::io::Error::other("Pending channel delivery unavailable")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(json!({"state":"router_unavailable","plans":[]}))
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = done.send(result);
+            })?;
+        let result = wait.await;
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("Channel planner terminated"))?;
+        result.map_err(|_| std::io::Error::other("Channel plan unavailable"))?
+    }
+
     pub(crate) async fn close(&self) {
         let worker = {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -232,6 +270,7 @@ impl GitHubMount {
 }
 
 struct GitHubWorker {
+    storage: Arc<StorageV2Client>,
     wake: Arc<Notify>,
     stop: CancellationToken,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -264,11 +303,12 @@ impl GitHubWorker {
             stop: stop.clone(),
         });
         let inbox = Arc::new(GitHubInbox::new(client.clone(), outbound.clone()));
-        let outbox = Arc::new(GitHubOutbox::new(client, outbound));
+        let outbox = Arc::new(GitHubOutbox::new(client.clone(), outbound));
         let wake = Arc::new(Notify::new());
         let task = tokio::spawn(worker(outbox, inbox, Arc::clone(&wake), stop.clone()));
         wake.notify_one();
         Ok(Self {
+            storage: client,
             wake,
             stop,
             task: tokio::sync::Mutex::new(Some(task)),

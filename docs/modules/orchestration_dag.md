@@ -42,10 +42,11 @@ the run APIs. Gating, fencing, and translation policy:
 
 `packages/tofu-orchestration/src/engine_runtime.rs` executes validated linear
 control graphs with an explicit start, optional barriers, and an explicit stop.
-It uses the existing graph walk, input/seed selection and lifecycle events.
-The caller can initialize the existing execution journal from the canonical
-definition and original input before publishing those events. Other topologies
-and effectful nodes require the resident graph executor.
+Embedded inline subflows use the shared expansion and graph walk when the
+resulting graph is linear and contains only those controls. The parent input
+or seed flows through the inline child. The journal retains the canonical
+parent definition, including the original subflow. Stored subflow references,
+isolated execution, and effectful nodes require the resident graph executor.
 
 `POST /api/v4/orchestrations/tasks` runs this subset and returns the existing
 durable-start identity. The owner-scoped `orchestration.run.create` command

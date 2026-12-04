@@ -195,6 +195,24 @@ impl Host {
                 }
             }
             #[cfg(feature = "native-network")]
+            "channel_pending_delivery_plan" => {
+                if params
+                    .as_object()
+                    .is_none_or(|fields| fields.keys().any(|key| key != "owner_user_id"))
+                {
+                    return Err(CallError::Invalid(
+                        "Unexpected channel delivery plan parameter".into(),
+                    ));
+                }
+                let worker = self.github.as_ref().ok_or_else(|| {
+                    CallError::Error("Channel delivery plan requires an owner-bound worker".into())
+                })?;
+                worker
+                    .pending_delivery_plan()
+                    .await
+                    .map_err(|_| CallError::Error("Pending channel delivery unavailable".into()))
+            }
+            #[cfg(feature = "native-network")]
             "channel_outbox_wake" => {
                 let worker = self.github.as_ref().ok_or_else(|| {
                     CallError::Error("GitHub outbox worker is unavailable".into())

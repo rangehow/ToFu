@@ -1470,6 +1470,7 @@ dependencies = [
  "tofu-contracts",
  "tofu-front-push",
  "tofu-licensing",
+ "tofu-orchestration",
  "tofu-research",
  "tofu-storage-client",
  "tokio",
@@ -1505,6 +1506,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "tofu-orchestration"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

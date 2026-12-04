@@ -6,7 +6,7 @@
 //! - `POST` `/api/v4/orchestrations/compose` (validation fast-path; LLM composer falls through)
 //! - `POST` `/api/v4/orchestrations/plan` (validation + definition existence check)
 //! - `POST` `/api/v4/orchestrations/run` (validation + definition existence check)
-//! - `POST` `/api/v4/orchestrations/tasks` (validation + definition existence check)
+//! - `POST` `/api/v4/orchestrations/tasks` (durable linear control flow execution)
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -19,6 +19,8 @@ use http::header::{HeaderValue, ETAG, IF_MATCH};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+mod control_start;
 
 const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
 
@@ -476,7 +478,21 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
-        OrchExtRoute::Plan | OrchExtRoute::Run | OrchExtRoute::CreateTask => {
+        OrchExtRoute::CreateTask => Some(
+            control_start::handle(
+                routes,
+                method,
+                path,
+                headers,
+                body,
+                owner,
+                &tenant_id,
+                principal.map_or("", |auth| auth.key_id.as_str()),
+                request_id,
+            )
+            .await,
+        ),
+        OrchExtRoute::Plan | OrchExtRoute::Run => {
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),

@@ -10,7 +10,9 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_research::research::published_resume::{published_discovery_result, PublishedResumeError};
+use tofu_research::research::published_resume::{
+    prepare_atomic_publication, published_discovery_result, PublishedResumeError,
+};
 
 const INDEX_NAMESPACE: &str = "research.run_index.v1";
 const BUDGET_NAMESPACE: &str = "research.model_budget_bindings.v1";
@@ -101,21 +103,6 @@ pub(super) async fn resume(
         _ => return unsupported(method, path, request_id),
     }
 
-    let result = match published_discovery_result(&record) {
-        Ok(result) => result,
-        Err(PublishedResumeError::UnsupportedCheckpoint) => {
-            return unsupported(method, path, request_id)
-        }
-        Err(PublishedResumeError::InvalidArtifact) => {
-            return conflict(
-                method,
-                path,
-                request_id,
-                "Published Research checkpoint is malformed",
-            );
-        }
-    };
-
     // Budgeted jobs remain under their original discovery execution owner,
     // even when the checkpoint seems to contain all stage results.
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
@@ -127,6 +114,37 @@ pub(super) async fn resume(
         Ok(_) => return unsupported(method, path, request_id),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     }
+    let mutation_time = now_millis();
+    let mut publication = None;
+    let result = match published_discovery_result(&record) {
+        Err(PublishedResumeError::UnsupportedCheckpoint)
+            if record["checkpoint"]["stages"]["publish"]["ok"] != true =>
+        {
+            match prepare_atomic_publication(
+                &record,
+                owner as u64,
+                mutation_time.max(0) as u64 / 1000,
+            ) {
+                Ok(prepared) => {
+                    publication = Some(prepared.artifacts);
+                    record["checkpoint"]["stages"]["publish"] = prepared.checkpoint;
+                    Ok(prepared.result)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        result => result,
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(PublishedResumeError::UnsupportedCheckpoint) => {
+            return unsupported(method, path, request_id)
+        }
+        Err(PublishedResumeError::InvalidArtifact) => {
+            return conflict(method, path, request_id, "Research checkpoint is malformed");
+        }
+    };
+
     let Some(index_timestamp) = record["created_at"]
         .as_u64()
         .and_then(|time| 9_999_999_999_999u64.checked_sub(time))
@@ -176,24 +194,33 @@ pub(super) async fn resume(
     };
     record["status"] = json!(status);
     record["result"] = result;
-    record["updated_at"] = json!(now_millis().max(record["updated_at"].as_i64().unwrap_or(0)));
+    record["updated_at"] = json!(mutation_time.max(record["updated_at"].as_i64().unwrap_or(0)));
     record["published_resume_v1"] = json!(true);
     if let Some(fields) = record.as_object_mut() {
         fields.remove("error");
         fields.remove("failed_stage");
+        fields.remove("execution_limit_reason");
     }
-    let payload = Map::from_iter([
+    let publishes_artifacts = publication.is_some();
+    let mut payload = Map::from_iter([
         ("namespace".into(), json!(RUNS_NAMESPACE)),
         ("key".into(), json!(key)),
         ("user_id".into(), json!(owner)),
         (
             "expected_version".into(),
-            json!("research-published-resume/v1"),
+            json!(if publishes_artifacts {
+                "research-published-resume/v2"
+            } else {
+                "research-published-resume/v1"
+            }),
         ),
         ("research_resume_record_version".into(), json!(version)),
         ("research_resume_index_version".into(), json!(index_version)),
         ("value".into(), record),
     ]);
+    if let Some(pair) = publication {
+        payload.insert("publication_pair".into(), pair);
+    }
     match routes
         .command("record.put", payload, Some(command_id))
         .await
@@ -202,7 +229,9 @@ pub(super) async fn resume(
             if receipt[0]["key"] == key
                 && receipt[0]["version"].as_u64() == version.checked_add(1)
                 && receipt[1]["key"] == index_key
-                && receipt[1]["version"].as_u64() == index_version.checked_add(1) =>
+                && receipt[1]["version"].as_u64() == index_version.checked_add(1)
+                && (!publishes_artifacts
+                    || (receipt[2]["saved"] == true && receipt[3]["saved"] == true)) =>
         {
             success(false)
         }
@@ -277,15 +306,35 @@ mod tests {
                 .starts_with("research-published-resume:"));
             assert_eq!(payload["user_id"], 11);
             assert_eq!(payload["key"], "11:research_task");
-            assert_eq!(payload["expected_version"], "research-published-resume/v1");
+            let path = payload["expected_version"].as_str().unwrap();
+            let is_first_publication = match path {
+                "research-published-resume/v1" => false,
+                "research-published-resume/v2" => true,
+                _ => panic!("unexpected Research storage protocol"),
+            };
+            if is_first_publication {
+                assert_eq!(payload["publication_pair"][0]["report"], "Recovered survey");
+                assert_eq!(
+                    payload["publication_pair"][1]["meta"]["rejected"][0]["idea"],
+                    "Reconstructed"
+                );
+                assert_eq!(
+                    payload["value"]["checkpoint"]["stages"]["publish"]["artifact"]["confirmed"],
+                    true
+                );
+            }
             let mut row = self.row.lock().unwrap();
             assert_eq!(row["version"], payload["research_resume_record_version"]);
             assert_eq!(payload["research_resume_index_version"], 0);
             *row = json!({"value":payload["value"],"version":2});
-            Ok(json!([
-                {"version":2,"key":"11:research_task"},
-                {"version":1,"key":"11:9999999999989:research_task"},
-            ]))
+            let mut receipt = vec![
+                json!({"version":2,"key":"11:research_task"}),
+                json!({"version":1,"key":"11:9999999999989:research_task"}),
+            ];
+            if is_first_publication {
+                receipt.extend([json!({"saved":true}), json!({"saved":true})]);
+            }
+            Ok(json!(receipt))
         }
     }
 
@@ -410,6 +459,29 @@ mod tests {
         for field in ["request", "checkpoint", "published_resume_v1"] {
             assert!(record.get(field).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn resume_runs_the_atomic_publication_stage_after_evaluation() {
+        let mut source = checkpoint_row(true);
+        source["value"]["checkpoint"]["stages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("publish");
+        let store = Arc::new(Store {
+            row: Mutex::new(source),
+            budget_bound: false,
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let path = "/api/v4/research/records/research_task/resume";
+        let (status, body) = send(&routes, Method::POST, 11, path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["deduped"], false);
+        assert_eq!(store.row.lock().unwrap()["value"]["status"], "done");
+        assert_eq!(
+            send(&routes, Method::POST, 11, path).await.1["data"]["deduped"],
+            true
+        );
     }
 
     #[tokio::test]

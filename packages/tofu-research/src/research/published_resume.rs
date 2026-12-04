@@ -248,12 +248,41 @@ where
     if receipt != json!([{"saved":true}, {"saved":true}]) {
         return Err(PublicationStageError::UnconfirmedPublication);
     }
-    Ok(json!({
+    Ok(publication_checkpoint())
+}
+
+fn publication_checkpoint() -> Value {
+    json!({
         "ok": true,
         "checkpoint_version": STAGES[4].1,
         "checkpoint_contract": checkpoint_contracts()[4],
         "artifact": {"confirmed": true, "rows": 2},
-    }))
+    })
+}
+
+/// Prepare the final checkpoint and result for the transaction that publishes
+/// both artifacts together with the run and its list entry.
+pub struct AtomicDiscoveryPublication {
+    pub artifacts: Value,
+    pub checkpoint: Value,
+    pub result: Value,
+}
+
+pub fn prepare_atomic_publication(
+    record: &Value,
+    owner_id: u64,
+    published_at: u64,
+) -> Result<AtomicDiscoveryPublication, PublishedResumeError> {
+    let artifacts = publication_request(record, owner_id, published_at)?;
+    let checkpoint = publication_checkpoint();
+    let mut completed = record.clone();
+    completed["checkpoint"]["stages"]["publish"] = checkpoint.clone();
+    let result = published_discovery_result(&completed)?;
+    Ok(AtomicDiscoveryPublication {
+        artifacts: artifacts["publication_pair"].clone(),
+        checkpoint,
+        result,
+    })
 }
 
 fn publication_request(

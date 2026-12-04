@@ -25206,4 +25206,32 @@ fn research_publication_pair_handles_conflicts_without_partial_artifacts() {
         call("research.artifacts.get", 12, lookup(12, "new"), None).unwrap(),
         json!([])
     );
+    let run = json!({"namespace":"research.runs.v1","key":"11:research_stage"});
+    let mut initial = run.clone();
+    initial["value"] = json!({"status":"aborted","task_id":"research_stage"});
+    call("record.put", 11, initial, Some("stage-run")).unwrap();
+    let settlement = |hash| json!({
+        "user_id":11, "namespace":"research.runs.v1","key":"11:research_stage",
+        "expected_version":"research-published-resume/v2",
+        "research_resume_record_version":1,"research_resume_index_version":0,
+        "publication_pair":pair(hash)["publication_pair"],
+        "value":{"status":"done","task_id":"research_stage","created_at":10,
+                 "direction":"Test","lang":"en","published_resume_v1":true}
+    });
+    assert!(call("record.put", 11, settlement("collision"), Some("partial-run")).is_err());
+    assert_eq!(call("record.get", 11, run.clone(), None).unwrap()["value"]["status"], "aborted");
+    let index = json!({"namespace":"research.run_index.v1","key":"11:9999999999989:research_stage"});
+    assert!(call("record.get", 11, index.clone(), None).unwrap().is_null());
+
+    let payload = settlement("stage");
+    let receipt = call("record.put", 11, payload.clone(), Some("complete-stage")).unwrap();
+    assert_eq!(receipt[0]["version"], 2);
+    assert_eq!(receipt[1]["version"], 1);
+    assert_eq!(receipt[2]["saved"], true);
+    assert_eq!(receipt[3]["saved"], true);
+    assert_eq!(call("record.put", 11, payload, Some("complete-stage")).unwrap(), receipt);
+    assert_eq!(call("record.get", 11, run, None).unwrap()["value"]["status"], "done");
+    assert_eq!(call("record.get", 11, index, None).unwrap()["value"]["status"], "done");
+    assert_eq!(call("research.artifacts.get", 11, lookup(11, "stage"), None).unwrap().as_array().unwrap().len(), 2);
+
 }

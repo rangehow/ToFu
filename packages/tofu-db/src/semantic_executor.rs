@@ -3865,33 +3865,67 @@ fn research_resume_index(
     let Some(index_version) = payload.get("research_resume_index_version") else {
         return Ok(None);
     };
-    let record = payload.get("value").and_then(Value::as_object).ok_or(SemanticExecutionError::InvalidPayload)?;
+    let record = payload
+        .get("value")
+        .and_then(Value::as_object)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
     let task = required_text(record, "task_id", 160)?;
-    let created_at = record.get("created_at").and_then(Value::as_u64)
-        .and_then(|value| 9_999_999_999_999u64.checked_sub(value)).ok_or(SemanticExecutionError::InvalidPayload)?;
+    let created_at = record
+        .get("created_at")
+        .and_then(Value::as_u64)
+        .and_then(|value| 9_999_999_999_999u64.checked_sub(value))
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
     let key = required_text(payload, "key", 512)?;
     if namespace != "research.runs.v1"
         || key != format!("{owner}:{task}")
         || payload.get("user_id").and_then(Value::as_u64) != Some(owner)
-        || !task.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || !matches!(record.get("status").and_then(Value::as_str), Some("done" | "degraded"))
+        || !task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(
+            record.get("status").and_then(Value::as_str),
+            Some("done" | "degraded")
+        )
         || record.get("published_resume_v1") != Some(&Value::Bool(true))
-        || payload.get("expected_version").and_then(Value::as_str) != Some("research-published-resume/v1")
+        || payload.get("expected_version").and_then(Value::as_str)
+            != Some(if payload.contains_key("publication_pair") {
+                "research-published-resume/v2"
+            } else {
+                "research-published-resume/v1"
+            })
     {
         return Err(SemanticExecutionError::InvalidPayload);
     }
     let mut summary = Map::new();
-    for field in ["schema_version", "task_id", "direction", "lang", "status",
-        "created_at", "updated_at", "research_progress"] {
-        summary.insert(field.to_owned(), record.get(field).cloned().unwrap_or(Value::Null));
+    for field in [
+        "schema_version",
+        "task_id",
+        "direction",
+        "lang",
+        "status",
+        "created_at",
+        "updated_at",
+        "research_progress",
+    ] {
+        summary.insert(
+            field.to_owned(),
+            record.get(field).cloned().unwrap_or(Value::Null),
+        );
     }
-    let index_version = index_version.as_u64().ok_or(SemanticExecutionError::InvalidPayload)?;
+    let index_version = index_version
+        .as_u64()
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
     let record_version = payload
         .get("research_resume_record_version")
         .and_then(Value::as_u64)
         .filter(|version| *version > 0)
         .ok_or(SemanticExecutionError::InvalidPayload)?;
-    Ok(Some((format!("{owner}:{created_at:013}:{task}"), Value::Object(summary), index_version, record_version)))
+    Ok(Some((
+        format!("{owner}:{created_at:013}:{task}"),
+        Value::Object(summary),
+        index_version,
+        record_version,
+    )))
 }
 
 fn compile_record(
@@ -4046,11 +4080,20 @@ fn compile_record(
             let (expected_version, result) = match &index {
                 Some((_, _, _, version)) => (
                     Some(*version),
-                    TransactionIrResult::SlotArray { slots: vec![0, 1] },
+                    TransactionIrResult::SlotArray {
+                        slots: if payload.contains_key("publication_pair") {
+                            vec![0, 1, 2, 3]
+                        } else {
+                            vec![0, 1]
+                        },
+                    },
                 ),
                 None => (
                     optional_expected_version(&payload)?,
-                    TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                    TransactionIrResult::SlotOrLiteral {
+                        slot: 0,
+                        missing: Vec::new(),
+                    },
                 ),
             };
             let mut steps = vec![TransactionIrStep::VersionedDocumentPut {
@@ -4073,6 +4116,26 @@ fn compile_record(
                     updated_at_ms: now_unix_ms,
                     slot: 1,
                 });
+                if let Some(pair) = payload.get("publication_pair") {
+                    let record = &payload["value"];
+                    let rows = pair
+                        .as_array()
+                        .ok_or(SemanticExecutionError::InvalidPayload)?;
+                    let lang = record["lang"]
+                        .as_str()
+                        .ok_or(SemanticExecutionError::InvalidPayload)?;
+                    if rows.iter().any(|row| {
+                        row["meta"]["direction"] != record["direction"]
+                            || row["lang_key"]
+                                .as_str()
+                                .and_then(|key| key.split_once(':'))
+                                .map(|(_, language)| language)
+                                != Some(lang)
+                    }) {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    steps.extend(compile_research_publication_pair(pair, now_unix_ms, 2)?);
+                }
             }
             (steps, result)
         }
@@ -4117,12 +4180,35 @@ fn compile_record(
             },
         );
     }
-    let command_effects = admitted
-        .operation
-        .kind
-        .mutates_state()
-        .then(|| command_effects(admitted, &payload, now_unix_ms))
-        .transpose()?;
+    let command_effects = if admitted.operation.name == "record.put"
+        && payload.get("expected_version").and_then(Value::as_str)
+            == Some("research-published-resume/v2")
+    {
+        let mut replay = payload.clone();
+        let artifacts = canonical_json(
+            &replay
+                .remove("publication_pair")
+                .ok_or(SemanticExecutionError::InvalidPayload)?,
+        )?;
+        replay.insert(
+            "publication_pair_sha256".into(),
+            Value::String(format!("{:x}", Sha256::digest(&artifacts))),
+        );
+        replay.insert("publication_pair_bytes".into(), json!(artifacts.len()));
+        Some(command_effects_with_outbox(
+            admitted,
+            &payload,
+            now_unix_ms,
+            canonical_json(&json!({"operation":admitted.operation.name,"payload":replay}))?,
+        )?)
+    } else {
+        admitted
+            .operation
+            .kind
+            .mutates_state()
+            .then(|| command_effects(admitted, &payload, now_unix_ms))
+            .transpose()?
+    };
     Ok(TransactionIr {
         tenant_id,
         owner_user_id,
@@ -5529,6 +5615,96 @@ fn compile_raw_archive(
     })
 }
 
+fn parse_research_artifact(
+    row: &Map<String, Value>,
+    publication_only: bool,
+    now_unix_ms: u64,
+) -> Result<crate::research::ArtifactUpsertRequest, SemanticExecutionError> {
+    let optional_text = |field: &str, maximum: usize| match row.get(field) {
+        None => Ok(String::new()),
+        Some(Value::String(value)) if value.chars().count() <= maximum => Ok(value.clone()),
+        _ => Err(SemanticExecutionError::InvalidPayload),
+    };
+    let lang_key = required_text(row, "lang_key", 64)?.to_owned();
+    if !(lang_key.starts_with("survey:") || lang_key.starts_with("ideate:")) {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    Ok(crate::research::ArtifactUpsertRequest {
+        publication_only,
+        paper_hash: required_text(row, "paper_hash", 128)?.to_owned(),
+        lang_key,
+        report: optional_text("report", 10_000_000)?,
+        model: optional_text("model", 512)?,
+        meta: row
+            .get("meta")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or(SemanticExecutionError::InvalidPayload)?,
+        created_at: row
+            .get("created_at")
+            .and_then(Value::as_u64)
+            .ok_or(SemanticExecutionError::InvalidPayload)?,
+        updated_at_ms: now_unix_ms,
+    })
+}
+
+fn compile_research_publication_pair(
+    pair: &Value,
+    now_unix_ms: u64,
+    first_slot: usize,
+) -> Result<Vec<TransactionIrStep>, SemanticExecutionError> {
+    let invalid = SemanticExecutionError::InvalidPayload;
+    let [survey, ideas] = pair.as_array().ok_or_else(|| invalid.clone())?.as_slice() else {
+        return Err(invalid);
+    };
+    let survey = parse_research_artifact(
+        survey.as_object().ok_or_else(|| invalid.clone())?,
+        true,
+        now_unix_ms,
+    )?;
+    let ideas = parse_research_artifact(
+        ideas.as_object().ok_or_else(|| invalid.clone())?,
+        true,
+        now_unix_ms,
+    )?;
+    let language = survey
+        .lang_key
+        .strip_prefix("survey:")
+        .ok_or_else(|| invalid.clone())?;
+    if !matches!(language, "en" | "zh")
+        || ideas.lang_key.strip_prefix("ideate:") != Some(language)
+        || survey.paper_hash != ideas.paper_hash
+        || survey.meta.get("kind").and_then(Value::as_str) != Some("survey")
+        || ideas.meta.get("kind").and_then(Value::as_str) != Some("ideate")
+        || survey
+            .meta
+            .get("direction")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            != ideas.meta.get("direction").and_then(Value::as_str)
+        || survey
+            .meta
+            .get("direction")
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+        || survey.created_at != ideas.created_at
+    {
+        return Err(invalid);
+    }
+    [survey, ideas]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, row)| {
+            let request = crate::research::ResearchRequest::ArtifactUpsert(row);
+            request.validate().map_err(map_storage_error)?;
+            Ok(TransactionIrStep::Research {
+                request,
+                slot: slot + first_slot,
+            })
+        })
+        .collect()
+}
+
 fn compile_research(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -5542,75 +5718,9 @@ fn compile_research(
     if owner_user_id != admitted.request.owner_id {
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
-    let artifact = |row: &Map<String, Value>, publication_only| {
-        let optional_text = |field: &str, maximum: usize| match row.get(field) {
-            None => Ok(String::new()),
-            Some(Value::String(value)) if value.chars().count() <= maximum => Ok(value.clone()),
-            _ => Err(SemanticExecutionError::InvalidPayload),
-        };
-        let lang_key = required_text(row, "lang_key", 64)?.to_owned();
-        if !(lang_key.starts_with("survey:") || lang_key.starts_with("ideate:")) {
-            return Err(SemanticExecutionError::InvalidPayload);
-        }
-        Ok(crate::research::ArtifactUpsertRequest {
-            publication_only,
-            paper_hash: required_text(row, "paper_hash", 128)?.to_owned(),
-            lang_key,
-            report: optional_text("report", 10_000_000)?,
-            model: optional_text("model", 512)?,
-            meta: row
-                .get("meta")
-                .and_then(Value::as_object)
-                .cloned()
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-            created_at: row
-                .get("created_at")
-                .and_then(Value::as_u64)
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-            updated_at_ms: now_unix_ms,
-        })
-    };
     if admitted.operation.name == "research.artifact.upsert" {
         if let Some(pair) = payload.get("publication_pair") {
-            let invalid = SemanticExecutionError::InvalidPayload;
-            let [survey, ideas] = pair.as_array().ok_or_else(|| invalid.clone())?.as_slice() else {
-                return Err(invalid);
-            };
-            let survey = artifact(survey.as_object().ok_or_else(|| invalid.clone())?, true)?;
-            let ideas = artifact(ideas.as_object().ok_or_else(|| invalid.clone())?, true)?;
-            let language = survey
-                .lang_key
-                .strip_prefix("survey:")
-                .ok_or_else(|| invalid.clone())?;
-            if !matches!(language, "en" | "zh")
-                || ideas.lang_key.strip_prefix("ideate:") != Some(language)
-                || survey.paper_hash != ideas.paper_hash
-                || survey.meta.get("kind").and_then(Value::as_str) != Some("survey")
-                || ideas.meta.get("kind").and_then(Value::as_str) != Some("ideate")
-                || survey
-                    .meta
-                    .get("direction")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty())
-                    != ideas.meta.get("direction").and_then(Value::as_str)
-                || survey
-                    .meta
-                    .get("direction")
-                    .and_then(Value::as_str)
-                    .is_none_or(|value| value.trim().is_empty())
-                || survey.created_at != ideas.created_at
-            {
-                return Err(invalid);
-            }
-            let steps = [survey, ideas]
-                .into_iter()
-                .enumerate()
-                .map(|(slot, row)| {
-                    let request = crate::research::ResearchRequest::ArtifactUpsert(row);
-                    request.validate().map_err(map_storage_error)?;
-                    Ok(TransactionIrStep::Research { request, slot })
-                })
-                .collect::<Result<Vec<_>, SemanticExecutionError>>()?;
+            let steps = compile_research_publication_pair(pair, now_unix_ms, 0)?;
             let encoded = canonical_json(pair)?;
             return Ok(TransactionIr {
                 tenant_id,
@@ -5637,9 +5747,9 @@ fn compile_research(
         }
     }
     let request = match admitted.operation.name {
-        "research.artifact.upsert" => {
-            crate::research::ResearchRequest::ArtifactUpsert(artifact(&payload, false)?)
-        }
+        "research.artifact.upsert" => crate::research::ResearchRequest::ArtifactUpsert(
+            parse_research_artifact(&payload, false, now_unix_ms)?,
+        ),
         "research.artifacts.get" => {
             let lang = required_text(&payload, "lang", 32)?.to_owned();
             if lang.contains(':') {

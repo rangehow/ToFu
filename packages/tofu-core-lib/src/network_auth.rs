@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod route_specs;
+
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 

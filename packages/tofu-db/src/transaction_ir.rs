@@ -4102,6 +4102,9 @@ impl TransactionIr {
                         || request.input_turn_id.is_empty()
                         || request.output_turn_id.is_empty()
                         || request.output_attempt_id.is_empty()
+                        || (request.dispatch_worker
+                            && (request.dispatch_mode != "conversation_executor"
+                                || request.queue_binding.is_some()))
                         || request.committed_at_ms == 0
                     {
                         return Err(invalid_input("invalid Turn pair step"));

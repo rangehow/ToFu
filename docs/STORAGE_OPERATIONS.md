@@ -928,11 +928,24 @@ simulated clock, the real line formats, the robot against a fake open
 platform, vault parity, a subprocess that proves the storage client is never
 imported, and the real run/status/stop lifecycle.
 
+## Atomic live Turn admission
+
+A caller that has already authorized a non-queued conversation Turn can set
+`dispatch_worker: true` with `dispatch_mode: "conversation_executor"` on
+`turn.create_pair`. The owner-scoped input, output, Attempt and native
+worker job commit in one transaction. The receipt carries the bound task
+ID and `_needsStart: false`. A replay returns the same Attempt and task ID.
+If job admission fails, neither the pair nor its worker job is committed.
+Callers can use the existing worker watch. An explicit execution-host wake
+with an Attempt ID confirms dispatch only when storage returns the matching
+Attempt and worker job.
+
 ## Accepted-attempt dispatch catalogue
 
 Problem: pre-claim interruption, restart settlement and conversation deletion
 could leave tenant-global dispatch entries pointing at non-dispatchable work.
 The strict reader then repeatedly failed the accepted-attempt backstop.
+
 Decision: `turn/dispatchable_index.rs` updates this derived catalogue in the
 same transaction as each Attempt state transition or conversation deletion.
 Deletion also retires the live Attempt's restart-recovery index, so a later

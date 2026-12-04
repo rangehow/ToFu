@@ -2587,10 +2587,21 @@ fn compile_turn(
                 &format!("{command_id}:output"),
                 MAX_TURN_PRESENTATION_ID_CHARACTERS,
             )?;
+            let dispatch_worker = match payload.get("dispatch_worker") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                _ => return Err(SemanticExecutionError::InvalidPayload),
+            };
+            if dispatch_worker
+                && (dispatch_mode != "conversation_executor" || queue_binding.is_some())
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
             (
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
+                        dispatch_worker,
                         conversation_id,
                         command_id,
                         dispatch_mode,

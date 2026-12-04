@@ -54,7 +54,7 @@ pub(in crate::routes) async fn poll_device(
     batches: Option<(&[Value], &[Value])>,
     now: f64,
 ) -> Result<DevicePollReply, RouteStorageError> {
-    let observed = observe_manifest(routes, principal, frame).await?;
+    let observed = observe_manifest(routes, principal, frame, batches.is_some()).await?;
     if observed.is_none() && batches.is_some() {
         if let Some(fingerprint) = pending_fingerprint(routes, principal, frame).await? {
             return Ok(DevicePollReply {
@@ -202,13 +202,19 @@ mod tests {
         let principal = principal(key, tenant);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-        let envelope = json!({
+        let mut envelope = json!({
             "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
                 "protocol_features":{"resource_manifest":1}, "capabilities":{"exec":true,"codex_login":true},
                 "active_command_ids":batches["active"].as_array().cloned().unwrap_or_default()},
             "results": batches["results"].as_array().cloned().unwrap_or_default(),
             "streams": batches["streams"].as_array().cloned().unwrap_or_default(),
         });
+        if batches["without_manifest_feature"] == true {
+            envelope["agent"]
+                .as_object_mut()
+                .unwrap()
+                .remove("protocol_features");
+        }
         let response = routes
             .handle(
                 &Method::POST,
@@ -267,7 +273,14 @@ mod tests {
             poll(&routes, "bridge-1", "tenant-2", json!({})).await["commands"],
             json!([])
         );
-        let first = poll(&routes, "bridge-1", "tenant-1", json!({})).await;
+        let first = poll(
+            &routes,
+            "bridge-1",
+            "tenant-1",
+            json!({"without_manifest_feature":true}),
+        )
+        .await;
+        assert_eq!(first["manifest_resync_required"], false);
         assert_eq!(first["commands"].as_array().unwrap().len(), 1);
         let command = &first["commands"][0];
         assert_eq!(command["id"], "cmd-1");

@@ -252,12 +252,15 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint"]},
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
             "service_id":{"type":"string","description":"The stable external service ID to move."},
+            "deployment_id":{"type":"string","description":"The model or its deployment ID. Use a deployment ID when a model has several."},
+            "target_connection_id":{"type":"string","description":"The registered destination model connection in the same provider access."},
+            "catalog_endpoint":{"type":"string","description":"Optional OpenAI-compatible model list URL on the target connection origin."},
             "health_endpoint":{"type":"string","description":"Optional readiness URL on the same origin as the destination."},
             "requirements": {
                 "type": "object",
@@ -293,6 +296,9 @@ fn draft_error(message: &str) -> ToolRun {
 fn draft_result(record: &ChangeRecord) -> ToolRun {
     match record.view(false) {
         Ok(mut view) => {
+            if record.intent.uses_model_routing() {
+                view.as_object_mut().expect("resource view object").remove("model_endpoint");
+            }
             view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
             ToolRun::Finished {
                 output: view.to_string(),
@@ -333,7 +339,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         }
         return draft_result(&record);
     }
-    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) {
+    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing() {
         0
     } else {
         let config_key = json!({

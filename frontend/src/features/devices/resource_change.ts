@@ -8,6 +8,7 @@ import type { ResourceChange } from './model';
 
 const settlementLabel = {
   awaiting_confirmation: 'devicesPage.change.awaiting',
+  model_endpoint_reviewed: 'devicesPage.change.awaiting',
   applying: 'devicesPage.change.applying',
   applied: 'devicesPage.change.applied',
   revision_changed: 'devicesPage.change.revisionChanged',
@@ -44,6 +45,10 @@ export function openResourceChange(
     }
     if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
       renderWorkspaceMigration(current);
+      return;
+    }
+    if (intent.operation === 'move_model_endpoint' || intent.operation === 'rollback_model_endpoint') {
+      renderModelEndpoint(current);
       return;
     }
     if (intent.operation === 'move_service' || intent.operation === 'rollback_service') {
@@ -129,6 +134,45 @@ export function openResourceChange(
     renderApproval(change, t('devicesPage.change.serviceMoveReview'));
   }
 
+  function isModelMove(change: ResourceChange): boolean {
+    const operation = change.preview.intent.operation;
+    return operation === 'move_model_endpoint' || operation === 'rollback_model_endpoint';
+  }
+
+  function renderModelEndpoint(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_model_endpoint' && intent.operation !== 'rollback_model_endpoint') return;
+    const moving = intent.operation === 'move_model_endpoint';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveModelEndpoint' : 'devicesPage.change.rollbackModelEndpoint')));
+    const rows: [string, string][] = [];
+    const model = change.model_endpoint;
+    if (model) {
+      rows.push(
+        [t('devicesPage.resources.model'), model.wire_model],
+        [t('devicesPage.change.workspaceSource'), model.before.target.endpoint],
+        [t('devicesPage.change.workspaceTarget'), model.after.target.endpoint],
+        [t('devicesPage.change.modelCatalogEndpoint'), model.after.target.readiness],
+      );
+    } else if (moving) {
+      rows.push([t('devicesPage.change.modelDeployment'), intent.deployment_id]);
+      rows.push([t('devicesPage.change.modelConnection'), intent.target_connection_id]);
+    } else {
+      rows.push([t('devicesPage.change.serviceMoveId'), intent.change_id]);
+    }
+    renderFacts(rows);
+    if (change.state === 'awaiting_confirmation') {
+      if (change.can_confirm && error) {
+        body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
+      } else if (change.can_confirm) {
+        body.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }));
+      } else {
+        body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
+      }
+      return;
+    }
+    renderApproval(change, t('devicesPage.change.modelMoveReview'));
+  }
+
   function renderFacts(rows: readonly [string, string][]): void {
     const facts = el('dl', 'devices-drawer__facts');
     for (const [label, value] of rows) {
@@ -143,7 +187,7 @@ export function openResourceChange(
     const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
-    if (change.state !== 'awaiting_confirmation' && change.state !== 'applying') return;
+    if (change.state !== 'awaiting_confirmation' && change.state !== 'model_endpoint_reviewed' && change.state !== 'applying') return;
     body.append(el('p', 'devices-muted', description));
     if (change.can_confirm && store.client.confirmResourceChange) {
       body.append(createButton({
@@ -194,7 +238,7 @@ export function openResourceChange(
     try {
       if (!store.client.resourceChange) throw new Error(t('devicesPage.resources.unavailable'));
       current = await store.client.resourceChange(id, controller.signal);
-      if (current.preview.intent.operation === 'prepare_colab' && current.can_confirm) {
+      if ((current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && current.can_confirm) {
         if (current.state === 'awaiting_confirmation' && store.client.prepareResourceChange) {
           render();
           current = await store.client.prepareResourceChange(id);
@@ -220,7 +264,7 @@ export function openResourceChange(
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
-      if (current?.preview.intent.operation === 'prepare_colab' && store.client.resourceChange) {
+      if (current && (current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && store.client.resourceChange) {
         try { current = await store.client.resourceChange(id, controller.signal); } catch { /* Keep the last confirmed status. */ }
       }
     } finally {

@@ -35,6 +35,7 @@ pub mod ids;
 pub mod inventory;
 pub mod joint_placement;
 pub mod migration;
+pub mod model_cutover;
 pub mod network;
 pub mod path;
 pub mod placement;

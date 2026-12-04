@@ -219,10 +219,15 @@ pub fn owned_control_descriptor(record: &Object) -> Option<i32> {
 }
 
 pub fn host_matches(record: &Object, host_module: &str) -> bool {
-    host_matches_kind(record, host_module, false)
+    host_matches_kind(record, host_module, false, false)
 }
 
-fn host_matches_kind(record: &Object, host_module: &str, allow_rust_engine: bool) -> bool {
+fn host_matches_kind(
+    record: &Object,
+    host_module: &str,
+    allow_rust_engine: bool,
+    allow_rust_storage: bool,
+) -> bool {
     if record.str_of("host") != procfs::hostname() {
         return false;
     }
@@ -233,22 +238,23 @@ fn host_matches_kind(record: &Object, host_module: &str, allow_rust_engine: bool
     let Some(args) = procfs::cmdline_args(pid.unwrap()) else {
         return false;
     };
-    let Some(index) = args
-        .iter()
-        .position(|arg| arg.as_slice() == b"--service-id")
-    else {
-        return false;
-    };
-    if args.get(index + 1).map(|id| id.as_slice()) != Some(record.str_of("serviceId").as_bytes()) {
-        return false;
-    }
+    let service_match = args.windows(2).any(|pair| {
+        pair[0].as_slice() == b"--service-id"
+            && pair[1].as_slice() == record.str_of("serviceId").as_bytes()
+    });
     let python_match = args
         .iter()
         .any(|arg| arg.as_slice() == host_module.as_bytes());
     let rust_engine_match = allow_rust_engine
         && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
         && args.iter().any(|arg| arg.as_slice() == b"--state-file");
-    python_match || rust_engine_match
+    let rust_storage_match = allow_rust_storage
+        && record.str_of("implementation") == "rust"
+        && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
+        && args.iter().any(|arg| arg.as_slice() == b"--data-dir")
+        && args.first().map(|arg| arg.as_slice())
+            == Some(record.obj_of("plan").str_of("binary").as_bytes());
+    ((python_match || rust_engine_match) && service_match) || rust_storage_match
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -438,6 +444,142 @@ fn prepare_rust_execution_plan(
     }))
 }
 
+/// Native resident storage plan: `tofu-db serve` owns the authority, the
+/// manager owns its stdin, connection document and supervision.
+fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option<Value>, String> {
+    let backend = crate::resource_policy::deployment_storage_backend(project, environment)?;
+    if backend != "tofudb" {
+        return Ok(None);
+    }
+    let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let data_root = datapaths::runtime_base(&project, environment).join("data");
+    let data_directory = data_root.join("tofudb-authority");
+    if !data_directory.is_dir() {
+        return Err(format!(
+            "native storage authority is missing: {}; initialize it with `tofu-db init --data-dir <path>`",
+            data_directory.display()
+        ));
+    }
+    let projection = data_root.join("projections/tofudb-search");
+    let backup = data_root.join("backups");
+    std::fs::create_dir_all(&projection)
+        .map_err(|error| format!("search projection directory: {error}"))?;
+    std::fs::create_dir_all(&backup).map_err(|error| format!("backup directory: {error}"))?;
+    let binary = crate::native_engine::managed_engine_destination(&project, environment);
+    if !is_executable_file(&binary) {
+        return Err(format!(
+            "managed storage engine is missing or not executable: {}",
+            binary.display()
+        ));
+    }
+    let binary_sha256 = sha256_file(&binary)?;
+    let owner_id = match environment
+        .get("TOFUDB_OWNER_ID")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| format!("TOFUDB_OWNER_ID is not a positive integer: {raw}"))?,
+        None => 1,
+    };
+    let tenant_id = match environment
+        .get("TOFUDB_TENANT_ID")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .ok()
+                .filter(|tenant| *tenant > 0)
+                .ok_or_else(|| format!("TOFUDB_TENANT_ID is not a positive integer: {raw}"))?,
+        ),
+        // Personal installs keep the historical tenant 1; search projections
+        // require an explicit tenant even when the owner matches it.
+        None => Some(1),
+    };
+    let storage_config = project.join("data/native-storage-connection.json");
+    Ok(Some(json!({
+        "format": crate::execution_plan::PLAN_FORMAT,
+        "implementation": "rust",
+        "binary": binary.to_string_lossy(),
+        "binarySha256": binary_sha256,
+        "dataRoot": data_root.to_string_lossy(),
+        "storageConfig": storage_config.to_string_lossy(),
+        "dataDirectory": data_directory.to_string_lossy(),
+        "searchProjectionDirectory": projection.to_string_lossy(),
+        "backupDirectory": backup.to_string_lossy(),
+        "ownerId": owner_id,
+        "tenantId": tenant_id,
+        "configurationSha256": configuration_sha256(environment),
+    })))
+}
+
+/// Wait for `tofu-db serve`'s readiness line in its dedicated log.
+fn await_storage_ready(log: &Path, deadline: Deadline) -> Result<Value, ServiceError> {
+    loop {
+        if let Ok(text) = std::fs::read_to_string(log) {
+            if let Some(line) = text
+                .lines()
+                .rev()
+                .find(|line| line.contains("\"type\":\"storage.ready\""))
+            {
+                if let Ok(ready) = serde_json::from_str::<Value>(line) {
+                    return Ok(ready);
+                }
+            }
+        }
+        if deadline.expired() {
+            return Err(ServiceError::Failed(format!(
+                "native storage service did not publish storage.ready within {:.0}s; see {}",
+                NATIVE_SERVICE_PREPARATION_SECONDS,
+                log.display()
+            )));
+        }
+        sleep(0.05);
+    }
+}
+
+/// One private v2 attachment document for the daemon this manager owns.
+fn storage_connection_document(
+    project: &Path,
+    plan: &Value,
+    ready: &Value,
+    token: &str,
+    pid: i64,
+    service_id: &str,
+) -> Result<Value, ServiceError> {
+    let port = ready
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|port| (1..=65535).contains(port))
+        .ok_or_else(|| ServiceError::Failed("storage.ready has no valid port".into()))?;
+    let process_start = procfs::start_ticks(pid).ok_or_else(|| {
+        ServiceError::Failed("native storage process identity is unreadable".into())
+    })?;
+    let field = |name: &str| plan.get(name).and_then(Value::as_str).unwrap_or("");
+    Ok(json!({
+        "format": "tofu.storage-connection/v2",
+        "protocol": 2,
+        "backend": "tofudb",
+        "host": "127.0.0.1",
+        "port": port,
+        "token": token,
+        "ownerId": plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1),
+        "tenantId": plan.get("tenantId").cloned().unwrap_or(Value::Null),
+        "pid": pid,
+        "processStartTime": process_start,
+        "projectPath": project.to_string_lossy(),
+        "dataDirectory": field("dataDirectory"),
+        "binarySha256": field("binarySha256"),
+        "serviceId": service_id,
+        "searchProjectionDirectory": field("searchProjectionDirectory"),
+        "nativeFastpath": ready.get("nativeFastpath").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), ServiceError> {
     let storage_state_path = project.join("data/native-storage-service.json");
     let project_str = project.to_string_lossy();
@@ -504,6 +646,7 @@ fn spawn_prepublished<F>(
     log_path: &Path,
     lease_fd: i32,
     reader_fd: i32,
+    stdin_fd: Option<i32>,
     service_name: &str,
     publish: F,
 ) -> Result<libc::pid_t, ServiceError>
@@ -613,7 +756,11 @@ where
                     libc::dup2(src, dst) >= 0
                 }
             };
-            if !redirect(dev_null_fd, 0) || !redirect(log_fd, 1) || !redirect(log_fd, 2) {
+            let stdin_ok = match stdin_fd {
+                Some(fd) => redirect(fd, 0),
+                None => redirect(dev_null_fd, 0),
+            };
+            if !stdin_ok || !redirect(log_fd, 1) || !redirect(log_fd, 2) {
                 let code = std::io::Error::last_os_error()
                     .raw_os_error()
                     .unwrap_or(libc::EIO);
@@ -857,7 +1004,12 @@ impl ResidentService {
     }
 
     pub fn host_matches(&self, record: &Object) -> bool {
-        host_matches_kind(record, self.host_module(), self.kind == Kind::Execution)
+        host_matches_kind(
+            record,
+            self.host_module(),
+            self.kind == Kind::Execution,
+            self.kind == Kind::Storage,
+        )
     }
 
     pub fn process_environment(&self, environment: &Env) -> Env {
@@ -1010,10 +1162,16 @@ impl ResidentService {
     }
 
     fn rust_engine_launch<'a>(&self, plan: &'a Value) -> Option<&'a str> {
-        if self.kind != Kind::Execution {
+        if plan.get("implementation").and_then(Value::as_str) != Some("rust") {
             return None;
         }
-        if plan.get("implementation").and_then(Value::as_str) != Some("rust") {
+        if self.kind == Kind::Storage
+            && plan
+                .get("dataDirectory")
+                .and_then(Value::as_str)
+                .map(str::is_empty)
+                .unwrap_or(true)
+        {
             return None;
         }
         plan.get("binary")
@@ -1043,7 +1201,10 @@ impl ResidentService {
             None => None,
         };
         let env = self.process_environment(environment);
-        let rust_paths = if let Some(binary) = rust_binary {
+        let rust_paths = if let Some(binary) = rust_binary
+            .as_ref()
+            .filter(|_| self.kind == Kind::Execution)
+        {
             let data_root = plan
                 .get("dataRoot")
                 .and_then(Value::as_str)
@@ -1101,6 +1262,155 @@ impl ResidentService {
             let lease_fd = lease.as_raw_fd();
             let reader_fd = reader.as_raw_fd();
 
+            if let Some(binary) = rust_binary.as_ref().filter(|_| self.kind == Kind::Storage) {
+                let data_directory = plan
+                    .get("dataDirectory")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ServiceError::Failed("storage plan has no dataDirectory".into())
+                    })?;
+                let owner_id = plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1);
+                let log = self.project.join("logs/native-storage-host.log");
+                if let Some(parent) = log.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&log);
+                let token = format!("{}{}", new_service_id(), new_service_id());
+                let mut storage_env = env.clone();
+                storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
+                let mut args = vec![
+                    binary.to_string_lossy().into_owned(),
+                    "serve".to_owned(),
+                    "--data-dir".to_owned(),
+                    data_directory.to_owned(),
+                    "--owner-id".to_owned(),
+                    owner_id.to_string(),
+                ];
+                if let Some(tenant_id) = plan.get("tenantId").and_then(Value::as_u64) {
+                    args.push("--tenant-id".to_owned());
+                    args.push(tenant_id.to_string());
+                }
+                for (field, flag) in [
+                    ("searchProjectionDirectory", "--search-projection-dir"),
+                    ("backupDirectory", "--backup-dir"),
+                ] {
+                    if let Some(value) = plan
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        args.push(flag.to_owned());
+                        args.push(value.to_owned());
+                    }
+                }
+                let raw_pid = match spawn_prepublished(
+                    binary,
+                    &args,
+                    &self.project,
+                    &storage_env,
+                    &log,
+                    lease_fd,
+                    reader_fd,
+                    Some(reader_fd),
+                    self.service_name(),
+                    |pid| {
+                        let mut record = Object::new();
+                        record.insert("format".into(), json!(self.record_format()));
+                        record.insert("host".into(), json!(procfs::hostname()));
+                        record.insert("projectPath".into(), json!(self.project.to_string_lossy()));
+                        for (key, value) in self.identity_fields() {
+                            record.insert(key, value);
+                        }
+                        record.insert("serviceId".into(), json!(service_id));
+                        record.insert("pid".into(), json!(pid));
+                        record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
+                        record.insert("managerPid".into(), json!(me));
+                        record.insert("managerStartTime".into(), json!(ticks));
+                        record.insert(
+                            "managerControl".into(),
+                            json!({"fd": writer, "device": control_info.st_dev, "inode": control_info.st_ino}),
+                        );
+                        record.insert("implementation".into(), json!("rust"));
+                        record.insert("plan".into(), plan.clone());
+                        record.insert("state".into(), json!("starting"));
+                        write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                            |error| {
+                                ServiceError::Failed(format!(
+                                    "{} record could not be published: {error}",
+                                    self.service_name()
+                                ))
+                            },
+                        )
+                    },
+                ) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        if self.record().str_of("serviceId") == service_id {
+                            let _ = std::fs::remove_file(&self.state_path);
+                        }
+                        return Err(error);
+                    }
+                };
+                *self.process.lock().unwrap() = Some(ManagedChild::Pid(raw_pid));
+                let ready = match await_storage_ready(
+                    &log,
+                    Deadline::after(NATIVE_SERVICE_PREPARATION_SECONDS),
+                ) {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        unsafe {
+                            libc::kill(raw_pid, libc::SIGKILL);
+                        }
+                        self.reap_process();
+                        let _ = std::fs::remove_file(self.connection_path());
+                        return Err(error);
+                    }
+                };
+                let document = storage_connection_document(
+                    &self.project,
+                    plan,
+                    &ready,
+                    &token,
+                    raw_pid as i64,
+                    &service_id,
+                )?;
+                write_private_atomic(&self.connection_path(), &document).map_err(|error| {
+                    unsafe {
+                        libc::kill(raw_pid, libc::SIGKILL);
+                    }
+                    self.reap_process();
+                    ServiceError::Failed(format!(
+                        "{} connection document could not be published: {error}",
+                        self.service_name()
+                    ))
+                })?;
+                let mut record = self.record();
+                record.insert("state".into(), json!("ready"));
+                record.insert(
+                    "connectionFile".into(),
+                    json!(self.connection_path().to_string_lossy()),
+                );
+                record.insert(
+                    "port".into(),
+                    ready.get("port").cloned().unwrap_or(Value::Null),
+                );
+                write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                    |error| {
+                        ServiceError::Failed(format!(
+                            "{} ready record could not be published: {error}",
+                            self.service_name()
+                        ))
+                    },
+                )?;
+                published = true;
+                return Ok(self.result_path());
+            }
+
             if let Some((binary, data_root, storage_config)) = rust_paths {
                 let args = vec![
                     binary.to_string_lossy().into_owned(),
@@ -1130,6 +1440,7 @@ impl ResidentService {
                     &log,
                     lease_fd,
                     reader_fd,
+                    None,
                     self.service_name(),
                     |pid| {
                         let mut record = Object::new();
@@ -1495,6 +1806,9 @@ impl ResidentService {
                     .is_file())
         {
             return Ok(None);
+        }
+        if self.kind == Kind::Storage {
+            return prepare_rust_storage_plan(&self.project, environment);
         }
         if self.kind == Kind::Execution {
             let execution_env = self.process_environment(environment);
@@ -1928,6 +2242,78 @@ else:
         assert!(retired.is_empty(), "expected clean stop, got: {retired}");
         assert!(service.record().is_empty());
         assert!(!procfs::pid_is_alive(pid_before));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn storage_plan_targets_the_managed_engine_and_private_paths() {
+        let root = temp_dir("storage-plan");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
+        let engine = project.join("packages/tofu-db/target/release/tofu-db");
+        write_executable(&engine, "#!/bin/sh\nexit 0\n");
+
+        let mut env = Env::new();
+        env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into());
+        env.insert("TOFU_DATA_LAYOUT".into(), "intree".into());
+        env.insert("TOFUDB_OWNER_ID".into(), "7".into());
+        env.insert("TOFUDB_TENANT_ID".into(), "3".into());
+
+        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
+        assert_eq!(plan["implementation"], "rust");
+        assert_eq!(plan["ownerId"], 7);
+        assert_eq!(plan["tenantId"], 3);
+        assert_eq!(plan["binarySha256"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            plan["dataDirectory"].as_str().unwrap(),
+            project.join("data/tofudb-authority").to_string_lossy()
+        );
+        assert!(std::path::Path::new(plan["searchProjectionDirectory"].as_str().unwrap()).is_dir());
+        assert!(std::path::Path::new(plan["backupDirectory"].as_str().unwrap()).is_dir());
+        assert!(plan["storageConfig"]
+            .as_str()
+            .unwrap()
+            .ends_with("data/native-storage-connection.json"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_connection_document_carries_the_private_attachment() {
+        let root = temp_dir("storage-connection");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let engine = project.join("tofu-db");
+        write_executable(&engine, "#!/bin/sh\nexit 0\n");
+        let digest = sha256_file(&engine).unwrap();
+        let plan = json!({
+            "binary": engine.to_string_lossy(),
+            "binarySha256": digest,
+            "dataDirectory": project.join("data/tofudb-authority").to_string_lossy(),
+            "searchProjectionDirectory": project.join("data/projections").to_string_lossy(),
+            "ownerId": 1,
+            "tenantId": null,
+        });
+        let ready = json!({"port": 41234, "nativeFastpath": null});
+        let pid = std::process::id() as i64;
+        let document = storage_connection_document(
+            &project,
+            &plan,
+            &ready,
+            "a".repeat(64).as_str(),
+            pid,
+            "service",
+        )
+        .unwrap();
+        assert_eq!(document["format"], "tofu.storage-connection/v2");
+        assert_eq!(document["protocol"], 2);
+        assert_eq!(document["backend"], "tofudb");
+        assert_eq!(document["port"], 41234);
+        assert_eq!(document["pid"], pid);
+        assert_eq!(document["serviceId"], "service");
+        assert_eq!(document["projectPath"], project.to_string_lossy().as_ref());
+        assert!(document["tenantId"].is_null());
+        assert!(document["processStartTime"].as_i64().unwrap() > 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }

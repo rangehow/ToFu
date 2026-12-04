@@ -19,6 +19,11 @@ pub fn start_ticks(pid: i64) -> Option<i64> {
     stat_fields(pid)?.get(19)?.parse().ok()
 }
 
+/// The parent process id from `/proc/<pid>/stat`.
+pub fn parent_pid(pid: i64) -> Option<i64> {
+    stat_fields(pid)?.get(3)?.parse().ok()
+}
+
 /// `runtime_guards.pid_is_alive`: a zombie whose last thread is gone is dead.
 pub fn pid_is_alive(pid: i64) -> bool {
     if pid <= 0 || pid > i32::MAX as i64 {

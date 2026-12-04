@@ -86,14 +86,23 @@ Release binaries were rebuilt and the service was started:
   lease free. The execution resident is `tofu-engine serve` with
   `"implementation":"rust"`.
 
-**Interim storage ownership.** The manager's resident storage host still
-invokes the deleted `serverctl_pkg.native_storage_host`. For this start the
-worker was given `TOFU_STORAGE_CONNECTION_FILE` pointing at a `tofu-db serve`
-daemon launched outside the manager. That daemon is held by the current
-session, not by the manager's restart supervisor. Porting the storage resident
-to the Rust `tofu-db serve` path (connection-document publication, stdin
-lifetime, pid/start supervision) is the next required task for a durable
-manager-owned restart.
+**Native storage ownership (completed).** The manager now prepares a Rust
+storage plan, spawns `tofu-db serve` as its own resident child, keeps the
+owner pipe (stdin EOF stops the daemon), waits for `storage.ready`, publishes
+the private v2 `native-storage-connection.json`, and records
+`tofu.native-storage-service/v1` state. Capacity: storage death drains the
+worker and restarts both; manager death is detected through the same pipe.
+
+Verified live on 2026-12-04:
+
+- SIGKILL the storage daemon: manager detected it within ~1s, drained the
+  worker gracefully (0.8s), respawned storage and worker; `/api/v4/
+  conversations` returned 503 for <8s and then 200.
+- SIGKILL the manager: the watchdog restarted it; the orphan worker was
+  detected through its parent identity, drained, and storage plus worker were
+  replaced; the endpoint recovered at t+20s (watchdog backoff included).
+- The service record reports `"implementation":"rust"`, `managerPid` = the
+  manager and `connectionFile` under `data/`; no Python child is spawned.
 
 ## Known follow-ups
 

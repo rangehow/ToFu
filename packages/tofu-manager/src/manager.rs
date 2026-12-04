@@ -3697,6 +3697,12 @@ impl LifecycleManager {
         if record.i64_of("managerPid") == Some(me)
             && resident::process_matches(Some(me), record.i64_of("managerStartTime"))
         {
+            if record.str_of("implementation") == "rust" {
+                // The Rust storage resident is the manager's own child. The
+                // worker holds the old port/token, so it must drain before the
+                // replacement generation starts; reconcile respawns both.
+                return Ok(false);
+            }
             let error = "native storage host exited unexpectedly; explicit restart required";
             record.insert("state".into(), json!("failed"));
             record.insert("error".into(), json!(error));
@@ -3712,6 +3718,12 @@ impl LifecycleManager {
             self.storage
                 .ensure(plan, &environment)
                 .map_err(|e| e.to_string())?;
+            // A manager crash closes the storage owner pipe, so the serving
+            // worker is orphaned and still holds the old port/token. The
+            // replacement generation only becomes usable after a drain.
+            if procfs::parent_pid(worker_pid) != Some(me) {
+                return Ok(false);
+            }
             return Ok(true);
         }
         if record.str_of("host") != hostname()
@@ -4012,7 +4024,7 @@ impl LifecycleManager {
                 Ok(false) => {
                     mlog!(
                         Warning,
-                        "native storage host of a departed manager cannot return at worker pid={pid} generation; draining the worker to start the current storage generation"
+                        "native storage host is not serving worker pid={pid}; draining the worker to restart the storage generation"
                     );
                     self.stop_locked(s, "native-storage-recovery", true);
                     return;

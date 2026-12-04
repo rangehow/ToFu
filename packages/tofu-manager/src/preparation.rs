@@ -84,8 +84,7 @@ pub fn run_frontend_preflight(
     let Some(tofu) = crate::server_binary::discover_tofu(project, source_root, environment) else {
         return Preflight {
             ready: false,
-            error: "tofu CLI is missing; build it with `cargo build --release -p tofu-cli`"
-                .into(),
+            error: "tofu CLI is missing; build it with `cargo build --release -p tofu-cli`".into(),
             engine_decision: Object::new(),
         };
     };

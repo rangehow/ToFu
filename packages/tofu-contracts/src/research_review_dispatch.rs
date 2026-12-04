@@ -10,6 +10,11 @@ use crate::research_discovery::{ModelJournal, PublicationEvidence};
 
 const MAX_PRIMARY_JUDGES: u8 = 3;
 pub const STATE: &str = "review_dispatch_v1";
+pub const JOB_KIND: &str = "research-discovery-review";
+
+pub fn review_job_id(owner: u64, task: &str, version: u64) -> String {
+    format!("research-review:{owner}:{task}:{version}")
+}
 
 pub fn protocol() -> &'static str {
     static PROTOCOL: OnceLock<String> = OnceLock::new();

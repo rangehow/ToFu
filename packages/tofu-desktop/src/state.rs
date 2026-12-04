@@ -246,6 +246,9 @@ impl DesktopEngine {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if let Some(node) = meta.get("agent_id").and_then(Value::as_str) {
+            record.insert("wire_agent_id".into(), json!(node));
+        }
         let active_ids = merged
             .get("active_command_ids")
             .and_then(Value::as_array)
@@ -311,6 +314,7 @@ impl DesktopEngine {
             "connection_epoch",
             "connected_at",
             "lost_epoch",
+            "wire_agent_id",
         ];
         Value::Object(
             obj.iter()
@@ -1123,7 +1127,7 @@ impl DesktopEngine {
 
     pub fn disconnect_credential(&self, key_id: &str, user_id: &str) -> DesktopResult<Value> {
         if key_id.is_empty() {
-            return Ok(json!({ "removed_agents": [], "settled": [] }));
+            return Ok(json!({ "removed_agents": [], "wire_agent_ids": [], "settled": [] }));
         }
         let mut inner = self.lock();
         let commands: Vec<Value> = inner
@@ -1150,9 +1154,18 @@ impl DesktopEngine {
                     .collect()
             })
             .unwrap_or_default();
-        for agent_id in &removed {
-            inner.agents.remove(agent_id);
-        }
+        let mut wire_agent_ids: Vec<String> = removed
+            .iter()
+            .map(|agent_id| {
+                inner
+                    .agents
+                    .remove(agent_id)
+                    .and_then(|agent| agent["wire_agent_id"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| agent_id.clone())
+            })
+            .collect();
+        wire_agent_ids.sort_unstable();
+        wire_agent_ids.dedup();
         let mut settled = Vec::new();
         for cid in plan
             .get("settled_commands")
@@ -1172,7 +1185,9 @@ impl DesktopEngine {
             }
             settled.push(json!({ "id": cid, "error": message }));
         }
-        Ok(json!({ "removed_agents": removed, "settled": settled }))
+        Ok(
+            json!({ "removed_agents": removed, "wire_agent_ids": wire_agent_ids, "settled": settled }),
+        )
     }
 
     pub fn settle_lost_claims(

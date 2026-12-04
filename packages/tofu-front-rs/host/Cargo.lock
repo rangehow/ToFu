@@ -1644,6 +1644,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml",

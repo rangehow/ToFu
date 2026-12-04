@@ -52,6 +52,9 @@ use the read-only `search_knowledge` tool.
    and deduplicated search terms as one semantic unit. Storage failure rolls
    back the unit; file candidates are cleaned without racing concurrent writers.
 
+The native OpenDocument and EPUB XML reader parses, walks, and releases nested
+elements iteratively, including when a parse error discards a partial tree.
+
 The management API retains its declared file/batch validation policy. A PDF
 keeps one execution lease across validation, text, OCR, visual/source persistence
 and atomic repository commit; the lease observes unfinished work, not a slot

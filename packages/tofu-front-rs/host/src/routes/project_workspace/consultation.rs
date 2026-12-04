@@ -1,5 +1,8 @@
 //! Public dispatch for existing, finite tool-free project consultation grants.
 
+mod history;
+pub(in crate::routes) use history::read_assignment_history;
+
 use super::*;
 use crate::routes::{now_millis, RouteStorageError};
 use sha2::{Digest, Sha256};
@@ -18,6 +21,7 @@ use tofu_project::dispatch_retry::{
 enum Error {
     InvalidInput,
     Missing,
+    InvalidHistory,
     Unsupported,
     Refused(RetryRefusal),
     Storage(RouteStorageError),
@@ -34,6 +38,7 @@ impl Error {
         let (status, code, detail) = match self {
             Self::InvalidInput => (StatusCode::BAD_REQUEST, "bad_request", "A project path, dispatch identity and valid operation fields are required."),
             Self::Missing => (StatusCode::NOT_FOUND, "not_found", "The dispatch record does not exist in the owned project."),
+            Self::InvalidHistory => (StatusCode::BAD_REQUEST, "bad_request", "Invalid assignment history query or cursor."),
             Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => (
                 StatusCode::NOT_IMPLEMENTED,
                 "project_dispatch_scope_unavailable",
@@ -415,6 +420,15 @@ impl Dispatch<'_> {
     }
 
     async fn execution(&self, row: &Value, include_config: bool) -> Result<Option<(Value, Value)>, Error> {
+        self.read_execution(row, include_config, None).await
+    }
+
+    async fn read_execution(
+        &self,
+        row: &Value,
+        include_config: bool,
+        preview_chars: Option<usize>,
+    ) -> Result<Option<(Value, Value)>, Error> {
         let association = &row["execution"];
         if association.is_null() {
             return Ok(None);
@@ -422,19 +436,21 @@ impl Dispatch<'_> {
         let recipient = row["request"]["recipientId"]
             .as_str()
             .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
-        let attempt = self
-            .routes
-            .query(
-                "turn.attempt.get",
-                object(json!({
-                    "user_id":self.principal.owner,"attempt_id":association["attemptId"],
-                    "include_execution_config":include_config,
-                })),
-            )
-            .await?;
-        let turn = self.routes.query("turn.get", object(json!({
+        let attempt_query = object(json!({
+            "user_id":self.principal.owner,"attempt_id":association["attemptId"],
+            "include_execution_config":include_config,
+        }));
+        let mut turn_query = object(json!({
             "user_id":self.principal.owner,"conversation_id":recipient,"turn_id":association["turnId"],
-        }))).await?;
+        }));
+        if let Some(chars) = preview_chars {
+            turn_query.insert("include_projection".into(), false.into());
+            turn_query.insert("content_preview_chars".into(), chars.into());
+        }
+        let (attempt, turn) = tokio::try_join!(
+            self.routes.query("turn.attempt.get", attempt_query),
+            self.routes.query("turn.get", turn_query),
+        )?;
         if attempt.is_null() || turn.is_null() {
             return Ok(None);
         }

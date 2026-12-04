@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use tofu_workspace::green_spine;
+use tofu_workspace::landing_preview::preview_landing;
 
 fn usage() -> ! {
     eprintln!(
@@ -19,6 +20,7 @@ fn usage() -> ! {
            bisect-start --base SHA --head SHA --nodeid ID [--nodeid ID ...] [--target REF]\n\
            bisect-record --probe SHA --verdict pass|fail|skip|error [--target REF]\n\
            merge-tree --ours REV --theirs REV\n\
+           preview-landing --branch REV\n\
            prepare-revert --culprit REV [--onto REV] [--reason TEXT] [--no-repair-branch]\n\
            worktree-audit [--prune]"
     );
@@ -203,6 +205,21 @@ fn run(args: &[String]) -> io::Result<()> {
                 &repo,
                 &ours.ok_or_else(|| err("--ours is required"))?,
                 &theirs.ok_or_else(|| err("--theirs is required"))?,
+            )?)
+        }
+        "preview-landing" => {
+            let mut branch = None;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--branch" => branch = Some(take_val(args, &mut i, "--branch")?),
+                    "--repo" | "-C" => repo = PathBuf::from(take_val(args, &mut i, "--repo")?),
+                    other => return Err(err(format!("unknown option: {other}"))),
+                }
+                i += 1;
+            }
+            emit_json(&preview_landing(
+                &repo,
+                &branch.ok_or_else(|| err("--branch is required"))?,
             )?)
         }
         "prepare-revert" => {

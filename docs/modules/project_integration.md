@@ -976,6 +976,25 @@ Git guard segment diagnostics, parameter semantics and metadata-only effects are
 
 ## Landing worktree branches
 
+### Rust landing preview
+
+`tofu-land --repo <checkout> preview-landing --branch <revision>` diagnoses a
+landing before publication. It merges the two committed trees first, then
+examines only paths the candidate would change in the checked-out branch.
+It reports text edits that can carry forward, overlapping edits, staged
+changes, and structural or unsupported content separately. An index lock or
+an unfinished Git operation is reported independently. Uncommitted text is
+compared in private scratch space. The command leaves the working files,
+index and refs untouched.
+
+The preview is advisory because other writers can change the checkout after it
+runs. A publisher must revalidate the same inputs while holding the Git index
+lock before changing the checkout. Treating every dirty file as a conflict
+obscures independent edits, while publishing directly from a preview would
+race writers.
+
+### Retired Python publisher
+
 Problem: repository guidance has agents commit in an isolated worktree and merge the branch into
 the shared checkout's current branch. `git merge` refuses whenever the branch touches any file
 another conversation is editing there without committing, so one writer's in-flight edit (often a

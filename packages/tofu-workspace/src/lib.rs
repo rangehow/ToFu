@@ -131,6 +131,7 @@ enum Original {
 }
 
 pub mod green_spine;
+pub mod landing_preview;
 mod service;
 pub use service::{CaptureResult, NativeWorkspaceService, RevisionInfo, WorkspaceService};
 

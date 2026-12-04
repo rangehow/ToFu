@@ -8,6 +8,10 @@ The native workspace contract is `contracts/native_workspace_v1.schema.json` (`d
 
 Declared tracked-path capture is distinct from complete reconciliation. Never infer complete working-tree state from declared paths or filesystem events. Opening loads durable state and does not replace a WIP recovery pointer; arbitrary external writers are outside snapshot isolation. Do not add Git-shaped compatibility state or silently turn this prototype into integration authority.
 
+`src/landing_preview.rs` previews local edits against the Green Spine merge
+tree for `tofu-land preview-landing`. It reads only candidate paths and keeps
+uncommitted blobs in a private temporary object database.
+
 Use fresh-file write/sync/rename/directory-sync publication for durable state. Validate paths at every public boundary, preserve symlink targets and executable modes, and refuse to overwrite uncommitted or unexpected content. No hardlinked editable working files.
 
 Run `cargo test --manifest-path packages/tofu-workspace/Cargo.toml`. Keep tests synthetic, local, parallel-safe, and independent of Git and the application.

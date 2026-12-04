@@ -497,7 +497,9 @@ SSH roots, with Home relaying the stream for an SSH-to-SSH move. Place the
 target beneath a directory that permits atomic sibling publication.
 
 An SSH workspace uses its registered account and exact pinned host key.
-Install the matching Rust `tofu-fabric` binary on that account’s PATH for
+To receive a copy, grant write access to the exact destination root in the
+SSH registration review. Install the matching Rust `tofu-fabric` binary on
+that account’s PATH for
 `workspace-transport-v1`. SSH discovery remains available without the binary.
 The source and destination use descriptor-relative I/O and verify the same
 content version on both ends. Only the data stream traverses Home. The

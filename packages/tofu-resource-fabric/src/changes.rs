@@ -3,7 +3,7 @@
 
 use crate::{
     access::{default_connect_timeout_s, SshAccess},
-    capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
+    capability::{WORKSPACE_READ, WORKSPACE_SEARCH, WORKSPACE_WRITE},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     migration::{TreeVersion, WorkspaceMove},
     model_cutover::ModelCutover,
@@ -34,6 +34,8 @@ pub enum ChangeIntent {
         known_hosts: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_write: bool,
     },
     PrepareColab {
         #[serde(default)]
@@ -75,6 +77,10 @@ pub enum ChangeIntent {
         name: String,
         endpoint: String,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn ssh_port() -> u16 {
@@ -347,7 +353,13 @@ impl ChangeIntent {
                 name,
                 known_hosts,
                 workspace_root,
+                workspace_write,
             } => {
+                if *workspace_write && workspace_root.is_none() {
+                    return Err(
+                        "Specify the exact SSH workspace root to grant write access.".into(),
+                    );
+                }
                 let host = host.trim().to_ascii_lowercase();
                 let user = user.trim();
                 let name = validate_name(name.as_deref().unwrap_or(&host))?;
@@ -380,14 +392,14 @@ impl ChangeIntent {
                         }
                         vec![json!({
                             "resource_id": format!("{id}.workspace"), "name": "workspace",
-                            "path": root.path, "read_only": true
+                            "path": root.path, "read_only": !workspace_write
                         })]
                     }
                     None => Vec::new(),
                 };
                 Ok(Registration {
                     field: "ssh_hosts",
-                    value: json!({"node_id": id, "name": name, "online": false, "ssh": access, "roots": roots, "read_write": false}),
+                    value: json!({"node_id": id, "name": name, "online": false, "ssh": access, "roots": roots, "read_write": workspace_write}),
                     id,
                 })
             }
@@ -505,6 +517,9 @@ impl ChangeIntent {
                 }
                 if let Some(root) = registration.value["roots"].get(0) {
                     review["workspace_root"] = root["path"].clone();
+                    if root["read_only"] == false {
+                        review["workspace_write"] = json!(true);
+                    }
                 }
                 review
             }
@@ -548,19 +563,25 @@ impl ChangeIntent {
         }) {
             return Err("This resource already has a registration.".into());
         }
-        let read_only_root = registration.value["roots"]
+        let writable = registration.value["read_write"] == true;
+        let workspace_root = registration.value["roots"]
             .get(0)
             .and_then(|root| root["resource_id"].as_str())
             .map(str::to_owned);
         entries.push(registration.value);
-        if let Some(resource_id) = read_only_root {
+        if let Some(resource_id) = workspace_root {
             let grants = config
                 .entry("grants")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .ok_or("The resource grant list is invalid.")?;
+            let mut capabilities = vec![WORKSPACE_READ, WORKSPACE_SEARCH];
+            if writable {
+                capabilities.push(WORKSPACE_WRITE);
+            }
+            let mode = if writable { "write" } else { "read" };
             grants.push(json!({
-                "id": format!("{}-read", registration.id),
+                "id": format!("{}-{mode}", registration.id),
                 "node_id": registration.id,
                 "resource_id": resource_id,
                 "capabilities": [WORKSPACE_READ, WORKSPACE_SEARCH],

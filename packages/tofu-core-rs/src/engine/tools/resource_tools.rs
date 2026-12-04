@@ -289,7 +289,8 @@ fn change_schema() -> Value {
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
-            "workspace_root": {"type": "string", "description": "Optional absolute POSIX path to register as read-only."}
+            "workspace_root": {"type": "string", "description": "Optional absolute POSIX path to register as a workspace."},
+            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact SSH workspace root."}
         },
         "required": ["operation"],
         "additionalProperties": false

@@ -90,6 +90,7 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
+            desktop_confirmation: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
             orchestration_role_chain: false,
@@ -135,6 +136,7 @@ impl SessionConnector for SqlConnector {
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
+        session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
@@ -169,6 +171,7 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
+    desktop_confirmation: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
     orchestration_role_chain: bool,
@@ -555,7 +558,11 @@ impl SessionTransport for SqlSession {
         let desktop_record = desktop_read.is_none()
             && self.desktop_pairing
             && desktop::sqlite_record(self.owner, operation, payload);
-        let kind = if desktop_record {
+        let desktop_confirmation = operation == "record.device_policy_commit"
+            && self.desktop_confirmation && desktop::sqlite_confirmation(self.owner, payload).is_some();
+        let kind = if desktop_confirmation {
+            Some("command")
+        } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
         } else if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
@@ -694,7 +701,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if desktop_record || desktop_read == Some(true) {
+        if desktop_confirmation || desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {

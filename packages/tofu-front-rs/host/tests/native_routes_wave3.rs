@@ -1098,6 +1098,14 @@ async fn start_wave3_server(
     store: Arc<Wave3MockStore>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
 ) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_with_execution(store, wake_broker, None).await
+}
+
+async fn start_wave3_server_with_execution(
+    store: Arc<Wave3MockStore>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
@@ -1146,6 +1154,10 @@ async fn start_wave3_server(
         .with_data_dir(&data_dir);
     if let Some(broker) = wake_broker {
         routes = routes.with_wake_broker(broker);
+    }
+
+    if let Some(execution) = execution {
+        routes = routes.with_task_execution(execution);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3160,6 +3172,24 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
 
 #[tokio::test]
 async fn channel_approval_authenticates_owner_and_queues_once_without_proxying() {
+    use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+    #[derive(Default)]
+    struct RecordingWake(AtomicUsize);
+    impl TaskExecutionPort for RecordingWake {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not start a task")
+        }
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not stop a task")
+        }
+        fn wake_channel_outbox(&self, owner: i64) -> bool {
+            assert_eq!(owner, 1);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+    }
+    let wake = Arc::new(RecordingWake::default());
+
     let store = Wave3MockStore::new();
     let ns = "channels.v1";
     let thread = "u1/thread/github:org/repo#1";
@@ -3182,7 +3212,7 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
         5,
     );
     store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
-    let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let (server, _, _) = start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
     let path = "/api/v4/channels/outbox/ob123/approve";
     for (token, code) in [
         ("Bearer tofu_live_noscope", 403),
@@ -3204,5 +3234,6 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
     );
     assert_eq!(store.get_record(ns, new).unwrap().0["itemId"], "ob123");
     assert!(store.get_record(ns, old).is_none());
+    assert_eq!(wake.0.load(Ordering::SeqCst), 2);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

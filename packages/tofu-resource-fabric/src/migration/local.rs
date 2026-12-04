@@ -10,9 +10,12 @@ use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, OsStr},
-    fs::File,
+    fs::{File, Permissions},
     io::{self, BufRead, BufReader, Write},
-    os::{fd::OwnedFd, unix::ffi::OsStrExt},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
     path::{Component, Path},
 };
 
@@ -67,6 +70,7 @@ pub fn copy_verified(
     // filesystem operation. Its descriptor keeps all descendant I/O confined.
     let staging = tempfile::Builder::new()
         .prefix(".tofu-migration-")
+        .permissions(Permissions::from_mode(0o700))
         .tempdir_in(&target_parent)?;
     let staging_name = staging.path().file_name().expect("staging basename");
     let stage = openat(&parent, staging_name, DIRECTORY, Mode::empty())?;
@@ -301,10 +305,7 @@ fn file_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        os::unix::fs::{symlink, PermissionsExt},
-    };
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
     fn verifies_the_copied_tree_and_keeps_both_sides_after_replay() {

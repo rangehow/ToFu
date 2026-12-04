@@ -476,7 +476,7 @@ The migration holds a Home-wide exclusive lease scoped to the owner,
 workspace, and alias. It measures the source, copies into a private sibling
 directory, and verifies both trees against the same content version before
 publishing the destination. The stamp includes file bytes, names, modes,
-directories, and supported relative symlinks. Source files remain available.
+directories, and relative symlinks without parent components. Source files remain available.
 The original logical workspace ID, alias, and access mode are carried to the
 destination's registered resource. A config CAS switches that binding after
 copy verification. A restart uses the same saved candidate and command

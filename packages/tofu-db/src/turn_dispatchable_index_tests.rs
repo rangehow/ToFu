@@ -640,9 +640,10 @@ fn atomic_attended_regenerate_keeps_the_turn_and_queues_exactly_one_attempt() {
     call(&mut database, "conversation.create", json!({
         "conv_id":conversation,"user_id":11,"title":"Regenerate",
     }), Some("create"), 1000).unwrap();
-    call(&mut database, "turn.append_settled", json!({
+    let original = call(&mut database, "turn.append_settled", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
-        "actor":"human","kind":"input","projection":{"content":"Original text"},
+        "actor":"human","kind":"input","projection":{"content":"Original text","timestamp":123,
+            "originalContent":"old source","translatedContent":"old translation"},
     }), Some("fixture-input"), 1001).unwrap();
     let source = call(&mut database, "turn.append_settled", json!({
         "conversation_id":conversation,"user_id":11,"command_id":"reply","turn_id":"reply",
@@ -654,6 +655,8 @@ fn atomic_attended_regenerate_keeps_the_turn_and_queues_exactly_one_attempt() {
         "conversation_id":conversation,"user_id":11,"command_id":"new-attempt","turn_id":"reply",
         "expected_conversation_revision":source["conversationRevision"],
         "expected_projection_revision":source["turn"]["projectionRevision"],
+        "expected_input_projection_revision":original["turn"]["projectionRevision"],
+        "input_update":{"content":"Edited text","contextSnapshot":{"snapshot":{"model":"fixture"}}},
         "operation":"regenerate","dispatch_mode":"conversation_executor",
         "target_actor":"assistant","target_kind":"reply","dispatch_principal":auth,
         "config":{"model":"fixture","_dispatchRequestStartedAtMs":1003,
@@ -663,14 +666,26 @@ fn atomic_attended_regenerate_keeps_the_turn_and_queues_exactly_one_attempt() {
     stale["expected_conversation_revision"] = json!(0);
     let error = call(&mut database, "turn.attempt.create", stale, Some("stale"), 1004).unwrap_err();
     assert_eq!(error.code(), "turn_lane_advanced");
+    let mut stale_parent = payload.clone();
+    stale_parent["expected_input_projection_revision"] = json!(0);
+    let error = call(&mut database, "turn.attempt.create", stale_parent, Some("stale-parent"), 1004).unwrap_err();
+    assert_eq!(error.code(), "turn_projection_stale");
     let accepted = call(&mut database, "turn.attempt.create", payload.clone(), Some("retry"), 1005).unwrap();
     assert_eq!(accepted["turn"]["turnId"], "reply");
     assert_eq!(accepted["turn"]["status"], "pending");
     assert_eq!(accepted["_needsStart"], false);
     assert_eq!(accepted["turn"]["projection"]["content"], "");
+    let edited = &accepted["submittedTurn"];
+    assert_eq!(edited["turnId"], "input");
+    assert_eq!(edited["projection"]["content"], "Edited text");
+    assert_eq!(edited["projection"]["segments"][0]["text"], "Edited text");
+    assert_eq!(edited["projection"]["timestamp"], 123);
+    assert_eq!(edited["projection"]["contextSnapshot"]["snapshot"]["model"], "fixture");
+    assert!(edited["projection"].get("translatedContent").is_none());
     let replay = call(&mut database, "turn.attempt.create", payload, Some("replay"), 1006).unwrap();
     assert_eq!(replay["idempotentReplay"], true);
     assert_eq!(replay["attempt"], accepted["attempt"]);
+    assert_eq!(replay["submittedTurn"], accepted["submittedTurn"]);
     let job = call(&mut database, "worker_job.get", json!({
         "user_id":11,"task_id":accepted["attempt"]["taskId"],
     }), None, 1007).unwrap();

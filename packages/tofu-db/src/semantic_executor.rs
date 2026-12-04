@@ -2303,7 +2303,9 @@ fn compile_turn(
             if operation != "regenerate" || dispatch_mode != "conversation_executor"
                 || target_actor.as_deref() != Some("assistant")
                 || target_kind.as_deref() != Some("reply")
-                || input_update.is_some()
+                || input_update.as_ref().is_some_and(|update| {
+                    expected_input_projection_revision.is_none() || !crate::turn::valid_attended_input_edit(update)
+                })
                 || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())
                 || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
             {

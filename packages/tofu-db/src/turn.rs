@@ -408,6 +408,44 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
         }
 }
 
+pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
+        && update.get("content").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+        && update.get("contextSnapshot").is_none_or(|context| {
+            valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
+        })
+}
+
+fn apply_attended_input_edit(
+    parent: &Map<String, Value>,
+    update: &Map<String, Value>,
+) -> io::Result<Map<String, Value>> {
+    let mut projection = parent.get("projection").and_then(Value::as_object).cloned()
+        .ok_or_else(|| invalid_data("submitted turn projection is malformed"))?;
+    let changed_text = projection.get("content") != update.get("content");
+    if let Some(context) = update.get("contextSnapshot") {
+        projection.remove("_ctx");
+        if context.is_null() {
+            projection.remove("contextSnapshot");
+        } else {
+            projection.insert("contextSnapshot".into(), json!({
+                "blockId": "turn-context", "snapshot": context["snapshot"],
+            }));
+        }
+    }
+    if !changed_text {
+        return Ok(projection);
+    }
+    for key in ["segments", "originalContent", "translatedContent", "translation",
+        "_translateDone", "_translateSkippedReason", "_translateModel", "_translateFailed",
+        "_translateError", "_translateTaskId", "_translateStatus", "_translateStatusKind",
+        "_translatePartial", "_translatePartialByRound", "_showingTranslation"] {
+        projection.remove(key);
+    }
+    projection.insert("content".into(), update["content"].clone());
+    crate::turn_projection_segments::stabilize_for_patch(&projection, "human", "completed")
+}
+
 #[derive(Clone, Debug)]
 pub struct AttemptDispatchWorkerRequest {
     pub attempt_id: String,
@@ -13705,6 +13743,16 @@ pub(crate) fn attempt_create(
             .get("createdAt")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid_data("attempt replay creation timestamp is malformed"))?;
+        let submitted = if request.attended_dispatch.is_some() && request.input_update.is_some() {
+            let parent_id = turn["parentTurnId"].as_str()
+                .ok_or_else(|| invalid_data("Regenerate replay parent identity is missing"))?;
+            let parent = get(database, transaction, &request.conversation_id, parent_id)?
+                .ok_or_else(|| invalid_data("Regenerate replay submitted Turn is missing"))?;
+            Some(serde_json::from_slice(&parent)
+                .map_err(|_| invalid_data("Regenerate replay submitted Turn cannot be decoded"))?)
+        } else {
+            None
+        };
         let mut response = Map::from_iter([
             ("turn".to_owned(), turn),
             ("attempt".to_owned(), attempt),
@@ -13713,6 +13761,9 @@ pub(crate) fn attempt_create(
             ("idempotentReplay".to_owned(), Value::Bool(true)),
             ("_needsStart".to_owned(), Value::Bool(needs_start)),
         ]);
+        if let Some(submitted) = submitted {
+            response.insert("submittedTurn".to_owned(), submitted);
+        }
         response.insert(
             "deletedTurnIds".to_owned(),
             Value::Array(
@@ -13765,6 +13816,14 @@ pub(crate) fn attempt_create(
             || !parent["projection"]["content"].as_str().is_some_and(|text| !text.trim().is_empty())
             || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+        {
+            return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+        }
+        if request.input_update.is_some() && (parent["status"] != "completed"
+            || parent["laneId"] != public["laneId"]
+            || !parent["ordinal"].as_u64().and_then(|ordinal| ordinal.checked_add(1))
+                .is_some_and(|expected| public["ordinal"].as_u64() == Some(expected))
+            || json_truthy(&parent["projection"]["_branchLanes"]))
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
         }
@@ -13882,9 +13941,17 @@ pub(crate) fn attempt_create(
             // Regenerate replaces the submitted projection outright, fenced on
             // the revision the editor saw.
             if Some(parent_revision) != request.expected_input_projection_revision {
-                return Err(conflict("submitted turn changed since editing began"));
+                return Err(if request.attended_dispatch.is_some() {
+                    typed_conflict(TurnConflictKind::ProjectionStale)
+                } else {
+                    conflict("submitted turn changed since editing began")
+                });
             }
-            input_update.clone()
+            if request.attended_dispatch.is_some() {
+                apply_attended_input_edit(&parent, input_update)?
+            } else {
+                input_update.clone()
+            }
         } else {
             // Resume operations (continue/checkpoint_resume/answer_guidance)
             // surgically rebind the contextSnapshot rail onto the CURRENT

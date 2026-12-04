@@ -85,8 +85,13 @@ dispatch. A replacement lease can observe that entry and cannot obtain
 a fresh permission to send the same request. The current worker closes
 the run and publishes its final graph events using the saved terminal
 checkpoint version. The run remains eligible for recovery if the worker
-exits between checkpoint settlement and graph publication. The public
-model route stays gated until the resident consumes these operations.
+exits between checkpoint settlement and graph publication. The TofuDB
+resident consumes queued roles with the usual owner model routing and
+headless Session. Queued cancellation settles without a model request.
+If the resident exits after entry and before committing a terminal
+checkpoint, its replacement records an interrupted role. Usage received
+before settlement is projected from the committed task replay. Public
+durable admission awaits the API capability check and HTTP composition.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

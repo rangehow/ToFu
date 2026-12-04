@@ -1,0 +1,434 @@
+//! Recover the terminal projection after a confirmed discovery publication.
+//! Reads and writes the same owner-scoped Research records and compact index.
+
+use super::RUNS_NAMESPACE;
+use crate::routes::{
+    now_millis, random_hex, v4_internal_error, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
+};
+use crate::BoxBody;
+use http::{Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_research::research::published_resume::{published_discovery_result, PublishedResumeError};
+
+const INDEX_NAMESPACE: &str = "research.run_index.v1";
+const BUDGET_NAMESPACE: &str = "research.model_budget_bindings.v1";
+
+fn unsupported(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::NOT_IMPLEMENTED,
+        "research_resume_runtime_required",
+        "This Research checkpoint still requires the native discovery execution owner",
+        path,
+        request_id,
+    )
+}
+
+fn conflict(method: &Method, path: &str, request_id: &str, detail: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "research_resume_conflict",
+        detail,
+        path,
+        request_id,
+    )
+}
+
+fn lookup(namespace: &str, key: &str) -> Map<String, Value> {
+    Map::from_iter([
+        ("namespace".into(), json!(namespace)),
+        ("key".into(), json!(key)),
+    ])
+}
+
+fn acknowledged(row: &Value, task: &str) -> bool {
+    row["value"]["task_id"] == task
+        && row["value"]["published_resume_v1"] == true
+        && matches!(row["value"]["status"].as_str(), Some("done" | "degraded"))
+}
+
+pub(super) async fn resume(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    task: &str,
+) -> Response<BoxBody> {
+    let key = format!("{owner}:{task}");
+    let record_lookup = || lookup(RUNS_NAMESPACE, &key);
+    let success = |deduped| {
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"task_id":task,"deduped":deduped}),
+            request_id,
+        )
+    };
+    let row = match routes.query("record.get", record_lookup()).await {
+        Ok(row) if !row.is_null() => row,
+        Ok(_) => return v4_not_found(method, "Research record not found", path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if acknowledged(&row, task) {
+        return success(true);
+    }
+    let Some(version) = row["version"].as_u64().filter(|version| *version > 0) else {
+        return conflict(
+            method,
+            path,
+            request_id,
+            "Research record has no version receipt",
+        );
+    };
+    let mut record = row["value"].clone();
+    if record["schema_version"] != 1 || record["task_id"] != task {
+        return conflict(method, path, request_id, "Research record identity changed");
+    }
+    match record["status"].as_str() {
+        Some("error" | "aborted" | "interrupted") => {}
+        Some("done" | "degraded") => {
+            return conflict(
+                method,
+                path,
+                request_id,
+                "Completed Research cannot be resumed",
+            );
+        }
+        _ => return unsupported(method, path, request_id),
+    }
+
+    let result = match published_discovery_result(&record) {
+        Ok(result) => result,
+        Err(PublishedResumeError::UnsupportedCheckpoint) => {
+            return unsupported(method, path, request_id)
+        }
+        Err(PublishedResumeError::InvalidArtifact) => {
+            return conflict(
+                method,
+                path,
+                request_id,
+                "Published Research checkpoint is malformed",
+            );
+        }
+    };
+
+    // Budgeted jobs remain under their original discovery execution owner,
+    // even when the checkpoint seems to contain all stage results.
+    let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
+    match routes
+        .query("record.get", lookup(BUDGET_NAMESPACE, &budget_key))
+        .await
+    {
+        Ok(row) if row.is_null() => {}
+        Ok(_) => return unsupported(method, path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    }
+    let Some(index_timestamp) = record["created_at"]
+        .as_u64()
+        .and_then(|time| 9_999_999_999_999u64.checked_sub(time))
+    else {
+        return conflict(
+            method,
+            path,
+            request_id,
+            "Research record timestamp is invalid",
+        );
+    };
+    let index_key = format!("{owner}:{index_timestamp:013}:{task}");
+    let index_version = match routes
+        .query("record.get", lookup(INDEX_NAMESPACE, &index_key))
+        .await
+    {
+        Ok(row) if row.is_null() => 0,
+        Ok(row) if row["value"]["task_id"] == task => {
+            let Some(version) = row["version"].as_u64().filter(|version| *version > 0) else {
+                return conflict(
+                    method,
+                    path,
+                    request_id,
+                    "Research index has no version receipt",
+                );
+            };
+            version
+        }
+        Ok(_) => return conflict(method, path, request_id, "Research index identity changed"),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let command_id = match random_hex(16) {
+        Ok(nonce) => format!("research-published-resume:{nonce}"),
+        Err(_) => {
+            return v4_internal_error(
+                method,
+                "Cannot assign Research recovery request",
+                path,
+                request_id,
+            )
+        }
+    };
+    let status = if result["degraded"] == true {
+        "degraded"
+    } else {
+        "done"
+    };
+    record["status"] = json!(status);
+    record["result"] = result;
+    record["updated_at"] = json!(now_millis().max(record["updated_at"].as_i64().unwrap_or(0)));
+    record["published_resume_v1"] = json!(true);
+    if let Some(fields) = record.as_object_mut() {
+        fields.remove("error");
+        fields.remove("failed_stage");
+    }
+    let payload = Map::from_iter([
+        ("namespace".into(), json!(RUNS_NAMESPACE)),
+        ("key".into(), json!(key)),
+        ("user_id".into(), json!(owner)),
+        (
+            "expected_version".into(),
+            json!("research-published-resume/v1"),
+        ),
+        ("research_resume_record_version".into(), json!(version)),
+        ("research_resume_index_version".into(), json!(index_version)),
+        ("value".into(), record),
+    ]);
+    match routes
+        .command("record.put", payload, Some(command_id))
+        .await
+    {
+        Ok(receipt)
+            if receipt[0]["key"] == key
+                && receipt[0]["version"].as_u64() == version.checked_add(1)
+                && receipt[1]["key"] == index_key
+                && receipt[1]["version"].as_u64() == index_version.checked_add(1) =>
+        {
+            success(false)
+        }
+        response => {
+            if routes
+                .query("record.get", record_lookup())
+                .await
+                .is_ok_and(|row| acknowledged(&row, task))
+            {
+                return success(true);
+            }
+            match response {
+                Err(error) if error.code == "database_conflict" => conflict(
+                    method,
+                    path,
+                    request_id,
+                    "Research record changed during recovery",
+                ),
+                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                Ok(_) => v4_internal_error(
+                    method,
+                    "Storage did not confirm Research recovery",
+                    path,
+                    request_id,
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http::HeaderMap;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    struct Store {
+        row: Mutex<Value>,
+        budget_bound: bool,
+    }
+
+    impl ApiStoragePort for Store {
+        fn query(
+            &self,
+            name: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(name, "record.get");
+            match (payload["namespace"].as_str(), payload["key"].as_str()) {
+                (Some(RUNS_NAMESPACE), Some("11:research_task")) => {
+                    Ok(self.row.lock().unwrap().clone())
+                }
+                (Some(BUDGET_NAMESPACE), _) if self.budget_bound => {
+                    Ok(json!({"version":1,"value":{}}))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "record.put");
+            assert!(command_id
+                .unwrap_or("")
+                .starts_with("research-published-resume:"));
+            assert_eq!(payload["user_id"], 11);
+            assert_eq!(payload["key"], "11:research_task");
+            assert_eq!(payload["expected_version"], "research-published-resume/v1");
+            let mut row = self.row.lock().unwrap();
+            assert_eq!(row["version"], payload["research_resume_record_version"]);
+            assert_eq!(payload["research_resume_index_version"], 0);
+            *row = json!({"value":payload["value"],"version":2});
+            Ok(json!([
+                {"version":2,"key":"11:research_task"},
+                {"version":1,"key":"11:9999999999989:research_task"},
+            ]))
+        }
+    }
+
+    fn checkpoint_row(published: bool) -> Value {
+        let rows = [
+            (
+                "harvest",
+                "",
+                "4abc21ca2565e76363d51ea7f8ed250fc0dfaad7725aee61aab2c52b9e04e090",
+                json!({"arxiv_ids":["2210.00001"]}),
+            ),
+            (
+                "survey",
+                "comparison-matrix-v2",
+                "cfde6c54c3300102fad97c6692451b755abae01fa83d711d8ee8055507bde293",
+                json!({"open_gaps":{},"survey_md":"Recovered survey"}),
+            ),
+            (
+                "ideate",
+                "causal-mechanism-v2",
+                "dda6f4b361ec5555fca218fd0444b7e1a55d12aae2748ea337006b8464543437",
+                json!({"accepted":[],"rejected":[{"idea":"Reconstructed"}]}),
+            ),
+            (
+                "evaluate",
+                "cross-stage-revision-v2",
+                "dcdfc185aab4c12d927901d819fc264dc0ed4a4a36afb68f46f5e007c507d363",
+                json!({}),
+            ),
+            (
+                "publish",
+                "research-artifacts-v1",
+                "bf71544bbf13379ef2353dee5538d0c35198921682a62bf71f551b422c1f4147",
+                json!({"confirmed":published,"rows":2}),
+            ),
+        ];
+        let stages: Map<String, Value> = rows
+            .into_iter()
+            .map(|(name, version, contract, artifact)| {
+                (
+                    name.to_owned(),
+                    json!({"ok":true,"artifact":artifact,
+                "checkpoint_version":version,"checkpoint_contract":contract}),
+                )
+            })
+            .collect();
+        json!({"key":"11:research_task","version":1,"value":{
+            "schema_version":1,"task_id":"research_task","direction":"Test","lang":"en",
+            "status":"aborted","created_at":10,"updated_at":11,"request":{"model":"private"},
+            "checkpoint":{"version":1,"stages":stages},
+        }})
+    }
+
+    async fn send(
+        routes: &NativeRoutes,
+        method: Method,
+        owner: i64,
+        path: &str,
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "token".to_owned(),
+            name: "owner".to_owned(),
+            scopes: Default::default(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+        .validate()
+        .unwrap();
+        let response = routes
+            .handle(
+                &method,
+                path,
+                None,
+                &HeaderMap::new(),
+                Default::default(),
+                Some(&principal),
+                "research-test",
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn resumes_acknowledged_publication_once_and_exposes_the_recovered_result() {
+        let store = Arc::new(Store {
+            row: Mutex::new(checkpoint_row(true)),
+            budget_bound: false,
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let path = "/api/v4/research/records/research_task/resume";
+        assert_eq!(
+            send(&routes, Method::POST, 12, path).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(store.row.lock().unwrap()["version"], 1);
+        for deduped in [false, true] {
+            let (status, body) = send(&routes, Method::POST, 11, path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body["data"],
+                json!({"task_id":"research_task","deduped":deduped})
+            );
+        }
+        let (status, body) = send(
+            &routes,
+            Method::GET,
+            11,
+            "/api/v4/research/records/research_task",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let record = &body["data"]["record"];
+        assert_eq!(record["result"]["survey_md"], "Recovered survey");
+        assert_eq!(record["resumable"], false);
+        for field in ["request", "checkpoint", "published_resume_v1"] {
+            assert!(record.get(field).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_and_budgeted_runs_do_not_change_durable_state() {
+        for (published, budget_bound) in [(false, false), (true, true)] {
+            let store = Arc::new(Store {
+                row: Mutex::new(checkpoint_row(published)),
+                budget_bound,
+            });
+            let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+            let (status, _) = send(
+                &routes,
+                Method::POST,
+                11,
+                "/api/v4/research/records/research_task/resume",
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(store.row.lock().unwrap()["version"], 1);
+        }
+    }
+}

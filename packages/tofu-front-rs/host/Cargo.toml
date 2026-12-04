@@ -22,6 +22,7 @@ path = "src/lib.rs"
 [dependencies]
 tofu-front-push = { path = "../push" }
 tofu-contracts = { path = "../../tofu-contracts" }
+tofu-research = { path = "../../tofu-research" }
 tofu-licensing = { path = "../../tofu-licensing" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal"] }

@@ -57,6 +57,22 @@ fn audit_indexed_resident_execution_routes() {
             }
         }
     }
+    // The front host independently checks the durable publication receipt for
+    // this route and refuses checkpoints that require resident execution.
+    let conditional = "/api/v4/research/records/<task_id>/resume";
+    assert!(index["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| { entry["method"] == "POST" && entry["path"] == conditional }));
+    assert!(!is_execution_request(
+        &Method::POST,
+        "/api/v4/research/records/audit-id/resume"
+    ));
+    assert!(refused
+        .iter()
+        .any(|entry| { entry == "POST /api/v4/research/actions/<task_id>/resume" }));
+    eprintln!("Checkpoint-dependent Research recovery: POST {conditional}");
     eprintln!("Resident execution gate admitted ({}):", admitted.len());
     for endpoint in &admitted {
         eprintln!("  {endpoint}");

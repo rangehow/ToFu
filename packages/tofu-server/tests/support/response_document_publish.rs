@@ -52,7 +52,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
     );
     let accepted = json_response(&submitted, 200);
     let attempt_id = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
-    let attempt = read_attempt(&client, 1, attempt_id, false).unwrap();
+    let attempt = read_attempt(&client, 1, attempt_id, true).unwrap();
     let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
     let published_src = workspace.join("result.txt");
     std::fs::write(&published_src, CONTENT).unwrap();

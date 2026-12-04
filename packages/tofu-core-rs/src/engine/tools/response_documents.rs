@@ -93,11 +93,15 @@ pub(in crate::engine) fn specification() -> Value {
             "../../../../../contracts/rich_response_v1.schema.json"
         ))
         .expect("rich response schema");
-        tofu_tools::deep_tools_part2::rich_response_build_tools(&schema)
+        let mut spec = tofu_tools::deep_tools_part2::rich_response_build_tools(&schema)
             .as_array()
             .and_then(|specs| specs.iter().find(|spec| spec["function"]["name"] == NAME))
             .cloned()
-            .expect("publish_response_file tool contract")
+            .expect("publish_response_file tool contract");
+        spec["function"]["description"] = json!(
+            "Publish an existing .txt, .md or .markdown file from this conversation's verified local workspace. Returns a download URL and verified byte count and hash. Never publish private files without user authorization."
+        );
+        spec
     })
     .clone()
 }

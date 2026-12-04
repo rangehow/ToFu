@@ -1223,9 +1223,7 @@ pub(crate) fn require_orchestration_role_claim(
     let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id()
         || !job.tenant_id.is_empty()
-        || job.task_kind != text_role::TASK_KIND
-        || job.payload["contract"] != text_role::CONTRACT
-        || job.payload["runId"] != run_id
+        || !text_role::matches_job(task_id, &job.task_kind, &job.payload)
         || !live_claim_matches(
             database,
             &job,
@@ -1451,10 +1449,12 @@ pub(crate) fn request_cancel(
     if job.user_id != user_id {
         return Ok(None);
     }
-    let orchestration_role = job.task_kind == crate::orchestration::text_role::TASK_KIND
-        && job.payload["contract"] == crate::orchestration::text_role::CONTRACT
-        && crate::orchestration::text_role::run_id(task_id) == job.payload["runId"].as_str();
-    let terminal_role_status = if orchestration_role {
+    let orchestration_role = crate::orchestration::text_role::matches_job(
+        task_id, &job.task_kind, &job.payload,
+    );
+    let terminal_role_status = if orchestration_role
+        && tofu_contracts::orchestration_role_chain::task_identity(task_id).is_none()
+    {
         crate::task_result::orchestration_role_metadata(database, transaction, task_id, user_id)?
             .map(|(status, _)| status)
             .filter(|status| matches!(status.as_str(), "done" | "error" | "aborted"))
@@ -1565,6 +1565,17 @@ pub(crate) struct CompleteRequest<'a> {
 }
 
 pub(crate) fn complete(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: CompleteRequest<'_>,
+) -> io::Result<Vec<u8>> {
+    if request.task_id.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX) {
+        return Err(invalid_input("orchestration role chain jobs finish with graph settlement"));
+    }
+    complete_job(database, transaction, request)
+}
+
+pub(crate) fn complete_job(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: CompleteRequest<'_>,

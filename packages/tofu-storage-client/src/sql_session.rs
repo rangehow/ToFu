@@ -91,6 +91,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
+            orchestration_role_chain: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -131,6 +132,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
+        session.orchestration_role_chain = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationRoleChain"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -146,6 +149,7 @@ struct SqlSession {
     manual_compaction: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
+    orchestration_role_chain: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -290,12 +294,24 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        let is_chain_id = |id: &Value| {
+            id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
+        };
+        let chain_request = payload.get("native_text_role").is_some_and(|role| role["version"] == 2)
+            || payload.contains_key("native_text_role_stop")
+            || ["task_id", "key"].iter().any(|field| payload.get(*field).is_some_and(is_chain_id))
+            || ["native_text_role_entry", "native_text_role_finish", "native_text_role_progress"]
+                .iter().any(|field| payload.get(*field).is_some_and(|body| is_chain_id(&body["task_id"])));
+        if chain_request && !self.orchestration_role_chain {
+            return Ok(refusal("database_unsupported", "SQL Sidecar orchestration role chains are unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
         let role_key = |field: &str| {
-            payload.get(field).and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("orchestration-role:"))
+            payload.get(field).is_some_and(|value| {
+                is_chain_id(value) || value.as_str().is_some_and(|id| id.starts_with("orchestration-role:"))
+            })
         };
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
@@ -306,7 +322,8 @@ impl SessionTransport for SqlSession {
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
             "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
-                || payload.contains_key("native_text_role_finish") => Some("command"),
+                || payload.contains_key("native_text_role_finish")
+                || payload.contains_key("native_text_role_stop") => Some("command"),
             "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,

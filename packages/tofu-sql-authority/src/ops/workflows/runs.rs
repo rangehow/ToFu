@@ -90,7 +90,7 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         || text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY) {
         return protocol("Invalid orchestration text role admission");
     }
-    let role = prepared.map(|value| text_role::prepare(value, &tenant_id)).transpose()?;
+    let role = prepared.map(|value| text_role::prepare(value, &tenant_id, session.backend == "sqlite")).transpose()?;
     let definition = if let Some(role) = &role {
         Some(role.definition)
     } else if let Some(completion) = completion {
@@ -240,6 +240,15 @@ pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         &params![&run_id, user_id, &tenant_id],
     )?;
     let Some(row) = row else { return Ok(json!({"changed": false})) };
+    if payload.get("native_text_role_stop") == Some(&Value::Bool(true)) {
+        if status != "running" || payload.contains_key("native_text_role_entry")
+            || payload.contains_key("native_text_role_finish") || payload.contains_key("final")
+            || payload.contains_key("error")
+        {
+            return protocol("Invalid orchestration role chain stop");
+        }
+        return text_role::stop_chain(session, &run_id, user_id, &tenant_id, &row.text("status"), now);
+    }
     if let Some(body) = payload.get("native_text_role_entry") {
         return text_role::enter(session, &run_id, user_id, &tenant_id, &row.text("status"), &status, payload, body, now);
     }
@@ -655,10 +664,15 @@ pub(super) fn run_delete(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     // Serialize event deletion with transaction-scoped recovery observations.
-    session.fetch_one_for_update(
-        "SELECT id FROM orchestration_runs WHERE id = ? AND user_id = ? AND tenant_id = ?",
+    let row = session.fetch_one_for_update(
+        "SELECT status FROM orchestration_runs WHERE id = ? AND user_id = ? AND tenant_id = ?",
         &params![&run_id, user_id, &tenant_id],
     )?;
+    if tenant_id.is_empty() && row.as_ref().is_some_and(|row| !is_terminal_column(row.get("status")))
+        && text_role::read_cursor(session, &run_id, user_id)?.is_some()
+    {
+        return fail("database_conflict", "Active orchestration role chain requires settlement before deletion");
+    }
     session.execute(
         concat!("DELETE FROM orchestration_run_events ", "WHERE run_id = ? AND user_id = ? AND tenant_id = ?"),
         &params![&run_id, user_id, &tenant_id],

@@ -195,7 +195,7 @@ fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> O
     if payload["expected_version"] != version {
         return Err(conflict());
     }
-    if payload["check_only"] == true {
+    if payload.get("check_only").and_then(Value::as_bool) == Some(true) {
         return if expected == *proposed { Ok(()) } else { Err(conflict()) };
     }
 
@@ -209,7 +209,7 @@ fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> O
             continue;
         }
         if kind != "browser" && !target.is_null()
-            && !payload["nodes"].as_array().is_some_and(|nodes| {
+            && !payload.get("nodes").and_then(Value::as_array).is_some_and(|nodes| {
                 nodes.iter().any(|node| node["id"] == *target)
             })
         {

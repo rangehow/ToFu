@@ -117,96 +117,48 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
     else {
         return fail("database_conflict", "Desktop wait requires the current running conversation attempt");
     };
+    use waits::RegistrationRecord::{Get, Put};
+
     let settings = load(current.get("settings_json"))?;
     let config = load(current.get("config_json"))?;
-    if settings["desktopEnabled"] != true
-        || request.conversation_id.starts_with("worker-")
-        || request.conversation_id.starts_with("coordinator-")
-        || ["projectRole", "conversationRole", "workerBinding", "workerId", "coordinatorId", "project_remote"]
-            .iter()
-            .any(|key| !settings[*key].is_null())
-        || !config["_projectDispatchAdmission"].is_null()
-        || !config["project_remote"].is_null()
-    {
+    if !settings.as_object().is_some_and(|settings| request.permits_conversation(settings, &config)) {
         return fail("database_forbidden", "Desktop wait requires a conversation with its own desktop capability");
     }
-    let Some(agent_id) = request.device["agentId"].as_str() else {
-        return fail("database_forbidden", "Native desktop wait requires a registered desktop device");
-    };
+    let agent_id = request.known_agent().map_err(registration_error)?;
     let digest = format!("{:x}", Sha256::digest(format!("id:{agent_id}")));
-    if request.device["key"] != digest[..32] {
-        return fail("database_protocol_error", "Desktop wait key does not match the device ID");
-    }
-    let node = get(session, tofu_contracts::desktop_pairing::NODES, &format!("{owner}:{agent_id}"))?;
-    if node["value"]["owner"] != owner || node["value"]["nodeId"] != agent_id || node["value"]["state"] != "active" {
-        return fail("database_forbidden", "Native desktop wait requires an owned active desktop registration");
-    }
-    let conversation_id = json!(request.conversation_id);
-    let Some(pointer_key) = waits::pending_key(owner, &request.device["key"], &conversation_id) else {
-        return fail("database_protocol_error", "Invalid desktop wait pending key");
-    };
-    let pointer = get(session, PENDING, &pointer_key)?;
-    let pointer_present = !pointer.is_null();
-    if pointer_present && !waits::record_matches(owner, PENDING, &pointer_key, &pointer["value"]) {
-        return fail("database_integrity", "Desktop wait pointer does not match its registration");
-    }
-    let mut legacy_wait_id = None;
-    if let Some(wait_id) = pointer["value"]["waitId"].as_str() {
-        let key = format!("{owner}:{wait_id}");
-        let row = get(session, WAITS, &key)?;
-        let value = &row["value"];
-        if row.is_null() {
-            // A pre-native writer could have committed the pointer first.
-            legacy_wait_id = Some(wait_id.to_owned());
-        } else {
-            if !waits::record_matches(owner, WAITS, &key, value)
-                || value["conversationId"] != conversation_id
-                || value["device"]["key"] != request.device["key"]
-                || value["device"]["agentId"] != agent_id
-            {
-                return fail("database_integrity", "Desktop wait pointer points to a different registration");
-            }
-            if value["state"] == "pending" {
-                return Ok(json!({"wait":value,"created":false}));
-            }
-        }
-    }
-    let created_at = records::now_ms();
-    let wait_id = legacy_wait_id.unwrap_or_else(|| {
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        format!("dw-{created_at:013}-{}", &nonce[..12])
-    });
-    let wait = json!({
-        "version":1,"owner":owner,"waitId":wait_id,"state":"pending","conversationId":conversation_id,
-        "device":request.device,"reason":request.reason,"createdAt":created_at,
-        "source":{"taskId":task_id,"turnId":request.turn_id},
-        "wake":{
-            "toolsConfig":tofu_contracts::continuation_policy::extract_continuation_tools_config(&config),
-            "overrides":{"desktopEnabled":true,"schedulerEnabled":config["schedulerEnabled"] == true},
+    let created_at = records::now_ms() as u64;
+    request.apply(
+        owner,
+        &config,
+        &digest[..32],
+        created_at,
+        || {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            format!("dw-{created_at:013}-{}", &nonce[..12])
         },
-        "delivery":null,"closedAt":null,"closeReason":null,
-    });
-    put(session, WAITS, &format!("{owner}:{wait_id}"), &wait, &json!(0))?;
-    if pointer["value"]["waitId"] != wait_id {
-        put(
-            session,
-            PENDING,
-            &pointer_key,
-            &json!({
-                "version":1,"owner":owner,"waitId":wait_id,"conversationId":conversation_id,
-                "deviceKey":wait["device"]["key"],
-            }),
-            &if pointer_present { pointer["version"].clone() } else { json!(0) },
-        )?;
-    }
-    Ok(json!({"wait":wait,"created":true}))
+        |operation| match operation {
+            Get(namespace, key) => get(session, namespace, key),
+            Put(namespace, key, value, version) => put(session, namespace, key, value, version),
+        },
+        registration_error,
+    )
+}
+
+fn registration_error(reason: waits::RegistrationRejection) -> crate::error::Failure {
+    use waits::RegistrationRejection::{Forbidden, Integrity, Invalid};
+    let (code, message) = match reason {
+        Forbidden(message) => ("database_forbidden", message),
+        Invalid(message) => ("database_protocol_error", message),
+        Integrity(message) => ("database_integrity", message),
+    };
+    crate::error::Failure::Storage(crate::error::StorageError::new(code, message))
 }
 
 fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     record_get_owned(session, json!({"namespace":namespace,"key":key}).as_object().unwrap())
 }
 
-fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value, version: &Value) -> OpResult<Value> {
+fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value, version: u64) -> OpResult<Value> {
     record_put_owned(
         session,
         json!({

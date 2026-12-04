@@ -140,6 +140,27 @@ pub fn reduce_groups(summaries: &[Value]) -> Value {
     json!({"groups": groups, "needed": true})
 }
 
+/// The candidate must fit synthesis and preserve the planner's entire checked
+/// first-level grouping when it comes from reduction.
+pub fn synthesis_fits(summaries: &[Value], reduced_from: Option<&[Value]>) -> bool {
+    if reduce_groups(summaries)["needed"] != false {
+        return false;
+    }
+    let Some(mapped) = reduced_from else {
+        return true;
+    };
+    let planned = reduce_groups(mapped);
+    planned["groups"].as_array().is_some_and(|groups| {
+        groups.len() == summaries.len()
+            && groups.iter().zip(summaries).all(|(group, summary)| {
+                let expected_ids = group.as_array().into_iter().flatten()
+                    .flat_map(|row| row["paper_ids"].as_array().into_iter().flatten())
+                    .collect::<Vec<_>>();
+                !expected_ids.is_empty() && summary["paper_ids"] == json!(expected_ids)
+            })
+    })
+}
+
 /// Normalize one `reduce` reply; paper ids travel in a deterministic sidecar.
 pub fn reduce_summary(group: &[Value], result: &Value) -> Value {
     let mut paper_ids: Vec<Value> = Vec::new();
@@ -355,6 +376,24 @@ mod tests {
         let step = reduce_groups(&summaries);
         assert_eq!(step["needed"], false);
         assert!(step["groups"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn synthesis_requires_the_entire_planned_reduction_and_a_fit_after_it() {
+        let mapped: Vec<Value> = (0..7)
+            .map(|i| json!({
+                "paper_ids":[format!("p{i}")],
+                "summary":"s".repeat(4_800),
+            }))
+            .collect();
+        let first = json!({"paper_ids":["p0","p1","p2","p3"],"summary":"First group"});
+        let second = json!({"paper_ids":["p4","p5","p6"],"summary":"Second group"});
+        assert!(!synthesis_fits(&mapped, None));
+        assert!(synthesis_fits(&[first.clone(), second.clone()], Some(&mapped)));
+        assert!(!synthesis_fits(std::slice::from_ref(&first), Some(&mapped)));
+        assert!(!synthesis_fits(&[second, first.clone()], Some(&mapped)));
+        let oversized = json!({"paper_ids":["p4","p5","p6"],"summary":"s".repeat(REDUCE_MAX_CHARS)});
+        assert!(!synthesis_fits(&[first, oversized], Some(&mapped)));
     }
 
     #[test]

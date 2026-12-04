@@ -552,6 +552,31 @@ impl ApiStoragePort for Wave3MockStore {
     ) -> Result<Value, RouteStorageError> {
         let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
         match operation {
+            "record.put" if payload.contains_key("channels_approval") => {
+                let approval = &payload["channels_approval"];
+                let item = &approval["item"];
+                let thread = &approval["thread"];
+                let item_id = item["id"].as_str().unwrap();
+                let thread_id = item["thread"].as_str().unwrap();
+                let namespace = "channels.v1".to_owned();
+                let item_key = (namespace.clone(), format!("u{owner}/outbox/{item_id}"));
+                let thread_key = (namespace.clone(), format!("u{owner}/thread/{thread_id}"));
+                let index_key = |position| (namespace.clone(), format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"));
+                let mut records = self.records.lock().unwrap();
+                let item_version = records[&item_key].1;
+                let thread_version = records.get(&thread_key).map_or(0, |(_, version)| *version);
+                let current = index_key(item["queueSeq"].as_u64().unwrap());
+                if approval["item_version"] != item_version || approval["thread_version"] != thread_version || records.contains_key(&current) {
+                    return Err(RouteStorageError::new("database_conflict", "version mismatch", false, None, None));
+                }
+                let version = item_version + 1;
+                let receipt = json!({"key":item_key.1,"version":version});
+                records.insert(item_key, (item.clone(), version));
+                records.insert(thread_key, (thread.clone(), thread_version + 1));
+                records.insert(current, (json!({"itemId":item_id}), 1));
+                records.remove(&index_key(approval["previous_queue_seq"].as_u64().unwrap()));
+                Ok(receipt)
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -1073,6 +1098,14 @@ async fn start_wave3_server(
     store: Arc<Wave3MockStore>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
 ) -> (TestServer, PathBuf, PathBuf) {
+    start_wave3_server_with_execution(store, wake_broker, None).await
+}
+
+async fn start_wave3_server_with_execution(
+    store: Arc<Wave3MockStore>,
+    wake_broker: Option<Arc<ConversationWakeBroker>>,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
@@ -1121,6 +1154,10 @@ async fn start_wave3_server(
         .with_data_dir(&data_dir);
     if let Some(broker) = wake_broker {
         routes = routes.with_wake_broker(broker);
+    }
+
+    if let Some(execution) = execution {
+        routes = routes.with_task_execution(execution);
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3131,4 +3168,81 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     assert!(dr_fall.json()["data"]["quote"]
         .as_str()
         .is_some_and(|q| !q.is_empty()));
+}
+
+#[tokio::test]
+async fn channel_approval_authenticates_owner_and_queues_once_without_proxying() {
+    use tofu_front_host::routes::execution::{TaskExecutionFailure, TaskExecutionPort};
+    #[derive(Default)]
+    struct RecordingWake(AtomicUsize);
+    impl TaskExecutionPort for RecordingWake {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not start a task")
+        }
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            panic!("approval should not stop a task")
+        }
+        fn wake_channel_outbox(&self, owner: i64) -> bool {
+            assert_eq!(owner, 1);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+    }
+    let wake = Arc::new(RecordingWake::default());
+
+    let store = Wave3MockStore::new();
+    let ns = "channels.v1";
+    let thread = "u1/thread/github:org/repo#1";
+    let item = "u1/outbox/ob123";
+    let old = "u1/outbox-active/github:org/repo#1/00000000000000000000-ob123";
+    let new = "u1/outbox-active/github:org/repo#1/00000000000000000009-ob123";
+    store.seed_record(
+        ns,
+        thread,
+        json!({"key":"github:org/repo#1","outboxSeq":8}),
+        4,
+    );
+    store.seed_record(
+        ns,
+        item,
+        json!({
+            "id":"ob123","thread":"github:org/repo#1","state":"draft","queueSeq":0,
+            "text":"Test draft",
+        }),
+        5,
+    );
+    store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
+    let (server, _, _) = start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
+    let path = "/api/v4/channels/outbox/ob123/approve";
+    store.seed_record(ns, new, json!({"itemId":"ob123"}), 1);
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_req(server.addr, "POST", path, &[("Authorization","Bearer tofu_live_owner1")], b""),
+    ).await.unwrap();
+    assert_eq!(blocked.status, 409);
+    assert_eq!(store.get_record(ns, item).unwrap().0["state"], "draft");
+    assert_eq!(store.get_record(ns, thread).unwrap().0["outboxSeq"], 8);
+    store.records.lock().unwrap().remove(&(ns.to_owned(), new.to_owned()));
+    for (token, code) in [
+        ("Bearer tofu_live_noscope", 403),
+        ("Bearer tofu_live_owner2", 404),
+        ("Bearer tofu_live_owner1", 200),
+        ("Bearer tofu_live_owner1", 200),
+    ] {
+        let response = send_req(server.addr, "POST", path, &[("Authorization", token)], b"").await;
+        assert_eq!(response.status, code, "{}", response.json());
+        if code == 200 {
+            assert_eq!(response.json()["data"]["state"], "queued");
+            assert_eq!(response.json()["data"]["decision"]["by"], "owner_settings");
+        }
+    }
+    assert_eq!(store.get_record(ns, item).unwrap().1, 6);
+    assert_eq!(
+        store.get_record(ns, thread).unwrap(),
+        (json!({"key":"github:org/repo#1","outboxSeq":9}), 5)
+    );
+    assert_eq!(store.get_record(ns, new).unwrap().0["itemId"], "ob123");
+    assert!(store.get_record(ns, old).is_none());
+    assert_eq!(wake.0.load(Ordering::SeqCst), 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

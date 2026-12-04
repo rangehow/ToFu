@@ -1034,7 +1034,8 @@ edits. The command writes a private bundle with the base, checkout and landed
 bytes for each overlapping file. Review the three versions in isolation and
 put the merged working contents under `resolved/`, using the original relative
 paths. The bundle also includes automatically carried local edits on affected
-text files, with their computed results already under `resolved/` for review. Verify the resolved checkout before publishing with
+text files, with their computed results already under `resolved/` for review.
+Verify the resolved checkout before publishing with
 `tofu-project-cli land <branch> --into <checkout> --resolution-dir <directory>`.
 
 The manifest binds the target branch and tip, source commit, committed merge

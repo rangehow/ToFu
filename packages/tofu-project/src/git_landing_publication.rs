@@ -353,6 +353,7 @@ fn verify_i18n_tree(root: &Path, tree: &str, env: &HashMap<String, String>) -> P
         )));
     }
     Ok(())
+}
 
 const RESOLUTION_FORMAT: &str = "tofu.landing-resolution/v1";
 
@@ -598,7 +599,7 @@ fn publish(
             "Reconcile generated outputs using their owning build.",
         ));
     }
-    let plan = cl_plan_steps_rust(
+    let mut plan = cl_plan_steps_rust(
         &top,
         head,
         tree,
@@ -608,10 +609,9 @@ fn publish(
         Some(&changes),
         env,
     )?;
-    let mut steps = plan["steps"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| landing_err("Git did not return landing steps"))?;
+    let Value::Array(mut steps) = plan["steps"].take() else {
+        return Err(landing_err("Git did not return landing steps"));
+    };
     let refusals = plan["refusals"]
         .as_array()
         .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
@@ -766,7 +766,7 @@ fn publish(
         index_before: before,
         index_after: hash(&index_bytes),
         prepared_index: encode_b64(&index_bytes),
-        steps: steps.clone(),
+        steps,
     };
     write_atomic(
         &record_path,
@@ -971,6 +971,29 @@ mod tests {
         );
         assert_eq!(git(top, &["diff", "--cached", "--name-only"]), "");
         assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn prepare_keeps_a_compatible_carry_forward_ready_for_review() {
+        let checkout = fixture();
+        let bundle_parent = TempDirGuard::new("tofu-resolution-test-").unwrap();
+        let bundle = bundle_parent.path().join("review");
+        let top = checkout.path();
+        let env = std::env::vars().collect();
+        fs::write(top.join("one.txt"), "first\n2\n3\n4\n5\nlocal\n").unwrap();
+        assert_eq!(
+            prepare_resolution(top, "topic", &bundle, &env).unwrap()["status"],
+            "prepared"
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("resolved/one.txt")).unwrap(),
+            "topic\n2\n3\n4\n5\nlocal\n"
+        );
+        fs::write(bundle.join("resolved/one.txt"), "<<<<<<< checkout\n").unwrap();
+        assert_eq!(
+            land_resolved(top, "topic", &bundle, &env).unwrap()["status"],
+            "refused"
+        );
     }
 
     #[test]

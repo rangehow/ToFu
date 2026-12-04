@@ -27,6 +27,45 @@ fn read_codex_store(config: &Path) -> Option<Value> {
     serde_json::from_slice(&read_private_file(&file, None, cfg!(windows)).ok()?).ok()
 }
 
+fn shared_codex_enabled(config: &Path) -> bool {
+    std::fs::symlink_metadata(config.join("oauth/codex.json.shared-disabled"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DesktopCodexReference {
+    pub node_id: String,
+    pub account_id: String,
+    source_binding: Value,
+}
+
+/// Read the exact desktop login selected in the private, owner-bound store.
+pub fn read_desktop_codex_reference(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    personal_owner: Option<i64>,
+) -> Option<DesktopCodexReference> {
+    if personal_owner != Some(owner) || !shared_codex_enabled(config) {
+        return None;
+    }
+    let stored = read_codex_store(config)?;
+    let checked = codex_shared_validate_reference(&stored["codex_shared_reference"], personal_owner);
+    if checked["ok"] != true || checked["kind"] != "desktop" {
+        return None;
+    }
+    let source = validate_native_codex_source(Some(&stored), owner, tenant, None, true).ok()?;
+    let node_id = checked["agent_id"].as_str()?.to_owned();
+    if node_id.is_empty() {
+        return None;
+    }
+    Some(DesktopCodexReference {
+        node_id,
+        account_id: source["account"].as_str()?.to_owned(),
+        source_binding: source["identity"].clone(),
+    })
+}
+
 /// Read an active legacy Codex login from the existing token store.
 /// A shared reference is only readable with a permitted local CLI location.
 pub fn read_legacy_codex_login(
@@ -47,12 +86,7 @@ pub fn read_legacy_codex_login(
         if personal_owner != Some(owner) {
             return None;
         }
-        let marker = config.join("oauth/codex.json.shared-disabled");
-        let shared_enabled = || {
-            std::fs::symlink_metadata(&marker)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        };
-        if !shared_enabled() {
+        if !shared_codex_enabled(config) {
             return None;
         }
         let checked = codex_shared_validate_reference(reference, personal_owner);
@@ -72,7 +106,7 @@ pub fn read_legacy_codex_login(
         );
         if snapshot["shared_login_issue"] != ""
             || read()?.get("codex_shared_reference") != Some(reference)
-            || !shared_enabled()
+            || !shared_codex_enabled(config)
         {
             return None;
         }

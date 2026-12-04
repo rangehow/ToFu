@@ -1093,6 +1093,12 @@ Sharing a filename or similar code shape is not enough to move behavior into the
   film share a recovery receipt and the per-film subtitle publication lock.
   A concurrent publication changes the source digests and makes the stale
   attempt fail before replacement. The next revision replays a pending receipt.
+  The publisher flushes staged directory links once before attaching the
+  receipt. Recovery verifies every replacement before changing files, then
+  flushes each affected destination and staging directory once before
+  retiring the receipt. An earlier rename found during recovery still needs
+  those directory barriers. A flush failure leaves the journal available to
+  resume safely.
   Native HTTP regen, composition rewrite, and revert return a task receipt
   and use the same owner-scoped polling and cancellation as subtitle revision.
   A rewrite resolves the film's saved model, or the server default when the

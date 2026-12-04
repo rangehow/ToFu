@@ -55387,6 +55387,261 @@ paths:
         documented: true
         owner: routes/api_v1/project.py
         handler: project_upload_archive
+  /api/v4/project/coordination/lifecycle:
+    get:
+      operationId: getProjectFollowUp
+      summary: Read project follow-up
+      tags: [project]
+      parameters: [{name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/project/coordination/lifecycle
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read project follow-up
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: getProjectFollowUp
+    post:
+      operationId: changeProjectFollowUp
+      summary: Change project follow-up
+      tags: [project]
+      parameters: [{name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/project/coordination/lifecycle
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Change project follow-up
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: changeProjectFollowUp
+  /api/v4/projects/dags:
+    post:
+      operationId: admitProjectDag
+      summary: Admit a native project DAG
+      tags: [project]
+      parameters: [{name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/dags
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Admit a native project DAG
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: admitProjectDag
+  /api/v4/projects/dags/verify:
+    post:
+      operationId: verifyProjectDagNode
+      summary: Verify a project DAG node
+      tags: [project]
+      parameters: [{name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/dags/verify
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Verify a project DAG node
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: verifyProjectDagNode
+  /api/v4/projects/topology-board:
+    get:
+      operationId: getProjectsTopologyBoard
+      summary: Read the active project topology
+      tags: [project]
+      parameters: [{name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/topology-board
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the active project topology
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: getProjectsTopologyBoard
+  /api/v4/projects/decisions/{decision_id}/resolve:
+    post:
+      operationId: resolveProjectDecision
+      summary: Resolve a project redline
+      tags: [project]
+      parameters: [{name: decision_id, in: path, required: true, schema: {type: string}}, {name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/decisions/<decision_id>/resolve
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Resolve a project redline
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: resolveProjectDecision
+  /api/v4/projects/memos/{memo_id}/rework:
+    post:
+      operationId: reworkProjectMemo
+      summary: Request project memo rework
+      tags: [project]
+      parameters: [{name: memo_id, in: path, required: true, schema: {type: string}}, {name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/memos/<memo_id>/rework
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Request project memo rework
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: reworkProjectMemo
+  /api/v4/projects/directives/{directive_id}/revoke:
+    post:
+      operationId: revokeProjectDirective
+      summary: Revoke a project directive
+      tags: [project]
+      parameters: [{name: directive_id, in: path, required: true, schema: {type: string}}, {name: project_path, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {type: object}
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+        - bearerAuth: [chat]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/projects/directives/<directive_id>/revoke
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Revoke a project directive
+        tags: [project]
+        scope: chat
+        public: false
+        requiredScopes: [chat]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/projects.rs
+        handler: revokeProjectDirective
   /api/v4/project/coordination:
     get:
       operationId: api_v1_project_brain_v4_project_coordination_read_0_get

@@ -1,0 +1,2030 @@
+#![forbid(unsafe_code)]
+//! Native project-dispatch DAG service: bounded head CAS commits, the
+//! topology-board projection, owner decisions/memos/directives mutations, and
+//! the background sweep that retires stale redline cards and stalled workers.
+//!
+//! Responsibility: own the read–transition–commit loop over
+//! `project.dispatch.*`. Every transition runs in memory (through the pure
+//! `tofu_project` and `tofu_channels_router` state machines) and is published
+//! only inside one `project.dispatch.commit` head CAS transaction. Worker
+//! spawn/abort effects are returned to the caller and are executed **after**
+//! the commit wins, never before.
+//!
+//! Entry points: [`commit_dag_transition_with_cas`], [`topology_board`],
+//! [`resolve_decision`], [`rework_memo`], [`revoke_directive`],
+//! [`sweep_active_projects`], [`spawn_sweeper`].
+//!
+//! Invariants:
+//! - One authority per fact: `task_nodes`/`decisions`/`decision_memos`/
+//!   `scoped_directives` documents are the durable records; the project head
+//!   carries only the active DAG pointer (`dagPump`).
+//! - The head CAS is the only serialization point; there is no distributed
+//!   lock and no second store.
+//! - Retry bound is the contract constant [`MAX_HEAD_CAS_RETRIES`]; timestamps
+//!   are caller-supplied (`now_ms` may be overridden for replay, defaulting to
+//!   the host clock at the HTTP boundary only).
+
+mod runtime;
+pub(crate) use runtime::{admit_dag, verify_dag_node};
+pub use runtime::{settle_dag_worker, WorkerCompletion};
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use tofu_channels_router::router::decision_gate::{
+    pending_owner_decisions, resolve_redline_by_owner, sweep_stale_and_expired_decisions,
+    trigger_optimistic_memo_rework, DecisionLifecycleState, OptimisticDecisionMemo,
+    ProjectLivenessContext, StoredRedlineDecision, TimeoutFallbackAction,
+};
+use tofu_channels_router::router::scoped_directive::{mark_directive_revoked, ScopedDirective};
+use tofu_project::dag_pump::{
+    apply_redline_resolution_to_dag, cancel_directive_subtree, compile_dag_plan,
+    compute_project_context_sha256, evaluate_coordinator_wake_if_settled, on_worker_code_complete,
+    on_worker_verification_failed, on_worker_verified_success, pump_ready_frontier,
+    AbortWorkerCommand, CoordinatorWakeSignal, NodeInputSpec, RedlineNodeResolution,
+    SpawnWorkerCommand, TransitionEffects,
+};
+use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
+use tofu_project::topology_tracker::{
+    build_topology_board_snapshot, mark_worker_running, sweep_stalled_workers, DagTaskNode,
+    TaskNodeState,
+};
+
+use crate::routes::{now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError};
+
+/// Maximum head-CAS publication attempts for one logical transition.
+pub const MAX_HEAD_CAS_RETRIES: usize = 8;
+/// Background liveness Tick for stale-card retirement and stalled workers.
+pub const DISPATCH_SWEEP_TICK: Duration = Duration::from_secs(15);
+
+const HEAD_COLLECTION: &str = "head";
+const HEADS_ROOT_ID: &str = "root";
+const DAG_STATE_KEY: &str = "dagPump";
+const PROJECT_LIFECYCLE: &str = "projectLifecycle";
+/// Head-state key of the last delivered coordinator wake (durable at-most-once).
+const WAKE_MARKER_KEY: &str = "dispatchLastWake";
+const PAGE_ROWS: usize = 64;
+/// The `proposed` directive list is a "recent" projection; the storage page
+/// row bound (an external protocol constant) defines how many rows one page is.
+const RECENT_DIRECTIVE_ROWS: usize = PAGE_ROWS;
+
+// ── Error surface ──────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub enum DispatchError {
+    Invalid(String),
+    NotFound(String),
+    Conflict(String),
+    /// The composition has no resident execution owner for this transition.
+    Unavailable(String),
+    Storage(RouteStorageError),
+}
+
+impl DispatchError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::Unavailable(message) => message.clone(),
+            Self::Storage(error) => error.message.clone(),
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Self::Conflict(_) => true,
+            Self::Storage(error) => error.code == "database_conflict",
+            _ => false,
+        }
+    }
+}
+
+impl From<RouteStorageError> for DispatchError {
+    fn from(error: RouteStorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+// ── Snapshot ───────────────────────────────────────────────────────────────
+
+/// One consistent read of the project dispatch state plus the exact document
+/// versions the CAS commit must fence.
+#[derive(Debug, Clone, Default)]
+pub struct DispatchSnapshot {
+    pub head_revision: i64,
+    pub head_value: Value,
+    pub head_state: Map<String, Value>,
+    pub dag_revision: u64,
+    pub max_parallel_slots: usize,
+    pub nodes: BTreeMap<String, DagTaskNode>,
+    pub node_versions: BTreeMap<String, i64>,
+    pub decisions: BTreeMap<String, StoredRedlineDecision>,
+    pub decision_versions: BTreeMap<String, i64>,
+    pub memos: BTreeMap<String, OptimisticDecisionMemo>,
+    pub memo_versions: BTreeMap<String, i64>,
+    extra_changes: Vec<Value>,
+    pub directives: BTreeMap<String, ScopedDirective>,
+    pub directive_versions: BTreeMap<String, i64>,
+}
+
+impl DispatchSnapshot {
+    /// Active node ids of the current DAG revision (the head pointer).
+    fn active_node_ids(&self) -> BTreeSet<String> {
+        self.head_state
+            .get(DAG_STATE_KEY)
+            .and_then(Value::as_object)
+            .and_then(|dag| dag.get("nodeIds"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Nodes of the active DAG revision only; retired revisions stay durable
+    /// history but never appear on the live board.
+    fn active_nodes(&self) -> BTreeMap<String, DagTaskNode> {
+        let ids = self.active_node_ids();
+        if ids.is_empty() {
+            return self.nodes.clone();
+        }
+        self.nodes
+            .iter()
+            .filter(|(id, _)| ids.contains(*id))
+            .map(|(id, node)| (id.clone(), node.clone()))
+            .collect()
+    }
+
+    /// Publish a new active DAG pointer. Callers own the decision to bump the
+    /// revision; this only records it with the exact node set that is active.
+    pub fn set_dag_head(&mut self, dag_revision: u64, max_parallel_slots: usize, now_ms: i64) {
+        let node_ids: Vec<String> = {
+            let active = self.active_nodes();
+            let mut ids: Vec<String> = if active.is_empty() {
+                self.nodes.keys().cloned().collect()
+            } else {
+                active.keys().cloned().collect()
+            };
+            ids.sort();
+            ids
+        };
+        self.set_dag_head_with_nodes(dag_revision, max_parallel_slots, node_ids, now_ms);
+    }
+
+    /// Record an explicit active node set (used by the revision publisher,
+    /// which knows the compiled topology before its node documents exist).
+    pub fn set_dag_head_with_nodes(
+        &mut self,
+        dag_revision: u64,
+        max_parallel_slots: usize,
+        mut node_ids: Vec<String>,
+        now_ms: i64,
+    ) {
+        node_ids.sort();
+        let dag = json!({
+            "dagRevision": dag_revision,
+            "maxParallelSlots": max_parallel_slots,
+            "nodeIds": node_ids,
+            "updatedAtMs": now_ms,
+        });
+        self.head_state.insert(DAG_STATE_KEY.to_owned(), dag);
+        self.dag_revision = dag_revision;
+        self.max_parallel_slots = max_parallel_slots;
+    }
+}
+
+// ── Storage reads ──────────────────────────────────────────────────────────
+
+fn owner_payload(user_id: i64, project_path: &str) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    payload.insert(
+        "project_path".to_owned(),
+        Value::String(project_path.to_owned()),
+    );
+    payload
+}
+
+/// Document identity charset of the dispatch contract
+/// (`[A-Za-z0-9._:-]{1,256}`). Validated before a write so an invalid id is a
+/// caller error, never a silent rename.
+fn is_dispatch_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The `{owner}:{sha256(project)}:{collection}:` prefix of every child document
+/// key, computed locally so a page's opaque key can be mapped back to its id.
+fn document_key_prefix(user_id: i64, project_path: &str, collection: &str) -> String {
+    format!(
+        "{user_id}:{}:{collection}:",
+        sha256_hex(project_path.as_bytes())
+    )
+}
+
+async fn read_head(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+) -> Result<(i64, Value, Map<String, Value>), DispatchError> {
+    let mut payload = owner_payload(user_id, project_path);
+    payload.insert(
+        "collection".to_owned(),
+        Value::String(HEAD_COLLECTION.to_owned()),
+    );
+    payload.insert("id".to_owned(), Value::String(HEADS_ROOT_ID.to_owned()));
+    let raw = routes.query("project.dispatch.get", payload).await?;
+    if raw.is_null() {
+        return Ok((0, Value::Null, Map::new()));
+    }
+    let version = raw
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|version| *version > 0)
+        .ok_or_else(|| DispatchError::Conflict("Invalid dispatch head version".into()))?;
+    let value = raw.get("value").cloned().unwrap_or(Value::Null);
+    if value["owner"] != user_id || value["projectPath"] != project_path {
+        return Err(DispatchError::Conflict(
+            "Dispatch head ownership mismatch".into(),
+        ));
+    }
+    let state = value
+        .get("state")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    Ok((version, value, state))
+}
+
+/// Ids of every document in one collection, resolved from the opaque page keys.
+async fn list_collection_ids(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    collection: &str,
+) -> Result<Vec<String>, DispatchError> {
+    let prefix = document_key_prefix(user_id, project_path, collection);
+    let mut ids = Vec::new();
+    let mut after_key = String::new();
+    loop {
+        let mut payload = owner_payload(user_id, project_path);
+        payload.insert(
+            "collection".to_owned(),
+            Value::String(collection.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String(String::new()));
+        payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+        payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
+        let page = routes.query("project.dispatch.list", payload).await?;
+        let Some(entries) = page.as_array() else {
+            return Err(DispatchError::Invalid(
+                "Invalid project dispatch page".into(),
+            ));
+        };
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let Some(key) = entry.get("key").and_then(Value::as_str) else {
+                return Err(DispatchError::Invalid(
+                    "Invalid project dispatch page cursor".into(),
+                ));
+            };
+            if let Some(id) = key.strip_prefix(prefix.as_str()) {
+                ids.push(id.to_owned());
+            }
+        }
+        let last = entries
+            .last()
+            .and_then(|entry| entry.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if last.is_empty() || last == after_key {
+            break;
+        }
+        after_key = last.to_owned();
+        if entries.len() < PAGE_ROWS {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+async fn read_document(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    collection: &str,
+    id: &str,
+) -> Result<Option<(i64, Value)>, DispatchError> {
+    let mut payload = owner_payload(user_id, project_path);
+    payload.insert(
+        "collection".to_owned(),
+        Value::String(collection.to_owned()),
+    );
+    payload.insert("id".to_owned(), Value::String(id.to_owned()));
+    let raw = routes.query("project.dispatch.get", payload).await?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let version = raw.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let value = raw.get("value").cloned().unwrap_or(Value::Null);
+    Ok(Some((version, value)))
+}
+
+async fn read_collection<T, F>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    collection: &str,
+    parse: F,
+) -> Result<(BTreeMap<String, T>, BTreeMap<String, i64>), DispatchError>
+where
+    F: Fn(&Value) -> Result<T, String>,
+{
+    let ids = list_collection_ids(routes, user_id, project_path, collection).await?;
+    let mut values = BTreeMap::new();
+    let mut versions = BTreeMap::new();
+    for id in ids {
+        let Some((version, value)) =
+            read_document(routes, user_id, project_path, collection, &id).await?
+        else {
+            continue;
+        };
+        let parsed = parse(&value)
+            .map_err(|error| DispatchError::Invalid(format!("{collection}/{id}: {error}")))?;
+        values.insert(id.clone(), parsed);
+        versions.insert(id, version);
+    }
+    Ok((values, versions))
+}
+
+/// Read one project's dispatch snapshot. All reads are consistent with the
+/// returned head revision as the optimistic snapshot witness.
+pub async fn load_snapshot(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+) -> Result<DispatchSnapshot, DispatchError> {
+    let (head_revision, head_value, head_state) = read_head(routes, user_id, project_path).await?;
+    let (nodes, node_versions) =
+        read_collection(routes, user_id, project_path, "task_nodes", |value| {
+            serde_json::from_value::<DagTaskNode>(value.clone()).map_err(|error| error.to_string())
+        })
+        .await?;
+    let (decisions, decision_versions) =
+        read_collection(routes, user_id, project_path, "decisions", |value| {
+            serde_json::from_value::<StoredRedlineDecision>(value.clone())
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+    let (memos, memo_versions) =
+        read_collection(routes, user_id, project_path, "decision_memos", |value| {
+            serde_json::from_value::<OptimisticDecisionMemo>(value.clone())
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+    let (directives, directive_versions) = read_collection(
+        routes,
+        user_id,
+        project_path,
+        "scoped_directives",
+        |value| {
+            serde_json::from_value::<ScopedDirective>(value.clone())
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await?;
+
+    let dag = head_state
+        .get(DAG_STATE_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let dag_revision = dag.get("dagRevision").and_then(Value::as_u64).unwrap_or(0);
+    let max_parallel_slots = dag
+        .get("maxParallelSlots")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(0);
+
+    Ok(DispatchSnapshot {
+        head_revision,
+        head_value,
+        head_state,
+        dag_revision,
+        max_parallel_slots,
+        nodes,
+        node_versions,
+        decisions,
+        decision_versions,
+        memos,
+        memo_versions,
+        directives,
+        directive_versions,
+        extra_changes: Vec::new(),
+    })
+}
+
+// ── CAS publication ────────────────────────────────────────────────────────
+
+fn doc_change(
+    collection: &str,
+    id: &str,
+    expected_version: i64,
+    value: Value,
+) -> Result<Value, DispatchError> {
+    if !is_dispatch_identity(id) {
+        return Err(DispatchError::Invalid(format!(
+            "Document id '{id}' in '{collection}' is not a valid dispatch identity \
+             ([A-Za-z0-9._:-], 1..=256 chars)"
+        )));
+    }
+    Ok(json!({
+        "collection": collection,
+        "id": id,
+        "expected_version": expected_version,
+        "value": value,
+    }))
+}
+
+fn collect_changes<T>(
+    collection: &str,
+    prev: &BTreeMap<String, T>,
+    next: &BTreeMap<String, T>,
+    versions: &BTreeMap<String, i64>,
+) -> Result<Vec<Value>, DispatchError>
+where
+    T: PartialEq + serde::Serialize,
+{
+    let mut changes = Vec::new();
+    for (id, value) in next {
+        if prev.get(id) == Some(value) {
+            continue;
+        }
+        let expected = versions.get(id).copied().unwrap_or(0);
+        changes.push(doc_change(
+            collection,
+            id,
+            expected,
+            serde_json::to_value(value).map_err(|error| {
+                DispatchError::Invalid(format!("cannot serialize {collection}/{id}: {error}"))
+            })?,
+        )?);
+    }
+    Ok(changes)
+}
+
+fn lifecycle_from_state(state: &Map<String, Value>) -> Result<ProjectLifecycle, DispatchError> {
+    match state.get(PROJECT_LIFECYCLE) {
+        None => Ok(ProjectLifecycle::default()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+            DispatchError::Conflict(format!("Invalid project lifecycle record: {error}"))
+        }),
+    }
+}
+
+pub(crate) async fn admits_new_project_work(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<bool, DispatchError> {
+    let (_, _, state) = read_head(routes, owner, project).await?;
+    Ok(lifecycle_from_state(&state)?.admits_new_work())
+}
+
+async fn legacy_open_assignments(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<Vec<String>, DispatchError> {
+    let (assignments, _) = read_collection(routes, owner, project, "assignments", |value| {
+        Ok(value.clone())
+    })
+    .await?;
+    Ok(assignments
+        .into_iter()
+        .filter_map(|(id, row)| {
+            let closed = row["grant"]["revoked"] == true
+                || row["review"]["decision"] == "reject"
+                || matches!(
+                    row["delivery"]["status"].as_str(),
+                    Some("delivered" | "closed")
+                );
+            (!closed).then_some(id)
+        })
+        .collect())
+}
+
+async fn lifecycle_projection(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    snapshot: &DispatchSnapshot,
+) -> Result<Value, DispatchError> {
+    let lifecycle = lifecycle_from_state(&snapshot.head_state)?;
+    let open_nodes: Vec<_> = snapshot
+        .active_nodes()
+        .into_values()
+        .filter(|node| !node.state.is_terminal())
+        .map(|node| json!({"nodeId": node.node_id, "title": node.title, "state": node.state}))
+        .collect();
+    let open_decisions: Vec<_> = live_redline_decisions(snapshot, now_millis())
+        .into_iter()
+        .map(|decision| decision.decision_id)
+        .collect();
+    let open_assignments =
+        if lifecycle.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived {
+            legacy_open_assignments(routes, owner, project).await?
+        } else {
+            Vec::new()
+        };
+    Ok(json!({
+        "state": lifecycle.display_state(!open_nodes.is_empty() || !open_decisions.is_empty() || !open_assignments.is_empty()),
+        "revision": lifecycle.revision,
+        "dagRevision": snapshot.dag_revision,
+        "reason": lifecycle.reason,
+        "updatedAtMs": lifecycle.updated_at_ms,
+        "acceptsNewWork": lifecycle.admits_new_work(),
+        "openNodes": open_nodes,
+        "openDecisionIds": open_decisions,
+        "openAssignmentIds": open_assignments,
+    }))
+}
+
+pub(crate) async fn project_lifecycle(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+) -> Result<Value, DispatchError> {
+    lifecycle_projection(
+        routes,
+        user_id,
+        project_path,
+        &load_snapshot(routes, user_id, project_path).await?,
+    )
+    .await
+}
+
+pub(crate) async fn office_project_follow_up(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<Value, DispatchError> {
+    let (_, _, head) = read_head(routes, owner, project).await?;
+    let lifecycle = lifecycle_from_state(&head)?;
+    if lifecycle.state != tofu_project::project_lifecycle::ProjectFollowUp::Archived {
+        return Ok(json!(lifecycle.display_state(false)));
+    }
+    Ok(project_lifecycle(routes, owner, project).await?["state"].clone())
+}
+
+pub(crate) struct FollowUpChange<'a> {
+    pub action: FollowUpAction,
+    pub expected_revision: u64,
+    pub reason: &'a str,
+    pub command_id: &'a str,
+    pub delegated: Option<DelegatedFollowUp<'a>>,
+}
+
+pub(crate) struct DelegatedFollowUp<'a> {
+    conversation: &'a str,
+    turn: &'a str,
+    tenant: Option<&'a str>,
+    evidence_revision: Option<u64>,
+}
+
+pub async fn router_project_follow_up(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    turn: &str,
+    tenant: Option<&str>,
+    arguments: &Value,
+) -> Result<Value, DispatchError> {
+    let raw_path = arguments["projectPath"].as_str().unwrap_or_default();
+    let project =
+        tofu_channels_router::router::scoped_directive::normalize_exact_project_path(raw_path)
+            .map_err(DispatchError::Invalid)?;
+    if crate::routes::projects::coordinator_conversation_id(routes, owner, &project)
+        .await
+        .is_none()
+    {
+        return Err(DispatchError::NotFound(
+            "Owned project coordinator unavailable".into(),
+        ));
+    }
+    if arguments["action"] == "get" {
+        if !crate::routes::router::allows_project_follow_up(routes, owner, conversation, tenant)
+            .await
+        {
+            return Err(DispatchError::Conflict(
+                "Current owner delegation does not authorize project follow-up".into(),
+            ));
+        }
+        return project_lifecycle(routes, owner, &project).await;
+    }
+    let action = serde_json::from_value(arguments["action"].clone())
+        .map_err(|_| DispatchError::Invalid("Invalid project lifecycle action".into()))?;
+    let required = |field: &str, max: usize| {
+        arguments[field]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().count() <= max)
+            .ok_or_else(|| DispatchError::Invalid(format!("{field} is required")))
+    };
+    let expected_revision = arguments["expectedRevision"]
+        .as_u64()
+        .ok_or_else(|| DispatchError::Invalid("expectedRevision is required".into()))?;
+    change_project_lifecycle(
+        routes,
+        owner,
+        &project,
+        FollowUpChange {
+            action,
+            expected_revision,
+            reason: required("reason", 4096)?,
+            command_id: required("idempotencyKey", 256)?,
+            delegated: Some(DelegatedFollowUp {
+                conversation,
+                turn,
+                tenant,
+                evidence_revision: arguments["evidenceDagRevision"].as_u64(),
+            }),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn change_project_lifecycle(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    change: FollowUpChange<'_>,
+) -> Result<Value, DispatchError> {
+    let (
+        FollowUpChange {
+            action,
+            expected_revision,
+            reason,
+            command_id,
+            delegated,
+        },
+        now_ms,
+    ) = (change, now_millis());
+    // The receipt is scoped to the project and preserves the original state
+    // transition even after a later pause or restore.
+    let event_id = format!("lifecycle:{}", sha256_hex(command_id.as_bytes()));
+    let actor = delegated.as_ref().map(|source| json!({
+        "conversationId": source.conversation, "turnId": source.turn, "evidenceDagRevision": source.evidence_revision,
+    })).unwrap_or(json!("owner"));
+    let event_input = json!({"fromRevision": expected_revision, "target": action.target(), "reason": reason, "actor": actor});
+    for _ in 0..MAX_HEAD_CAS_RETRIES {
+        let snapshot = load_snapshot(routes, user_id, project_path).await?;
+        if let Some((_version, event)) =
+            read_document(routes, user_id, project_path, "lifecycle_events", &event_id).await?
+        {
+            if event.get("input") != Some(&event_input) {
+                return Err(DispatchError::Conflict(
+                    "This request key already names a different lifecycle change".into(),
+                ));
+            }
+            return lifecycle_projection(routes, user_id, project_path, &snapshot).await;
+        }
+        if let Some(source) = &delegated {
+            if action == FollowUpAction::Resume
+                || !crate::routes::router::allows_project_follow_up(
+                    routes,
+                    user_id,
+                    source.conversation,
+                    source.tenant,
+                )
+                .await
+            {
+                return Err(DispatchError::Conflict(
+                    "Current owner delegation does not authorize this project action".into(),
+                ));
+            }
+            if action == FollowUpAction::Archive {
+                let nodes = snapshot.active_nodes();
+                if source.evidence_revision != Some(snapshot.dag_revision)
+                    || nodes.is_empty()
+                    || !nodes
+                        .values()
+                        .all(|node| matches!(node.state, TaskNodeState::Succeeded { .. }))
+                    || !legacy_open_assignments(routes, user_id, project_path)
+                        .await?
+                        .is_empty()
+                    || snapshot.decisions.values().any(|decision| {
+                        matches!(decision.state, DecisionLifecycleState::PendingOwner { .. })
+                    })
+                {
+                    return Err(DispatchError::Conflict("Autonomous archival requires a current, fully verified DAG with no open decisions".into()));
+                }
+            }
+        }
+        let current = lifecycle_from_state(&snapshot.head_state)?;
+        if current.revision != expected_revision {
+            return Err(DispatchError::Conflict(
+                "Project follow-up state changed. Reload it before retrying.".into(),
+            ));
+        }
+        let lifecycle = ProjectLifecycle {
+            state: action.target(),
+            revision: current.revision.checked_add(1).ok_or_else(|| {
+                DispatchError::Conflict("Project lifecycle revision exhausted".into())
+            })?,
+            reason: reason.to_owned(),
+            updated_at_ms: now_ms,
+            evidence_turn_id: delegated.as_ref().map(|source| source.turn.to_owned()),
+        };
+        let mut next = snapshot;
+        let mut payload = owner_payload(user_id, project_path);
+        payload.insert("expected_revision".into(), json!(next.head_revision));
+        next.head_state
+            .insert(PROJECT_LIFECYCLE.into(), json!(lifecycle));
+        payload.insert("head".into(), json!(next.head_state));
+        payload.insert(
+            "changes".into(),
+            json!([doc_change(
+                "lifecycle_events",
+                &event_id,
+                0,
+                json!({"input": event_input, "projectLifecycle": lifecycle, "actor": actor}),
+            )?]),
+        );
+        // The event's unique key plus the head CAS are the durable replay
+        // fence. Each retry may carry a different head revision.
+        match routes
+            .command("project.dispatch.commit", payload, None)
+            .await
+        {
+            Ok(_) => return lifecycle_projection(routes, user_id, project_path, &next).await,
+            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(DispatchError::Conflict(
+        "A concurrent project update prevented the follow-up change".into(),
+    ))
+}
+
+/// The execution owner's command surface for DAG transition effects. The host
+/// never creates sessions itself; a composition that owns resident execution
+/// attaches this port. Implementations must be idempotent on
+/// `SpawnWorkerCommand::spawn_idempotency_key` because a lost HTTP response can
+/// replay the same committed transition.
+pub enum WorkerProbe {
+    Unknown,
+    Active,
+    Settled { success: bool, detail: String },
+}
+
+pub trait DispatchEffectPort: Send + Sync + 'static {
+    fn probe_worker(&self, _owner: i64, _conversation: &str) -> Result<WorkerProbe, String> {
+        Ok(WorkerProbe::Unknown)
+    }
+    fn wake_coordinator(
+        &self,
+        _owner: i64,
+        _project: &str,
+        _conversation: &str,
+        _key: &str,
+        _brief: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn abort_worker(
+        &self,
+        owner_user_id: i64,
+        project_path: &str,
+        command: &AbortWorkerCommand,
+    ) -> Result<(), String>;
+    fn spawn_worker(
+        &self,
+        owner_user_id: i64,
+        project_path: &str,
+        command: &SpawnWorkerCommand,
+    ) -> Result<(), String>;
+}
+
+/// What the host actually executed after a commit won.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectReport {
+    pub aborted: Vec<String>,
+    pub spawned: Vec<String>,
+    pub wake: Option<String>,
+    pub wake_target: Option<String>,
+    pub errors: Vec<String>,
+}
+
+impl EffectReport {
+    pub fn is_empty(&self) -> bool {
+        self.aborted.is_empty()
+            && self.spawned.is_empty()
+            && self.wake.is_none()
+            && self.errors.is_empty()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "aborted": self.aborted,
+            "spawned": self.spawned,
+            "wake": self.wake,
+            "wakeTarget": self.wake_target,
+            "errors": self.errors,
+        })
+    }
+}
+
+/// Durable identity of one wake, used to deliver it at most once per DAG
+/// revision even when the same transition is replayed after a lost response.
+fn wake_marker_key(signal: &CoordinatorWakeSignal) -> String {
+    match signal {
+        CoordinatorWakeSignal::DagAllTerminal { dag_revision, .. } => {
+            format!("dag_all_terminal:r{dag_revision}")
+        }
+        CoordinatorWakeSignal::NodeExhaustedRetries {
+            dag_revision,
+            failed_node_id,
+            ..
+        } => format!("node_exhausted_retries:r{dag_revision}:{failed_node_id}"),
+    }
+}
+
+fn wake_reason(signal: &CoordinatorWakeSignal) -> String {
+    match signal {
+        CoordinatorWakeSignal::DagAllTerminal { .. } => "dag_all_terminal".to_owned(),
+        CoordinatorWakeSignal::NodeExhaustedRetries { failed_node_id, .. } => {
+            format!("node_exhausted_retries:{failed_node_id}")
+        }
+    }
+}
+
+/// Execute a committed transition's effects. The caller must invoke this only
+/// after [`commit_with_cas_inner`] returned `Ok`; the function itself cannot
+/// observe the commit, so the ordering lives in the one wrapper below.
+///
+/// Order is contractual: aborts free worker slots first, spawns fill them next,
+/// and the coordinator wake is delivered last so the L1 sees the settled state.
+pub async fn apply_transition_effects(
+    routes: &NativeRoutes,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    user_id: i64,
+    project_path: &str,
+    effects: TransitionEffects,
+) -> EffectReport {
+    let TransitionEffects {
+        spawn_commands,
+        abort_commands,
+        coordinator_wake,
+    } = effects;
+    let mut report = EffectReport::default();
+    if !abort_commands.is_empty() || !spawn_commands.is_empty() {
+        match port.clone() {
+            Some(port) => {
+                let owner = user_id;
+                let project = project_path.to_owned();
+                let joined = tokio::task::spawn_blocking(move || {
+                    let mut report = EffectReport::default();
+                    let mut aborted: BTreeSet<String> = BTreeSet::new();
+                    for command in &abort_commands {
+                        if !aborted.insert(command.worker_conv_id.clone()) {
+                            continue;
+                        }
+                        match port.abort_worker(owner, &project, command) {
+                            Ok(()) => report.aborted.push(command.worker_conv_id.clone()),
+                            Err(error) => report
+                                .errors
+                                .push(format!("abort worker {}: {error}", command.node_id)),
+                        }
+                    }
+                    let mut spawned: BTreeSet<String> = BTreeSet::new();
+                    for command in &spawn_commands {
+                        if !spawned.insert(command.spawn_idempotency_key.clone()) {
+                            continue;
+                        }
+                        match port.spawn_worker(owner, &project, command) {
+                            Ok(()) => report.spawned.push(command.spawn_idempotency_key.clone()),
+                            Err(error) => report
+                                .errors
+                                .push(format!("spawn worker {}: {error}", command.node_id)),
+                        }
+                    }
+                    report
+                })
+                .await;
+                match joined {
+                    Ok(applied) => report = applied,
+                    Err(error) => report
+                        .errors
+                        .push(format!("dispatch effect worker task failed: {error}")),
+                }
+            }
+            None => {
+                for command in &abort_commands {
+                    report.errors.push(format!(
+                        "dispatch_effect_port_unavailable: cannot abort worker {} for node {}",
+                        command.worker_conv_id, command.node_id
+                    ));
+                }
+                for command in &spawn_commands {
+                    report.errors.push(format!(
+                        "dispatch_effect_port_unavailable: cannot spawn worker for node {} (key {})",
+                        command.node_id, command.spawn_idempotency_key
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(signal) = coordinator_wake {
+        let reason = wake_reason(&signal);
+        match crate::routes::projects::coordinator_conversation_id(routes, user_id, project_path)
+            .await
+        {
+            Some(conversation_id) => {
+                // At most one delivery per DAG revision: the commit wrapper
+                // records `dispatchLastWake`, so a replay is silent. The SSE
+                // broker wakes a live coordinator and the push hub a
+                // reconnecting one; both read the materialized DAG.
+                let key = format!(
+                    "dag-wake:{}",
+                    sha256_hex(
+                        format!("{user_id}\0{project_path}\0{}", wake_marker_key(&signal))
+                            .as_bytes(),
+                    )
+                );
+                let brief = format!(
+                    "Project dispatch recorded {reason}. Read the committed topology board and act on its evidence."
+                );
+                let Some(port) = port else {
+                    report
+                        .errors
+                        .push("dispatch_effect_port_unavailable: coordinator wake".into());
+                    return report;
+                };
+                let target = conversation_id.clone();
+                let project = project_path.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    port.wake_coordinator(user_id, &project, &target, &key, &brief)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {
+                        routes.notify_conv_changed(user_id, &conversation_id, None, false);
+                        report.wake = Some(reason);
+                        report.wake_target = Some(conversation_id);
+                    }
+                    Ok(Err(error)) => report.errors.push(format!("coordinator wake: {error}")),
+                    Err(error) => report
+                        .errors
+                        .push(format!("coordinator wake task: {error}")),
+                }
+            }
+            None => {
+                // An unbound project has no L1 conversation to wake; the durable
+                // terminal state stays readable from the topology board.
+                report.wake = Some(reason);
+            }
+        }
+    }
+    report
+}
+
+async fn commit_with_cas_inner<F, T>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    mut transition: F,
+    command_id: Option<String>,
+) -> Result<(T, DispatchSnapshot, TransitionEffects), DispatchError>
+where
+    F: FnMut(&mut DispatchSnapshot) -> Result<(T, TransitionEffects), DispatchError>,
+{
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let snapshot = load_snapshot(routes, user_id, project_path).await?;
+        let mut next = snapshot.clone();
+        let (outcome, mut effects) = transition(&mut next)?;
+        runtime::bind_worker_attempts(&mut next, &effects, user_id)?;
+        if let Some(signal) = &effects.coordinator_wake {
+            let marker = wake_marker_key(signal);
+            let already_delivered = next
+                .head_state
+                .get(WAKE_MARKER_KEY)
+                .and_then(Value::as_str)
+                .is_some_and(|last| last == marker);
+            if already_delivered {
+                // The durable marker proves this exact wake was delivered by
+                // an earlier successful commit; a replay must not repeat it.
+                effects.coordinator_wake = None;
+            } else {
+                next.head_state
+                    .insert(WAKE_MARKER_KEY.to_owned(), Value::String(marker));
+            }
+        }
+
+        let mut changes = collect_changes(
+            "task_nodes",
+            &snapshot.nodes,
+            &next.nodes,
+            &snapshot.node_versions,
+        )?;
+        changes.extend(collect_changes(
+            "decisions",
+            &snapshot.decisions,
+            &next.decisions,
+            &snapshot.decision_versions,
+        )?);
+        changes.extend(collect_changes(
+            "decision_memos",
+            &snapshot.memos,
+            &next.memos,
+            &snapshot.memo_versions,
+        )?);
+        changes.extend(collect_changes(
+            "scoped_directives",
+            &snapshot.directives,
+            &next.directives,
+            &snapshot.directive_versions,
+        )?);
+
+        let mut payload = owner_payload(user_id, project_path);
+        payload.insert(
+            "expected_revision".to_owned(),
+            Value::from(snapshot.head_revision),
+        );
+        runtime::persist_effects(routes, user_id, project_path, &mut next, &effects).await?;
+        changes.extend(std::mem::take(&mut next.extra_changes));
+        payload.insert("head".to_owned(), json!(next.head_state));
+        payload.insert("changes".to_owned(), Value::Array(changes.clone()));
+
+        // No-op transitions (a sweep Tick with nothing to retire, a repeated
+        // idempotent resolution) never publish a head revision: the durable
+        // state is already exactly what the transition produced.
+        if changes.is_empty()
+            && !snapshot.head_value.is_null()
+            && next.head_state == snapshot.head_state
+        {
+            // The durable state already equals the transition's output. Effects
+            // are still delivered: a replayed spawn must reach the idempotent
+            // execution port even when no new revision is published.
+            return Ok((outcome, next, effects));
+        }
+
+        match routes
+            .command(
+                "project.dispatch.commit",
+                payload,
+                command_id.clone().map(|id| format!("{id}:{attempt}")),
+            )
+            .await
+        {
+            Ok(_) => return Ok((outcome, next, effects)),
+            Err(error) if error.code == "database_conflict" && attempt < MAX_HEAD_CAS_RETRIES => {
+                // Deterministic bounded backoff: attempt-indexed milliseconds,
+                // no clock read and no random jitter.
+                tokio::time::sleep(Duration::from_millis(3 * attempt as u64)).await;
+            }
+            Err(error) if error.code == "database_conflict" => {
+                return Err(DispatchError::Conflict(format!(
+                    "Head CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts: {}",
+                    error.message
+                )));
+            }
+            Err(error) => return Err(DispatchError::Storage(error)),
+        }
+    }
+}
+
+/// Read → in-memory transition → single head-CAS commit, retried on a
+/// concurrent head or document version change. Effects are returned to the
+/// caller and must be applied only after this function succeeds.
+pub async fn commit_dag_transition_with_cas<F, T>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    mut transition: F,
+    command_id: Option<String>,
+) -> Result<(T, DispatchSnapshot), DispatchError>
+where
+    F: FnMut(&mut DispatchSnapshot) -> Result<T, DispatchError>,
+{
+    let (outcome, snapshot, _effects) = commit_with_cas_inner(
+        routes,
+        user_id,
+        project_path,
+        |snapshot| {
+            let outcome = transition(snapshot)?;
+            Ok((
+                outcome,
+                TransitionEffects {
+                    spawn_commands: Vec::new(),
+                    abort_commands: Vec::new(),
+                    coordinator_wake: None,
+                },
+            ))
+        },
+        command_id,
+    )
+    .await?;
+    Ok((outcome, snapshot))
+}
+
+/// The production transition: commit first, then execute the effects through
+/// the composed port. A commit failure (including an exhausted CAS retry loop)
+/// returns before any effect is touched.
+pub async fn commit_dag_transition_with_effects<F, T>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    transition: F,
+    command_id: Option<String>,
+) -> Result<(T, DispatchSnapshot, EffectReport), DispatchError>
+where
+    F: FnMut(&mut DispatchSnapshot) -> Result<(T, TransitionEffects), DispatchError>,
+{
+    let (outcome, snapshot, _) =
+        commit_with_cas_inner(routes, user_id, project_path, transition, command_id).await?;
+    let report = runtime::replay_effects(routes, port, user_id, project_path, &snapshot).await;
+    Ok((outcome, snapshot, report))
+}
+
+/// Publish one compiled DAG revision: the append-only
+/// `dag_revisions` record (`rev:{dag_revision:08}`) and the head's active
+/// pointer move in the same head-CAS commit. The caller is the compile/reconcile
+/// owner (the resident harness); the permutation of node documents is written by
+/// the same caller through [`commit_dag_transition_with_cas`].
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_dag_revision(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    dag_revision: u64,
+    node_ids: &[String],
+    max_parallel_slots: usize,
+    source_directive_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Value, DispatchError> {
+    let revision_id = format!("rev:{dag_revision:08}");
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let snapshot = load_snapshot(routes, user_id, project_path).await?;
+        let existing =
+            read_document(routes, user_id, project_path, "dag_revisions", &revision_id).await?;
+        let expected_version = existing.as_ref().map(|(version, _)| *version).unwrap_or(0);
+
+        let mut next = snapshot.clone();
+        next.set_dag_head_with_nodes(dag_revision, max_parallel_slots, node_ids.to_vec(), now_ms);
+        let record = json!({
+            "revision": dag_revision,
+            "projectPath": project_path,
+            "nodeIds": node_ids,
+            "maxParallelSlots": max_parallel_slots,
+            "sourceDirectiveId": source_directive_id,
+            "compiledAtMs": now_ms,
+        });
+        // A revision is immutable once published: an identical republish is an
+        // idempotent no-op, a different payload under the same number is a
+        // caller bug, never an overwrite.
+        if let Some((_, existing_value)) = &existing {
+            let same_identity = [
+                "revision",
+                "projectPath",
+                "nodeIds",
+                "maxParallelSlots",
+                "sourceDirectiveId",
+            ]
+            .iter()
+            .all(|key| existing_value.get(*key) == record.get(*key));
+            if same_identity {
+                return Ok(json!({
+                    "revision": dag_revision,
+                    "revisionId": revision_id,
+                    "projectPath": project_path,
+                    "headRevision": snapshot.head_revision,
+                    "replayed": true,
+                }));
+            }
+            return Err(DispatchError::Conflict(format!(
+                "DAG revision {dag_revision} is already published with different content"
+            )));
+        }
+        let mut payload_changes = vec![doc_change(
+            "dag_revisions",
+            &revision_id,
+            expected_version,
+            record,
+        )?];
+        let mut payload = owner_payload(user_id, project_path);
+        payload.insert(
+            "expected_revision".to_owned(),
+            Value::from(snapshot.head_revision),
+        );
+        payload.insert("head".to_owned(), json!(next.head_state));
+        payload.insert(
+            "changes".to_owned(),
+            Value::Array(std::mem::take(&mut payload_changes)),
+        );
+        match routes
+            .command("project.dispatch.commit", payload, None)
+            .await
+        {
+            Ok(_) => {
+                return Ok(json!({
+                    "revision": dag_revision,
+                    "revisionId": revision_id,
+                    "projectPath": project_path,
+                    "headRevision": snapshot.head_revision + 1,
+                }));
+            }
+            Err(error) if error.code == "database_conflict" && attempt < MAX_HEAD_CAS_RETRIES => {
+                tokio::time::sleep(Duration::from_millis(3 * attempt as u64)).await;
+            }
+            Err(error) if error.code == "database_conflict" => {
+                return Err(DispatchError::Conflict(format!(
+                    "DAG revision CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts"
+                )));
+            }
+            Err(error) => return Err(DispatchError::Storage(error)),
+        }
+    }
+}
+
+// ── Projections ────────────────────────────────────────────────────────────
+
+fn terminal_node_ids(nodes: &BTreeMap<String, DagTaskNode>) -> BTreeSet<String> {
+    nodes
+        .values()
+        .filter(|node| node.state.is_terminal())
+        .map(|node| node.node_id.clone())
+        .collect()
+}
+
+/// Deterministic fingerprint of the project's durable execution context. L1
+/// proposals bind their redline card to this value; the sweeper invalidates a
+/// card when the fingerprint no longer matches (nodes added/removed/spec-
+/// changed or the active directive set changed).
+pub fn project_context_sha256(snapshot: &DispatchSnapshot) -> String {
+    compute_project_context_sha256(snapshot.dag_revision, &snapshot.nodes)
+}
+
+/// Live redline cards for the Studio inbox. A card is live only while it is
+/// `PendingOwner`, unexpired, still on the current DAG revision, still bound to
+/// the current context fingerprint, and its node is not terminal. This is a
+/// read-time projection of the same rules the sweeper persists, so the UI
+/// never renders a zombie question between ticks.
+pub fn live_redline_decisions(
+    snapshot: &DispatchSnapshot,
+    now_ms: i64,
+) -> Vec<StoredRedlineDecision> {
+    let terminals = terminal_node_ids(&snapshot.nodes);
+    let context = project_context_sha256(snapshot);
+    pending_owner_decisions(&snapshot.decisions, now_ms)
+        .into_iter()
+        .filter(|decision| decision.expected_dag_revision == snapshot.dag_revision)
+        .filter(|decision| decision.context_sha256 == context)
+        // A retired node (including one cancelled by a revoked directive) has
+        // no live branch to decide any more.
+        .filter(|decision| snapshot.nodes.contains_key(&decision.task_node_id))
+        .filter(|decision| !terminals.contains(&decision.task_node_id))
+        .cloned()
+        .collect()
+}
+
+fn project_liveness_context(snapshot: &DispatchSnapshot) -> ProjectLivenessContext {
+    // Directive revocation is expressed per node: the revoke commit cancels
+    // the directive's nodes in the same transaction, so the node-terminal rule
+    // retires exactly those cards. A project-wide "some directive was revoked"
+    // flag would over-invalidate unrelated cards.
+    ProjectLivenessContext {
+        current_dag_revision: snapshot.dag_revision,
+        context_sha256: project_context_sha256(snapshot),
+        revoked_current_directive: false,
+        terminal_node_ids: terminal_node_ids(&snapshot.nodes),
+    }
+}
+
+fn board_value(snapshot: &DispatchSnapshot) -> Value {
+    let active = snapshot.active_nodes();
+    let slots = if snapshot.max_parallel_slots == 0 {
+        active.len().max(1)
+    } else {
+        snapshot.max_parallel_slots
+    };
+    let board = build_topology_board_snapshot(snapshot.dag_revision, &active, slots);
+    serde_json::to_value(&board).unwrap_or(Value::Null)
+}
+
+/// `GET /api/v4/projects/topology-board`.
+pub async fn topology_board(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    now_ms: i64,
+) -> Result<Value, DispatchError> {
+    let snapshot = load_snapshot(routes, user_id, project_path).await?;
+    let mut recent: Vec<&ScopedDirective> = snapshot.directives.values().collect();
+    recent.sort_by(|left, right| {
+        right
+            .created_at_ms
+            .cmp(&left.created_at_ms)
+            .then_with(|| left.directive_id.cmp(&right.directive_id))
+    });
+    let recent: Vec<&ScopedDirective> = recent
+        .into_iter()
+        .filter(|directive| directive.revoked_at_ms.is_none())
+        .take(RECENT_DIRECTIVE_ROWS)
+        .collect();
+    let active_memos: Vec<&OptimisticDecisionMemo> = snapshot
+        .memos
+        .values()
+        .filter(|memo| {
+            matches!(
+                memo.status,
+                tofu_channels_router::router::decision_gate::MemoStatus::ActiveDefaultApplied
+            )
+        })
+        .collect();
+    Ok(json!({
+        "topology": board_value(&snapshot),
+        "activeRedlineInbox": live_redline_decisions(&snapshot, now_ms),
+        "optimisticMemos": active_memos,
+        "recentDirectives": recent,
+        "projectPath": project_path,
+        "dagRevision": snapshot.dag_revision,
+        "contextSha256": project_context_sha256(&snapshot),
+    }))
+}
+
+// ── Owner mutations ────────────────────────────────────────────────────────
+
+fn resolution_for_option(
+    decision: &StoredRedlineDecision,
+    chosen_option_id: &str,
+) -> Result<RedlineNodeResolution, DispatchError> {
+    let option = decision
+        .options
+        .iter()
+        .find(|option| option.option_id == chosen_option_id)
+        .ok_or_else(|| {
+            DispatchError::Invalid(format!(
+                "Option '{chosen_option_id}' is not valid for decision '{}'",
+                decision.decision_id
+            ))
+        })?;
+    Ok(RedlineNodeResolution::ProceedWithOption {
+        chosen_label: option.label.clone(),
+    })
+}
+
+/// `POST /api/v4/projects/decisions/{decision_id}/resolve`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_decision(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    decision_id: &str,
+    chosen_option_id: &str,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Result<Value, DispatchError> {
+    let Some(port) = port else {
+        return Err(DispatchError::Unavailable(
+            "dispatch_effect_port_unavailable: resolving a redline resumes DAG workers, which              needs the resident execution owner"
+                .to_owned(),
+        ));
+    };
+    let decision_id = decision_id.to_owned();
+    let chosen = chosen_option_id.to_owned();
+    let (decision, snapshot, effect_report) = commit_dag_transition_with_effects(
+        routes,
+        user_id,
+        project_path,
+        Some(port),
+        |snapshot| {
+            let decision =
+                resolve_redline_by_owner(&mut snapshot.decisions, &decision_id, &chosen, now_ms)
+                    .map_err(|error| {
+                        if error.contains("not found") {
+                            DispatchError::NotFound(error)
+                        } else if error.contains("no longer pending") || error.contains("expired") {
+                            DispatchError::Conflict(error)
+                        } else {
+                            DispatchError::Invalid(error)
+                        }
+                    })?;
+            let resolution = resolution_for_option(&decision, &chosen)?;
+            let slots = usize::MAX;
+            let effects = apply_redline_resolution_to_dag(
+                project_path,
+                snapshot.dag_revision,
+                &mut snapshot.nodes,
+                &decision.task_node_id,
+                resolution,
+                slots,
+                now_ms,
+            )
+            .map_err(|error| DispatchError::Invalid(format!("DAG resolution failed: {error}")))?;
+            Ok((decision, effects))
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({
+        "decision": decision,
+        "effects": effect_report.to_json(),
+        "topology": board_value(&snapshot),
+        "projectPath": project_path,
+    }))
+}
+
+/// `POST /api/v4/projects/memos/{memo_id}/rework`.
+#[allow(clippy::too_many_arguments)]
+pub async fn rework_memo(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    memo_id: &str,
+    chosen_option_id: &str,
+    source_router_conv_id: String,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Result<Value, DispatchError> {
+    let memo_id = memo_id.to_owned();
+    let chosen = chosen_option_id.to_owned();
+    let (directive, snapshot, _effect_report) = commit_dag_transition_with_effects(
+        routes,
+        user_id,
+        project_path,
+        port,
+        |snapshot| {
+            let directive = trigger_optimistic_memo_rework(
+                &mut snapshot.memos,
+                &memo_id,
+                &chosen,
+                source_router_conv_id.clone(),
+                now_ms,
+            )
+            .map_err(|error| {
+                if error.contains("not found") {
+                    DispatchError::NotFound(error)
+                } else {
+                    DispatchError::Conflict(error)
+                }
+            })?;
+            snapshot
+                .directives
+                .insert(directive.directive_id.clone(), directive.clone());
+            Ok((
+                directive,
+                TransitionEffects {
+                    spawn_commands: Vec::new(),
+                    abort_commands: Vec::new(),
+                    coordinator_wake: None,
+                },
+            ))
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({
+        "directive": directive,
+        "memo": snapshot.memos.get(memo_id.as_str()),
+        "projectPath": project_path,
+    }))
+}
+
+/// `POST /api/v4/projects/directives/{directive_id}/revoke`.
+#[allow(clippy::too_many_arguments)]
+pub async fn revoke_directive(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    directive_id: &str,
+    reason: &str,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Result<Value, DispatchError> {
+    let Some(port) = port else {
+        return Err(DispatchError::Unavailable(
+            "dispatch_effect_port_unavailable: revoking a directive cancels and re-pumps its              nodes, which needs the resident execution owner"
+                .to_owned(),
+        ));
+    };
+    let directive_id = directive_id.to_owned();
+    let reason = reason.to_owned();
+    let (receipt, snapshot, effect_report) = commit_dag_transition_with_effects(
+        routes,
+        user_id,
+        project_path,
+        Some(port),
+        |snapshot| {
+            let directive = snapshot.directives.get_mut(&directive_id).ok_or_else(|| {
+                DispatchError::NotFound(format!("Directive '{directive_id}' not found in project"))
+            })?;
+            let receipt = mark_directive_revoked(directive, &reason, now_ms)
+                .map_err(DispatchError::Invalid)?;
+            let slots = usize::MAX;
+            let effects = cancel_directive_subtree(
+                project_path,
+                snapshot.dag_revision,
+                &mut snapshot.nodes,
+                &directive_id,
+                &reason,
+                slots,
+                now_ms,
+            );
+            Ok((receipt, effects))
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({
+        "receipt": receipt,
+        "effects": effect_report.to_json(),
+        "directive": snapshot.directives.get(directive_id.as_str()),
+        "topology": board_value(&snapshot),
+        "projectPath": project_path,
+    }))
+}
+
+// ── Background sweep ───────────────────────────────────────────────────────
+
+fn resolution_from_fallback(decision: &StoredRedlineDecision) -> RedlineNodeResolution {
+    match &decision.timeout_fallback {
+        TimeoutFallbackAction::SkipAsSafeNoop { fallback_note } => {
+            RedlineNodeResolution::SkipAsSafeNoop {
+                fallback_note: fallback_note.clone(),
+            }
+        }
+        TimeoutFallbackAction::ApplyConservativeOption { option_id } => {
+            let label = decision
+                .options
+                .iter()
+                .find(|option| &option.option_id == option_id)
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| option_id.clone());
+            RedlineNodeResolution::ProceedWithOption {
+                chosen_label: label,
+            }
+        }
+        TimeoutFallbackAction::CancelHighRiskBranch { reason } => {
+            RedlineNodeResolution::CancelHighRiskBranch {
+                reason: reason.clone(),
+            }
+        }
+    }
+}
+
+async fn sweep_project(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Result<bool, DispatchError> {
+    let Some(port) = port else {
+        return Err(DispatchError::Unavailable(
+            "dispatch_effect_port_unavailable: the DAG liveness sweep resumes workers, which              needs the resident execution owner"
+                .to_owned(),
+        ));
+    };
+    let snapshot = load_snapshot(routes, user_id, project_path).await?;
+    let mut live = BTreeSet::new();
+    for node in snapshot.active_nodes().into_values() {
+        let TaskNodeState::Running {
+            worker_conv_id,
+            attempt_id,
+            lease_expires_at_ms,
+            ..
+        } = &node.state
+        else {
+            continue;
+        };
+        if *lease_expires_at_ms > now_ms {
+            continue;
+        }
+        let probe_port = Arc::clone(&port);
+        let worker = worker_conv_id.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_port.probe_worker(user_id, &worker))
+            .await
+            .map_err(|error| DispatchError::Unavailable(error.to_string()))?;
+        match probe {
+            Ok(WorkerProbe::Active) | Err(_) => {
+                live.insert(attempt_id.clone());
+            }
+            Ok(WorkerProbe::Settled { success, detail }) => {
+                let checkpoint_needed = !node.write_scopes.is_empty();
+                settle_dag_worker(
+                    routes,
+                    user_id,
+                    project_path,
+                    WorkerCompletion {
+                        dag_revision: node.dag_revision,
+                        node_id: &node.node_id,
+                        conversation_id: worker_conv_id,
+                        attempt_id,
+                        success: success && !checkpoint_needed,
+                        checkpoint_sha: None,
+                        detail: if success && checkpoint_needed {
+                            "Recovered terminal Turn has no scoped checkpoint receipt"
+                        } else {
+                            &detail
+                        },
+                    },
+                )
+                .await?;
+            }
+            Ok(WorkerProbe::Unknown) => {}
+        }
+    }
+    let (changed, _snapshot, _effect_report) = commit_dag_transition_with_effects(
+        routes,
+        user_id,
+        project_path,
+        Some(port),
+        |snapshot| {
+            let context = project_liveness_context(snapshot);
+            let mut contexts = BTreeMap::new();
+            contexts.insert(project_path.to_owned(), context);
+            let transitioned =
+                sweep_stale_and_expired_decisions(&mut snapshot.decisions, &contexts, now_ms);
+            let mut applied = 0usize;
+            let mut fallback_spawns = Vec::new();
+            for decision in &transitioned {
+                if let DecisionLifecycleState::AutoResolvedOnTimeout { .. } = decision.state {
+                    let slots = usize::MAX;
+                    let effects = apply_redline_resolution_to_dag(
+                        project_path,
+                        snapshot.dag_revision,
+                        &mut snapshot.nodes,
+                        &decision.task_node_id,
+                        resolution_from_fallback(decision),
+                        slots,
+                        now_ms,
+                    )
+                    .map_err(|error| {
+                        DispatchError::Invalid(format!("timeout fallback failed: {error}"))
+                    })?;
+                    fallback_spawns.extend(effects.spawn_commands);
+                    applied += 1;
+                }
+            }
+            let before = snapshot.nodes.clone();
+            let mut eligible = snapshot.active_nodes().into_iter().filter(|(_, node)| {
+                !matches!(&node.state, TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id))
+            }).collect();
+            let stalled = sweep_stalled_workers(&mut eligible, now_ms);
+            snapshot.nodes.extend(eligible);
+            let mut abort_commands = Vec::new();
+            for conversation_id in &stalled.abort_conv_ids {
+                if let Some(node) = before.values().find(|node| {
+                    matches!(
+                        &node.state,
+                        TaskNodeState::Running { worker_conv_id, .. }
+                            if worker_conv_id == conversation_id
+                    )
+                }) {
+                    abort_commands.push(AbortWorkerCommand {
+                        node_id: node.node_id.clone(),
+                        worker_conv_id: conversation_id.clone(),
+                        reason: "Worker lease stalled; watchdog re-queued the node".to_owned(),
+                    });
+                }
+            }
+            let changed = !transitioned.is_empty()
+                || applied > 0
+                || !stalled.requeued_node_ids.is_empty()
+                || !stalled.permanently_failed_node_ids.is_empty();
+            let slots = usize::MAX;
+            fallback_spawns.extend(pump_ready_frontier(project_path, &mut snapshot.nodes, slots, now_ms));
+            let spawn_commands = fallback_spawns;
+            let coordinator_wake = if let Some(failed) =
+                stalled.permanently_failed_node_ids.first()
+            {
+                Some(CoordinatorWakeSignal::NodeExhaustedRetries {
+                    dag_revision: snapshot.dag_revision,
+                    failed_node_id: failed.clone(),
+                    error_summary: "Worker lease stalled and exhausted its retries".to_owned(),
+                })
+            } else if changed {
+                evaluate_coordinator_wake_if_settled(snapshot.dag_revision, &snapshot.nodes)
+            } else {
+                None
+            };
+            Ok((
+                changed,
+                TransitionEffects {
+                    spawn_commands,
+                    abort_commands,
+                    coordinator_wake,
+                },
+            ))
+        },
+        None,
+    )
+    .await?;
+    Ok(changed)
+}
+
+/// Sweep every owned project that has a published DAG head. Returns the number
+/// of projects whose durable state changed.
+pub async fn sweep_active_projects(
+    routes: &NativeRoutes,
+    user_id: i64,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Result<usize, DispatchError> {
+    let mut projects = Vec::new();
+    let mut after_key = String::new();
+    loop {
+        let mut payload = Map::new();
+        payload.insert("user_id".to_owned(), Value::from(user_id));
+        payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+        payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
+        let page = routes.query("project.dispatch.projects", payload).await?;
+        let Some(entries) = page.as_array() else {
+            return Err(DispatchError::Invalid(
+                "Invalid project dispatch project page".into(),
+            ));
+        };
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let path = entry
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|head| head.get("projectPath"))
+                .and_then(Value::as_str);
+            let has_dag = entry
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|head| head.get("state"))
+                .and_then(Value::as_object)
+                .and_then(|state| state.get(DAG_STATE_KEY))
+                .is_some();
+            if let (Some(path), true) = (path, has_dag) {
+                projects.push(path.to_owned());
+            }
+        }
+        let last = entries
+            .last()
+            .and_then(|entry| entry.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if last.is_empty() || last == after_key {
+            break;
+        }
+        after_key = last.to_owned();
+        if entries.len() < PAGE_ROWS {
+            break;
+        }
+    }
+
+    let mut changed = 0usize;
+    for project_path in projects {
+        if sweep_project(routes, user_id, &project_path, port.clone(), now_ms).await? {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Spawn the 15 s background liveness Tick. The task owns itself; the caller
+/// keeps the handle only if it wants to abort on shutdown.
+pub fn spawn_sweeper(
+    routes: std::sync::Arc<NativeRoutes>,
+    user_id: i64,
+) -> tokio::task::JoinHandle<()> {
+    // Without a resident execution owner a sweep could only mutate DAG state
+    // it cannot execute. The composition attaches the port; the foundation
+    // front host stays quiet instead of churning retries every Tick.
+    let Some(port) = routes.dispatch_effects() else {
+        return tokio::spawn(async {});
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(DISPATCH_SWEEP_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = now_millis();
+            if let Err(error) =
+                sweep_active_projects(&routes, user_id, Some(port.clone()), now).await
+            {
+                // Liveness must survive one project's corruption; the next Tick
+                // retries every project from its durable state.
+                eprintln!(
+                    "tofu-front-host: project dispatch sweep failed: {}",
+                    error.message()
+                );
+            }
+        }
+    })
+}
+
+/// Resolve the optional `project_path` query parameter for the plural
+/// `projects/*` endpoints.
+pub fn query_project_path(query: Option<&str>) -> Result<String, DispatchError> {
+    query_param(query, "project_path")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| DispatchError::Invalid("project_path query parameter is required".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_project::dag_pump::{compile_dag_plan, NodeInputSpec};
+    use tofu_project::topology_tracker::TaskNodeState;
+    use tofu_project::write_lease_arbiter::WriteIsolationMode;
+
+    fn node(id: &str, wave: u32) -> DagTaskNode {
+        DagTaskNode {
+            node_id: id.to_owned(),
+            dag_revision: 1,
+            spec_fingerprint: "fp".into(),
+            source_directive_id: Some("dir:1".into()),
+            title: id.into(),
+            prompt_spec: "p".into(),
+            depends_on: vec![],
+            unmet_deps_count: 0,
+            wave_index: wave,
+            critical_path_weight: 0,
+            read_scopes: vec![],
+            write_scopes: vec![format!("src/{id}")],
+            model: None,
+            allow_repo_wide_write: false,
+            allow_barrier_dep: false,
+            acceptance_checks: vec![],
+            resolved_decision_notes: vec![],
+            max_retries: 1,
+            retry_count: 0,
+            state: TaskNodeState::Blocked {
+                blocker: tofu_project::topology_tracker::BlockerReason::WaitWorkerSlotQuota {
+                    active_workers: 0,
+                    max_parallel_slots: 1,
+                },
+            },
+        }
+    }
+
+    fn snapshot_with(nodes: Vec<DagTaskNode>, dag_revision: u64) -> DispatchSnapshot {
+        let mut snapshot = DispatchSnapshot {
+            head_revision: 3,
+            dag_revision,
+            max_parallel_slots: 2,
+            ..Default::default()
+        };
+        for node in nodes {
+            snapshot.nodes.insert(node.node_id.clone(), node);
+        }
+        snapshot.set_dag_head(dag_revision, 2, 1_000);
+        snapshot
+    }
+
+    #[test]
+    fn active_nodes_follow_the_head_pointer_not_the_whole_history() {
+        let snapshot = snapshot_with(vec![node("a", 0), node("b", 0)], 2);
+        let mut retired = snapshot.clone();
+        retired.nodes.insert("old".into(), node("old", 0));
+        assert_eq!(retired.active_nodes().len(), 2);
+        assert!(!retired.active_nodes().contains_key("old"));
+    }
+
+    #[test]
+    fn board_projection_reports_full_saturation_and_isolated_worktrees() {
+        let mut snapshot = snapshot_with(vec![node("a", 0), node("b", 1)], 1);
+        for node in snapshot.nodes.values_mut() {
+            node.state = TaskNodeState::Running {
+                worker_conv_id: "conv".into(),
+                attempt_id: "attempt".into(),
+                isolation: WriteIsolationMode::IsolatedTaskWorktree {
+                    lane_branch: "lane".into(),
+                },
+                started_at_ms: 0,
+                lease_expires_at_ms: 10,
+                step_count: 0,
+                last_tool_name: None,
+                touched_files_count: 0,
+            };
+        }
+        let board = board_value(&snapshot);
+        assert_eq!(board["saturation"]["saturationPct"], json!(100));
+        assert_eq!(board["saturation"]["isolatedWorktreesActive"], json!(2));
+        assert_eq!(board["waves"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn live_decisions_drop_expired_stale_and_terminal_cards() {
+        let mut snapshot = snapshot_with(vec![node("a", 0), node("b", 0)], 2);
+        let context = project_context_sha256(&snapshot);
+        let other_context = format!("{context}-moved");
+        let decision = |id: &str, revision: u64, expires: i64, node_id: &str, ctx: &str| {
+            let record: StoredRedlineDecision = serde_json::from_value(json!({
+                "decisionId": id,
+                "ownerId": 1,
+                "projectPath": "/p",
+                "coordinatorConvId": "c",
+                "taskNodeId": node_id,
+                "category": "destructive_data_delete",
+                "redlineEvidence": "DROP COLUMN x (irreversible)",
+                "questionTitle": "Drop?",
+                "options": [
+                    {"optionId": "keep", "label": "Keep", "impactSummary": "safe"},
+                    {"optionId": "drop", "label": "Drop", "impactSummary": "frees"}
+                ],
+                "timeoutFallback": {"mode": "skip_as_safe_noop", "fallback_note": "kept"},
+                "expectedDagRevision": revision,
+                "contextSha256": ctx,
+                "createdAtMs": 0,
+                "state": {"state": "pending_owner", "expires_at_ms": expires,
+                          "presenter_surface": "studio_unified_inbox"}
+            }))
+            .unwrap();
+            record
+        };
+        snapshot.decisions.insert(
+            "dec:live".into(),
+            decision("dec:live", 2, 5_000, "a", &context),
+        );
+        snapshot.decisions.insert(
+            "dec:expired".into(),
+            decision("dec:expired", 2, 1_000, "a", &context),
+        );
+        snapshot.decisions.insert(
+            "dec:stale".into(),
+            decision("dec:stale", 1, 5_000, "a", &context),
+        );
+        snapshot.decisions.insert(
+            "dec:ctx".into(),
+            decision("dec:ctx", 2, 5_000, "a", &other_context),
+        );
+        snapshot.nodes.get_mut("b").unwrap().state = TaskNodeState::Succeeded {
+            worker_conv_id: "c".into(),
+            landed_sha: None,
+            completed_at_ms: 1,
+            note: None,
+        };
+        snapshot.decisions.insert(
+            "dec:terminal".into(),
+            decision("dec:terminal", 2, 5_000, "b", &context),
+        );
+
+        let live = live_redline_decisions(&snapshot, 2_000);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].decision_id, "dec:live");
+        assert_eq!(live_redline_decisions(&snapshot, 5_000).len(), 0);
+    }
+
+    #[test]
+    fn dispatch_identity_validation_rejects_path_shaped_ids() {
+        assert!(is_dispatch_identity("dir:0123456789abcdef0123456789abcdef"));
+        assert!(is_dispatch_identity("rev:00000001"));
+        assert!(is_dispatch_identity("w1-ts-a"));
+        assert!(!is_dispatch_identity("a/b"));
+        assert!(!is_dispatch_identity(""));
+        assert!(!is_dispatch_identity("a b"));
+    }
+
+    #[test]
+    fn compiled_nodes_keep_their_exact_write_scopes_into_the_snapshot() {
+        let nodes = compile_dag_plan(
+            1,
+            Some("dir:1".into()),
+            vec![NodeInputSpec {
+                node_id: "n1".into(),
+                title: "n1".into(),
+                prompt_spec: "p".into(),
+                depends_on: vec![],
+                read_scopes: vec![],
+                write_scopes: vec!["./frontend/src/studio/".into()],
+                model: Some("worker-model".into()),
+                allow_repo_wide_write: false,
+                allow_barrier_dep: false,
+                acceptance_checks: vec![],
+                max_retries: 1,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            nodes["n1"].write_scopes,
+            vec!["frontend/src/studio".to_string()]
+        );
+    }
+}

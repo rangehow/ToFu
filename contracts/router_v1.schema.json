@@ -1284,6 +1284,7 @@
         "coordinatorConversationId": {"type": "string"},
         "bindingRevision": {"type": "integer", "minimum": 0},
         "availability": {"$ref": "#/$defs/routerState/properties/availability"},
+        "followUpState": {"enum": ["active", "paused", "archiving", "archived"]},
         "executionHealth": {"$ref": "#/$defs/projectExecutionHealth"},
         "activeWorkers": {"type": "integer", "minimum": 0},
         "activeRequests": {"type": "integer", "minimum": 0},

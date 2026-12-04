@@ -1155,6 +1155,11 @@ async fn handle_timer_trigger(
         Err(error) if error.code == "database_not_found" => None,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
+    if let Some(refusal) = project_follow_up_refusal(
+        routes, owner, metadata.as_ref(), method, path, request_id,
+    ).await {
+        return refusal;
+    }
     let config = scheduled_config(
         routes, &timer["tools_config"], metadata.as_ref().and_then(|value| value.get("settings")),
     );
@@ -1195,6 +1200,30 @@ async fn handle_timer_trigger(
             timer_delivery_retry(method, path, request_id)
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+async fn project_follow_up_refusal(
+    routes: &NativeRoutes, owner: i64, metadata: Option<&Value>,
+    method: &Method, path: &str, request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let project = metadata?.pointer("/settings/projectPath")?.as_str()?.trim_end_matches('/');
+    if project.is_empty() {
+        return None;
+    }
+    match crate::project_dispatch_service::admits_new_project_work(routes, owner, project).await {
+        Ok(true) => None,
+        Ok(false) => Some(v4_problem_with_code(
+            method, StatusCode::CONFLICT, "project_follow_up_suspended",
+            "Restore project follow-up before starting scheduled work", path, request_id,
+        )),
+        Err(crate::project_dispatch_service::DispatchError::Storage(error)) => {
+            Some(v4_storage_problem(method, &error, path, request_id, false))
+        }
+        Err(error) => Some(v4_problem_with_code(
+            method, StatusCode::CONFLICT, "project_follow_up_unavailable",
+            &error.message(), path, request_id,
+        )),
     }
 }
 

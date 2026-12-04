@@ -37,6 +37,7 @@ use tofu_execution_host::{
     CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory, NativeExecutionHost,
     NullEventSink, SessionLauncher,
 };
+use tofu_front_host::project_dispatch_service::DispatchEffectPort;
 use tofu_front_host::routes::execution::TaskExecutionPort;
 use tofu_storage_client::StorageV2Client;
 
@@ -55,6 +56,7 @@ pub struct Composition {
     pub storage_owner_id: Option<u64>,
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
+    pub(crate) dispatch_routes: Arc<NativeRoutes>,
     _storage: OpenedStorage,
 }
 
@@ -141,6 +143,14 @@ pub fn compose_with_resident(
     let (execution, model_factory) = native_execution(&config, storage.client.clone(), local_browser, resident_control);
     let execution_port: Arc<dyn ExecutionPort> = execution.clone();
     let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
+    let dispatch_effects: Arc<dyn DispatchEffectPort> =
+        Arc::new(crate::dispatch_effects::NativeDispatchEffects::new(
+            Arc::clone(execution.host()),
+            storage.client.clone().map(|client| {
+                Arc::new(crate::dispatch_effects::StorageWorkerConversations::new(client))
+                    as Arc<dyn crate::dispatch_effects::WorkerConversationPort>
+            }),
+        ).with_worktree_root(config.data_dir.join("integration/dag-workers")));
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
     let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor);
     let push_hub = Arc::new(PushHub::new());
@@ -155,16 +165,78 @@ pub fn compose_with_resident(
         ))
         .with_wake_broker(Arc::clone(sse.broker()))
         .with_push_hub(Arc::clone(&push_hub))
-        .with_task_execution(Arc::clone(&task_execution)),
+        .with_task_execution(Arc::clone(&task_execution))
+        .with_dispatch_effects(Arc::clone(&dispatch_effects)),
         None => NativeRoutes::with_store(Arc::new(UnconfiguredStorage))
             .with_push_hub(Arc::clone(&push_hub))
-            .with_task_execution(Arc::clone(&task_execution)),
+            .with_task_execution(Arc::clone(&task_execution))
+            .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
 
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
-        config.data_dir.clone(), Arc::clone(&push_hub), model_factory, storage.client.clone(),
+        config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let router_roots = config.data_dir.join("router");
+        let router_routes = Arc::downgrade(&routes);
+        let tool_runtime = runtime.clone();
+        model_factory.install_router_project(Arc::new(move |task| {
+            let project = task.context["projectPath"].as_str()
+                .or_else(|| task.context["workspace"].as_str())?;
+            if std::path::Path::new(project) != router_roots.join(task.identity.owner_user_id.to_string()) {
+                return None;
+            }
+            let owner = i64::try_from(task.identity.owner_user_id).ok()?;
+            let conversation = task.identity.conversation_id.clone();
+            let turn = task.identity.turn_id.clone();
+            let tenant = task.context.pointer("/_conversationExecutionIdentity/principal/tenant_id")
+                .and_then(Value::as_str).map(str::to_owned);
+            let routes = router_routes.clone();
+            let runtime = tool_runtime.clone();
+            Some(Arc::new(move |arguments| {
+                let routes = routes.upgrade().ok_or("Project routing unavailable")?;
+                runtime.block_on(tofu_front_host::project_dispatch_service::router_project_follow_up(
+                    &routes, owner, &conversation, &turn, tenant.as_deref(), arguments,
+                )).map_err(|error| error.message())
+            }))
+        }));
+        let routes = Arc::downgrade(&routes);
+        execution.host().observe_settlements(Arc::new(move |task, report| {
+            let (Some(routes), Some(project), Some(node), Some(revision), Some(attempt), Ok(owner)) = (
+                routes.upgrade(),
+                task.context["projectPath"].as_str(),
+                task.context["dagNodeId"].as_str(),
+                task.context["dagRevision"].as_u64(),
+                task.context["dagSpawnAttempt"].as_str(),
+                i64::try_from(task.identity.owner_user_id),
+            ) else { return; };
+            let project = project.to_owned();
+            let node = node.to_owned();
+            let attempt = attempt.to_owned();
+            let worker = task.identity.conversation_id.clone();
+            let mut success = report.terminal_committed && report.terminal == "done";
+            let mut detail = report.error_detail.clone().unwrap_or_else(|| report.terminal.into());
+            let mut checkpoint_sha = None;
+            if success && task.context["writeScopes"].as_array().is_some_and(|scopes| !scopes.is_empty()) {
+                match crate::dispatch_effects::scoped_checkpoint(task) {
+                    Ok(value) => checkpoint_sha = Some(value),
+                    Err(error) => { success = false; detail = error; }
+                }
+            }
+            runtime.spawn(async move {
+                let result = tofu_front_host::project_dispatch_service::settle_dag_worker(
+                    &routes, owner, &project, tofu_front_host::project_dispatch_service::WorkerCompletion {
+                        dag_revision: revision, node_id: &node, conversation_id: &worker,
+                        attempt_id: &attempt, success, checkpoint_sha, detail: &detail,
+                    },
+                ).await;
+                if let Err(error) = result {
+                    eprintln!("project DAG settlement: {}", error.message());
+                }
+            });
+        }));
+    }
     let front_config = FrontConfig {
         listen: config.listen,
         upstream: config.placeholder_upstream(),
@@ -181,7 +253,7 @@ pub fn compose_with_resident(
         .with_auth(Arc::new(AuthGate::new(storage::auth_owner(
             &storage, owner_id,
         ))))
-        .with_native_routes(routes)
+        .with_native_routes(Arc::clone(&routes))
         .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));
     if let Some(sse) = conversation_sse {
         host = host.with_conversation_sse(sse);
@@ -201,6 +273,7 @@ pub fn compose_with_resident(
         storage_owner_id: config.storage.as_ref().map(|storage| storage.owner_id),
         conversation_sse: storage.client.is_some(),
         log_file: None,
+        dispatch_routes: routes,
         _storage: storage,
     })
 }

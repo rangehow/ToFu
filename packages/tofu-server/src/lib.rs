@@ -29,6 +29,7 @@
 //! fan-out, the WS `/api/push` socket door, manager-owned restart/rollback,
 //! and TLS termination.
 
+pub mod dispatch_effects;
 pub mod composition;
 pub mod config;
 pub mod engine;

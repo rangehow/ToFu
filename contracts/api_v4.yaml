@@ -70,7 +70,314 @@ paths:
                 additionalProperties: true
         "500":
           $ref: "#/components/responses/ProblemResponse"
+  /api/v4/project/coordination/lifecycle:
+    parameters:
+      - $ref: "#/components/parameters/DispatchProjectPath"
+    get:
+      operationId: getProjectFollowUp
+      summary: Read project follow-up and remaining work
+      security:
+        - ApiKey: []
+      responses:
+        "200":
+          description: Current lifecycle projection
+    post:
+      operationId: changeProjectFollowUp
+      summary: Pause, archive, or restore an owned project
+      security:
+        - ApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/DispatchCommandKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, expectedRevision, reason]
+              properties:
+                action:
+                  enum: [pause, archive, resume]
+                expectedRevision:
+                  type: integer
+                  minimum: 0
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 4096
+      responses:
+        "200":
+          description: Lifecycle state, revision, reason, open nodes, and pending decisions
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/dags:
+    post:
+      operationId: admitProjectDag
+      summary: Admit a new DAG and start its ready nodes
+      security:
+        - ApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/DispatchProjectPath"
+        - $ref: "#/components/parameters/DispatchCommandKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedDagRevision, nodes]
+              properties:
+                expectedDagRevision:
+                  type: integer
+                  minimum: 0
+                resumePaused:
+                  type: boolean
+                nodes:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [nodeId, title, promptSpec, model]
+                    properties:
+                      nodeId: {type: string}
+                      title: {type: string}
+                      promptSpec: {type: string}
+                      model: {type: string}
+                      dependsOn: {type: array, items: {type: string}}
+                      readScopes: {type: array, items: {type: string}}
+                      writeScopes: {type: array, items: {type: string}}
+                      acceptanceChecks: {type: array, items: {type: string}}
+                      allowRepoWideWrite: {type: boolean}
+                      allowBarrierDep: {type: boolean}
+                      maxRetries: {type: integer, minimum: 0, maximum: 255}
+      responses:
+        "200":
+          description: Committed DAG revision and execution effects
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/dags/verify:
+    post:
+      operationId: verifyProjectDagNode
+      summary: Record owner verification of the exact worker checkpoint
+      security:
+        - ApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/DispatchProjectPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dagRevision, nodeId, workerConversationId, passed, evidence]
+              properties:
+                dagRevision: {type: integer}
+                nodeId: {type: string}
+                workerConversationId: {type: string}
+                checkpointSha: {type: string}
+                landedSha: {type: string}
+                passed: {type: boolean}
+                evidence: {type: string}
+      responses:
+        "200":
+          description: Downstream execution effects after committed verification
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/topology-board:
+    get:
+      operationId: getProjectsTopologyBoard
+      summary: Project dispatch DAG topology board
+      description: >-
+        One consistent read of the project's active DAG: wave columns,
+        saturation metrics, the live redline inbox (expired, stale and
+        resolved cards are projected out at read time), active optimistic
+        memos and recent single-target directives.
+      security:
+        - ApiKey: []
+      parameters:
+        - name: project_path
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Topology board projection
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectTopologyBoardResponse"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/decisions/{decision_id}/resolve:
+    post:
+      operationId: resolveProjectDecision
+      summary: Resolve a redline decision and unlock its node
+      description: >-
+        Resolves the pending L3 card through the bounded head CAS, applies the
+        chosen option to the DAG node (releasing its parked slot) and returns
+        the published decision plus the spawn/abort effects the execution host
+        must apply after the commit wins.
+      security:
+        - ApiKey: []
+      parameters:
+        - name: decision_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^dec:[0-9a-f]{32}$"
+        - name: project_path
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveDecisionRequest"
+      responses:
+        "200":
+          description: Resolved decision
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveDecisionResponse"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/memos/{memo_id}/rework:
+    post:
+      operationId: reworkProjectMemo
+      summary: Overturn an optimistic default and emit a rework directive
+      description: >-
+        Issues one single-target ScopedDirective that replaces the applied
+        default with the owner-chosen alternative. The memo becomes
+        superseded_by_owner_rework in the same CAS commit.
+      security:
+        - ApiKey: []
+      parameters:
+        - name: memo_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^memo:[0-9a-f]{24}$"
+        - name: project_path
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReworkMemoRequest"
+      responses:
+        "200":
+          description: Rework directive
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReworkMemoResponse"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/projects/directives/{directive_id}/revoke:
+    post:
+      operationId: revokeProjectDirective
+      summary: Revoke a scoped directive and cancel its active subtree
+      description: >-
+        Marks the directive revoked and cancels every non-terminal node it
+        spawned, releasing their slots in the same CAS commit.
+      security:
+        - ApiKey: []
+      parameters:
+        - name: directive_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^dir:[0-9a-f]{32}$"
+        - name: project_path
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeDirectiveRequest"
+      responses:
+        "200":
+          description: Revoked directive
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeDirectiveResponse"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
 components:
+  parameters:
+    DispatchProjectPath:
+      name: project_path
+      in: query
+      required: true
+      schema: {type: string, minLength: 1}
+    DispatchCommandKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 256}
+  securitySchemes:
+    ApiKey:
+      type: http
+      scheme: bearer
   responses:
     ProblemResponse:
       description: RFC 7807 problem details
@@ -197,3 +504,428 @@ components:
           minimum: 0
         restartPending:
           type: boolean
+    DirectiveOriginKind:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [global_router_triage, direct_project_chat, optimistic_memo_rework]
+        memo_id:
+          type: string
+      description: >-
+        Steers which primitive created the directive. `memo_id` is present only
+        for optimistic_memo_rework.
+    ScopedDirective:
+      type: object
+      additionalProperties: false
+      required:
+        - directiveId
+        - ownerId
+        - sourceRouterConvId
+        - sourceTurnId
+        - targetProjectPath
+        - cleanObjective
+        - constraints
+        - originKind
+        - createdAtMs
+        - revokedAtMs
+        - revokeReason
+      properties:
+        directiveId:
+          type: string
+          pattern: "^dir:[0-9a-f]{32}$"
+        ownerId:
+          type: integer
+          minimum: 1
+        sourceRouterConvId:
+          type: string
+        sourceTurnId:
+          type: string
+        targetProjectPath:
+          type: string
+          minLength: 1
+        cleanObjective:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        constraints:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+        originKind:
+          $ref: "#/components/schemas/DirectiveOriginKind"
+        createdAtMs:
+          type: integer
+        revokedAtMs:
+          type: [integer, "null"]
+        revokeReason:
+          type: [string, "null"]
+    DecisionOption:
+      type: object
+      additionalProperties: false
+      required: [optionId, label, impactSummary]
+      properties:
+        optionId:
+          type: string
+          minLength: 1
+        label:
+          type: string
+          minLength: 1
+        impactSummary:
+          type: string
+    StoredRedlineDecision:
+      type: object
+      additionalProperties: false
+      required:
+        - decisionId
+        - ownerId
+        - projectPath
+        - coordinatorConvId
+        - taskNodeId
+        - category
+        - redlineEvidence
+        - questionTitle
+        - options
+        - timeoutFallback
+        - expectedDagRevision
+        - contextSha256
+        - createdAtMs
+        - state
+      properties:
+        decisionId:
+          type: string
+          pattern: "^dec:[0-9a-f]{32}$"
+        ownerId:
+          type: integer
+          minimum: 1
+        projectPath:
+          type: string
+          minLength: 1
+        coordinatorConvId:
+          type: string
+        taskNodeId:
+          type: string
+          minLength: 1
+        category:
+          type: string
+          enum:
+            - destructive_data_delete
+            - external_billing_spend
+            - public_release_or_push
+            - security_credential_change
+        redlineEvidence:
+          type: string
+          minLength: 8
+        questionTitle:
+          type: string
+        options:
+          type: array
+          minItems: 2
+          items:
+            $ref: "#/components/schemas/DecisionOption"
+        timeoutFallback:
+          $ref: "#/components/schemas/TimeoutFallbackAction"
+        expectedDagRevision:
+          type: integer
+          minimum: 0
+        contextSha256:
+          type: string
+        createdAtMs:
+          type: integer
+        state:
+          $ref: "#/components/schemas/DecisionLifecycleState"
+    TimeoutFallbackAction:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [skip_as_safe_noop, apply_conservative_option, cancel_high_risk_branch]
+        fallback_note:
+          type: string
+        option_id:
+          type: string
+        reason:
+          type: string
+    DecisionLifecycleState:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum:
+            - pending_owner
+            - resolved_by_owner
+            - auto_resolved_on_timeout
+            - auto_invalidated_stale
+        expires_at_ms:
+          type: integer
+        presenter_surface:
+          type: string
+          enum: [studio_unified_inbox]
+        chosen_option_id:
+          type: string
+        resolved_at_ms:
+          type: integer
+        applied_fallback:
+          $ref: "#/components/schemas/TimeoutFallbackAction"
+        expired_at_ms:
+          type: integer
+        stale_reason:
+          type: object
+          additionalProperties: true
+        invalidated_at_ms:
+          type: integer
+    MemoStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [active_default_applied, superseded_by_owner_rework]
+        chosen_option_id:
+          type: string
+        spawned_directive_id:
+          type: string
+        reworked_at_ms:
+          type: integer
+    OptimisticDecisionMemo:
+      type: object
+      additionalProperties: false
+      required:
+        - memoId
+        - ownerId
+        - projectPath
+        - dagRevision
+        - taskNodeId
+        - title
+        - appliedDefaultOption
+        - alternativeOptions
+        - reworkObjectiveTemplate
+        - createdAtMs
+        - status
+      properties:
+        memoId:
+          type: string
+          pattern: "^memo:[0-9a-f]{24}$"
+        ownerId:
+          type: integer
+          minimum: 1
+        projectPath:
+          type: string
+        dagRevision:
+          type: integer
+          minimum: 0
+        taskNodeId:
+          type: string
+        title:
+          type: string
+        appliedDefaultOption:
+          type: string
+        alternativeOptions:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/DecisionOption"
+        reworkObjectiveTemplate:
+          type: string
+        createdAtMs:
+          type: integer
+        status:
+          $ref: "#/components/schemas/MemoStatus"
+    TopologyBoardSnapshot:
+      type: object
+      additionalProperties: true
+      required: [dagRevision, saturation, waves]
+      properties:
+        dagRevision:
+          type: integer
+          minimum: 0
+        saturation:
+          type: object
+          additionalProperties: true
+          required:
+            - runningOrVerifyingCount
+            - maxParallelSlots
+            - saturationPct
+            - readyWaitingQuotaCount
+            - waitingDepsCount
+            - waitingRedlineCount
+            - isolatedWorktreesActive
+            - succeededCount
+            - failedCount
+          properties:
+            runningOrVerifyingCount:
+              type: integer
+              minimum: 0
+            maxParallelSlots:
+              type: integer
+              minimum: 0
+            saturationPct:
+              type: integer
+              minimum: 0
+              maximum: 100
+            readyWaitingQuotaCount:
+              type: integer
+              minimum: 0
+            waitingDepsCount:
+              type: integer
+              minimum: 0
+            waitingRedlineCount:
+              type: integer
+              minimum: 0
+            isolatedWorktreesActive:
+              type: integer
+              minimum: 0
+            succeededCount:
+              type: integer
+              minimum: 0
+            failedCount:
+              type: integer
+              minimum: 0
+        waves:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required: [waveIndex, nodes]
+            properties:
+              waveIndex:
+                type: integer
+                minimum: 0
+              nodes:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+    ProjectTopologyBoardResponse:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: false
+          required:
+            - topology
+            - activeRedlineInbox
+            - optimisticMemos
+            - recentDirectives
+          properties:
+            topology:
+              $ref: "#/components/schemas/TopologyBoardSnapshot"
+            activeRedlineInbox:
+              type: array
+              items:
+                $ref: "#/components/schemas/StoredRedlineDecision"
+            optimisticMemos:
+              type: array
+              items:
+                $ref: "#/components/schemas/OptimisticDecisionMemo"
+            recentDirectives:
+              type: array
+              items:
+                $ref: "#/components/schemas/ScopedDirective"
+            projectPath:
+              type: string
+            dagRevision:
+              type: integer
+              minimum: 0
+            contextSha256:
+              type: string
+              pattern: "^[0-9a-f]{64}$"
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+    ResolveDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [chosenOptionId]
+      properties:
+        chosenOptionId:
+          type: string
+          minLength: 1
+    ResolveDecisionResponse:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: true
+          required: [decision, topology]
+          properties:
+            decision:
+              $ref: "#/components/schemas/StoredRedlineDecision"
+            topology:
+              $ref: "#/components/schemas/TopologyBoardSnapshot"
+            effects:
+              type: object
+              additionalProperties: true
+            projectPath:
+              type: string
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+    ReworkMemoRequest:
+      type: object
+      additionalProperties: false
+      required: [chosenOptionId]
+      properties:
+        chosenOptionId:
+          type: string
+          minLength: 1
+        sourceRouterConvId:
+          type: string
+    ReworkMemoResponse:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: true
+          required: [directive]
+          properties:
+            directive:
+              $ref: "#/components/schemas/ScopedDirective"
+            memo:
+              $ref: "#/components/schemas/OptimisticDecisionMemo"
+            projectPath:
+              type: string
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"
+    RevokeDirectiveRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+    RevokeDirectiveResponse:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data:
+          type: object
+          additionalProperties: true
+          required: [receipt]
+          properties:
+            receipt:
+              type: object
+              additionalProperties: true
+            directive:
+              $ref: "#/components/schemas/ScopedDirective"
+            effects:
+              type: object
+              additionalProperties: true
+            topology:
+              $ref: "#/components/schemas/TopologyBoardSnapshot"
+            projectPath:
+              type: string
+        meta:
+          $ref: "#/components/schemas/ResponseMeta"

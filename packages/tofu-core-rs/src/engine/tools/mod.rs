@@ -28,6 +28,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+pub mod tool_role_policy;
 mod resource_tools;
 pub mod web;
 
@@ -63,12 +64,17 @@ pub use search::glob_matches;
 pub use storage_tools::{
     format_utc_iso8601, StorageToolContext, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE,
 };
+pub use tool_role_policy::{
+    human_gate_refusal, prune_human_gate_schemas, DagPulseSink, SessionRole, ToolStepPulse,
+};
 pub use web::{
     extract_html_fallback, http_fetch, is_forbidden_ip, HttpFetchError, HttpResponse,
     SearchCliClient, SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
+pub type RouterProjectTool = dyn Fn(&Value) -> Result<Value, String> + Send + Sync;
+
 pub struct ProductionToolPort {
     pub workspace: PathBuf,
     pub owner_user_id: u64,
@@ -90,6 +96,14 @@ pub struct ProductionToolPort {
     pub checklist: Arc<Mutex<Vec<Value>>>,
     pub tool_schemas: HashMap<String, Value>,
     pub default_command_timeout: Option<Duration>,
+    /// Actor role in the multi-level autonomy model. `Unspecified` keeps the
+    /// historical interactive behavior for legacy sessions.
+    pub session_role: SessionRole,
+    /// Non-blocking DAG step-lease pulse sink, bound only for `L2` workers by
+    /// the composition root that owns both the harness and dispatch storage.
+    pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
+    router_project: Option<Arc<RouterProjectTool>>,
+    dag_read_only: bool,
 }
 
 impl ProductionToolPort {
@@ -121,7 +135,36 @@ impl ProductionToolPort {
             checklist: Arc::new(Mutex::new(Vec::new())),
             tool_schemas: builtin_tool_schemas(),
             default_command_timeout: None,
+            session_role: SessionRole::Unspecified,
+            dag_pulse: None,
+            router_project: None,
+            dag_read_only: false,
         }
+    }
+
+    /// Bind the session's autonomy role. `TaskWorkerL2` also loses the
+    /// human-gate tool schemas, so the model never sees a tool it cannot use.
+    pub fn with_session_role(mut self, role: SessionRole) -> Self {
+        self.session_role = role;
+        prune_human_gate_schemas(role, &mut self.tool_schemas);
+        self
+    }
+
+    /// Bind the non-blocking DAG worker-lease pulse sink. Pulses are emitted
+    /// only for `TaskWorkerL2` sessions.
+    pub fn with_dag_pulse(mut self, sink: Arc<dyn DagPulseSink>) -> Self {
+        self.dag_pulse = Some(sink);
+        self
+    }
+
+    pub fn with_router_project(mut self, tool: Arc<RouterProjectTool>) -> Self {
+        self.router_project = Some(tool);
+        self
+    }
+
+    pub fn with_dag_read_only(mut self) -> Self {
+        self.dag_read_only = true;
+        self
     }
 
     pub fn with_storage(
@@ -216,6 +259,15 @@ impl ProductionToolPort {
     }
 
     fn run_interactive(&self, call: &ToolCall, args: &Value, cancel: &CancelToken) -> ToolRun {
+        // Kernel-level gate: an L2 worker can never open a human question, even
+        // if a stale transcript or a hand-written call names the tool.
+        if is_human_gate_tool(&call.name) {
+            if let Some(refusal) = human_gate_refusal(self.session_role) {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: format!("{refusal} (tool {:?} refused)", call.name),
+                };
+            }
+        }
         match call.name.as_str() {
             "todo_write" => {
                 let Some(items) = args.get("items").and_then(Value::as_array) else {
@@ -314,6 +366,11 @@ impl ToolPort for ProductionToolPort {
         guidance_id: &str,
         cancel: &'a CancelToken,
     ) -> Result<Option<super::ports::PreparedHumanGuidance<'a>>, String> {
+        if is_human_gate_tool(&call.name) {
+            if let Some(refusal) = human_gate_refusal(self.session_role) {
+                return Err(refusal.to_owned());
+            }
+        }
         self.prepare_conversation_question(call, guidance_id, cancel)
     }
 
@@ -367,8 +424,43 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        let run = self.run_inner(call, cancel);
+        self.pulse_tool_completion(call, &run);
+        run
+    }
+}
+
+impl ProductionToolPort {
+    /// Emit one non-blocking DAG step pulse for an `L2` worker. The sink owns
+    /// all I/O; the harness never waits and a missing sink is a no-op.
+    fn pulse_tool_completion(&self, call: &ToolCall, run: &ToolRun) {
+        if self.session_role != SessionRole::TaskWorkerL2 {
+            return;
+        }
+        let Some(ref sink) = self.dag_pulse else {
+            return;
+        };
+        let is_error = matches!(
+            run,
+            ToolRun::Finished { is_error: true, .. }
+                | ToolRun::RefusedBeforeEntry { .. }
+                | ToolRun::Cancelled { .. }
+        );
+        sink.record_tool_step(&ToolStepPulse {
+            owner_user_id: self.owner_user_id,
+            conversation_id: self.conversation_id.clone(),
+            task_id: self.task_id.clone(),
+            tool_name: call.name.clone(),
+            is_error,
+        });
+    }
+
+    fn run_inner(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: false };
+        }
+        if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
+            return ToolRun::RefusedBeforeEntry { reason: "Read-only project worker tool scope".into() };
         }
         let schema = self.tool_schemas.get(&call.name);
         let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
@@ -386,6 +478,16 @@ impl ToolPort for ProductionToolPort {
 
         // Retired `read_tool_artifact` is deliberately absent from the public
         // route and schema maps, but old transcripts may still call it.
+        if call.name == "router_project" {
+            let Some(tool) = &self.router_project else {
+                return ToolRun::RefusedBeforeEntry { reason: "Project lifecycle requires the main coordinator".into() };
+            };
+            return match tool(&args) {
+                Ok(value) => ToolRun::Finished { output: value.to_string(), is_error: false },
+                Err(output) => ToolRun::Finished { output, is_error: true },
+            };
+        }
+
         if call.name == "read_tool_artifact" {
             return self.run_storage_tool(call, |ctx| {
                 storage_tools::tool_read_tool_artifact_shim(ctx, &args, cancel)
@@ -1210,4 +1312,99 @@ done
         assert_eq!(entries, vec!["state.json".to_owned()]);
         let _ = fs::remove_dir_all(&ws);
     }
+
+    /// The L2 worker cannot reach a human gate: the schema is gone and a call
+    /// that names it anyway is refused before entry.
+    #[test]
+    fn l2_workers_cannot_open_a_human_question() {
+        let ws = temp_workspace("l2-gate");
+        for role in [SessionRole::TaskWorkerL2] {
+            let port = ProductionToolPort::new(ws.clone(), 7, "task-l2", None, None)
+                .with_session_role(role);
+            assert!(!port.tool_schemas.contains_key("ask_human"));
+            assert!(!port.tool_schemas.contains_key("ask_user_question"));
+            assert!(!port.tool_schemas.contains_key("request_approval"));
+            let call = ToolCall {
+                id: "call-1".into(),
+                name: "ask_human".into(),
+                arguments: json!({"question": "which colour?"}).to_string(),
+            };
+            match port.run(&call, &CancelToken::new()) {
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    assert!(reason.contains("TaskWorkerL2 is forbidden"), "{reason}");
+                    assert!(reason.contains("ProjectCoordinatorL1"), "{reason}");
+                }
+                other => panic!("L2 human gate must be refused, got {other:?}"),
+            }
+        }
+        // An L1 coordinator loses the legacy blocking gate too: its questions
+        // must go through the decision gate so none becomes a zombie card.
+        let l1 = ProductionToolPort::new(ws.clone(), 7, "task-l1", None, None)
+            .with_session_role(SessionRole::ProjectCoordinatorL1);
+        assert!(!l1.tool_schemas.contains_key("ask_human"));
+        match l1.run(
+            &ToolCall {
+                id: "call-2".into(),
+                name: "ask_user_question".into(),
+                arguments: json!({"question": "ship it?"}).to_string(),
+            },
+            &CancelToken::new(),
+        ) {
+            ToolRun::RefusedBeforeEntry { reason } => {
+                assert!(reason.contains("router.decision.evaluate"), "{reason}");
+            }
+            other => panic!("L1 blocking gate must be refused, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// A tool completion (success or failure) pulses the DAG lease exactly once
+    /// for an L2 worker, never for another role, and the harness never blocks.
+    #[test]
+    fn tool_completion_pulses_the_dag_lease_only_for_l2() {
+        struct Counting {
+            count: AtomicUsize,
+            last_tool: Mutex<String>,
+        }
+        impl DagPulseSink for Counting {
+            fn record_tool_step(&self, pulse: &ToolStepPulse) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                *self.last_tool.lock().unwrap() = pulse.tool_name.clone();
+            }
+        }
+        let ws = temp_workspace("pulse");
+        fs::write(ws.join("a.txt"), "hello").unwrap();
+        let sink = Arc::new(Counting {
+            count: AtomicUsize::new(0),
+            last_tool: Mutex::new(String::new()),
+        });
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-l2", None, None)
+            .with_session_role(SessionRole::TaskWorkerL2)
+            .with_dag_pulse(Arc::clone(&sink) as Arc<dyn DagPulseSink>);
+        let read = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.txt"}).to_string(),
+        };
+        let _ = port.run(&read, &CancelToken::new());
+        assert_eq!(sink.count.load(Ordering::SeqCst), 1);
+        assert_eq!(*sink.last_tool.lock().unwrap(), "read_file");
+
+        let l1_sink = Arc::new(Counting {
+            count: AtomicUsize::new(0),
+            last_tool: Mutex::new(String::new()),
+        });
+        let l1 = ProductionToolPort::new(ws.clone(), 7, "task-l1", None, None)
+            .with_session_role(SessionRole::ProjectCoordinatorL1)
+            .with_dag_pulse(Arc::clone(&l1_sink) as Arc<dyn DagPulseSink>);
+        let _ = l1.run(&read, &CancelToken::new());
+        assert_eq!(l1_sink.count.load(Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&ws);
+    }
+}
+fn is_human_gate_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "ask_human" | "ask_user_question" | "request_approval"
+    )
 }

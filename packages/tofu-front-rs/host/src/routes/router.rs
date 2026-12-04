@@ -1648,6 +1648,25 @@ fn standing_delegation_grant(owner_id: i64) -> Map<String, Value> {
     m
 }
 
+pub(crate) async fn allows_project_follow_up(
+    routes: &NativeRoutes, owner: i64, conversation: &str, tenant: Option<&str>,
+) -> bool {
+    let location = router_home_location(routes, owner);
+    let Ok(binding) = read_coordination_binding(routes, owner, &location).await else { return false };
+    if binding.availability != "available" || binding.conversation_id != conversation {
+        return false;
+    }
+    let Ok(grant) = read_approvals_doc(routes).and_then(|doc| project_delegation_grant(&doc, owner)) else { return false };
+    grant.get("state").and_then(Value::as_str) == Some("granted")
+        && grant.get("grantee").is_some_and(|grantee| {
+            grantee["conversationId"] == conversation
+                && grantee["bindingRevision"] == binding.revision
+                && grantee["tenant"] == json!(tenant)
+        })
+        && grant.get("scopes").and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "project_lifecycle"))
+}
+
 fn read_approvals_doc(routes: &NativeRoutes) -> Result<Map<String, Value>, String> {
     let path = routes.data_dir().join("lifecycle_approvals.json");
     let text = match std::fs::read_to_string(&path) {
@@ -3131,6 +3150,7 @@ async fn handle_router_projects(
     let home = router_home_location(routes, owner_id);
     let watchdog = watchdog_location(routes, owner_id);
     let visible = &rows[..rows.len().min(PAGE_ROWS)];
+    let mut projects = Vec::new();
     for row in visible {
         let key = row.get("key").and_then(Value::as_str);
         let val = row.get("value").and_then(Value::as_object);
@@ -3166,8 +3186,23 @@ async fn handle_router_projects(
         }
         let norm = normalize_project_path(proj_path);
         if norm != home && norm != watchdog {
-            // Non-empty project list needs live execution health, dispatch history, and board reads in Python.
-            return None;
+            let binding = match read_coordination_binding(routes, owner_id, &norm).await {
+                Ok(binding) => binding,
+                Err(BindingError::Storage(error)) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+                Err(BindingError::BadRequest(error)) => return Some(v4_bad_request(method, &error, path, request_id)),
+            };
+            let follow_up = crate::project_dispatch_service::office_project_follow_up(routes, owner_id, &norm).await;
+            let mut project = json!({
+                "projectPath": binding.project_path,
+                "coordinatorConversationId": binding.conversation_id,
+                "bindingRevision": binding.revision,
+                "availability": binding.availability,
+            });
+            match follow_up {
+                Ok(state) => project["followUpState"] = state,
+                Err(error) => project["activityError"] = json!(error.message()),
+            }
+            projects.push(project);
         }
     }
 
@@ -3185,7 +3220,7 @@ async fn handle_router_projects(
         method,
         headers,
         &json!({
-            "projects": [],
+            "projects": projects,
             "nextCursor": next_cursor,
         }),
         request_id,

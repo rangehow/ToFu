@@ -9561,6 +9561,42 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/project/coordination/lifecycle",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read project follow-up",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "getProjectFollowUp"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/project/coordination/lifecycle",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Change project follow-up",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "changeProjectFollowUp"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/project/coordination/messages",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -10412,6 +10448,114 @@
       "documented": true,
       "owner": "routes/api_v1/project.py",
       "handler": "project_write_approval"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/dags",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Admit a native project DAG",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "admitProjectDag"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/dags/verify",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Verify a project DAG node",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "verifyProjectDagNode"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/decisions/<decision_id>/resolve",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Resolve a project redline",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "resolveProjectDecision"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/directives/<directive_id>/revoke",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Revoke a project directive",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "revokeProjectDirective"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/projects/memos/<memo_id>/rework",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Request project memo rework",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "reworkProjectMemo"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/projects/topology-board",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the active project topology",
+      "tags": [
+        "project"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
+      "handler": "getProjectsTopologyBoard"
     },
     {
       "method": "POST",

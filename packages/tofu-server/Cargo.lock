@@ -2116,6 +2116,7 @@ dependencies = [
  "chrono",
  "hex",
  "regex",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tofu-storage-client",
@@ -2253,6 +2254,7 @@ dependencies = [
  "tofu-browser",
  "tofu-business-domains",
  "tofu-core-rs",
+ "tofu-project",
  "tofu-storage-client",
  "uuid",
 ]

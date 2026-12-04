@@ -291,6 +291,7 @@ pub struct NativeRoutes {
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
+    dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
 
@@ -338,6 +339,7 @@ impl NativeRoutes {
             motion_subtitle_tasks: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
+            dispatch_effects: None,
             license_store: OnceLock::new(),
         })
     }
@@ -385,6 +387,26 @@ impl NativeRoutes {
             .expect("task execution port attaches before NativeRoutes is shared")
             .task_execution = Some(port);
         self
+    }
+
+    /// Attach the resident-execution owner's DAG effect port. Without it a
+    /// committed transition still returns its effects, but the HTTP response
+    /// reports `dispatch_effect_port_unavailable` instead of silently dropping
+    /// worker spawns.
+    pub fn with_dispatch_effects(
+        mut self: Arc<Self>,
+        port: Arc<dyn crate::project_dispatch_service::DispatchEffectPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("NativeRoutes is uniquely owned while composing")
+            .dispatch_effects = Some(port);
+        self
+    }
+
+    pub(crate) fn dispatch_effects(
+        &self,
+    ) -> Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>> {
+        self.dispatch_effects.clone()
     }
 
     pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {

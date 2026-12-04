@@ -24,6 +24,9 @@
 //! port here is the binding). Any other binding failure fails the request
 //! closed rather than bypassing the authority's proxy policy.
 
+#[cfg(feature = "native-network")]
+pub mod native;
+
 use crate::callback::BindingCalls;
 use crate::errors::CallError;
 use futures::stream::BoxStream;
@@ -155,16 +158,26 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
-    // `trust_env=False`: the route plan, not the environment, chooses the proxy.
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(MCP_DEFAULT_TIMEOUT)
-        .read_timeout(MCP_DEFAULT_SSE_READ_TIMEOUT)
-        .redirect(same_origin_redirect_policy());
-    if let Some(proxy) = proxy_url {
-        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+fn client_builder(proxy_url: Option<&str>) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    // The authority selected the exact route. Do not re-read proxy environment here.
+    let builder = reqwest::Client::builder().no_proxy();
+    match proxy_url {
+        Some(proxy) => Ok(builder.proxy(reqwest::Proxy::all(proxy)?)),
+        None => Ok(builder),
     }
+}
+
+fn build_client(proxy_url: Option<&str>, exact: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = client_builder(proxy_url)?
+        .connect_timeout(MCP_DEFAULT_TIMEOUT)
+        .read_timeout(MCP_DEFAULT_SSE_READ_TIMEOUT);
+    builder = if exact {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder.redirect(same_origin_redirect_policy())
+    };
     builder.build()
 }
 
@@ -186,6 +199,7 @@ fn route_from(value: &Value) -> Option<Route> {
 pub struct NetworkClient {
     binding: Arc<dyn BindingCalls>,
     scope: Option<String>,
+    exact: bool,
     pools: Mutex<HashMap<Option<String>, reqwest::Client>>,
 }
 
@@ -200,7 +214,17 @@ impl NetworkClient {
         NetworkClient {
             binding,
             scope,
+            exact: false,
             pools: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The shared authority is mandatory. Return redirects to the caller
+    /// and leave any replay decision with the shared attempt loop.
+    pub fn exact(binding: Arc<dyn BindingCalls>, scope: Option<String>) -> Self {
+        Self {
+            exact: true,
+            ..Self::new(binding, scope)
         }
     }
 
@@ -210,7 +234,7 @@ impl NetworkClient {
         if let Some(client) = pools.get(&key) {
             return Ok(client.clone());
         }
-        let client = build_client(proxy_url).map_err(NetworkError::Http)?;
+        let client = build_client(proxy_url, self.exact).map_err(NetworkError::Http)?;
         pools.insert(key, client.clone());
         Ok(client)
     }
@@ -224,13 +248,43 @@ impl NetworkClient {
             )
             .await;
         match answer {
+            Ok(Value::Array(rows)) if self.exact => {
+                let routes = rows
+                    .iter()
+                    .map(|row| {
+                        let route = route_from(row)?;
+                        match (
+                            row.get("mode").and_then(Value::as_str),
+                            row.get("proxy_url"),
+                        ) {
+                            (Some("direct"), Some(Value::Null)) if route.proxy_url.is_none() => {
+                                Some(route)
+                            }
+                            (Some("proxy"), Some(Value::String(url)))
+                                if route.proxy_url.is_some()
+                                    && reqwest::Url::parse(url)
+                                        .ok()
+                                        .is_some_and(|url| url.host_str().is_some()) =>
+                            {
+                                Some(route)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| NetworkError::Authority("invalid exact route plan".into()))?;
+                Ok(Plan::Routes(routes))
+            }
             Ok(Value::Array(rows)) => {
                 Ok(Plan::Routes(rows.iter().filter_map(route_from).collect()))
             }
+            Ok(_) if self.exact => Err(NetworkError::Authority(
+                "exact route plan is not a list".into(),
+            )),
             Ok(other) => Err(NetworkError::Authority(format!(
                 "route plan is not a list: {other}"
             ))),
-            Err(CallError::Unavailable(_)) => Ok(Plan::Standalone),
+            Err(CallError::Unavailable(_)) if !self.exact => Ok(Plan::Standalone),
             Err(error) => Err(NetworkError::Authority(error.message().to_string())),
         }
     }
@@ -314,11 +368,28 @@ impl NetworkClient {
         url: &str,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, NetworkError> {
+        let expected = self
+            .exact
+            .then(|| reqwest::Url::parse(url))
+            .transpose()
+            .map_err(|_| NetworkError::Authority("invalid exact request URL".into()))?;
         self.attempt(
             url,
             |client| {
                 let request = build(&client);
-                async move { request.send().await.map_err(NetworkError::Http) }
+                let expected = expected.as_ref();
+                async move {
+                    if let Some(expected) = expected {
+                        let request = request.build().map_err(NetworkError::Http)?;
+                        if request.url() != expected {
+                            return Err(NetworkError::Authority(
+                                "request URL differs from admitted URL".into(),
+                            ));
+                        }
+                        return client.execute(request).await.map_err(NetworkError::Http);
+                    }
+                    request.send().await.map_err(NetworkError::Http)
+                }
             },
             |error| match error {
                 NetworkError::Http(e) => reqwest_delivery(e),

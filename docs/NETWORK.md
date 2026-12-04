@@ -53,9 +53,20 @@ responds. A superseded probe cannot replace a newer request result or survive
 a topology change. `tofu_core_lib::network_auth::route_service` composes
 these owners for authenticated host callbacks `network.route_candidates` and
 `network.report`. It races probes through an injected transport and binds a
-report to the admitted origin, route and one-use ticket. Runtime wiring must
-supply the production probe transport, the authorized vault reader and the
-verified machine-egress listener. The callback test uses only loopback TCP.
+report to the admitted origin, route and one-use ticket.
+`tofu_mcp::network::native::NativeNetworkBinding` supplies the Rust reqwest
+probe transport and read-only proxy vault when built with `native-network`.
+The exact request client requires an admitted route, validates the requested
+URL against the route query, and returns redirects to its caller. The
+resident execution host passes its authenticated storage owner and settings
+directory when launching `tofu-mcp-host`. The child installs the native
+binding for outbound callbacks, rejects a different owner on its private
+control pipe, and continues to forward unrelated callbacks over that pipe.
+The resident replies to unbound network callbacks from older binaries with
+a handled error so they cannot silently fall back to direct egress.
+Machine-egress listener registration and GitHub outbox delivery registration
+remain separate lifecycle operations.
+The callback and transport tests use only loopback TCP.
 Run the Rust test suite with
 `cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml`.
 

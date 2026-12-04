@@ -6,7 +6,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process;
 
 use serde_json::{json, Map, Value};
-use tofu_project::git_landing_engine::publication;
+use tofu_project::git_landing_engine::{publication, queue::LandingQueue};
 use tofu_project::rpc::{dispatch_op, RpcState};
 
 const USAGE: &str = "\
@@ -17,6 +17,10 @@ USAGE:
   tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>]
   tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
+  tofu-project-cli queue-landing <BRANCH> --into <CHECKOUT> --owner <CONVERSATION> --user-id <ID>
+  tofu-project-cli landing-queue-status --into <CHECKOUT>
+  tofu-project-cli drain-landing-queue --into <CHECKOUT>
+  tofu-project-cli serve-landing-queue --into <CHECKOUT> --repair-dispatcher <EXECUTABLE>
   tofu-project-cli jsonl
 
 COMMANDS:
@@ -223,6 +227,16 @@ fn main() {
     }
     if matches!(
         args[0].as_str(),
+        "queue-landing" | "landing-queue-status" | "drain-landing-queue" | "serve-landing-queue"
+    ) {
+        if let Err(error) = run_landing_queue(&args) {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return;
+    }
+    if matches!(
+        args[0].as_str(),
         "land" | "prepare-landing" | "recover-landing"
     ) {
         match run_landing(&args) {
@@ -251,4 +265,74 @@ fn main() {
         eprintln!("{err}");
         process::exit(1);
     }
+}
+
+fn run_landing_queue(args: &[String]) -> Result<(), String> {
+    use std::path::Path;
+
+    let command = args[0].as_str();
+    let (branch, rest) = if command == "queue-landing" {
+        let branch = args
+            .get(1)
+            .filter(|value| !value.starts_with('-'))
+            .ok_or("queue-landing requires a branch")?;
+        (Some(branch.as_str()), &args[2..])
+    } else {
+        (None, &args[1..])
+    };
+    let mut checkout = None;
+    let mut owner = None;
+    let mut user_id = None;
+    let mut dispatcher = None;
+    let mut options = rest.chunks_exact(2);
+    for pair in &mut options {
+        let slot = match pair[0].as_str() {
+            "--into" => &mut checkout,
+            "--owner" if branch.is_some() => &mut owner,
+            "--user-id" if branch.is_some() => &mut user_id,
+            "--repair-dispatcher" if command == "serve-landing-queue" => &mut dispatcher,
+            option => return Err(format!("unexpected queue option: {option}")),
+        };
+        if slot.replace(pair[1].as_str()).is_some() {
+            return Err(format!("duplicate queue option: {}", pair[0]));
+        }
+    }
+    if !options.remainder().is_empty() {
+        return Err("queue option requires a value".into());
+    }
+    let path = Path::new(checkout.ok_or("landing queue requires --into <checkout>")?);
+    let queue =
+        LandingQueue::open(path, env::vars().collect()).map_err(|error| error.to_json_string())?;
+    match command {
+        "queue-landing" => {
+            let user_id = user_id
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|id| *id > 0)
+                .ok_or("queue-landing requires a positive --user-id")?;
+            let record = queue
+                .submit(
+                    branch.expect("submission branch"),
+                    owner
+                        .filter(|value| !value.is_empty())
+                        .ok_or("queue-landing requires --owner")?,
+                    user_id,
+                )
+                .map_err(|error| error.to_json_string())?;
+            println!("{record}");
+        }
+        "landing-queue-status" => println!(
+            "{}",
+            queue.status().map_err(|error| error.to_json_string())?
+        ),
+        "drain-landing-queue" => queue.drain().map_err(|error| error.to_json_string())?,
+        "serve-landing-queue" => {
+            let dispatcher =
+                Path::new(dispatcher.ok_or("serve-landing-queue requires --repair-dispatcher")?);
+            queue
+                .serve(dispatcher)
+                .map_err(|error| error.to_json_string())?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }

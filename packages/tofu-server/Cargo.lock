@@ -1577,6 +1577,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-media-studio"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "fs2",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
 name = "tofu-orchestration"
 version = "0.1.0"
 dependencies = [
@@ -1628,8 +1643,10 @@ dependencies = [
  "tofu-execution-host",
  "tofu-front-host",
  "tofu-front-push",
+ "tofu-media-studio",
  "tofu-storage-client",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

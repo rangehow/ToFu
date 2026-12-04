@@ -9,12 +9,13 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+mod manuscript_resume;
 mod published_resume;
 
 const RUNS_NAMESPACE: &str = "research.runs.v1";
@@ -182,20 +183,7 @@ pub(crate) async fn handle(
             if !valid_task_id(&task_id) {
                 return Some(v4_not_found(method, "Action not found", path, request_id));
             }
-            let mut payload = Map::new();
-            payload.insert(
-                "namespace".to_owned(),
-                Value::String(RUNS_NAMESPACE.to_owned()),
-            );
-            payload.insert(
-                "key".to_owned(),
-                Value::String(format!("{owner}:{task_id}")),
-            );
-            match routes.query("record.get", payload).await {
-                Ok(Value::Null) => Some(v4_not_found(method, "Action not found", path, request_id)),
-                Ok(_) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
+            Some(manuscript_resume::resume(routes, method, path, request_id, owner, &task_id).await)
         }
     }
 }

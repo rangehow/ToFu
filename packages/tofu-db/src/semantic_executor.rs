@@ -2440,7 +2440,15 @@ fn compile_turn(
                 Some(Value::String(value)) if value.chars().count() <= maximum => Ok(value.clone()),
                 _ => Err(SemanticExecutionError::InvalidPayload),
             };
-            let dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
+            let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
+                let birth = crate::turn::project_birth::Request::parse(&payload)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                dispatch_mode.clear();
+                Some(birth)
+            } else {
+                None
+            };
             if !matches!(dispatch_mode.as_str(), "" | "conversation_executor") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -2602,6 +2610,7 @@ fn compile_turn(
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
                         dispatch_worker,
+                        project_birth,
                         conversation_id,
                         command_id,
                         dispatch_mode,
@@ -5770,28 +5779,85 @@ fn compile_research(
             paper_hash: required_text(&payload, "paper_hash", 128)?.to_owned(),
             lang: required_text(&payload, "lang", 8)?.to_owned(),
         },
-        "research.workspace.put" => crate::research::ResearchRequest::WorkspacePut {
-            artifact_proof: payload
-                .get("artifact_proof")
-                .filter(|v| !v.is_null())
-                .cloned(),
-            paper_hash: required_text(&payload, "paper_hash", 128)?.to_owned(),
-            lang: required_text(&payload, "lang", 8)?.to_owned(),
-            expected_revision: payload
-                .get("expected_revision")
+        "research.workspace.put" => {
+            let invalid = SemanticExecutionError::InvalidPayload;
+            let owner = payload
+                .get("manuscript_settlement")
+                .and_then(Value::as_object);
+            let revision_key = if owner.is_some() {
+                if payload.get("expected_revision").and_then(Value::as_str)
+                    != Some("research-manuscript-resume/v1")
+                {
+                    return Err(invalid);
+                }
+                "manuscript_expected_revision"
+            } else {
+                "expected_revision"
+            };
+            let expected_revision = payload
+                .get(revision_key)
                 .and_then(Value::as_u64)
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-            updated_at_seconds: payload
-                .get("updated_at")
-                .and_then(Value::as_u64)
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-            workspace: payload
+                .ok_or_else(|| invalid.clone())?;
+            let paper_hash = required_text(&payload, "paper_hash", 128)?.to_owned();
+            let lang = required_text(&payload, "lang", 8)?.to_owned();
+            let workspace = payload
                 .get("workspace")
                 .and_then(Value::as_object)
                 .cloned()
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-            physical_updated_at_ms: now_unix_ms,
-        },
+                .ok_or_else(|| invalid.clone())?;
+            let manuscript_settlement = owner
+                .map(|owner| {
+                    #[cfg(not(feature = "native-runtime-checkpoints"))]
+                    if !cfg!(feature = "native-runtime-checkpoints") {
+                        return Err(SemanticExecutionError::UnsupportedOperation);
+                    }
+                    let terminal = owner
+                        .get("terminal")
+                        .filter(|row| row.is_object())
+                        .ok_or_else(|| invalid.clone())?;
+                    let response_digest = required_text(owner, "response_digest", 64)?;
+                    if terminal["schema_version"] != 1
+                        || terminal["user_id"] != owner_user_id
+                        || terminal["action"] != "manuscript"
+                        || terminal["status"] != "done"
+                        || terminal["replay_allowed"] != false
+                        || terminal["direction_hash"] != paper_hash
+                        || terminal["lang"] != lang
+                        || terminal["expected_revision"] != expected_revision
+                        || terminal["committed_workspace_revision"].as_u64()
+                            != expected_revision.checked_add(1)
+                        || terminal["result"]["workspace"].as_object() != Some(&workspace)
+                        || payload.get("artifact_proof").is_some()
+                        || response_digest.len() != 64
+                        || !response_digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    {
+                        return Err(invalid.clone());
+                    }
+                    Ok(crate::research::ManuscriptSettlement {
+                        terminal: terminal.clone(),
+                        response_digest: response_digest.to_owned(),
+                    })
+                })
+                .transpose()?;
+            crate::research::ResearchRequest::WorkspacePut {
+                manuscript_settlement,
+                artifact_proof: payload
+                    .get("artifact_proof")
+                    .filter(|v| !v.is_null())
+                    .cloned(),
+                paper_hash,
+                lang,
+                expected_revision,
+                updated_at_seconds: payload
+                    .get("updated_at")
+                    .and_then(Value::as_u64)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?,
+                workspace,
+                physical_updated_at_ms: now_unix_ms,
+            }
+        }
         _ => return Err(SemanticExecutionError::UnsupportedOperation),
     };
     request.validate().map_err(map_storage_error)?;

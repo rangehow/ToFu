@@ -17,6 +17,9 @@
 //! `_motion_runtime` answers authoritatively.
 
 mod finished_poll;
+mod subtitle_task;
+
+pub use subtitle_task::{SubtitleTaskPort, SubtitleTaskReplay, SUBTITLE_TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -288,6 +291,23 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+/// Locate the same configured media tools used by the motion status route.
+pub fn motion_codec_paths(data_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let configured = |env: &str, bin: &str| {
+        std::env::var_os(env)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| find_on_path(bin))
+    };
+    let ffmpeg = configured("TOFU_FFMPEG", "ffmpeg");
+    let ffprobe = configured("TOFU_FFPROBE", "ffprobe").or_else(|| {
+        let path = data_dir.join("motion_video").join("bin").join("ffprobe");
+        path.is_file().then_some(path)
+    });
+    (ffmpeg, ffprobe)
+}
+
 fn find_playwright_chromium(project_root: &Path) -> String {
     if let Ok(explicit) = std::env::var("HYPERFRAMES_BROWSER_PATH") {
         let t = explicit.trim();
@@ -401,14 +421,9 @@ fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {
         );
     }
 
-    let ff = std::env::var("TOFU_FFMPEG")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        .or_else(|| find_on_path("ffmpeg").map(|p| p.to_string_lossy().into_owned()))
-        .unwrap_or_default();
-    if ff.is_empty() {
-        issues.push("ffmpeg not found (pip install imageio-ffmpeg, or set TOFU_FFMPEG)".to_owned());
+    let (ffmpeg, ffprobe) = motion_codec_paths(data_dir);
+    if ffmpeg.is_none() {
+        issues.push("ffmpeg not found (set TOFU_FFMPEG or install the motion toolchain)".to_owned());
     }
 
     let chrome = find_playwright_chromium(project_root);
@@ -419,23 +434,12 @@ fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {
         );
     }
 
-    let ffprobe = std::env::var("TOFU_FFPROBE")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        .or_else(|| find_on_path("ffprobe").map(|p| p.to_string_lossy().into_owned()))
-        .or_else(|| {
-            let s = data_dir.join("motion_video").join("bin").join("ffprobe");
-            s.is_file().then(|| s.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-
     json!({
         "ok": issues.is_empty(),
         "node": node_ver,
         "hyperframes": hf,
-        "ffmpeg": ff,
-        "ffprobe": ffprobe,
+        "ffmpeg": ffmpeg.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+        "ffprobe": ffprobe.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         "chrome": chrome,
         "issues": issues,
     })
@@ -508,6 +512,11 @@ pub(crate) async fn handle(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
+    if let Some(response) =
+        subtitle_task::control(routes, method, path, query, principal, owner_id, request_id)
+    {
+        return Some(response);
+    }
     if let Some(response) = finished_poll::dispatch(routes, owner_id, method, path, query, request_id) {
         return Some(response);
     }
@@ -1135,7 +1144,25 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let Some(runtime) = routes.motion_subtitle_tasks.clone() else {
+                return None;
+            };
+            let tenant = tenant_id_str(principal);
+            let style = Value::Object(style.clone());
+            let origin_request = request_id.to_owned();
+            let answer = tokio::task::spawn_blocking(move || {
+                runtime.start(owner_id, &tenant, &task_id, &style, &origin_request)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(crate::routes::execution::TaskExecutionFailure::new(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "motion_worker_unavailable",
+                    "Motion worker unavailable",
+                    "The subtitle worker could not be started.",
+                ))
+            });
+            Some(subtitle_task::respond(method, path, request_id, answer))
         }
     }
 }

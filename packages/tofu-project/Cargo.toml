@@ -20,6 +20,7 @@ path = "src/bin/tofu_project_cli.rs"
 [dependencies]
 base64 = "0.22"
 hex = "0.4"
+fs2 = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

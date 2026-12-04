@@ -64,6 +64,7 @@ struct LiveProcess {
 /// Supports unlimited concurrent in-flight MCP calls and cooperative cancellation.
 pub struct McpHostClient {
     binary: PathBuf,
+    native_network: Option<(u64, PathBuf)>,
     next_id: AtomicU64,
     process: Mutex<Option<Arc<LiveProcess>>>,
     /// Per-owner cached set of explicitly verified read-only MCP tool names.
@@ -73,8 +74,17 @@ pub struct McpHostClient {
 
 impl McpHostClient {
     pub fn new(binary: PathBuf) -> Arc<Self> {
+        Self::with_launch(binary, None)
+    }
+
+    pub fn with_native_network(binary: PathBuf, owner: u64, config_dir: PathBuf) -> Arc<Self> {
+        Self::with_launch(binary, Some((owner, config_dir)))
+    }
+
+    fn with_launch(binary: PathBuf, native_network: Option<(u64, PathBuf)>) -> Arc<Self> {
         Arc::new(Self {
             binary,
+            native_network,
             next_id: AtomicU64::new(1),
             process: Mutex::new(None),
             read_only_tools: Mutex::new(HashMap::new()),
@@ -144,6 +154,12 @@ impl McpHostClient {
         }
 
         let mut cmd = Command::new(&self.binary);
+        if let Some((owner, config_dir)) = &self.native_network {
+            cmd.arg("--native-network-owner")
+                .arg(owner.to_string())
+                .arg("--native-network-config")
+                .arg(config_dir);
+        }
         cmd.env_clear()
             .envs(scrubbed_child_environment())
             .stdin(Stdio::piped())
@@ -191,12 +207,17 @@ impl McpHostClient {
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                // Host-to-binding callback: reply unavailable so host never stalls.
+                // An older child must not interpret a missing network callback
+                // as standalone permission to connect directly.
                 if let Some(call_id) = msg.get("call") {
+                    let is_network = msg["method"]
+                        .as_str()
+                        .is_some_and(|method| method.starts_with("network."));
+                    let kind = if is_network { "error" } else { "unavailable" };
                     let reply = json!({
                         "reply": call_id,
                         "error": {
-                            "kind": "unavailable",
+                            "kind": kind,
                             "message": "callback handler not bound in resident host"
                         }
                     });
@@ -529,5 +550,48 @@ pub fn tool_mcp_call(
             output: format!("Error calling MCP tool {mcp_name}: {err}"),
             is_error: true,
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod native_network_launch_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn resident_launch_pins_owner_and_denies_unbound_legacy_route_callback() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "tofu-mcp-native-launch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let config_dir = directory.join("settings dir");
+        std::fs::create_dir(&config_dir).unwrap();
+        let child = directory.join("child.sh");
+        std::fs::write(
+            &child,
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+  '--native-network-owner 7 --native-network-config') ;;
+  *) exit 2 ;;
+esac
+test -d "$4" || exit 3
+IFS= read -r request || exit 4
+printf '{"call":17,"method":"network.route_candidates","params":{"url":"http://127.0.0.1:9/"}}\n'
+IFS= read -r reply || exit 5
+printf '{"id":1,"result":%s}\n' "$reply"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = McpHostClient::with_native_network(child, 7, config_dir);
+        let result = client.request("probe", json!({}), None).unwrap();
+        assert_eq!(result["reply"], 17);
+        assert_eq!(result["error"]["kind"], "error");
+        client.close();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

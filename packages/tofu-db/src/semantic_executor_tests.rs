@@ -2,6 +2,71 @@
     mod transcript_archive_mutation_tests;
 
     #[test]
+    fn project_consultation_birth_binds_turn_and_receipt_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut call = |operation, payload, command| {
+            execute(&mut database, &request(operation, 11, payload, command), 2_000)
+        };
+        let project = "/project";
+        for (id, command) in [("lead", "make-lead"), ("worker", "make-worker")] {
+            call("conversation.create", json!({
+                "conv_id":id,"user_id":11,"settings":{"projectPath":project}
+            }), Some(command)).unwrap();
+        }
+        let source = call("turn.append_settled", json!({
+            "conversation_id":"lead","user_id":11,"command_id":"human-source",
+            "actor":"human","kind":"input","projection":{"content":"human"},
+            "turn_id":"source"
+        }), Some("human-source")).unwrap();
+        let key = format!("11:{:x}", Sha256::digest(project.as_bytes()));
+        call("record.put", json!({
+            "namespace":"project.coordination.binding.v1","key":key,
+            "expected_version":0,"value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"}
+        }), Some("project-binding")).unwrap();
+        let row = json!({
+            "id":"assignment","execution":null,
+            "grant":{"owner":11,"tenant":null,"createdAt":1.0,"revoked":false,"revision":2,"bindingRevision":8},
+            "request":{
+                "projectPath":project,"coordinatorId":"lead","recipientId":"worker",
+                "authorizationSource":{"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]},
+                "brief":"Compare both choices","model":"frozen-model",
+                "budget":{"deadline":10.0,"maxTokens":800,"maxModelRequests":1}
+            }
+        });
+        call("project.dispatch.commit", json!({
+            "user_id":11,"project_path":project,"head":{},"expected_revision":0,
+            "changes":[{"collection":"assignments","id":"assignment","expected_version":0,"value":row}]
+        }), Some("project-grant")).unwrap();
+        let mut birth = json!({
+            "user_id":11,"conversation_id":"worker","dispatch_mode":"project_dispatch_birth_v1",
+            "command_id":"project-dispatch:assignment","expected_conversation_revision":1,
+            "project_birth":{"project_path":project,"assignment_id":"assignment","assignment_version":1,"tenant":null}
+        });
+        assert!(call("turn.create_pair", birth.clone(), Some("stale-birth")).is_err());
+        let read_grant = json!({"user_id":11,"project_path":project,"collection":"assignments","id":"assignment"});
+        assert!(call("project.dispatch.get", read_grant.clone(), None).unwrap()["value"]["execution"].is_null());
+        birth["expected_conversation_revision"] = json!(0);
+        let result = call("turn.create_pair", birth.clone(), Some("atomic-birth")).unwrap();
+        let execution = &result["projectExecution"];
+        assert_eq!(execution["turnId"], result["turn"]["turnId"]);
+        assert_eq!(execution["attemptId"], result["attempt"]["attemptId"]);
+        assert_eq!(result["submittedTurn"]["actor"], "virtual_user");
+        assert_eq!(result["_needsStart"], false);
+        let config = call("turn.attempt.get", json!({
+            "user_id":11,"attempt_id":execution["attemptId"],"include_execution_config":true
+        }), None).unwrap();
+        assert_eq!(config["config"]["model"], "frozen-model");
+        assert_eq!(config["config"]["executionLimits"]["max_model_requests"], 1);
+        assert_eq!(config["config"]["executionLimits"]["max_tool_calls"], 0);
+        assert_eq!(call("project.dispatch.get", read_grant, None).unwrap()["value"]["execution"], *execution);
+        let replay = call("turn.create_pair", birth.clone(), Some("replay-birth")).unwrap();
+        assert_eq!(replay["projectExecution"], *execution);
+        birth["expected_conversation_revision"] = json!(1);
+        assert!(call("turn.create_pair", birth, Some("different-birth")).is_err());
+    }
+
+    #[test]
     fn large_agent_checkpoint_uses_blob_budget_and_compact_outbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
@@ -25234,4 +25299,86 @@ fn research_publication_pair_handles_conflicts_without_partial_artifacts() {
     assert_eq!(call("record.get", 11, index, None).unwrap()["value"]["status"], "done");
     assert_eq!(call("research.artifacts.get", 11, lookup(11, "stage"), None).unwrap().as_array().unwrap().len(), 2);
 
+}
+
+#[cfg(all(target_os = "linux", feature = "native-runtime-checkpoints"))]
+#[test]
+fn research_manuscript_requires_executor_exit_and_commits_workspace_with_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let kernel = tofu_runtime::checkpoint_writer::capture().unwrap();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let legacy = json!({
+        "host":host.trim_end(), "boot":kernel["boot_id"], "pid":kernel["pid"],
+        "pid_namespace":kernel["pid_namespace"].as_u64().unwrap().to_string(),
+        "started":kernel["start_ticks"].as_u64().unwrap().to_string(),
+    });
+    let mut old = legacy.clone();
+    old["started"] = json!((kernel["start_ticks"].as_u64().unwrap() + 1).to_string());
+    let mut call = |name: &str, payload: Value, id: Option<&str>| {
+        execute(&mut database, &request(name, 11, payload, id), 1_000)
+    };
+    let workspace = json!({"revision":1,"stage":"writing","manuscript":{"title":"Recovered"}});
+    let paper = "0123456789abcdef0123456789abcdef";
+    for (task, actor, succeeds) in [("live", legacy, false), ("expired", old, true)] {
+        let hash = serde_json::to_vec(&json!({"task_id":task})).unwrap();
+        let prefix = format!("11:{:x}:", <Sha256 as sha2::Digest>::digest(hash));
+        let binding =
+            json!({"user_id":11,"task_id":task,"direction_hash":paper,"lang":"en","revision":0});
+        let usage = json!({"calls":1});
+        for (namespace, key, value) in [
+            (
+                "research.execution_owners.v1",
+                prefix.clone(),
+                json!({"schema_version":1,"binding":binding,"process":actor,"replay_allowed":false}),
+            ),
+            (
+                "research.model_call_usage.v1",
+                format!("{prefix}1"),
+                json!({
+                    "binding":binding,"usage_snapshot":usage,"response_digest":"a".repeat(64),
+                }),
+            ),
+        ] {
+            let id = format!("{task}:{namespace}");
+            call(
+                "record.put",
+                json!({"namespace":namespace,"key":key,"value":value}),
+                Some(&id),
+            )
+            .unwrap();
+        }
+        let terminal = json!({
+            "schema_version":1, "user_id":11, "task_id":task,"action":"manuscript","status":"done",
+            "direction_hash":paper,"lang":"en","expected_revision":0,"committed_workspace_revision":1,
+            "replay_allowed":false,"result":{"workspace":workspace},"usage_snapshot":usage,
+        });
+        let command = json!({
+            "user_id":11,"paper_hash":paper,"lang":"en","expected_revision":"research-manuscript-resume/v1",
+            "manuscript_expected_revision":0,"updated_at":1,"workspace":workspace,
+            "manuscript_settlement":{"terminal":terminal,"response_digest":"a".repeat(64)},
+        });
+        let result = call("research.workspace.put", command, Some(task));
+        assert_eq!(result.is_ok(), succeeds);
+        let record = call(
+            "record.get",
+            json!({"namespace":"research.action_terminal.v1","key":prefix}),
+            None,
+        )
+        .unwrap();
+        let saved = call(
+            "research.workspace.get",
+            json!({"user_id":11,"paper_hash":paper,"lang":"en"}),
+            None,
+        )
+        .unwrap();
+        if succeeds {
+            assert_eq!(record["value"]["result"]["workspace"], workspace);
+            assert_eq!(saved["workspace"], workspace);
+            assert_eq!(saved["revision"], 1);
+        } else {
+            assert!(record.is_null());
+            assert!(saved.is_null());
+        }
+    }
 }

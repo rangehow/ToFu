@@ -280,6 +280,7 @@ pub struct NativeRoutes {
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
+    motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
@@ -326,6 +327,7 @@ impl NativeRoutes {
             push_hub: None,
             wake_broker: None,
             browser_bridge: None,
+            motion_subtitle_tasks: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             license_store: OnceLock::new(),
@@ -350,13 +352,23 @@ impl NativeRoutes {
         self
     }
 
-    /// Attach the composed resident-execution owner. The task start/abort
-    /// routes then delegate to it after authentication.
+    /// Attach the owner of subtitle submission, replay and abort.
+    pub fn with_motion_subtitle_tasks(
+        mut self: Arc<Self>,
+        tasks: Arc<dyn motion::SubtitleTaskPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("routes must be configured before sharing")
+            .motion_subtitle_tasks = Some(tasks);
+        self
+    }
+
     pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
         self
     }
 
+    /// Attach the resident owner for authenticated task start and abort.
     pub fn with_task_execution(
         mut self: Arc<Self>,
         port: execution::SharedTaskExecutionPort,

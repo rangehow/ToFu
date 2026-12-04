@@ -1283,6 +1283,82 @@ esac
 }
 
 #[test]
+fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("bot-account-stop");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let credential = json!({"name":"channel.u1.qq.secret","managed":true});
+    let seeds = [
+        ("qq", json!({
+            "enabled":true,"appId":"existing-qq-app","credential":credential,
+            "status":{"state":"connected","connectedAtMs":42},
+        })),
+        ("wechat", json!({
+            "enabled":true,"login":{"state":"waiting","content":"fixture"},
+            "status":{"state":"authorizing"},
+        })),
+        ("wecom", json!({
+            "enabled":true,"pairing":{"code":"TEST-PAIR"},
+            "status":{"state":"connected","connectedAtMs":43},
+        })),
+    ];
+    let lookup = |channel: &str| json!({"namespace":"channels.v1","key":format!("u1/account/{channel}")});
+    for (channel, seed) in seeds {
+        let mut payload = lookup(channel);
+        payload["value"] = seed;
+        payload["expected_version"] = json!(0);
+        client.command("record.put", payload.as_object(), Some(channel), None).unwrap();
+    }
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let put = |channel: &str, payload: &str, status| {
+        let response = request_with_body(
+            server.address, "PUT", &format!("/api/v4/channels/{channel}"), None, payload,
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{channel} {payload}: {response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let qq = put("qq", r#"{"enabled":false}"#, 200);
+    assert_eq!(qq["data"]["enabled"], false);
+    assert_eq!(qq["data"]["status"]["state"], "disabled");
+    assert!(qq["data"]["status"]["connectedAtMs"].is_null());
+    let wechat = put("wechat", r#"{"login":false}"#, 200);
+    assert_eq!(wechat["data"]["enabled"], false);
+    assert!(wechat["data"]["login"].is_null());
+    let wecom = put("wecom", r#"{"pair":false}"#, 200);
+    assert_eq!(wecom["data"]["enabled"], true);
+    assert_eq!(wecom["data"]["status"]["connectedAtMs"], 43);
+    assert!(wecom["data"]["pairingCode"].is_null());
+    let enable = put("qq", r#"{"enabled":true}"#, 503);
+    assert_eq!(enable["code"], "qq_unavailable");
+
+    let saved = |channel| client.query("record.get", lookup(channel).as_object(), None, None).unwrap();
+    let qq = saved("qq");
+    assert_eq!(qq["version"], 2);
+    assert_eq!(qq["value"]["enabled"], false);
+    assert_eq!(qq["value"]["credential"], credential);
+    assert_eq!(qq["value"]["appId"], "existing-qq-app");
+    assert_eq!(saved("wechat")["value"]["enabled"], false);
+    assert!(saved("wechat")["value"]["login"].is_null());
+    assert_eq!(saved("wecom")["value"]["enabled"], true);
+    assert!(saved("wecom")["value"]["pairing"].is_null());
+}
+
+#[test]
 fn compact_detects_empty_conversation_from_real_storage_metadata() {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 

@@ -576,18 +576,20 @@ fn sqlite_desktop_device_waits_wake_is_fenced_atomic_and_replayable() {
         }),
     );
     assert_eq!(wake("existing-goal", &body).unwrap()["outcome"], "busy");
-    let queued = client
-        .query(
-            "queue.list",
-            json!({
-                "conv_id":WAIT_CONVERSATION,"user_id":OWNER_ID,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(queued[0]["queueId"], "existing-goal");
+    let queued =
+        sidecar
+            .backend
+            .query(
+                |session| {
+                    Ok(json!(session.fetch_one(
+            "SELECT id FROM storage_queue_items WHERE user_id=? AND conv_id=? AND id=?",
+            &params![OWNER_ID as i64, WAIT_CONVERSATION, "existing-goal"],
+        )?.is_some()))
+                },
+                Instant::now() + WATCHDOG,
+            )
+            .unwrap();
+    assert_eq!(queued, true);
     setup(
         "queue.remove",
         "remove-existing-goal",

@@ -179,8 +179,10 @@ keeps a durable node registry in its selected storage authority
   until the owner confirms or rejects (`POST /api/v1/desktop/nodes/<id>/confirm`
   `{name?}`, `/reject`). Re-pairing an active node ID is a pending
   *replacement*: the old credential keeps working until confirm (revokes it)
-  or reject (revokes the new one). TofuDB and SQLite confirm a same-ID
-  replacement in one transaction. Both authorities verify the pending
+  or reject (revokes the new one). Rejecting a replacement checks its exact
+  pending slot, revokes its credential, and removes its binding in one
+  transaction. The active node keeps its credential and policy. TofuDB and
+  SQLite confirm a same-ID replacement in one transaction. Both authorities verify the pending
   credential and its binding, activate it, reset the device policy, revoke the
   old credential, and remove its binding. SQLite fresh confirmation checks the
   pending record version and credential before committing the active node and

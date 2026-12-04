@@ -1463,6 +1463,67 @@ fn compile_receipt_prune(
     })
 }
 
+fn validate_conversation_dispatch_principal(
+    principal: &Map<String, Value>,
+    user_id: u64,
+) -> Result<String, SemanticExecutionError> {
+    if principal.len() != 5
+        || !["kind", "subject_id", "owner_user_id", "tenant_id", "scopes"]
+            .into_iter()
+            .all(|field| principal.contains_key(field))
+    {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    let kind = principal
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|value| matches!(*value, "user" | "system"))
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let subject_id = principal
+        .get("subject_id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty() && value.trim() == *value && value.chars().count() <= 256
+        })
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let principal_owner = principal
+        .get("owner_user_id")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let tenant_label = match principal.get("tenant_id") {
+        Some(Value::Null) => String::new(),
+        Some(Value::String(value))
+            if !value.is_empty() && value.trim() == value && value.chars().count() <= 256 =>
+        {
+            value.clone()
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let scopes = principal
+        .get("scopes")
+        .and_then(Value::as_array)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let mut previous_scope: Option<&str> = None;
+    for scope in scopes {
+        let scope = scope
+            .as_str()
+            .filter(|value| {
+                !value.is_empty() && value.trim() == *value && value.chars().count() <= 128
+            })
+            .ok_or(SemanticExecutionError::InvalidPayload)?;
+        if previous_scope.is_some_and(|previous| previous >= scope) {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        previous_scope = Some(scope);
+    }
+    let _ = (kind, subject_id);
+    if principal_owner != user_id {
+        return Err(SemanticExecutionError::Conflict);
+    }
+    Ok(tenant_label)
+}
+
 fn compile_turn(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2040,60 +2101,7 @@ fn compile_turn(
             .get("principal")
             .and_then(Value::as_object)
             .ok_or(SemanticExecutionError::InvalidPayload)?;
-        if principal.len() != 5
-            || !["kind", "subject_id", "owner_user_id", "tenant_id", "scopes"]
-                .into_iter()
-                .all(|field| principal.contains_key(field))
-        {
-            return Err(SemanticExecutionError::InvalidPayload);
-        }
-        let kind = principal
-            .get("kind")
-            .and_then(Value::as_str)
-            .filter(|value| matches!(*value, "user" | "system"))
-            .ok_or(SemanticExecutionError::InvalidPayload)?;
-        let subject_id = principal
-            .get("subject_id")
-            .and_then(Value::as_str)
-            .filter(|value| {
-                !value.is_empty() && value.trim() == *value && value.chars().count() <= 256
-            })
-            .ok_or(SemanticExecutionError::InvalidPayload)?;
-        let principal_owner = principal
-            .get("owner_user_id")
-            .and_then(Value::as_u64)
-            .filter(|value| *value > 0)
-            .ok_or(SemanticExecutionError::InvalidPayload)?;
-        let tenant_label = match principal.get("tenant_id") {
-            Some(Value::Null) => String::new(),
-            Some(Value::String(value))
-                if !value.is_empty() && value.trim() == value && value.chars().count() <= 256 =>
-            {
-                value.clone()
-            }
-            _ => return Err(SemanticExecutionError::InvalidPayload),
-        };
-        let scopes = principal
-            .get("scopes")
-            .and_then(Value::as_array)
-            .ok_or(SemanticExecutionError::InvalidPayload)?;
-        let mut previous_scope: Option<&str> = None;
-        for scope in scopes {
-            let scope = scope
-                .as_str()
-                .filter(|value| {
-                    !value.is_empty() && value.trim() == *value && value.chars().count() <= 128
-                })
-                .ok_or(SemanticExecutionError::InvalidPayload)?;
-            if previous_scope.is_some_and(|previous| previous >= scope) {
-                return Err(SemanticExecutionError::InvalidPayload);
-            }
-            previous_scope = Some(scope);
-        }
-        let _ = (kind, subject_id);
-        if principal_owner != user_id {
-            return Err(SemanticExecutionError::Conflict);
-        }
+        let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
         let priority = optional_nonnegative_integer(&payload, "priority", 100)?;
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
@@ -2616,11 +2624,25 @@ fn compile_turn(
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let dispatch_principal = payload.get("dispatch_principal").map(|raw| {
+                let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+                let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
+                if !dispatch_worker || project_birth.is_some()
+                    || input_actor != "human" || principal.get("kind").and_then(Value::as_str) != Some("user")
+                    || identity["version"] != 1 || identity["attended"] != true || identity["principal"] != *raw
+                    || tenant_label != tenant_id.to_string()
+                {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                Ok((raw.clone(), tenant_label))
+            }).transpose()?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
             (
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
                         dispatch_worker,
+                        dispatch_principal,
                         project_birth,
                         conversation_id,
                         command_id,

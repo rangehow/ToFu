@@ -759,6 +759,7 @@ fn deliver(
         let pair = crate::turn::CreatePairRequest {
             project_birth: None,
             dispatch_worker: true,
+            dispatch_principal: None,
             conversation_id: conversation.to_owned(),
             command_id: command.clone(),
             dispatch_mode: "conversation_executor".into(),

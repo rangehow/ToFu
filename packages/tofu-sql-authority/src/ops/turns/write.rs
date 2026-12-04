@@ -259,6 +259,17 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     if dispatch_worker && (dispatch_mode != "conversation_executor" || !queue_id.is_empty()) {
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
+    let dispatch_principal = payload.get("dispatch_principal");
+    if let Some(principal) = dispatch_principal {
+        let identity = &get(payload, "config")["_conversationExecutionIdentity"];
+        if !dispatch_worker || input_actor != "human" || principal["kind"] != "user"
+            || identity["version"] != 1 || identity["attended"] != true
+            || identity["principal"] != *principal
+        {
+            return fail("database_protocol_error", "Worker admission principal does not match the attended Turn");
+        }
+        super::dispatch::validate_dispatch_principal(principal, user_id)?;
+    }
     let existing = session.fetch_one(
         "SELECT a.attempt_id, a.turn_id FROM storage_generation_attempts AS a JOIN storage_conversation_turns AS t ON t.turn_id=a.turn_id WHERE a.conversation_id=? AND a.command_id=? AND t.user_id=?",
         &params![conv_id.clone(), command_id.clone(), user_id],
@@ -637,10 +648,10 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
             "attempt_id": attempt_id,
             "user_id": user_id,
             "now_ms": now,
-            "principal": {
+            "principal": dispatch_principal.cloned().unwrap_or_else(|| json!({
                 "kind": "user", "subject_id": format!("user:{user_id}"),
                 "owner_user_id": user_id, "tenant_id": null, "scopes": [],
-            },
+            })),
         });
         let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
         if !dispatched["attempt"].is_object() {

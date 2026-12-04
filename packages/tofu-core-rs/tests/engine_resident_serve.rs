@@ -2388,3 +2388,104 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn split_resident_stdin_reaches_the_command_and_model() {
+    let root = unique_test_dir("split-stdin");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let (resumed_tx, resumed_rx) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let tool_result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool");
+        let payload = if let Some(result) = tool_result {
+            let _ = resumed_tx.send(result["content"].clone());
+            sse_text("Input delivered.") + &sse_finish("stop")
+        } else {
+            let args = json!({
+                "command":"printf 'First: '; IFS= read -r line; printf '[%s]\n' \"$line\"; printf 'Second: '; if ! IFS= read -r rest; then printf 'EOF\n'; fi",
+                "timeout_secs": 10,
+            });
+            sse_tool_call("read-remote", "run_command", &args.to_string())
+                + &sse_finish("tool_calls")
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "split-stdin",
+        root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let conversation = "conv-stdin";
+    let (turn, _, _) = enqueue_turn(
+        &client,
+        conversation,
+        "Run the interactive command.",
+        json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+        "split-stdin",
+    );
+    CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+
+    let prompt_after = |previous: &str| {
+        wait_until("split stdin Turn projection", || {
+            let doc = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+            doc["projection"]["toolRounds"]
+                .as_array()?
+                .iter()
+                .filter(|round| round["status"] == "awaiting_stdin")
+                .filter_map(|round| round["stdinId"].as_str())
+                .find(|id| *id != previous)
+                .map(str::to_owned)
+        })
+    };
+    let first = prompt_after("");
+    let send = |owner, id: &str, input: Value| {
+        CommandControlClient::call(
+            &endpoint,
+            "stdin_response",
+            id,
+            owner,
+            json!({"input": input}),
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(send(OWNER_ID + 1, &first, json!("foreign")), Value::Null);
+    assert_eq!(send(OWNER_ID, &first, json!("  本机  "))["resolved"], true);
+    assert_eq!(send(OWNER_ID, &first, json!("late")), Value::Null);
+    let second = prompt_after(&first);
+    assert_eq!(send(OWNER_ID, &second, Value::Null)["resolved"], true);
+    let output = resumed_rx.recv_timeout(WATCHDOG).unwrap();
+    let text = output.as_str().unwrap();
+    assert!(text.contains("[  本机  ]"), "{text:?}");
+    assert!(text.contains("EOF"), "{text:?}");
+    let settled = wait_until("split stdin Turn completion", || {
+        let doc = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+        (doc["status"] == "completed").then_some(doc)
+    });
+    assert_eq!(settled["projection"]["content"], "Input delivered.");
+    assert!(settled["projection"]["toolRounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|round| round["status"] != "awaiting_stdin"));
+    child.terminate_and_expect_clean_exit();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

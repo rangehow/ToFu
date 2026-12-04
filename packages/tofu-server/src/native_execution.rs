@@ -10,11 +10,14 @@
 //! Turn identity/input. Retained Python task kinds are refused with a typed
 //! `execution_operation_unsupported`; they are never proxied or spawned.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
-use tofu_execution_host::engine::{ActiveTurnRegistry, PendingHumanGateRegistry};
+use tofu_execution_host::engine::{
+    ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
+};
 use tofu_execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, ToolCall,
@@ -34,11 +37,12 @@ pub struct NativeExecution {
     host: Arc<NativeExecutionHost>,
     commands: Option<Arc<ActiveTurnRegistry>>,
     human_gates: Option<Arc<PendingHumanGateRegistry>>,
+    resident_control: Option<PathBuf>,
 }
 
 impl NativeExecution {
     pub fn new(host: Arc<NativeExecutionHost>) -> Self {
-        Self { host, commands: None, human_gates: None }
+        Self { host, commands: None, human_gates: None, resident_control: None }
     }
 
     pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {
@@ -49,6 +53,67 @@ impl NativeExecution {
     pub(crate) fn with_human_gates(mut self, human_gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(human_gates);
         self
+    }
+
+    pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
+        self.resident_control = Some(path);
+        self
+    }
+
+    fn remote_control(
+        &self,
+        method: &str,
+        owner: u64,
+        task_id: &str,
+        params: Value,
+        result_flag: &str,
+    ) -> Result<Option<Value>, TaskExecutionFailure> {
+        let Some(path) = &self.resident_control else {
+            return Ok(None);
+        };
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            "Execution host unavailable",
+            "The resident execution owner did not confirm the request.",
+        );
+        let endpoint = ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+        let result = CommandControlClient::call(&endpoint, method, task_id, owner, params, None)
+            .map_err(|error| {
+                if method == "guidance_answer" {
+                    Self::guidance_storage_failure(&error.code, &error.detail)
+                } else {
+                    unavailable()
+                }
+            })?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        let valid = match (result_flag, result[result_flag].as_bool()) {
+            ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
+            ("interrupted", Some(true)) => result["pid"].as_u64().is_some_and(|pid| pid > 0),
+            ("backgrounded", Some(true)) => result["commandId"].as_str().is_some_and(|id| !id.is_empty()),
+            ("interrupted" | "backgrounded", Some(false)) => result["reason"].is_string(),
+            _ => false,
+        };
+        if valid { Ok(Some(result)) } else { Err(unavailable()) }
+    }
+
+    fn guidance_storage_failure(code: &str, detail: &str) -> TaskExecutionFailure {
+        let status = match code {
+            "database_not_found" => StatusCode::NOT_FOUND,
+            "database_invalid_payload" => StatusCode::BAD_REQUEST,
+            "database_conflict" | "turn_projection_stale" => StatusCode::CONFLICT,
+            "database_forbidden" => StatusCode::FORBIDDEN,
+            "control_unavailable" | "control_refused" => return TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "The resident execution owner did not confirm the guidance response.",
+            ),
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        TaskExecutionFailure::new(status, code, "Guidance response rejected", detail)
     }
 
     fn answer_guidance(
@@ -70,21 +135,18 @@ impl NativeExecution {
             StatusCode::NOT_FOUND, "not_found", "Not found", "Guidance request not found or expired",
         );
         match gates.answer_owned(owner, guidance_id, response) {
-            Ok(Some(_)) => Ok(json!({"guidanceId": guidance_id})),
-            Ok(None) => Err(missing()),
-            Err(error) => {
-                let status = match error.code.as_str() {
-                    "database_not_found" => return Err(missing()),
-                    "database_invalid_payload" => StatusCode::BAD_REQUEST,
-                    "database_conflict" | "turn_projection_stale" => StatusCode::CONFLICT,
-                    "database_forbidden" => StatusCode::FORBIDDEN,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                };
-                Err(TaskExecutionFailure::new(
-                    status, error.code, "Guidance response rejected", error.message,
-                ))
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if self.remote_control(
+                    "guidance_answer", owner, guidance_id, json!({"response": response}), "resolved",
+                )?.is_none() {
+                    return Err(missing());
+                }
             }
+            Err(error) if error.code == "database_not_found" => return Err(missing()),
+            Err(error) => return Err(Self::guidance_storage_failure(&error.code, &error.message)),
         }
+        Ok(json!({"guidanceId": guidance_id}))
     }
 
     pub fn host(&self) -> &Arc<NativeExecutionHost> {
@@ -101,7 +163,11 @@ impl NativeExecution {
         let commands = self.commands.as_ref().ok_or_else(|| Self::unsupported(
             "stdin-response", "no command registry is composed",
         ))?;
-        if !commands.respond_to_command_stdin(owner, stdin_id, line) {
+        if !commands.respond_to_command_stdin(owner, stdin_id, line)
+            && self.remote_control(
+                "stdin_response", owner, stdin_id, json!({"input": line}), "resolved",
+            )?.is_none()
+        {
             return Err(TaskExecutionFailure::new(
                 StatusCode::NOT_FOUND, "not_found", "Not found", "Stdin request not found or expired",
             ));
@@ -114,10 +180,13 @@ impl NativeExecution {
         owner_user_id: u64,
         task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        self.commands
-            .as_ref()
-            .ok_or_else(|| Self::unsupported("interrupt-command", "no command registry is composed"))?
-            .interrupt_owned(owner_user_id, task_id, "user_command_interrupt")
+        let commands = self.commands.as_ref().ok_or_else(|| Self::unsupported(
+            "interrupt-command", "no command registry is composed",
+        ))?;
+        if let Some(local) = commands.interrupt_owned(owner_user_id, task_id, "user_command_interrupt") {
+            return Ok(local);
+        }
+        self.remote_control("interrupt", owner_user_id, task_id, json!({}), "interrupted")?
             .or_else(|| {
                 // A known task can be admitted or settled with no live command.
                 self.host.status(owner_user_id, task_id).ok().map(|task| {
@@ -141,7 +210,13 @@ impl NativeExecution {
     ) -> Result<Value, TaskExecutionFailure> {
         let registry = self.commands.as_ref()
             .ok_or_else(|| Self::unsupported("background-command", "no command registry is composed"))?;
-        registry.background_command(owner, task_id, round, call)
+        if let Some(local) = registry.background_command(owner, task_id, round, call) {
+            return Ok(local);
+        }
+        self.remote_control(
+            "background", owner, task_id,
+            json!({"round_num": round, "tool_call_id": call}), "backgrounded",
+        )?
             .or_else(|| self.host.status(owner, task_id).ok().map(|task| {
                 let reason = if task.status == "running" { "no_active_command" } else { "task_not_running" };
                 json!({"backgrounded": false, "reason": reason})
@@ -976,6 +1051,76 @@ mod tests {
         }
         service.join().unwrap();
         host.shutdown("test completed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_control_is_used_only_after_a_local_miss() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let root = std::env::temp_dir().join(format!("tofu-split-stdin-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let state = root.join("execution-service.json");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pid = std::process::id();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let (_, tail) = stat.rsplit_once(')').unwrap();
+        let start: u64 = tail.split_whitespace().nth(19).unwrap().parse().unwrap();
+        let format = "tofu.execution-command-control/v1";
+        let record = json!({
+            "format": "tofu.execution-service/v1", "state": "ready", "serviceId": "split",
+            "pid": pid, "processStartTime": start,
+            "commandControl": {"format":format,"serviceId":"split","token":"test-control-token","host":"127.0.0.1","port":addr.port()}
+        });
+        std::fs::write(&state, record.to_string()).unwrap();
+        let peer = std::thread::spawn(move || {
+            for (method, id, owner, params, result) in [
+                ("guidance_answer", "remote-guidance", 7, json!({"response":" answer "}), json!({"resolved":true})),
+                ("stdin_response", "remote-input", 7, json!({"input":" line "}), json!({"resolved":true})),
+                ("stdin_response", "remote-eof", 7, json!({"input":null}), json!({"resolved":true})),
+                ("stdin_response", "remote-input", 9, json!({"input":"foreign"}), Value::Null),
+                ("interrupt", "resident-task", 7, json!({}), json!({"interrupted":true,"pid":42})),
+                ("background", "resident-task", 7, json!({"round_num":2,"tool_call_id":"cmd"}), json!({"backgrounded":true,"commandId":"bg-42"})),
+                ("stdin_response", "uncertain", 7, json!({"input":null}), json!({"resolved":false})),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header = [0; 4];
+                stream.read_exact(&mut header).unwrap();
+                let mut body = vec![0; u32::from_be_bytes(header) as usize];
+                stream.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["method"], method);
+                assert_eq!(request["taskId"], id);
+                assert_eq!(request["ownerId"], owner);
+                assert_eq!(request["params"], params);
+                assert_eq!(request["token"], "test-control-token");
+                let body = json!({"format":format,"requestId":request["requestId"],"result":result,"error":null}).to_string();
+                stream.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            }
+        });
+        let gates = PendingHumanGateRegistry::new();
+        let waiter = gates.open_gate(7,"local-guidance",&CancelToken::new()).unwrap();
+        let execution = execution().with_command_registry(ActiveTurnRegistry::new())
+            .with_human_gates(gates).with_resident_control(state.clone());
+        assert_eq!(execution.answer_guidance(7,"local-guidance","local").unwrap(), json!({"guidanceId":"local-guidance"}));
+        assert_eq!(waiter.wait_timeout(std::time::Duration::ZERO).as_deref(), Some("local"));
+        assert_eq!(execution.answer_guidance(7,"remote-guidance"," answer ").unwrap(), json!({"guidanceId":"remote-guidance"}));
+        assert_eq!(execution.send_stdin(7,"remote-input",Some(" line ")).unwrap(), json!({"stdinId":"remote-input"}));
+        assert!(execution.send_stdin(7,"remote-eof",None).is_ok());
+        assert_eq!(execution.send_stdin(9,"remote-input",Some("foreign")).unwrap_err().status, StatusCode::NOT_FOUND);
+        assert_eq!(execution.interrupt_command(7,"resident-task").unwrap()["pid"], 42);
+        assert_eq!(execution.background_command(7,"resident-task",2,"cmd").unwrap()["commandId"], "bg-42");
+        assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        peer.join().unwrap();
+
+        let mut stale = record;
+        stale["processStartTime"] = json!(start + 1);
+        std::fs::write(&state, stale.to_string()).unwrap();
+        assert!(ControlEndpoint::from_current_service_state(&state).unwrap_err().contains("no longer current"));
+        assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

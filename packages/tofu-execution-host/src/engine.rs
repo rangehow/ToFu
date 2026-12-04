@@ -20,7 +20,10 @@ use tofu_core_rs::engine::session::{
     run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
 };
 use tofu_core_rs::engine::resident::ActiveTurnRegistration;
-pub use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
+pub use tofu_core_rs::engine::resident::{
+    ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
+    EXECUTION_SERVICE_STATE_NAME,
+};
 use tofu_core_rs::engine::settlement::TerminalKind;
 
 use crate::error::HostError;

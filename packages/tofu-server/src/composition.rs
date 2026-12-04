@@ -95,7 +95,17 @@ fn native_execution(
         launcher,
         Arc::new(NullEventSink),
     ));
-    Arc::new(NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates))
+    let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates);
+    if std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api") {
+        let data = std::env::var_os("TOFU_PROJECT_PATH").filter(|path| !path.is_empty())
+            .map(|project| PathBuf::from(project).join("data"))
+            .unwrap_or_else(|| config.data_dir.clone());
+        Arc::new(execution.with_resident_control(
+            data.join(tofu_execution_host::engine::EXECUTION_SERVICE_STATE_NAME),
+        ))
+    } else {
+        Arc::new(execution)
+    }
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort

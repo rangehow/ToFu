@@ -431,6 +431,14 @@ written with a trailing newline when needed. EOF closes the descriptor.
 Command exit, interruption and cancellation revoke the pending request.
 A waiting command retains foreground ownership.
 
+When the manager gives the API and execution host separate processes, the API
+tries its local request first. On a miss it sends one authenticated
+`command_control_v1` request to the current execution incarnation in
+`data/execution-service.json`. The same control path carries human replies,
+foreground interrupts and the exact background handoff. An unconfirmed
+request returns 503. A confirmed miss returns 404. The caller does not retry
+a control request after a lost acknowledgement.
+
 ## Resident human guidance waiters
 
 The Rust execution core registers a pending human guidance waiter by owner and

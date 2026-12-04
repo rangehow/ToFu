@@ -43,6 +43,8 @@ use std::process::Child;
 pub const FORMAT: &str = "tofu.execution-command-control/v1";
 /// Shared confirmation budget (`contracts/command_control_v1.json`).
 pub const ACKNOWLEDGEMENT_MS: u64 = 2000;
+/// The manager publishes the execution service incarnation under project/data.
+pub const EXECUTION_SERVICE_STATE_NAME: &str = "execution-service.json";
 /// `lib/human_gate_contract.py::MAX_HUMAN_GATE_RESPONSE_LENGTH`.
 pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 /// `contracts/command_control_v1.json::semantics.manualDetectWire`.
@@ -53,7 +55,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 16] = [
+pub const METHODS: [&str; 17] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -64,6 +66,7 @@ pub const METHODS: [&str; 16] = [
     "task_view",
     "task_abort",
     "guidance_answer",
+    "stdin_response",
     "mcp_reconcile",
     "device_policy_reconcile",
     "retained_source_fingerprint",
@@ -223,6 +226,15 @@ impl ControlEndpoint {
     /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
     /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
+        Self::read_service_state(path, false)
+    }
+
+    /// Select the manager's current incarnation before sending owner input.
+    pub fn from_current_service_state(path: &Path) -> Result<Self, String> {
+        Self::read_service_state(path, true)
+    }
+
+    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -241,6 +253,15 @@ impl ControlEndpoint {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "state file missing non-empty serviceId".to_owned())?;
+        if cfg!(target_os = "linux") && verify_incarnation {
+            let pid = obj.get("pid").and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid > 0);
+            let expected = obj.get("processStartTime").and_then(Value::as_u64);
+            if expected.is_none() || pid.and_then(super::serve::read_proc_start_ticks) != expected {
+                return Err("execution incarnation is no longer current".into());
+            }
+        }
         let cc = obj
             .get("commandControl")
             .ok_or_else(|| "state file missing commandControl".to_owned())?;
@@ -1712,6 +1733,14 @@ impl ControlHandler for ResidentControlHandler {
                 .swarms
                 .status_owned(request.owner_id, &request.task_id)
                 .unwrap_or(Value::Null)),
+            "stdin_response" => {
+                let line = request.params.get("input").and_then(Value::as_str);
+                Ok(if self.registry.respond_to_command_stdin(request.owner_id, &request.task_id, line) {
+                    json!({"resolved": true})
+                } else {
+                    Value::Null
+                })
+            }
             "guidance_answer" => {
                 let response = request
                     .params
@@ -1923,6 +1952,14 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .get("agent_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty())
+        }
+        "stdin_response" => {
+            task_id.chars().count() <= 256 && params.len() == 1
+                && params.get("input").is_some_and(|input| {
+                    input.is_null() || input.as_str().is_some_and(|text| {
+                        text.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
+                    })
+                })
         }
         "guidance_answer" => {
             params.len() == 1

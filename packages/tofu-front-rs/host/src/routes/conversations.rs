@@ -390,7 +390,7 @@ pub(crate) async fn handle(
         }
         return handle_chat_stdin_response(
             routes, method, path, headers, body, principal, request_id,
-        );
+        ).await;
     }
     if path == "/api/v4/chat/human-response" {
         if method != Method::POST {
@@ -410,7 +410,7 @@ pub(crate) async fn handle(
     if let Some(rest) = path.strip_prefix("/api/v4/chat/interrupt-command/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
             let task_id = percent_decode_segment(rest)?;
-            return handle_chat_interrupt_command(routes, &task_id, method, path, principal, request_id);
+            return handle_chat_interrupt_command(routes, &task_id, method, path, principal, request_id).await;
         }
         return None;
     }
@@ -8454,7 +8454,7 @@ async fn handle_chat_flow_trace(
 use super::execution::{MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH};
 const PROJECT_COORDINATOR_BINDINGS_NAMESPACE: &str = "project.coordinator.bindings.v1";
 
-fn handle_chat_stdin_response(
+async fn handle_chat_stdin_response(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -8512,11 +8512,16 @@ fn handle_chat_stdin_response(
     if stdin_id.is_empty() {
         return Some(v4_bad_request(method, "No stdinId", path, request_id));
     }
-    if let Some(execution) = routes.task_execution() {
-        let line = (!eof).then(|| parsed.get("input").and_then(Value::as_str).unwrap_or(""));
-        return Some(match execution.answer_command_stdin(owner_id, &stdin_id, line) {
-            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Err(error) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+    if let Some(execution) = routes.task_execution().cloned() {
+        let line = (!eof).then(|| parsed.get("input").and_then(Value::as_str).unwrap_or("").to_owned());
+        let result = tokio::task::spawn_blocking(move || {
+            execution.answer_command_stdin(owner_id, &stdin_id, line.as_deref())
+        }).await;
+        return Some(match result {
+            Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable", "The execution owner did not confirm stdin input.", path, request_id),
         });
     }
     if is_split_execution() || routes.has_execution_activity() {
@@ -8666,7 +8671,7 @@ async fn handle_chat_abort(
     }
 }
 
-fn handle_chat_interrupt_command(
+async fn handle_chat_interrupt_command(
     routes: &NativeRoutes,
     task_id: &str,
     method: &Method,
@@ -8677,10 +8682,14 @@ fn handle_chat_interrupt_command(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if let Some(execution) = routes.task_execution() {
-        return Some(match execution.interrupt_task_command(owner_id, task_id) {
-            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
-            Err(error) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+    if let Some(execution) = routes.task_execution().cloned() {
+        let task_id = task_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || execution.interrupt_task_command(owner_id, &task_id)).await;
+        return Some(match result {
+            Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+            Err(_) => v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable", "The execution owner did not confirm the interrupt.", path, request_id),
         });
     }
     if is_split_execution() || routes.has_execution_activity() {

@@ -1156,9 +1156,10 @@ mod tests {
         assert_eq!(execution.interrupt_command(7,"resident-task").unwrap()["pid"], 42);
         assert_eq!(execution.background_command(7,"resident-task",2,"cmd").unwrap()["commandId"], "bg-42");
         assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        let execution = Arc::new(execution);
         let routes = tofu_front_host::routes::NativeRoutes::with_store(
             Arc::new(crate::storage::UnconfiguredStorage),
-        ).with_task_execution(Arc::new(execution));
+        ).with_task_execution(execution.clone());
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
         for (owner, content, expected) in [
@@ -1184,8 +1185,6 @@ mod tests {
         stale["processStartTime"] = json!(start + 1);
         std::fs::write(&state, stale.to_string()).unwrap();
         assert!(ControlEndpoint::from_current_service_state(&state).unwrap_err().contains("no longer current"));
-        let execution = NativeExecution::new(Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher))))
-            .with_resident_control(state);
         assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
         std::fs::remove_dir_all(root).unwrap();
     }

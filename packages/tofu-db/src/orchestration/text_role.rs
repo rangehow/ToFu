@@ -456,9 +456,11 @@ pub(super) fn progress(
                 .checked_add(1)
                 .ok_or_else(|| invalid_input("orchestration role progress cursor overflow"))?;
 
+            let remaining_steps = state.role_chain.as_ref().map_or(0, Cursor::remaining_steps);
+            let reserved = TERMINAL_EVENTS.len() + 2 * remaining_steps;
             let final_sequence = state
                 .next_event_sequence
-                .checked_add(projections.len() as u64 + TERMINAL_EVENTS.len() as u64);
+                .checked_add((projections.len() + reserved) as u64);
             if final_sequence.is_none_or(|end| end > super::MAX_ORCHESTRATION_EVENTS_PER_RUN as u64)
             {
                 return Err(crate::resource_exhaustion::domain_bound(
@@ -691,7 +693,11 @@ fn finish_chain(
         state.final_text = request.payload.get("final").and_then(Value::as_str)
             .ok_or_else(|| invalid_input("orchestration role chain final projection is missing"))?
             .to_owned();
-        state.error = checkpoint["error"].clone();
+        state.error = if cancelled && checkpoint["status"] != "aborted" {
+            json!("The orchestration was stopped.")
+        } else {
+            checkpoint["error"].clone()
+        };
         state.finished_at = now;
         None
     };

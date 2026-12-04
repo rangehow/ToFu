@@ -487,9 +487,14 @@ fn finish_chain(
             &crate::params![now, run_id, owner, current],
         )?
     } else {
+        let error = if cancelled && checkpoint["status"] != "aborted" {
+            json!("The orchestration was stopped.")
+        } else {
+            checkpoint["error"].clone()
+        };
         session.execute(
             "UPDATE orchestration_runs SET status=?, final=?, error=?, updated_at=?, finished_at=? WHERE id=? AND user_id=? AND tenant_id='' AND status=?",
-            &crate::params![status, final_text, super::json_text(&checkpoint["error"])?, now, now, run_id, owner, current],
+            &crate::params![status, final_text, super::json_text(&error)?, now, now, run_id, owner, current],
         )?
     };
     if changed != 1 {

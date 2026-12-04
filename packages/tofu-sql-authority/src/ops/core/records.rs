@@ -647,6 +647,9 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     let key = required_text_512(payload, "key")?;
     let mut value = payload.get("value").cloned().unwrap_or(Value::Null);
     if namespace == "task_results" {
+        if crate::ops::workflows::text_role::is_task_id(&key) {
+            return protocol("Orchestration role records require the workflow authority");
+        }
         value = project_task_result_experiment(&value);
         let user_id = if value.is_object() { Some(get(&value, "user_id")) } else { None };
         if worker_root_for_task(session, &key, user_id)?.is_some() {
@@ -697,7 +700,8 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
     }
     if namespace == "task_results" {
         let key = required_text_512(payload, "key")?;
-        if worker_root_for_task(session, &key, None)?.is_some() {
+        if crate::ops::workflows::text_role::is_task_id(&key)
+            || worker_root_for_task(session, &key, None)?.is_some() {
             return protocol("Durable invocation deletion requires its domain owner");
         }
         guard_child_record(session, &key, None)?;
@@ -1247,7 +1251,21 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if map_get(payload, "key").as_str().is_some_and(crate::ops::workflows::text_role::is_task_id) {
+        return protocol("Orchestration role checkpoints require the workflow authority");
+    }
+    checkpoint_with_event(session, payload, false)
+}
+
+pub(crate) fn stage_orchestration_role_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    checkpoint_with_event(session, payload, true)
+}
+
+fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: bool) -> OpResult<Value> {
     let Some(event) = payload.get("headless_event") else {
+        if role_birth {
+            return protocol("Orchestration role admission requires a start event");
+        }
         return checkpoint_task_result(session, payload);
     };
     let key = required_text_512(payload, "key")?;
@@ -1269,14 +1287,25 @@ pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpRe
     {
         return protocol("Invalid task checkpoint event");
     }
+    if role_birth && (expected != "start" || !crate::ops::workflows::text_role::is_task_id(&key)) {
+        return protocol("Orchestration role admission requires its initial checkpoint");
+    }
     let checkpoint = checkpoint_task_result(session, payload)?;
     if checkpoint["owned"] == true {
         let append = json!({
             "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
         });
-        let result = super::events::event_append(session, append.as_object().expect("appended event"))?;
+        let append = append.as_object().expect("appended event");
+        let result = if role_birth {
+            super::events::stage_orchestration_role_start(session, append)?
+        } else {
+            super::events::event_append(session, append)?
+        };
         if result.get("rejected").is_some() {
             return fail("database_conflict", "Task event was fenced");
+        }
+        if role_birth && result["inserted"] != true {
+            return fail("database_conflict", "The initial orchestration replay event already exists");
         }
     }
     Ok(checkpoint)
@@ -1526,6 +1555,9 @@ fn task_owner(raw: &SqlValue) -> OpResult<(Value, i64)> {
 
 pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "task_id")?;
+    if crate::ops::workflows::text_role::is_task_id(&key) {
+        return Ok(json!({"signaled":false,"changed":false}));
+    }
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let source = required_text(payload, "source", 128)?;
     session.lock_key("task_result", &key);
@@ -1578,7 +1610,7 @@ pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) 
     }
     let row = session.fetch_one(
         "SELECT 1 AS x FROM storage_records WHERE namespace=? \
-         AND record_key NOT LIKE 'conversation-attempt:%' AND \
+         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
          json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') LIMIT 1",
         &params!["task_results"],
     )?;
@@ -1602,7 +1634,7 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
         let rows = session.fetch_all(
             "SELECT record_key, value_json, version FROM storage_records \
              WHERE namespace=? AND record_key>? \
-             AND record_key NOT LIKE 'conversation-attempt:%' AND \
+             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
              json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') ORDER BY record_key LIMIT ?",
             &params!["task_results", &after_key, 8i64.min(scan_limit - scanned)],
         )?;

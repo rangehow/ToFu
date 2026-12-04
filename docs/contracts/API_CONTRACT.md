@@ -1076,6 +1076,12 @@ fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
 
+Ordinary text submissions accept `replyQuotes` as an array of strings.
+The submitted Turn keeps the message text and quoted excerpts separately.
+The resident worker renders the excerpts as quote blocks in the model prompt,
+including when replaying earlier Turns. Regeneration reads the saved excerpts,
+and its revision-bound `inputUpdate.replyQuotes` can replace or clear them.
+
 The browser can regenerate an ordinary text reply at the end of its lane
 through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the

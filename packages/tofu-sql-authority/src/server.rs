@@ -446,6 +446,9 @@ impl Server {
                     health["ownerScopedTurnEvents"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
+                    if !self.read_only_preview {
+                        health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
+                    }
                 }
                 if let Some(pipeline) = self.backend.logical_outbox() {
                     health["logical_outbox"] = pipeline.status();

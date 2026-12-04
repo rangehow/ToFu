@@ -1519,6 +1519,71 @@ async fn active_timer_cancellation_is_native_and_owner_scoped() {
 }
 
 #[tokio::test]
+async fn desktop_status_offers_the_latest_downloadable_windows_installer() {
+    let dir = unique_scratch_dir("desktop_download");
+    let dist = dir.join("desktop_dist");
+    std::fs::create_dir(&dist).unwrap();
+    let asset = |filename, version, source, kind| {
+        json!({"filename": filename, "os": "windows", "arch": "x86_64",
+            "label": "Windows installer", "size": 9, "version": version,
+            "source": source, "kind": kind})
+    };
+    let built = "Tofu-Setup-0.19.10-win64.exe";
+    let mirrored = "Tofu-Setup-0.19.9-win64.exe";
+    let missing = "Tofu-Setup-0.19.11-win64.exe";
+    let node = "tofu-node-0.19.12.exe";
+    let manifest = dist.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        json!({"artifacts": {
+            built: asset(built, "0.19.10", "built", "full"),
+            mirrored: asset(mirrored, "0.19.9", "mirrored", "full"),
+            missing: asset(missing, "0.19.11", "mirrored", "full"),
+            node: asset(node, "0.19.12", "built", "node")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    for filename in [built, mirrored, node] {
+        std::fs::write(dist.join(filename), b"installer").unwrap();
+    }
+    let srv = spawn_host(
+        Wave6MockStore::new(),
+        AuthMode::Private,
+        default_tokens(),
+        dir,
+    )
+    .await;
+    let headers = [
+        ("Authorization", "Bearer tofu_admin_1"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+    ];
+    let status = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;
+    assert_eq!(status.status, 200);
+    let body = status.json();
+    let downloads = body["data"]["downloads"].as_array().unwrap();
+    assert_eq!(downloads.len(), 1, "{body}");
+    let path = format!("/api/v4/desktop/download/{built}");
+    assert_eq!(downloads[0]["filename"], built);
+    assert!(downloads[0]["url"].as_str().unwrap().ends_with(&path));
+    assert_eq!(downloads[0]["source"], "built");
+    assert_eq!(downloads[0]["hosted"], "server");
+    let download = send(srv.addr, "GET", &path, &headers).await;
+    assert_eq!(download.status, 200);
+    assert_eq!(download.body, b"installer");
+
+    std::fs::remove_file(manifest).unwrap();
+    let fallback = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;
+    assert_eq!(fallback.status, 200);
+    let body = fallback.json();
+    assert_eq!(body["data"]["downloads"], json!([]));
+    assert!(body["data"]["download_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/releases/latest"));
+}
+
+#[tokio::test]
 async fn wave6_batch_a_automations_config_browser_devices_adapter_scheduler() {
     let store = Wave6MockStore::new();
     let dir = unique_scratch_dir("batch_a");

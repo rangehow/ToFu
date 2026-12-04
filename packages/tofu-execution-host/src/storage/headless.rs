@@ -44,22 +44,19 @@ impl NativeEnginePortsFactory {
             detail,
         })?;
         Ok(EnginePorts {
-            provider: match routed.context["headlessRoute"].as_object() {
-                Some(selection) => self.owner_routed_provider(client, &routed, selection)?,
-                None => self.provider(&routed)?,
-            },
+            provider: self.provider(&routed)?,
             tools: Arc::new(tools),
             store: Arc::new(store),
             redactor: self.redactor(),
         })
     }
 
-    fn owner_routed_provider(
+    pub(super) fn owner_wire_targets(
         &self,
-        client: &Arc<StorageV2Client>,
         task: &StartRequest,
         selection: &serde_json::Map<String, Value>,
-    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+        provider: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<WireEndpointTarget>, HostError> {
         use tofu_core_rs::engine::oauth::{OAuthTokenManager, RustlsOAuthRefreshTransport};
         use tofu_core_rs::engine::provider_routing::{RouteLookup, SecretKeySource};
 
@@ -73,6 +70,13 @@ impl NativeEnginePortsFactory {
             preferred_provider_id: field("preferredProviderId").map(str::to_owned),
             deployment_id: None,
         };
+        let client =
+            self.config
+                .storage_client
+                .as_ref()
+                .ok_or_else(|| HostError::LaunchFailed {
+                    detail: "Headless model routing requires configured storage.".into(),
+                })?;
         let config = config_dir(&self.config.data_root);
         let oauth = OAuthTokenManager::new(
             Arc::new(Arc::clone(client)),
@@ -90,9 +94,6 @@ impl NativeEnginePortsFactory {
                     field: "model",
                     detail: format!("The owner's model route is unavailable ({}).", error.code()),
                 })?;
-        let provider = task.context["provider"]
-            .as_object()
-            .expect("validated tool and provider config");
         let max_tokens = provider
             .get("maxTokens")
             .and_then(Value::as_u64)
@@ -119,6 +120,6 @@ impl NativeEnginePortsFactory {
                 detail: "The selected identity has no authorized model route.".into(),
             });
         }
-        self.streaming_provider(task, provider, [(task.model.clone(), targets)].into())
+        Ok(targets)
     }
 }

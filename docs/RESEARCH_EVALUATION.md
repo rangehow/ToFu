@@ -24,6 +24,24 @@ loop. Actual hands-off completion must be measured from runs. A unit test,
 synthetic provider trajectory or internal reviewer score is not evidence of
 conference-level research quality.
 
+## Web research evaluation
+
+Measure source discovery, source acquisition and answer grounding separately
+on the same frozen tasks. Discovery measures recall of distinct source
+identities, including official sources missed by the broad query. Acquisition
+measures readable original evidence among those sources and records blocked,
+unavailable and truncated reads. Grounding checks that each material claim is
+supported by the cited passage and that the answer handles contrary evidence.
+Report end-to-end time and actual model/tool cost alongside quality.
+
+Use cases with different failure modes. Examples include time-sensitive
+listings, official public documents, technical specifications and multilingual
+discovery. Use a fixed source corpus for repeatability and a separate live set
+for freshness and access changes. Match the task, model, budget and evaluation
+rubric when comparing systems. The resident loopback regressions exercise
+tool discovery, evidence handoff, partial search and focused reading.
+Competitive claims require paired end-to-end runs on the same tasks.
+
 ## Quality before throughput
 
 **Problem:** faster generation can conceal weaker claims, missed counterevidence,

@@ -2248,6 +2248,21 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             return fail("database_integrity", "Guidance turn is missing");
         };
         row = reloaded;
+        let scope = match (answer.get("expectedAttemptId"), answer.get("expectedProjectionRevision")) {
+            (None, None) => None,
+            (Some(attempt), Some(revision)) => {
+                let (Some(attempt), Some(revision)) = (attempt.as_str().filter(|id| {
+                    !id.trim().is_empty() && id.chars().count() <= 128
+                }), revision.as_i64().filter(|revision| *revision >= 0)) else {
+                    return fail("database_invalid_payload", "Invalid human guidance scope");
+                };
+                Some((attempt, revision))
+            }
+            _ => return fail("database_invalid_payload", "Guidance scope requires the Attempt and projection revision"),
+        };
+        if scope.is_some_and(|(attempt, _)| row.text("current_attempt_id") != attempt) {
+            return fail("turn_projection_stale", "The active guidance Attempt changed.");
+        }
         let previous = projection_map(session, &row)?;
         let rounds: Vec<Value> = match previous.get("toolRounds") {
             Some(Value::Array(rounds)) => rounds.clone(),
@@ -2284,7 +2299,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             }
         }
         if truthy(get(&question, "guidanceAnswerCommandId")) {
-            if !py_eq(get(&question, "guidanceResponse"), response) {
+            if !py_eq(get(&question, "guidanceResponse"), response)
+                || scope.is_some_and(|(attempt, _)| {
+                    get(&question, "guidanceAnswerAttemptId").as_str() != Some(attempt)
+                        || !py_eq(get(&question, "guidanceAnswerCommandId"), command_id)
+                })
+            {
                 return fail("database_conflict", "Human guidance already answered differently");
             }
             let Some(conversation) = session.fetch_one(
@@ -2300,7 +2320,12 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
                 "idempotentReplay": true,
             }));
         }
-        if !matches!(row.text("status").as_str(), "pending" | "running")
+        let current_revision = row.int("projection_revision")?;
+        if scope.is_some_and(|(_, revision)| revision != current_revision) {
+            return fail("turn_projection_stale", "The live guidance projection changed.");
+        }
+        if (scope.is_some() && row.text("status") != "running")
+            || !matches!(row.text("status").as_str(), "pending" | "running")
             || !value_in(get(&question, "status"), &["pending", "awaiting_human"])?
         {
             return fail("database_not_found", "Human guidance not ready");
@@ -2313,7 +2338,11 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             .enumerate()
             .map(|(index, round)| {
                 if index == matches[0] {
-                    Value::Object(answered_guidance_round(&question, &response, command_id.as_str().unwrap_or("")))
+                    let mut answered = answered_guidance_round(&question, &response, command_id.as_str().unwrap_or(""));
+                    if let Some((attempt, _)) = scope {
+                        answered.insert("guidanceAnswerAttemptId".into(), json!(attempt));
+                    }
+                    Value::Object(answered)
                 } else {
                     round.clone()
                 }
@@ -2321,7 +2350,7 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
             .collect();
         next.insert("toolRounds".into(), Value::Array(answered));
         projection = Value::Object(next);
-        expected = row.int("projection_revision")?;
+        expected = current_revision;
     }
     if answer.is_null() && matches!(row.text("status").as_str(), "pending" | "running") {
         return fail("turn_in_progress", "A running turn cannot be edited.");
@@ -2476,7 +2505,10 @@ pub fn preserve_guidance_answers(previous: &Obj, candidate: &Obj) -> OpResult<Ob
         if let Some((_, receipt)) = accepted.iter().find(|(key, _)| py_eq(key, &id)) {
             let response = text(get(receipt, "guidanceResponse"));
             let command = text(get(receipt, "guidanceAnswerCommandId"));
-            let answered = answered_guidance_round(question, &response, &command);
+            let mut answered = answered_guidance_round(question, &response, &command);
+            if let Some(attempt) = receipt.get("guidanceAnswerAttemptId") {
+                answered.insert("guidanceAnswerAttemptId".into(), attempt.clone());
+            }
             *round = Value::Object(answered);
             present.push(id);
         }

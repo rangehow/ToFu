@@ -3,6 +3,7 @@
 //! `parallel_runtime.py`, `branch_runtime.py`, `fanout_runtime.py`,
 //! `human_gate_runtime.py`, `human_gate_request_identity.py`).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -506,7 +507,7 @@ struct LinearFlow {
     inspection: Value,
     context: String,
     start_event: Value,
-    role_node: Option<Value>,
+    role_nodes: Vec<Value>,
 }
 
 fn prepare_linear_flow(
@@ -541,7 +542,7 @@ fn prepare_linear_flow(
     let start = execution_start_plan(&definition, &graph.nodes, &start_id, input);
     let mut node_id = start_id.as_str();
     let mut visited = 0;
-    let mut role_node = None;
+    let mut role_nodes = Vec::new();
     loop {
         let step = walk_step(
             &graph.nodes,
@@ -558,8 +559,8 @@ fn prepare_linear_flow(
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
             (Some("control"), Some("stop"), 0) if visited == graph.nodes.len() => break,
-            (Some("role"), Some(""), 1) if admit_role && role_node.is_none() => {
-                role_node = graph.nodes.get(node_id).cloned();
+            (Some("role"), Some(""), 1) if admit_role => {
+                role_nodes.push(graph.nodes[node_id].clone());
             }
             _ => return Err(RequiresResidentExecutor),
         }
@@ -576,7 +577,7 @@ fn prepare_linear_flow(
         inspection,
         context: start["context"].as_str().unwrap_or_default().to_owned(),
         start_event: start["flow_start_event"].clone(),
-        role_node,
+        role_nodes,
     })
 }
 
@@ -596,23 +597,91 @@ pub struct TextRoleFlow {
 impl TextRoleFlow {
     /// Assemble the ordinary fresh child invocation from the exact graph input.
     pub fn messages(&self) -> Vec<Value> {
-        use tofu_tasks_core::runtime_and_workspace::{
-            build_child_objective_content, build_child_worker_policy_text,
-        };
+        text_role_messages(&self.node, &self.objective, &self.input_context)
+    }
+}
 
-        let roles = tofu_swarm::registry::agent_roles("");
-        let role = self.node["role"].as_str().unwrap_or("general");
-        let suffix = roles
-            .get(role)
-            .or_else(|| roles.get("general"))
-            .and_then(|role| role["system_prompt_suffix"].as_str())
-            .unwrap_or_default();
-        vec![
-            json!({"role":"system","content":build_child_worker_policy_text(suffix, "")}),
-            json!({"role":"user","content":build_child_objective_content(
-                &self.objective, &self.input_context, "",
-            )}),
-        ]
+fn text_role_messages(node: &Value, objective: &str, input_context: &str) -> Vec<Value> {
+    use tofu_tasks_core::runtime_and_workspace::{
+        build_child_objective_content, build_child_worker_policy_text,
+    };
+
+    let roles = tofu_swarm::registry::agent_roles("");
+    let role = node["role"].as_str().unwrap_or("general");
+    let suffix = roles
+        .get(role)
+        .or_else(|| roles.get("general"))
+        .and_then(|role| role["system_prompt_suffix"].as_str())
+        .unwrap_or_default();
+    vec![
+        json!({"role":"system","content":build_child_worker_policy_text(suffix, "")}),
+        json!({"role":"user","content":build_child_objective_content(objective, input_context, "")}),
+    ]
+}
+
+#[derive(Debug)]
+struct PreparedTextRole {
+    node: Value,
+    model_route: Value,
+    objective: String,
+}
+
+/// A linear sequence of fresh tool-free roles in graph order. The caller owns
+/// durable step receipts and provides the settled prefix when preparing a role.
+#[derive(Debug)]
+pub struct TextRoleChain {
+    pub definition: Value,
+    pub inspection: Value,
+    pub start_event: Value,
+    context: String,
+    roles: Vec<PreparedTextRole>,
+}
+
+/// One model invocation prepared from the committed predecessor outputs.
+#[derive(Debug)]
+pub struct TextRoleStep<'a> {
+    pub node: &'a Value,
+    pub model_route: &'a Value,
+    pub objective: &'a str,
+    pub input_context: String,
+}
+
+impl TextRoleStep<'_> {
+    pub fn messages(&self) -> Vec<Value> {
+        text_role_messages(self.node, self.objective, &self.input_context)
+    }
+}
+
+impl TextRoleChain {
+    pub fn node_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.roles
+            .iter()
+            .map(|role| role.node["id"].as_str().expect("prepared role node ID"))
+    }
+
+    /// Role outputs must be the exact settled prefix. A replacement can
+    /// reconstruct the same next input from the persisted graph journal.
+    pub fn next_step(&self, settled: &[(&str, &str)]) -> Option<TextRoleStep<'_>> {
+        use crate::io_plane::{compose_inputs, publish_outputs_map};
+
+        let next = self.roles.get(settled.len())?;
+        let mut outputs = Map::new();
+        let mut context = self.context.clone();
+        for (role, (id, output)) in self.roles.iter().zip(settled) {
+            if role.node["id"] != *id {
+                return None;
+            }
+            let (node_id, values) = publish_outputs_map(&role.node, output, &[], 0)?;
+            outputs.insert(node_id, Value::Object(values));
+            context = append_role_context(&context, role.node["role"].as_str()?, output);
+        }
+        let input_context = compose_inputs(&next.node, &outputs, &self.context).unwrap_or(context);
+        Some(TextRoleStep {
+            node: &next.node,
+            model_route: &next.model_route,
+            objective: &next.objective,
+            input_context,
+        })
     }
 }
 
@@ -643,20 +712,91 @@ pub fn plan_text_role_flow(
     definition: &Value,
     input: &str,
 ) -> Result<TextRoleFlow, ControlFlowRunError> {
-    use crate::io_plane::compose_inputs;
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let plan = prepare_linear_flow(definition, input, true)?;
+    let [node] = plan.role_nodes.as_slice() else {
+        return Err(RequiresResidentExecutor);
+    };
+    if contains_subflow(&plan.definition) {
+        return Err(RequiresResidentExecutor);
+    }
+    let PreparedTextRole {
+        node,
+        model_route,
+        objective,
+    } = prepare_text_role(node.clone())?;
+    let input_context = crate::io_plane::compose_inputs(&node, &Map::new(), &plan.context)
+        .unwrap_or(plan.context);
+    Ok(TextRoleFlow {
+        definition: plan.definition,
+        inspection: plan.inspection,
+        node,
+        model_route,
+        objective,
+        input_context,
+        start_event: plan.start_event,
+    })
+}
+
+fn contains_subflow(definition: &Value) -> bool {
+    definition["nodes"]
+        .as_array()
+        .is_some_and(|nodes| nodes.iter().any(|node| node["type"] == "subflow"))
+}
+
+pub fn plan_text_role_chain(
+    definition: &Value,
+    input: &str,
+) -> Result<TextRoleChain, ControlFlowRunError> {
+    use crate::io_plane::{node_output_names, parse_io_ref, IO_START_REF};
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let plan = prepare_linear_flow(definition, input, true)?;
+    if plan.role_nodes.is_empty() || contains_subflow(&plan.definition) {
+        return Err(RequiresResidentExecutor);
+    }
+    let mut prior_ports = BTreeMap::<String, Vec<String>>::new();
+    let mut roles = Vec::new();
+    for node in plan.role_nodes {
+        let io = &node["params"]["io"];
+        let ports_are_text = |side: &str| {
+            io[side]
+                .as_array()
+                .is_none_or(|ports| ports.iter().all(|port| port["type"] == "text"))
+        };
+        if !ports_are_text("inputs") || !ports_are_text("outputs") {
+            return Err(RequiresResidentExecutor);
+        }
+        for port in io["inputs"].as_array().into_iter().flatten() {
+            let (source, output) = parse_io_ref(&port["from"]);
+            if source != IO_START_REF
+                && !prior_ports
+                    .get(&source)
+                    .is_some_and(|names| output.as_ref().is_none_or(|name| names.contains(name)))
+            {
+                return Err(RequiresResidentExecutor);
+            }
+        }
+        let node_id = node["id"].as_str().ok_or(RequiresResidentExecutor)?;
+        prior_ports.insert(node_id.to_owned(), node_output_names(&node));
+        roles.push(prepare_text_role(node)?);
+    }
+    Ok(TextRoleChain {
+        definition: plan.definition,
+        inspection: plan.inspection,
+        start_event: plan.start_event,
+        context: plan.context,
+        roles,
+    })
+}
+
+fn prepare_text_role(node: Value) -> Result<PreparedTextRole, ControlFlowRunError> {
     use crate::runner_policy::{plan_model_route, validate_allowed_tools};
     use crate::specs::KNOWN_ROLES;
     use crate::validation::render_role_brief;
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true)?;
-    let has_subflow = plan.definition["nodes"]
-        .as_array()
-        .is_some_and(|nodes| nodes.iter().any(|node| node["type"] == "subflow"));
-    if has_subflow {
-        return Err(RequiresResidentExecutor);
-    }
-    let node = plan.role_node.ok_or(RequiresResidentExecutor)?;
     let role = node["role"].as_str().ok_or(RequiresResidentExecutor)?;
     let role_start = role_step_start(&node);
     if !KNOWN_ROLES.contains(&role)
@@ -681,16 +821,10 @@ pub fn plan_text_role_flow(
     } else {
         brief
     };
-    let input_context = compose_inputs(&node, &Map::new(), &plan.context)
-        .unwrap_or(plan.context);
-    Ok(TextRoleFlow {
-        definition: plan.definition,
-        inspection: plan.inspection,
+    Ok(PreparedTextRole {
         node,
         model_route,
         objective,
-        input_context,
-        start_event: plan.start_event,
     })
 }
 

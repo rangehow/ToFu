@@ -6442,10 +6442,21 @@ pub(crate) fn answer_guidance(
         "commandId",
         crate::generated_tofudb_ir::MAX_HUMAN_GUIDANCE_IDENTITY_CHARACTERS,
     )?;
+    let scope = match (answer.get("expectedAttemptId"), answer.get("expectedProjectionRevision")) {
+        (None, None) => None,
+        (Some(_), Some(revision)) => Some((
+            text("expectedAttemptId", 128)?,
+            revision.as_u64().ok_or_else(|| invalid_input("Invalid guidance projection revision"))?,
+        )),
+        _ => return Err(invalid_input("Guidance scope requires the Attempt and projection revision")),
+    };
     let encoded_turn = get(database, transaction, conversation_id, turn_id)?
         .ok_or_else(|| not_found("Human guidance not ready"))?;
     let turn: Value = serde_json::from_slice(&encoded_turn)
         .map_err(|_| invalid_data("Malformed guidance Turn"))?;
+    if scope.is_some_and(|(attempt, _)| turn["currentAttemptId"] != attempt) {
+        return Err(typed_conflict(TurnConflictKind::ProjectionStale));
+    }
     let mut projection = turn
         .get("projection")
         .and_then(Value::as_object)
@@ -6480,7 +6491,12 @@ pub(crate) fn answer_guidance(
         return Err(not_found("Human guidance not ready"));
     }
     if question.get("guidanceAnswerCommandId").is_some() {
-        if question.get("guidanceResponse").and_then(Value::as_str) != Some(response) {
+        if question.get("guidanceResponse").and_then(Value::as_str) != Some(response)
+            || scope.is_some_and(|(attempt, _)| {
+                question.get("guidanceAnswerAttemptId").and_then(Value::as_str) != Some(attempt)
+                    || question.get("guidanceAnswerCommandId").and_then(Value::as_str) != Some(command_id)
+            })
+        {
             return Err(conflict("Human guidance already answered differently"));
         }
         let revision =
@@ -6488,7 +6504,10 @@ pub(crate) fn answer_guidance(
         return encode_response(&json!({"turn": turn, "conversationRevision": revision,
                                       "idempotentReplay": true}));
     }
-    if !matches!(
+    if scope.is_some_and(|(_, revision)| turn["projectionRevision"] != revision) {
+        return Err(typed_conflict(TurnConflictKind::ProjectionStale));
+    }
+    if (scope.is_some() && turn["status"] != "running") || !matches!(
         turn.get("status").and_then(Value::as_str),
         Some("pending" | "running")
     ) || !matches!(
@@ -6517,6 +6536,9 @@ pub(crate) fn answer_guidance(
         }
     }
     complete_guidance_round(question, response, command_id);
+    if let Some((attempt, _)) = scope {
+        question.insert("guidanceAnswerAttemptId".into(), json!(attempt));
+    }
     let request = ProjectionUpdateRequest {
         preserve_activity: false,
         conversation_id: conversation_id.to_owned(),
@@ -6612,6 +6634,9 @@ fn preserve_guidance_answers(
                     .and_then(Value::as_str),
             ) {
                 complete_guidance_round(question, response, command_id);
+                if let Some(attempt) = receipt.get("guidanceAnswerAttemptId") {
+                    question.insert("guidanceAnswerAttemptId".into(), attempt.clone());
+                }
             }
             changed |= before != *question;
         } else {

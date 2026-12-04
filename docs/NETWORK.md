@@ -68,6 +68,14 @@ control pipe, and continues to forward unrelated callbacks over that pipe.
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.
 The same child uses the exact transport for the owner's GitHub outbox.
+Resident `web_search` also sends the common `tofu-search` provider requests
+through the owner-bound child's exact client when no explicit search endpoint
+was selected. Every query uses the current Settings search blocklist.
+The standalone API composes the same child for each authenticated owner.
+Managed search requests retain their URL and reject cross-origin redirects.
+An operator-configured SearXNG origin can be on a private address. Search tool
+arguments select the query and leave the service origin with the operator.
+Candidate-page reading uses the separate public or paired-browser read tool.
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers
 and reads SSE incrementally from the owning async runtime. Cancellation drops

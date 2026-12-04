@@ -7,8 +7,9 @@
 //!   immediate `CancelToken` socket shutdown.
 //! - Demand-spawned JSON-lines client (`SearchCliClient`) speaking the
 //!   `tofu-search-cli jsonl` protocol (`query-plan`, `parse-provider`,
-//!   `fuse-rank`, `format-results`, `extract-html`), with pure-Rust fallbacks
+//!   `fuse-rank`, `format-results`), with pure-Rust fallbacks
 //!   when the `tofu-search-cli` binary is not present.
+//! - Shared native document extraction and query-focused passage selection.
 //! - Concurrent batch `web_search` and `web_fetch` execution spawning one OS
 //!   thread per query/URL (Design Principle 3: zero CPU/RAM pool caps or
 //!   concurrency semaphores).
@@ -27,6 +28,10 @@ use std::time::Duration;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
+use tofu_search_native::passages::select_relevant_passages;
+use tofu_search_native::readability::{
+    decode_html_bytes, extract_readable_document, parse_charset_from_ct,
+};
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::provider_wire::{
@@ -35,6 +40,7 @@ use crate::engine::provider_wire::{
 use crate::engine::types::ToolRun;
 
 use super::command::scrubbed_child_environment;
+use super::mcp::McpHostClient;
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
 pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
@@ -46,6 +52,58 @@ pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 20_000;
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 /// Default HTTP connect / read / write timeout.
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn search_parameters() -> Value {
+    let freshness = json!({"type":"string","enum":["day","week","month","year"],
+        "description":"Ask providers that support a time filter to prefer this period."});
+    let max_results = json!({"type":"integer","minimum":1,"maximum":20});
+    json!({"type":"object", "properties":{
+        "query":{"type":"string"},
+        "queries":{"type":"array","minItems":1,"description":"Independent queries for distinct sources, facets or languages.","items":{"anyOf":[
+            {"type":"string"}, {"type":"object","properties":{
+                "query":{"type":"string"},"freshness":freshness,"max_results":max_results
+            },"required":["query"]}
+        ]}},
+        "freshness":freshness,"max_results":max_results,
+        "max_chars":{"type":"integer","description":"Character budget for returned source excerpts."}
+    },"anyOf":[{"required":["query"]},{"required":["queries"]}]})
+}
+
+pub(crate) fn fetch_parameters() -> Value {
+    json!({"type":"object", "properties":{
+        "url":{"type":"string"},
+        "urls":{"type":"array","minItems":1,"items":{"type":"string"}},
+        "query":{"type":"string","description":"Focus the returned original passages on this question or fact."},
+        "max_chars":{"type":"integer","description":"Character budget for returned excerpts."}
+    },"anyOf":[{"required":["url"]},{"required":["urls"]}]})
+}
+
+pub fn search_enabled(context: &serde_json::Map<String, Value>) -> bool {
+    context
+        .get("searchMode")
+        .or_else(|| context.get("search_mode"))
+        .and_then(Value::as_str)
+        != Some("off")
+        && !context
+            .get("disabledTools")
+            .or_else(|| context.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == "web_search"))
+}
+
+pub fn advertise_search(specs: &mut Vec<Value>) {
+    if !specs.iter().any(is_search_spec) {
+        specs.push(json!({"type":"function","function":{
+            "name":"web_search",
+            "description":"Discover sources across public search engines. Use independent queries for different parts of the question. Read promising original pages with an available page tool before relying on their claims. Use coverage diagnostics to identify missing sources.",
+            "parameters":search_parameters()
+        }}));
+    }
+}
+
+pub fn is_search_spec(spec: &Value) -> bool {
+    spec["name"] == "web_search" || spec["function"]["name"] == "web_search"
+}
 
 /// Supported search API response formats for pure-Rust `web_search`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +144,7 @@ impl SearchProviderKind {
 /// Explicit configuration for native Rust `web_search` and `web_fetch` tools.
 #[derive(Clone)]
 pub struct WebToolConfig {
+    pub search_enabled: bool,
     pub search_cli_bin: Option<PathBuf>,
     pub search_endpoint: Option<String>,
     pub search_provider: SearchProviderKind,
@@ -105,6 +164,7 @@ pub struct WebToolConfig {
 impl Default for WebToolConfig {
     fn default() -> Self {
         Self {
+            search_enabled: true,
             search_cli_bin: None,
             search_endpoint: None,
             search_provider: SearchProviderKind::Auto,
@@ -1372,7 +1432,6 @@ fn format_search_results_fallback(
 
 fn fetch_single_url(
     config: &WebToolConfig,
-    search_cli: Option<&Arc<SearchCliClient>>,
     url: &str,
     query: Option<&str>,
     max_chars: usize,
@@ -1401,36 +1460,39 @@ fn fetch_single_url(
         };
     }
 
-    let raw_text = String::from_utf8_lossy(&resp.body);
+    let charset = parse_charset_from_ct(&resp.content_type);
+    let (raw_text, _) = decode_html_bytes(&resp.body, charset.as_deref());
     let is_html = resp.content_type.to_ascii_lowercase().contains("html")
         || raw_text.trim_start().starts_with("<!")
         || raw_text.trim_start().starts_with("<html");
 
     let (title, mut extracted) = if is_html {
-        let cli_extracted = search_cli.and_then(|cli| {
-            let res = cli
-                .call(
-                    "extract-html",
-                    json!({
-                        "action": "extract_document",
-                        "html": raw_text.as_ref(),
-                        "url": resp.final_url,
-                        "max_chars": max_chars as i64,
-                    }),
-                    cancel,
-                )
-                .ok()?;
-            res.get("text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-        });
-        match cli_extracted {
-            Some(text) => (None, text),
+        let document = extract_readable_document(&raw_text, &resp.final_url, None, true);
+        let issue = if document.quality.is_login_wall || document.quality.is_bot_challenge {
+            Some("The page requires sign-in or an access check.")
+        } else if document.quality.needs_js_rendering {
+            Some("The page requires browser rendering to read its content.")
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            return ToolRun::Finished {
+                output: format!(
+                    "URL: {}\nStatus: {}\n{issue} Try the paired browser if available.",
+                    resp.final_url, resp.status
+                ),
+                is_error: true,
+            };
+        }
+        match document.text.filter(|text| !text.trim().is_empty()) {
+            Some(text) => (
+                Some(document.metadata.title).filter(|title| !title.is_empty()),
+                text,
+            ),
             None => extract_html_fallback(&raw_text),
         }
     } else {
-        (None, raw_text.into_owned())
+        (None, raw_text)
     };
 
     if cancel.is_cancelled() {
@@ -1438,20 +1500,11 @@ fn fetch_single_url(
     }
 
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        if let Some(cli) = search_cli {
-            if let Ok(Value::String(passages)) = cli.call(
-                "extract-html",
-                json!({
-                    "action": "select_passages",
-                    "text": extracted,
-                    "query": q,
-                    "max_chars": max_chars as i64,
-                }),
-                cancel,
-            ) {
-                if !passages.trim().is_empty() {
-                    extracted = passages;
-                }
+        if extracted.chars().count() > max_chars {
+            let passages =
+                select_relevant_passages(&extracted, q, max_chars as i64, 1_200, false, false);
+            if !passages.trim().is_empty() {
+                extracted = passages;
             }
         }
     }
@@ -1477,12 +1530,7 @@ fn fetch_single_url(
 
 /// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or
 /// concurrent batch `urls: [...]` without any worker-pool concurrency cap.
-pub fn tool_web_fetch(
-    config: &WebToolConfig,
-    search_cli: Option<&Arc<SearchCliClient>>,
-    args: &Value,
-    cancel: &CancelToken,
-) -> ToolRun {
+pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -1524,8 +1572,7 @@ pub fn tool_web_fetch(
                 .iter()
                 .map(|target| {
                     scope.spawn(move || {
-                        let run =
-                            fetch_single_url(config, search_cli, target, query, per_budget, cancel);
+                        let run = fetch_single_url(config, target, query, per_budget, cancel);
                         (target.clone(), run)
                     })
                 })
@@ -1586,7 +1633,7 @@ pub fn tool_web_fetch(
             is_error: true,
         };
     };
-    fetch_single_url(config, search_cli, url, query, max_chars, cancel)
+    fetch_single_url(config, url, query, max_chars, cancel)
 }
 
 #[derive(Debug, Clone)]
@@ -1595,11 +1642,13 @@ struct SearchQuerySpec {
     freshness: Option<String>,
     vertical: Option<String>,
     depth: String,
+    max_results: Option<usize>,
 }
 
 fn execute_single_search(
     config: &WebToolConfig,
     search_cli: Option<&Arc<SearchCliClient>>,
+    managed_search: Option<(&McpHostClient, u64)>,
     spec: &SearchQuerySpec,
     max_chars: usize,
     cancel: &CancelToken,
@@ -1625,6 +1674,41 @@ fn execute_single_search(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        if let Some((host, owner)) = managed_search {
+            let result = host.request(
+                "native_web_search",
+                json!({
+                    "owner_user_id": owner,
+                    "query": trimmed,
+                    "freshness": spec.freshness,
+                    "max_results": spec.max_results,
+                    "content_budget_chars": max_chars,
+                }),
+                Some(cancel),
+            );
+            if cancel.is_cancelled()
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.kind == "cancelled")
+            {
+                return ToolRun::Cancelled { entered: true };
+            }
+            if let Ok(result) = result {
+                if let (Some(output), Some(is_error)) =
+                    (result["output"].as_str(), result["is_error"].as_bool())
+                {
+                    return ToolRun::Finished {
+                        output: output.to_owned(),
+                        is_error,
+                    };
+                }
+            }
+            return ToolRun::Finished {
+                output: "Web search could not reach its managed search host. Coverage is unknown."
+                    .into(),
+                is_error: true,
+            };
+        }
         return ToolRun::Finished {
             output: "Error: web_search endpoint is not configured".into(),
             is_error: true,
@@ -1773,7 +1857,7 @@ fn execute_single_search(
         };
 
         if !candidates.is_empty() {
-            let ranked = cli
+            let mut ranked = cli
                 .call(
                     "fuse-rank",
                     json!({
@@ -1785,6 +1869,9 @@ fn execute_single_search(
                 .ok()
                 .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
                 .unwrap_or(candidates);
+            if let Some(max_results) = spec.max_results {
+                ranked.truncate(max_results);
+            }
 
             if let Ok(Value::String(formatted)) = cli.call(
                 "format-results",
@@ -1809,7 +1896,10 @@ fn execute_single_search(
         return ToolRun::Cancelled { entered: true };
     }
 
-    let rows = parse_search_results_json(&body_text, config.search_provider);
+    let mut rows = parse_search_results_json(&body_text, config.search_provider);
+    if let Some(max_results) = spec.max_results {
+        rows.truncate(max_results);
+    }
     ToolRun::Finished {
         output: format_search_results_fallback(trimmed, &rows, max_chars),
         is_error: false,
@@ -1821,11 +1911,17 @@ fn execute_single_search(
 pub fn tool_web_search(
     config: &WebToolConfig,
     search_cli: Option<&Arc<SearchCliClient>>,
+    managed_search: Option<(&McpHostClient, u64)>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
+    }
+    if !config.search_enabled {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "Web search is disabled for this Turn.".into(),
+        };
     }
     let max_chars = args
         .get("max_chars")
@@ -1846,6 +1942,9 @@ pub fn tool_web_search(
         .and_then(Value::as_str)
         .unwrap_or("standard")
         .to_owned();
+    let default_max_results = args["max_results"]
+        .as_u64()
+        .map(|n| n.clamp(1, 20) as usize);
 
     if let Some(batch) = args.get("queries").and_then(Value::as_array) {
         if batch.is_empty() {
@@ -1883,6 +1982,10 @@ pub fn tool_web_search(
                     freshness,
                     vertical,
                     depth,
+                    max_results: entry["max_results"]
+                        .as_u64()
+                        .map(|n| n.clamp(1, 20) as usize)
+                        .or(default_max_results),
                 }
             })
             .collect();
@@ -1895,8 +1998,14 @@ pub fn tool_web_search(
                 .iter()
                 .map(|spec| {
                     scope.spawn(move || {
-                        let run =
-                            execute_single_search(config, search_cli, spec, per_budget, cancel);
+                        let run = execute_single_search(
+                            config,
+                            search_cli,
+                            managed_search,
+                            spec,
+                            per_budget,
+                            cancel,
+                        );
                         (spec.query.clone(), run)
                     })
                 })
@@ -1957,6 +2066,7 @@ pub fn tool_web_search(
         freshness: default_freshness,
         vertical: default_vertical,
         depth: default_depth,
+        max_results: default_max_results,
     };
-    execute_single_search(config, search_cli, &spec, max_chars, cancel)
+    execute_single_search(config, search_cli, managed_search, &spec, max_chars, cancel)
 }

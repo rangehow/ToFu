@@ -24,11 +24,8 @@
 //! 9. Native filesystem patch/move/delete/multi_edit, git read-only tools,
 //!    interactive `todo_write`/`todo_list`, and persistent `DomainCliPool` dispatch
 //!    with automatic crash recovery.
+//!
 //! Live process integration tests run in `engine_resident_serve.rs`.
-//! 10. Live `tofu-engine serve` + real `tofu-db` + real out-of-process
-//!     a multi-turn session exercising tool calls and steers.
-//!     `pptx_read`, `apply_patch`, mid-turn `steer`, `round_usage` accounting,
-//!     and `conversation_wake_v1` notifications.
 
 #![cfg(unix)]
 #![forbid(unsafe_code)]
@@ -75,18 +72,15 @@ use tofu_core_rs::engine::session::{
 };
 use tofu_core_rs::engine::settlement::TerminalKind;
 use tofu_core_rs::engine::storage_v2::{
-    PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection,
+    claim_next_worker_job, dispatch_attempt_worker, list_compaction_archives, read_turn_record,
+    start_attempt, CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageIdentity,
+    StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
 use tofu_core_rs::engine::tools::{
-    builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort,
+    builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort, ARTIFACT_NAMESPACE,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
-use tofu_core_rs::engine::storage_v2::{
-    claim_next_worker_job, dispatch_attempt_worker, list_compaction_archives, read_turn_record,
-    start_attempt, CheckpointArchive, StorageV2DurableStore, WorkerClaim,
-};
-use tofu_core_rs::engine::tools::ARTIFACT_NAMESPACE;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};

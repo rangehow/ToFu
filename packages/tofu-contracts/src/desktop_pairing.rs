@@ -1,0 +1,274 @@
+//! Inputs and ownership witnesses for one atomic desktop pairing redemption.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const RECORDS: &str = "desktop.pairing.v1";
+pub const INDEX: &str = "desktop.pairing.index.v1";
+pub const NODES: &str = "desktop.node.v1";
+pub const NODE_CREDENTIALS: &str = "desktop.node.credential.v1";
+pub const REDEEM: &str = "native_pairing_redemption";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redemption {
+    pub kind: String,
+    pub digest: String,
+    pub node_id: String,
+    pub name: String,
+    pub platform: String,
+    pub node_kind: String,
+    pub previous_node_id: Option<String>,
+    pub credential_id: String,
+    pub secret_hash: String,
+    pub prefix: String,
+}
+
+pub fn node_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn pairing_key(owner: u64, key: &str) -> bool {
+    key.strip_prefix(&format!("{owner}:pr-"))
+        .is_some_and(|suffix| lower_hex(suffix, 32))
+}
+
+pub fn digest_key(key: &str) -> bool {
+    key.split_once(':')
+        .is_some_and(|(kind, digest)| matches!(kind, "code" | "link") && lower_hex(digest, 64))
+}
+
+impl Redemption {
+    pub fn valid(&self) -> bool {
+        matches!(self.kind.as_str(), "code" | "link")
+            && lower_hex(&self.digest, 64)
+            && node_id(&self.node_id)
+            && self
+                .previous_node_id
+                .as_deref()
+                .is_none_or(|previous| node_id(previous) && previous != self.node_id)
+            && self.name.chars().count() <= 80
+            && self.platform.chars().count() <= 40
+            && matches!(self.node_kind.as_str(), "computer" | "server")
+            && self
+                .credential_id
+                .strip_prefix("k_")
+                .is_some_and(|id| lower_hex(id, 16))
+            && lower_hex(&self.secret_hash, 64)
+            && self.prefix.starts_with("tofu_live_")
+            && self.prefix.len() <= 32
+    }
+
+    pub fn index_key(&self) -> String {
+        format!("{}:{}", self.kind, self.digest)
+    }
+
+    pub fn indexed_pairing<'a>(&self, owner: u64, index: &'a Value) -> Option<&'a str> {
+        let value = &index["value"];
+        let key = value["pairingKey"].as_str()?;
+        (value["version"] == 1 && pairing_key(owner, key)).then_some(key)
+    }
+
+    pub fn consume(&self, row: &Value, owner: u64, key: &str, now: f64) -> Option<Consumed> {
+        let value = row["value"].as_object()?;
+        let pairing_id = value.get("pairingId")?.as_str()?;
+        let digest = value.get(if self.kind == "code" {
+            "codeDigest"
+        } else {
+            "linkDigest"
+        })?;
+        let tenant = value.get("tenantId")?;
+        let tenant = if tenant.is_null() {
+            ""
+        } else {
+            tenant.as_str()?
+        };
+        let account = value.get("accountUserId")?.as_str()?;
+        if value.get("version")?.as_u64() != Some(1)
+            || value.get("owner")?.as_u64() != Some(owner)
+            || format!("{owner}:{pairing_id}") != key
+            || value.get("state")?.as_str() != Some("open")
+            || value.get("expiresAt")?.as_f64()? <= now
+            || digest.as_str() != Some(&self.digest)
+        {
+            return None;
+        }
+        let mut next = value.clone();
+        next.insert("state".into(), json!("redeemed"));
+        next.insert("redeemedBy".into(), json!(self.node_id));
+        Some(Consumed {
+            version: row["version"].as_u64()?,
+            value: Value::Object(next),
+            account: account.to_owned(),
+            tenant: tenant.to_owned(),
+        })
+    }
+
+    pub fn pending_node(
+        &self,
+        owner: u64,
+        current: &Value,
+        predecessor: &Value,
+        fingerprint: &str,
+        now: f64,
+    ) -> Option<PendingNode> {
+        let mut value = current["value"].clone();
+        let current_credential = if current.is_null() {
+            None
+        } else {
+            if value["owner"] != owner || value["nodeId"] != self.node_id {
+                return None;
+            }
+            Some(value["credentialId"].as_str()?.to_owned())
+        };
+        let version = if current.is_null() {
+            0
+        } else {
+            current["version"].as_u64()?
+        };
+        let pending = json!({
+            "credentialId": self.credential_id, "fingerprint": fingerprint, "pairedAt": now,
+            "name": self.name, "platform": self.platform, "kind": self.node_kind,
+        });
+        let superseded = if value["state"] == "active" {
+            let superseded = value["replacement"]["credentialId"]
+                .as_str()
+                .map(str::to_owned);
+            value["replacement"] = pending;
+            superseded
+        } else {
+            value = pending;
+            value["version"] = json!(1);
+            value["owner"] = json!(owner);
+            value["nodeId"] = json!(self.node_id);
+            value["state"] = json!("pending");
+            value["origin"] = json!("pairing");
+            value["confirmedAt"] = Value::Null;
+            value["replacement"] = Value::Null;
+            value["conflict"] = Value::Null;
+            value["predecessor"] = Value::Null;
+            if let Some(previous) = &self.previous_node_id {
+                let predecessor = &predecessor["value"];
+                if predecessor["owner"] == owner && predecessor["nodeId"] == *previous {
+                    value["predecessor"] = json!(previous);
+                    value["predecessorCredentialId"] = json!(predecessor["credentialId"].as_str()?);
+                }
+            }
+            current_credential
+        };
+        Some(PendingNode {
+            version,
+            value,
+            superseded,
+        })
+    }
+
+    pub fn credential_name(&self) -> String {
+        if self.name.is_empty() {
+            "paired-agent".to_owned()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn metadata(&self) -> Value {
+        json!({"origin": "desktop_pairing", "node_id": self.node_id})
+    }
+}
+
+pub struct Consumed {
+    pub version: u64,
+    pub value: Value,
+    pub account: String,
+    pub tenant: String,
+}
+
+pub struct PendingNode {
+    pub version: u64,
+    pub value: Value,
+    pub superseded: Option<String>,
+}
+
+/// Exact record operations exposed through the configured SQLite owner session.
+pub fn sqlite_record(
+    owner: u64,
+    operation: &str,
+    payload: &serde_json::Map<String, Value>,
+) -> bool {
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let prefix = format!("{owner}:");
+    let compared = payload.get("expected_version").is_some_and(Value::is_u64);
+    if payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload
+            .get("user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
+    {
+        return false;
+    }
+    match (text("namespace"), operation) {
+        (Some(RECORDS), "record.put") if payload.contains_key(REDEEM) => {
+            payload
+                .keys()
+                .all(|key| matches!(key.as_str(), "namespace" | "user_id" | REDEEM))
+                && payload.get(REDEEM).is_some_and(Value::is_object)
+        }
+        (Some(RECORDS), "record.list") => {
+            text("prefix") == Some(prefix.as_str())
+                && ["after_key", "before_key"].into_iter().all(|cursor| {
+                    payload.get(cursor).is_none_or(|key| {
+                        key.as_str()
+                            .is_some_and(|key| key.is_empty() || pairing_key(owner, key))
+                    })
+                })
+        }
+        (Some(RECORDS), "record.get" | "record.put" | "record.delete") => {
+            let keyed = text("key").is_some_and(|key| pairing_key(owner, key));
+            keyed
+                && match operation {
+                    "record.put" => {
+                        compared
+                            && payload.get("value").is_some_and(|value| {
+                                value["owner"] == owner
+                                    && value["tenantId"].is_null()
+                                    && value["pairingId"].as_str().is_some_and(|id| {
+                                        text("key") == Some(format!("{owner}:{id}").as_str())
+                                    })
+                            })
+                    }
+                    "record.delete" => compared,
+                    _ => true,
+                }
+        }
+        (Some(INDEX), "record.get" | "record.put" | "record.delete") => {
+            let keyed = text("key").is_some_and(digest_key);
+            keyed
+                && match operation {
+                    "record.put" => {
+                        compared
+                            && payload.get("value").is_some_and(|value| {
+                                value["pairingKey"]
+                                    .as_str()
+                                    .is_some_and(|key| pairing_key(owner, key))
+                            })
+                    }
+                    "record.delete" => compared,
+                    _ => true,
+                }
+        }
+        (Some(NODES), "record.get") => text("key")
+            .and_then(|key| key.strip_prefix(&prefix))
+            .is_some_and(node_id),
+        _ => false,
+    }
+}

@@ -447,6 +447,7 @@ impl Server {
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
+                        health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
                         health["ownerScopedOrchestrationRoleExecution"] = json!(1);
                         health["ownerScopedOrchestrationRoleChain"] = json!(1);
@@ -526,6 +527,9 @@ impl Server {
         let execute = |session: &crate::session::Session<'_>| {
             if compaction {
                 crate::native_manual_compaction::authorize(session, &operation, payload)?;
+            }
+            if matches!(operation.as_str(), "record.get" | "record.list" | "record.put" | "record.delete") {
+                crate::ops::desktop_pairing::authorize(session, &operation, payload)?;
             }
             let result = (spec.handler)(session, payload)?;
             match spec.after {

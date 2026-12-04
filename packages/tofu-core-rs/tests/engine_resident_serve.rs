@@ -4344,10 +4344,11 @@ impl ComposedHttp {
         statuses: &[u16],
     ) -> Value {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
+        let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
         let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         write!(socket,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.address, body.len()
         ).unwrap();
         let mut response = String::new();
@@ -4367,6 +4368,117 @@ impl Drop for ComposedHttp {
         let _ = self.shutdown.take().unwrap().send(());
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_tofudb_redeems_a_desktop_pairing_once() {
+    public_redeems_a_desktop_pairing_once(false);
+}
+
+#[test]
+fn public_sqlite_redeems_a_desktop_pairing_once() {
+    public_redeems_a_desktop_pairing_once(true);
+}
+
+fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
+    let root = unique_test_dir("native-desktop-pair-redemption");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, body: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, body);
+        } else {
+            client.command(operation, body.as_object(), Some(id), None).unwrap();
+        }
+    };
+    let owner = "tofu_live_desktop_pair_owner_fixture";
+    issue("credential.create", "pair-owner", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"pair-owner","name":"pair-owner",
+        "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
+    }));
+    let app = ComposedHttp::start(&root, &storage);
+    let mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let code = mint["data"]["code"].as_str().unwrap();
+    let link = mint["data"]["link"].as_str().unwrap().split_once("#tofu-pair=").unwrap().1;
+    let link = link.split('&').next().unwrap();
+    let pair_body = |secret: &str| json!({
+        "code":secret,"node_id":"pairing-fixture-node","name":"Pairing fixture","platform":"linux","kind":"server",
+    });
+    let redeem = |app: &ComposedHttp, secret: &str, statuses: &[u16]| app.request_with_auth(
+        "POST", "/api/desktop/pair", "", Some(pair_body(secret)), statuses,
+    );
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql: &str| {
+            sidecar.backend.command(
+                "test.desktop_pairing_schema", "", None,
+                &|session| {
+                    session.execute(sql, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + WATCHDOG, false, None,
+            ).unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_desktop_pairing_failure BEFORE INSERT ON storage_records ",
+            "WHEN NEW.namespace = 'desktop.node.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure recording a pending desktop'); END",
+        ));
+        redeem(&app, code, &[500]);
+        sidecar.backend.query(
+            |session| {
+                let leaked = session.fetch_one(
+                    "SELECT id FROM auth_credentials WHERE name = 'Pairing fixture'", &[],
+                )?;
+                assert!(leaked.is_none());
+                Ok(Value::Null)
+            },
+            Instant::now() + WATCHDOG,
+        ).unwrap();
+        write_schema("DROP TRIGGER force_desktop_pairing_failure");
+    }
+    // Separate ingress instances have separate failure budgets. Both hit the same
+    // authority for aliases of one record and only one may receive a credential.
+    let other_app = ComposedHttp::start(&root, &storage);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| redeem(&app, code, &[201, 409]));
+        let second = redeem(&other_app, link, &[201, 409]);
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(first.get("data").is_some(), second.get("data").is_some());
+    let paired = first.get("data").or_else(|| second.get("data")).unwrap();
+    assert_eq!(paired["node_id"], "pairing-fixture-node");
+    assert_eq!(paired["node_state"], "pending_confirmation");
+    assert_eq!(paired["owner_id"], OWNER_ID);
+    assert_eq!(paired["scopes"], json!(["agents:bridge"]));
+    let token = paired["token"].as_str().unwrap();
+    drop(other_app);
+    drop(app);
+    let app = ComposedHttp::start(&root, &storage);
+    let poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+        "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+    })), &[200]);
+    assert_eq!(poll["node"], json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]}));
+    assert_eq!(poll["commands"], json!([]));
+    redeem(&app, code, &[409]);
+    redeem(&app, link, &[409]);
+    let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    for _ in 0..8 {
+        redeem(&app, code, &[409]);
+    }
+    redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);
+    drop(app);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -18,7 +18,7 @@ the same thing; the tool field keeps the name `device`.
 | Bridge owner across the API/execution split | `lib/desktop/bridge_relay.py` over `lib/runtime/loopback_relay.py` |
 | Node ID and attachments per host (shared home directories) | `lib/desktop_agent/host_identity.py`, `lib/desktop_agent/config.py::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `routes/api_v1/desktop.py` |
-| Pairing authority (6-digit code + link secret, one durable record) | `lib/desktop/pairing.py`, `contracts/desktop_node_registry_v1.schema.json` |
+| Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
 | Home node registry: pending/active, confirmation, credential binding, conflicts, revocation | `lib/desktop/node_registry.py`, poll gate `routes/desktop.py::_node_admission` |
 | Node runtime (bridge loop, command execution) | `lib/desktop_agent/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
 | Node links: one loop per joined server + local server | `lib/desktop_agent/links.py` |
@@ -156,11 +156,14 @@ keeps a durable node registry in its selected storage authority
 
 - **Pairing is durable and one-shot.** `mint_pairing` stores one record per
   pairing with absolute expiry and digests of the 6-digit code and link secret;
-  redemption claims it by one CAS (`open`→`redeemed`), so concurrent or replayed
-  redemptions yield one credential, and a link survives a Home restart without
-  outliving its five minutes. `pending` in the pair-code answer lists open
-  pairings without secrets; `command` is the one-line headless join
-  (`python -m lib.desktop_agent --join '<link>'`); `<url> <code>` joins too.
+  TofuDB and the owner-scoped SQLite Sidecar redeem either alias in one
+  transaction. The authority matches the digest and deadline, marks the record
+  redeemed, creates the scoped credential, and stores the pending node and its
+  credential binding together. Concurrent code and link requests share the
+  same record, so only one receives a credential. A failed write leaves the
+  pairing open. `pending` in the mint response counts open pairings without
+  exposing their secrets. `command` is the headless join command
+  (`tofu node --join '<link>'`).
 - **Confirm on join.** Redemption (which requires the node's ID and `kind`:
   `server` from `--join`, `computer` from the app) mints a credential tagged
   `origin: desktop_pairing` and records a *pending* node with a fingerprint

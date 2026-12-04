@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             turn_event_owner_scope: false,
             consultation_dispatch: false,
             manual_compaction: false,
+            desktop_pairing: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
             orchestration_role_chain: false,
@@ -133,6 +134,7 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
+        session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
@@ -166,6 +168,7 @@ struct SqlSession {
     turn_event_owner_scope: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
+    desktop_pairing: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
     orchestration_role_chain: bool,
@@ -513,7 +516,11 @@ impl SessionTransport for SqlSession {
             )
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);
-        let kind = if myday_record {
+        use tofu_db::desktop_pairing_contract as desktop;
+        let desktop_record = self.desktop_pairing && desktop::sqlite_record(self.owner, operation, payload);
+        let kind = if desktop_record {
+            Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
+        } else if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if research_index {
             Some("query")
@@ -593,7 +600,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery)
+            || (operation == "record.put" && !manual_record && !desktop_record && !myday_record && !discovery_publication && !discovery_review && !cached_discovery)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -619,6 +626,7 @@ impl SessionTransport for SqlSession {
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && !myday_record
+                && !desktop_record
                 && !manual_record
                 && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload)
@@ -648,6 +656,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if desktop_record {
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
         if role_operation.is_some() && operation == "task_results.checkpoint" {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
         }

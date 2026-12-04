@@ -81,6 +81,54 @@ fn control_flow_refuses_effects_and_incomplete_graphs() {
 }
 
 #[test]
+fn native_control_flow_executes_inline_subflows_and_preserves_the_definition() {
+    let child = json!({
+        "name": "Inline child",
+        "nodes": [
+            {"id":"inner-start","type":"control","kind":"start","params":{"seed":"child seed"}},
+            {"id":"inner-wait","type":"control","kind":"barrier"},
+            {"id":"inner-stop","type":"control","kind":"stop"}
+        ],
+        "edges": [
+            {"from":"inner-start","to":"inner-wait"},
+            {"from":"inner-wait","to":"inner-stop"}
+        ]
+    });
+    let mut flow = json!({
+        "name": "Inline parent",
+        "nodes": [
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"child","type":"subflow","params":{"scope":"inline","definition":child}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges": [{"from":"start","to":"child"},{"from":"child","to":"stop"}]
+    });
+    let run = engine_runtime::execute_control_flow(&flow, "parent input").unwrap();
+    assert_eq!(run.result["final"], "parent input");
+    assert_eq!(run.result["agents_run"], 0);
+    assert_eq!(run.definition["nodes"][1]["type"], "subflow");
+
+    let inner = &mut flow["nodes"][1]["params"]["definition"];
+    inner["nodes"].as_array_mut().unwrap().remove(1);
+    inner["edges"] = json!([{"from":"inner-start","to":"inner-stop"}]);
+    let run = engine_runtime::execute_control_flow(&flow, "parent input").unwrap();
+    assert_eq!(run.result["final"], "parent input");
+
+    let inner = &mut flow["nodes"][1]["params"]["definition"];
+    inner["nodes"].as_array_mut().unwrap().push(
+        json!({"id":"worker","type":"role","role":"worker"}),
+    );
+    inner["edges"] = json!([
+        {"from":"inner-start","to":"worker"},
+        {"from":"worker","to":"inner-stop"}
+    ]);
+    assert!(matches!(
+        engine_runtime::execute_control_flow(&flow, "parent input"),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
+}
+
+#[test]
 fn builtin_definitions_validate_layout_and_compile_plan() {
     let auto = specs::build_autopilot_definition("Autopilot", 40, "worker", "standard", "standard");
     assert!(graph::has_definition_layout(&auto));

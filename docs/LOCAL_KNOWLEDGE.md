@@ -220,9 +220,12 @@ can be downloaded through the returned owner-scoped `sourceUrl`.
 A document used in an ordinary Turn becomes shared in the submission
 transaction if it already belongs to the library. Removing a shared document
 from the library preserves its source, index and Turn references. Deleting a
-library-only document checks its scope again inside storage before removing
-the index and stored files. Drafts and attachment-only documents have no
-library membership to delete.
+library-only document checks its scope and the owner's persisted human Turn
+projections inside the deletion transaction. If an older Turn still references
+a document recorded as library-only, removal changes its scope to attachment
+and preserves the index and original. A library document with no such
+reference is deleted with its stored files. Drafts and attachment-only
+documents have no library membership to delete.
 
 Native reindex reopens the original within the selected user's source
 directory and checks the saved byte length and SHA-256 before parsing. The

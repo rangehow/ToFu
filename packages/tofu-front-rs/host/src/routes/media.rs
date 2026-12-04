@@ -418,6 +418,9 @@ pub(crate) async fn delete_knowledge_document_and_files(
             "database_conflict", "Knowledge document scope changed before deletion", false, None, None,
         ));
     }
+    if expected_scope == Some("library") && result["library_membership_removed"] == true {
+        return Ok(true);
+    }
     let Some(deleted) = result.get("document").and_then(Value::as_object) else {
         return Ok(false);
     };
@@ -646,48 +649,15 @@ pub(crate) async fn handle(
                 .get("scope")
                 .and_then(Value::as_str)
                 .unwrap_or("library");
-            if draft_only {
-                if scope != "draft" {
-                    return Some(v4_conflict(
-                        method,
-                        "Attachment is already retained",
-                        path,
-                        request_id,
-                    ));
-                }
-                match delete_knowledge_document_and_files(
-                    routes,
-                    owner_id,
-                    &attachment_id,
-                    Some("draft"),
-                    headers,
+            if draft_only && scope != "draft" {
+                return Some(v4_conflict(
+                    method,
+                    "Attachment is already retained",
+                    path,
                     request_id,
-                )
-                .await
-                {
-                    Ok(true) => {
-                        return Some(v4_json_response(
-                            method,
-                            StatusCode::OK,
-                            &json!({"deleted": true, "attachmentId": attachment_id}),
-                            request_id,
-                        ));
-                    }
-                    Ok(false) => {
-                        return Some(v4_not_found(
-                            method,
-                            "Attachment not found",
-                            path,
-                            request_id,
-                        ));
-                    }
-                    Err(err) => {
-                        return Some(v4_storage_problem(method, &err, path, request_id, false));
-                    }
-                }
+                ));
             }
-
-            if scope == "library" {
+            if !matches!(scope, "draft" | "attachment" | "shared") {
                 return Some(v4_not_found(
                     method,
                     "Attachment not found",
@@ -695,14 +665,20 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if scope == "shared" {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert(
-                    "document_id".to_owned(),
-                    Value::String(attachment_id.clone()),
-                );
-                payload.insert("updates".to_owned(), json!({"scope": "library"}));
+
+            let removed = if scope == "shared" {
+                let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
+                    return Some(v4_internal_error(
+                        method, "Attachment has no source digest", path, request_id,
+                    ));
+                };
+                let payload = Map::from_iter([
+                    ("user_id".into(), json!(owner_id)),
+                    ("document_id".into(), json!(attachment_id)),
+                    ("expected_scope".into(), json!("shared")),
+                    ("expected_sha256".into(), json!(digest)),
+                    ("updates".into(), json!({"scope":"library"})),
+                ]);
                 let cmd_id = http_idempotency_command_id(
                     "knowledge.document.scope.patch",
                     owner_id,
@@ -710,41 +686,22 @@ pub(crate) async fn handle(
                     headers,
                     request_id,
                 );
-                match routes
+                routes
                     .command("knowledge.document.patch", payload, Some(cmd_id))
                     .await
-                {
-                    Ok(val) if val.is_object() => {
-                        return Some(v4_json_response(
-                            method,
-                            StatusCode::OK,
-                            &json!({"deleted": true, "attachmentId": attachment_id}),
-                            request_id,
-                        ));
-                    }
-                    Ok(_) => {
-                        return Some(v4_not_found(
-                            method,
-                            "Attachment not found",
-                            path,
-                            request_id,
-                        ));
-                    }
-                    Err(err) => {
-                        return Some(v4_storage_problem(method, &err, path, request_id, false));
-                    }
-                }
-            }
-            match delete_knowledge_document_and_files(
-                routes,
-                owner_id,
-                &attachment_id,
-                None,
-                headers,
-                request_id,
-            )
-            .await
-            {
+                    .map(|updated| updated["scope"] == "library")
+            } else {
+                delete_knowledge_document_and_files(
+                    routes,
+                    owner_id,
+                    &attachment_id,
+                    Some(scope),
+                    headers,
+                    request_id,
+                )
+                .await
+            };
+            match removed {
                 Ok(true) => Some(v4_json_response(
                     method,
                     StatusCode::OK,

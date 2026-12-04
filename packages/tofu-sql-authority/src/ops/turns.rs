@@ -35,6 +35,8 @@ mod write;
 use self::core::turn_change_capture as capture;
 pub(crate) use self::core::{append_conversation_change, stored_object, turn_status_and_settlement};
 
+const HEADER_PAGE_ROWS: i64 = 1000;
+
 pub fn register(registry: &mut Registry) {
     add(registry, "turn.create_pair", OperationSpec::command(false, write::turn_create_pair).with_after(capture));
     add(registry, "turn.queue.activate", OperationSpec::command(false, write::turn_queue_activate).with_after(capture));
@@ -102,4 +104,37 @@ pub fn register(registry: &mut Registry) {
     add(registry, "turn.revision", OperationSpec::query(read::turn_revision));
     add(registry, "turn.events.list", OperationSpec::query(read::turn_events));
     add(registry, "turn.events.prune", OperationSpec::command(false, read::turn_events_prune));
+}
+
+/// Inspect only the deleting owner's persistent human Turn projections.
+pub(super) fn has_owned_document_attachment(
+    session: &crate::session::Session<'_>,
+    owner: i64,
+    document_id: &str,
+    digest: &str,
+) -> crate::error::OpResult<bool> {
+    let mut cursor = String::new();
+    loop {
+        let ids = session.fetch_all(
+            "SELECT turn_id FROM storage_conversation_turns WHERE user_id=? AND actor='human' \
+             AND turn_id>? ORDER BY turn_id LIMIT ?",
+            &crate::params![owner, &cursor, HEADER_PAGE_ROWS],
+        )?;
+        for identity in &ids {
+            cursor = identity.text("turn_id");
+            let row = session.fetch_one(
+                "SELECT * FROM storage_conversation_turns WHERE user_id=? AND turn_id=? AND actor='human'",
+                &crate::params![owner, &cursor],
+            )?;
+            if let Some(row) = row {
+                let projection = head::projection_map(session, &row)?;
+                if tofu_contracts::document_attachments::references_document(&projection, document_id, digest) {
+                    return Ok(true);
+                }
+            }
+        }
+        if (ids.len() as i64) < HEADER_PAGE_ROWS {
+            return Ok(false);
+        }
+    }
 }

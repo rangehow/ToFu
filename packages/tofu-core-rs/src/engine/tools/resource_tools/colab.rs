@@ -284,7 +284,7 @@ fn status(
     call(ctx, host, cancel, run, version, &token, Work::Probe)
 }
 
-pub(super) struct HomeWorkspace {
+pub(in crate::engine::tools) struct HomeWorkspace {
     root: Option<PathBuf>,
     read_only: Vec<PathBuf>,
 }

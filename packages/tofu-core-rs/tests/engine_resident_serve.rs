@@ -4558,7 +4558,7 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
     let state = root.join("resident.json");
     let control = root.join("control.json");
     let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
-    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
     let client = if let Some(db) = &db {
         db.write_storage_config(&storage);
         db.client()
@@ -4649,7 +4649,7 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         id
     };
     let replay = |app: &ComposedHttp, id: &str, expected: &str| {
-        wait_until("one settled multi-role graph", || {
+        wait_until(&format!("one settled multi-role graph ({id}, {expected})"), || {
             let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
             let graph = response["data"].clone();
             (graph["status"] == expected).then_some(graph)
@@ -4683,6 +4683,11 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
     child.sigkill_and_reap();
     release.send(()).unwrap();
     drop(app);
+    if sqlite {
+        client.close();
+        drop(sidecar.take());
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
     let replacement = spawn("multi-role-replacement");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     assert_graph(&replay(&app, &restarted, "error"), "failed");

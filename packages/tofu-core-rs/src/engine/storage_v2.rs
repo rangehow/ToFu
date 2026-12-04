@@ -29,6 +29,12 @@ use tofu_storage_client::CredentialRedactor;
 
 use super::redaction::SettlementRedactor;
 
+pub(crate) fn worker_cancellation_requested(job_or_claim: &Value) -> bool {
+    job_or_claim["cancelRequestedAtMs"]
+        .as_u64()
+        .is_some_and(|at| at > 0)
+}
+
 /// `SettlementRedactor` over the storage client's credential redactor.
 pub struct StorageCredentialRedactor(pub Arc<CredentialRedactor>);
 

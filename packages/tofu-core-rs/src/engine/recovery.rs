@@ -32,8 +32,8 @@ use super::ports::StoreError;
 use super::storage_v2::{
     claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker, read_all_task_events,
     read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
-    retire_attempt_interrupted, start_attempt, verify_worker_claim_state, StorageIdentity,
-    WorkerClaim,
+    retire_attempt_interrupted, start_attempt, verify_worker_claim_state,
+    worker_cancellation_requested, StorageIdentity, WorkerClaim,
 };
 use super::types::{Message, Role, ToolCall};
 use crate::pyjson::dumps_spaced;
@@ -1108,6 +1108,7 @@ pub fn retire_dead_source_attempt(
             })?;
         (rev, status.to_owned())
     } else if matches!(status, "pending" | "running") {
+        let mut cause = req.cause.as_str();
         let worker_claim = match &req.proof {
             DeadProcessProof::AlreadyRetired => {
                 return Err(RecoveryError::new(
@@ -1129,6 +1130,9 @@ pub fn retire_dead_source_attempt(
                         RecoveryRefusalCode::PublicationFenceMismatch,
                         "worker takeover claim is stale or invalid",
                     ));
+                }
+                if cause == "server_restart" && worker_cancellation_requested(&state) {
+                    cause = "user_abort";
                 }
                 Some(claim)
             }
@@ -1173,7 +1177,7 @@ pub fn retire_dead_source_attempt(
             base_revision,
             projection,
             next_sequence,
-            &req.cause,
+            cause,
             req.now_ms,
             worker_claim,
             &req.command_id,
@@ -1439,12 +1443,7 @@ pub fn verify_and_adopt_checkpoint(
             format!("successor worker publication fence rejected by authority: {claim_state}"),
         ));
     }
-    if claim_state
-        .get("cancelRequestedAtMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-    {
+    if worker_cancellation_requested(&claim_state) {
         return Err(RecoveryError::new(
             RecoveryRefusalCode::PublicationFenceMismatch,
             "successor worker job has a pending cancellation request",

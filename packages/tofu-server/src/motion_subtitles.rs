@@ -26,7 +26,7 @@ use tofu_front_host::routes::{
 };
 use tofu_front_push::hub::PushHub;
 use tofu_media_studio::motion::initial_production::{
-    accept_initial_video, render_initial_video, InitialVideoRender, InitialVideoSpec,
+    accept_initial_video_with_subtitles, render_initial_video, InitialVideoRender, InitialVideoSpec,
 };
 use tofu_media_studio::motion::scene_author::MAX_TOKENS_PER_ROUND;
 use tofu_media_studio::motion::scene_revision::{
@@ -72,6 +72,7 @@ enum Phase {
     Rendering,
     Stopping,
     Publishing,
+    DurablePending,
     Settled {
         status: &'static str,
         result: Option<Value>,
@@ -153,6 +154,14 @@ impl Task {
     fn settle(&self, result: io::Result<Value>, push: &PushHub) {
         {
             let mut phase = lock(&self.phase);
+            if self.id.starts_with(INITIAL_TASK_PREFIX)
+                && result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            {
+                *phase = Phase::DurablePending;
+                return;
+            }
             let (status, result, error) = match result {
                 _ if matches!(*phase, Phase::Stopping) => ("aborted", None, None),
                 Ok(result) => ("done", Some(result), None),
@@ -229,6 +238,7 @@ impl MotionSubtitles {
             .filter(|worker| {
                 worker.task.owner == owner
                     && scoped_tenant.as_deref() == Some(worker.task.tenant.as_str())
+                    && !matches!(*lock(&worker.task.phase), Phase::DurablePending)
             })
             .map(|worker| Arc::clone(&worker.task))
             .ok_or_else(|| TaskExecutionFailure::not_found(task))
@@ -265,10 +275,14 @@ impl MotionSubtitles {
         let mut tasks = lock(&self.tasks);
         evict_expired(&mut tasks);
         if let Some(existing) = tasks.get(&task.id) {
-            if existing.task.owner == task.owner && existing.task.tenant == task.tenant {
+            if existing.task.owner != task.owner || existing.task.tenant != task.tenant {
+                return Err(TaskExecutionFailure::not_found(&task.id));
+            }
+            if !task.id.starts_with(INITIAL_TASK_PREFIX) || !existing.thread.is_finished() {
                 return Ok(());
             }
-            return Err(TaskExecutionFailure::not_found(&task.id));
+            // The media owner confirmed an unfinished job before this call.
+            // Allow its retry to replace a local worker which has exited.
         }
         let push = Arc::clone(&self.push);
         let worker_task = Arc::clone(&task);
@@ -299,6 +313,7 @@ impl SubtitleTaskPort for MotionSubtitles {
             width,
             height,
             quality,
+            burn_in,
             request_id,
         } = request;
         let owner_id = u64::try_from(owner)
@@ -311,7 +326,7 @@ impl SubtitleTaskPort for MotionSubtitles {
         let (ffmpeg, ffprobe) = motion_codec_paths(&self.data_dir);
         let ffmpeg = absolute_binary(ffmpeg).ok_or_else(unavailable)?;
         let ffprobe = absolute_binary(ffprobe).ok_or_else(unavailable)?;
-        let accepted = accept_initial_video(
+        let accepted = accept_initial_video_with_subtitles(
             &self.data_dir,
             tenant_id,
             owner_id,
@@ -321,6 +336,7 @@ impl SubtitleTaskPort for MotionSubtitles {
                 height,
                 quality,
             },
+            burn_in,
         )
         .map_err(|error| match error.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => TaskExecutionFailure::new(
@@ -347,7 +363,7 @@ impl SubtitleTaskPort for MotionSubtitles {
             initial_phase: "render",
         });
         self.spawn(task, move |worker_task| {
-            let published = render_initial_video(
+            let outcome = render_initial_video(
                 &InitialVideoRender {
                     workdir: &accepted.workdir,
                     tenant_id,
@@ -366,7 +382,14 @@ impl SubtitleTaskPort for MotionSubtitles {
                 },
                 || worker_task.cancel.is_cancelled(),
                 || worker_task.begin_publication(),
-            )?;
+            );
+            if outcome.is_err() && initial_is_unfinished(&accepted.workdir) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "initial video is awaiting durable settlement",
+                ));
+            }
+            let published = outcome?;
             Ok(json!({"task_id":worker_task.id, "final_path":"final.mp4",
                 "duration":published.duration, "scenes":published.scenes}))
         })?;
@@ -606,9 +629,27 @@ impl Drop for MotionSubtitles {
 
 fn evict_expired(tasks: &mut HashMap<String, Worker>) {
     let now = Instant::now();
-    tasks.retain(|_, worker| !worker.thread.is_finished() || !matches!(
-        *lock(&worker.task.phase), Phase::Settled { retain_until, .. } if retain_until <= now
-    ));
+    tasks.retain(|_, worker| {
+        if !worker.thread.is_finished() {
+            return true;
+        }
+        match *lock(&worker.task.phase) {
+            Phase::DurablePending => false,
+            Phase::Settled { retain_until, .. } => retain_until > now,
+            _ => true,
+        }
+    });
+}
+
+fn initial_is_unfinished(workdir: &std::path::Path) -> bool {
+    let manifest = workdir.join("job.json");
+    std::fs::symlink_metadata(&manifest).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::read(manifest)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|manifest| {
+                matches!(manifest["state"].as_str(), Some("queued" | "running"))
+            })
 }
 
 fn unavailable() -> TaskExecutionFailure {
@@ -741,5 +782,20 @@ mod tests {
         let replay = attempt.replay();
         assert_eq!(replay.status, "aborted");
         assert!(replay.result.is_none());
+    }
+
+    #[test]
+    fn foreign_initial_worker_leaves_verdict_to_durable_replay() {
+        let mut task = attempt();
+        task.id = format!("{INITIAL_TASK_PREFIX}{}", "a".repeat(64));
+        task.settle(
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "durable writer is live",
+            )),
+            &PushHub::new(),
+        );
+        assert!(matches!(*lock(&task.phase), Phase::DurablePending));
+        assert!(!task.stop());
     }
 }

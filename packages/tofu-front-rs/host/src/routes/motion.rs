@@ -757,12 +757,12 @@ pub(crate) async fn handle(
                     || !value_as_py_str(parsed.get("burn_in_fontsdir")).trim().is_empty()
                     || parsed.get("narration") != Some(&Value::Bool(false))
                     || parsed.get("scene_author") != Some(&Value::Bool(false))
-                    || parsed.get("burn_in").is_some_and(|value| !value.is_null() && *value != false)
+                    || parsed.get("burn_in").is_some_and(|value| !value.is_null() && !value.is_boolean())
                     || creative_raw == "director")
             {
                 return Some(crate::routes::v4_problem_with_code(
                     method, http::StatusCode::NOT_IMPLEMENTED, "motion_source_unsupported",
-                    "Native initial video accepts inline SRT with narration, scene authorship and burned captions disabled.",
+                    "Native initial video accepts inline SRT with narration and scene authorship disabled.",
                     path, request_id,
                 ));
             }
@@ -900,6 +900,7 @@ pub(crate) async fn handle(
                 width,
                 height,
                 quality: quality.to_owned(),
+                burn_in: parsed.get("burn_in").and_then(Value::as_bool).unwrap_or(false),
                 request_id: request_id.to_owned(),
             }).await
         }

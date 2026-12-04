@@ -20,6 +20,7 @@ pub struct StartInitialVideo {
     pub width: i64,
     pub height: i64,
     pub quality: String,
+    pub burn_in: bool,
     pub request_id: String,
 }
 

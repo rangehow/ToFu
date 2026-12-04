@@ -509,6 +509,7 @@ struct LinearFlow {
     start_event: Value,
     role_nodes: Vec<Value>,
     has_branches: bool,
+    human_gate: Option<String>,
 }
 
 fn prepare_linear_flow(
@@ -516,6 +517,7 @@ fn prepare_linear_flow(
     input: &str,
     admit_role: bool,
     admit_branch: bool,
+    admit_human: bool,
 ) -> Result<LinearFlow, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
@@ -546,6 +548,7 @@ fn prepare_linear_flow(
     let mut visited = 0;
     let mut role_nodes = Vec::new();
     let mut has_branches = false;
+    let mut human_gate = None;
     loop {
         let step = walk_step(
             &graph.nodes,
@@ -571,6 +574,9 @@ fn prepare_linear_flow(
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
             }
+            (Some("control"), Some("human"), 1) if admit_human && human_gate.is_none() => {
+                human_gate = Some(node_id.to_owned());
+            }
             _ => return Err(RequiresResidentExecutor),
         }
         node_id = step["next"]
@@ -588,6 +594,44 @@ fn prepare_linear_flow(
         start_event: start["flow_start_event"].clone(),
         role_nodes,
         has_branches,
+        human_gate,
+    })
+}
+
+/// The only gate of a deterministic graph, at its original input context.
+pub struct HumanGateFlow {
+    pub node: Value,
+    pub context: String,
+}
+
+pub fn prepare_human_gate_continuation(
+    definition: &Value,
+    input: &str,
+) -> Result<HumanGateFlow, ControlFlowRunError> {
+    use ControlFlowRunError::RequiresResidentExecutor;
+    let original_nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?;
+    if original_nodes.iter().any(|node| node["type"] == "subflow") {
+        return Err(RequiresResidentExecutor);
+    }
+    let plan = prepare_linear_flow(definition, input, false, false, true)?;
+    let Some(id) = plan.human_gate else {
+        return Err(RequiresResidentExecutor);
+    };
+    let node = original_nodes
+        .iter()
+        .find(|node| node["id"] == id)
+        .ok_or(RequiresResidentExecutor)?;
+    if !matches!(
+        resolve_node_runtime_param(node, "mode").as_str(),
+        Some("approve" | "input")
+    ) {
+        return Err(RequiresResidentExecutor);
+    }
+    Ok(HumanGateFlow {
+        node: node.clone(),
+        context: plan.context,
     })
 }
 
@@ -739,7 +783,7 @@ pub fn plan_text_role_flow(
 ) -> Result<TextRoleFlow, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true, false)?;
+    let plan = prepare_linear_flow(definition, input, true, false, false)?;
     let [node] = plan.role_nodes.as_slice() else {
         return Err(RequiresResidentExecutor);
     };
@@ -795,7 +839,7 @@ fn plan_text_roles(
     use crate::io_plane::{node_output_names, parse_io_ref, IO_START_REF};
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true, admit_branch)?;
+    let plan = prepare_linear_flow(definition, input, true, admit_branch, false)?;
     if plan.role_nodes.is_empty() || contains_subflow(&plan.definition) {
         return Err(RequiresResidentExecutor);
     }
@@ -882,7 +926,7 @@ pub fn execute_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    let plan = prepare_linear_flow(definition, input, false, false)?;
+    let plan = prepare_linear_flow(definition, input, false, false, false)?;
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),

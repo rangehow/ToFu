@@ -9058,18 +9058,39 @@ pub(crate) fn compact(
     if request.projection_updates.len() > MAX_TURN_COMPACTION_PROJECTION_UPDATES {
         return Err(invalid_input("too many Turn compaction projection updates"));
     }
-    if crate::conversation_header::sync_header(database, transaction, &request.conversation_id)?
-        .is_none()
-    {
+    let Some((actual_revision, settings)) =
+        crate::conversation_header::sync_header(database, transaction, &request.conversation_id)?
+    else {
         return Err(not_found("conversation not found"));
-    }
-    let actual_revision =
-        crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
+    };
     if actual_revision != request.expected_conversation_revision {
         return encode_response(&json!({
             "applied": false,
             "conversationRevision": actual_revision,
         }));
+    }
+    if request.conversation_id.starts_with("coordinator-") {
+        return Err(conflict("coordinator conversations cannot be compacted"));
+    }
+    let project = match settings.get("projectPath") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(path)) => path.trim().trim_end_matches(['/', '\\']),
+        Some(_) => return Err(invalid_data("conversation project path is malformed")),
+    };
+    if !project.is_empty() {
+        let owner = transaction.owner_user_id();
+        let key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+        let binding = crate::versioned_document::record_key(
+            transaction.tenant_id(),
+            owner,
+            "project.coordination.binding.v1",
+            &key,
+        )?;
+        // Unbinding retains the versioned record. Its presence alone protects
+        // the project's canonical Turns, even if the value cannot be decoded.
+        if database.entity_get(transaction, &binding)?.is_some() {
+            return Err(conflict("coordinated project conversations cannot be compacted"));
+        }
     }
     let summary_projection = serde_json::from_slice::<Value>(&request.summary_projection_json)
         .ok()

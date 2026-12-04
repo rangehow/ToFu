@@ -586,8 +586,9 @@ which retires the marker. Repeating the request while it is pending returns the
 same `requestId` with `alreadyScheduled: true`. Ordinary conversations keep the
 idle-only rewrite; while their task runs the same request schedules the
 working-view marker (`protection: null`) instead of returning 409, and a
-withdrawn request is never applied by a later model call. The common persistence adapter repeats
-the protection before canonical compaction. No idle fresh-context endpoint or
+withdrawn request is never applied by a later model call. The storage authority
+checks the project binding again inside the canonical compaction transaction.
+No idle fresh-context endpoint or
 implicit rebind is provided; see
 [CONTEXT_COMPACTION.md](../CONTEXT_COMPACTION.md#coordinator-context-lifecycle).
 

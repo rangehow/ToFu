@@ -80,7 +80,7 @@ fn verify_routes(root: PathBuf, owner: Value, foreign: Value) {
     let scope = format!("conversationId={conversation}&turnId={turn}");
     let providers = format!("{PROVIDERS}?{scope}");
     let resources = format!("{RESOURCES}?{scope}&provider=test");
-    let get_status = |path, status| {
+    let get_status = |path: &str, status| {
         let response = get(server.address, path);
         assert!(
             response.contains("cache-control: private, no-store"),

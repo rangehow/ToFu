@@ -246,6 +246,32 @@
       "handler": "desktop_poll"
     },
     {
+      "method": "GET",
+      "path": "/api/desktop/workspace-stream/<transfer_id>",
+      "transport": "http",
+      "public": false,
+      "bridge": true,
+      "requiredScopes": [
+        "agents:bridge"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
+      "handler": "stream"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/desktop/workspace-stream/<transfer_id>",
+      "transport": "http",
+      "public": false,
+      "bridge": true,
+      "requiredScopes": [
+        "agents:bridge"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
+      "handler": "stream"
+    },
+    {
       "method": "POST",
       "path": "/api/doc/parse",
       "transport": "http",

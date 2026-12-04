@@ -37,6 +37,7 @@ const PROTOCOL_FEATURE_KEYS: &[&str] = &[
     "workspace_binding",
     "service_export",
     "execution_receipt",
+    "workspace_transfer",
 ];
 
 pub fn py_casefold(s: &str) -> String {

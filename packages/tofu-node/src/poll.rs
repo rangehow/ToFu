@@ -324,7 +324,7 @@ impl Executor {
         self.runtime.finish(&id);
     }
 
-    fn execute(self: &Arc<Self>, cmd: Value) {
+    fn execute(self: &Arc<Self>, cmd: Value, workspace_link: (&str, &str, &str)) {
         let cmd_id = cmd["id"].as_str().unwrap_or("").to_string();
         let cmd_type = cmd["type"].as_str().unwrap_or("").to_string();
         let params = cmd.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -354,7 +354,12 @@ impl Executor {
         if commands::is_streamed(&cmd_type) {
             return self.start_streamed(cmd_id, cmd_type, params);
         }
-        let mut result = commands::dispatch(&cmd_type, &params);
+        let mut result = if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
+            let (node, base, credential) = workspace_link;
+            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone())
+        } else {
+            commands::dispatch(&cmd_type, &params)
+        };
         let encoded = serde_json::to_string(&result).unwrap_or_default();
         if encoded.len() > RESULT_TRANSPORT_BYTES {
             result = json!({"error": "Result too large for transport", "partial": crate::util::truncate_chars(&encoded, 100_000)});
@@ -748,12 +753,13 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 continue;
             }
             let worker = executor.clone();
+            let workspace_link = (agent_id.to_owned(), url.clone(), secret.clone());
             let spawned = std::thread::Builder::new()
                 .name("tofu-node-command".into())
                 .spawn(move || {
                     let paper = (cmd["type"] == "paper_build")
                         .then(|| cmd["id"].as_str().unwrap_or("").to_string());
-                    worker.execute(cmd);
+                    worker.execute(cmd, (&workspace_link.0, &workspace_link.1, &workspace_link.2));
                     // Every exit path (refusal, journal replay, build) frees the admission.
                     if let (Some(id), Some(paper)) = (paper, worker.paper.get()) {
                         paper.release(&id);

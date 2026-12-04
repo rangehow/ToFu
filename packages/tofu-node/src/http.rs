@@ -239,3 +239,36 @@ mod tests {
         );
     }
 }
+
+#[cfg(unix)]
+pub(crate) fn get_workspace_stream(url: &str, credential: &str) -> Result<ureq::Response, String> {
+    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+        .get(url)
+        .set("X-Bridge-Secret", credential)
+        .call()
+        .map_err(|_| "The paired Home did not open the workspace stream.")?;
+    if response.status() == 200 {
+        Ok(response)
+    } else {
+        Err("The paired Home did not open the workspace stream.".into())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn put_workspace_stream(
+    url: &str,
+    credential: &str,
+    stream: impl std::io::Read,
+) -> Result<(), String> {
+    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+        .put(url)
+        .set("X-Bridge-Secret", credential)
+        .set("Content-Type", "application/octet-stream")
+        .send(stream)
+        .map_err(|_| "The paired Home did not accept the workspace stream.")?;
+    if response.status() == 204 {
+        Ok(())
+    } else {
+        Err("The paired Home did not accept the workspace stream.".into())
+    }
+}

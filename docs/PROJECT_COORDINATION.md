@@ -7595,6 +7595,12 @@ authority checks. The public retry routes still require a native executor
 that enforces the frozen model, tool profile and budget and commits the exact
 Turn association before launching.
 
+The resident Turn runner interrupts queued Attempts carrying
+`_projectDispatchAdmission` before worker entry when the bounded project
+execution owner is unavailable. It records the interruption under the
+worker fence as `project_dispatch_runtime_unavailable`, preserving the
+original assignment and Attempt evidence.
+
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns
 under the original policy; standing renewal is not implied. Alternatives rejected:

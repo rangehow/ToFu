@@ -464,11 +464,16 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes"))
+        && update.get("replyQuotes").is_none_or(valid_reply_quotes)
         && update.get("content").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
         })
+}
+
+fn valid_reply_quotes(value: &Value) -> bool {
+    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
 }
 
 fn apply_attended_input_edit(
@@ -487,6 +492,9 @@ fn apply_attended_input_edit(
                 "blockId": "turn-context", "snapshot": context["snapshot"],
             }));
         }
+    }
+    if let Some(quotes) = update.get("replyQuotes") {
+        projection.insert("replyQuotes".into(), quotes.clone());
     }
     if !changed_text {
         return Ok(projection);
@@ -13924,8 +13932,11 @@ pub(crate) fn attempt_create(
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| !text.trim().is_empty())
-            || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
+            || ["images", "attachments", "videos", "pdfTexts", "convRefs"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || parent["projection"].get("replyQuotes").is_some_and(|quotes| {
+                json_truthy(quotes) && (request.operation != "regenerate" || !valid_reply_quotes(quotes))
+            })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
         }

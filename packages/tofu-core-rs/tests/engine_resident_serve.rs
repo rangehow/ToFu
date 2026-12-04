@@ -3444,6 +3444,92 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
 }
 
 #[test]
+fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
+    let root = unique_test_dir("browser-reply-quotes");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let token = "tofu_live_browser_quote_owner";
+    client
+        .command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"quote-owner",
+                "name":"Quote owner","prefix":"tofu_live_","scopes":["chat","conversations"],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+            }).as_object(),
+            Some("quote-owner"),
+            None,
+        )
+        .unwrap();
+    let (sent, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        sent.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Quote received.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    let api = ComposedHttp::start(&root, &storage);
+    let path = "/api/v4/conversations/browser-quotes/turns";
+    let mut body = json!({
+        "commandId":"quote-send","message":{"text":"Discuss these excerpts","replyQuotes":["First","Second"]},
+        "config":{"model":"gpt-4.1"},"conversation":{"allowCreate":true}
+    });
+    let mut malformed = body.clone();
+    malformed["message"]["replyQuotes"] = json!(["valid", {"text":"invalid"}]);
+    assert_eq!(api.request("POST", path, token, Some(malformed), 400)["status"], 400);
+    let accepted = api.request("POST", path, token, Some(body.clone()), 200)["data"].clone();
+    let original = &accepted["submittedTurn"];
+    assert_eq!(original["projection"]["content"], "Discuss these excerpts");
+    assert_eq!(original["projection"]["replyQuotes"], json!(["First", "Second"]));
+    let duplicate = api.request("POST", path, token, Some(body.clone()), 200);
+    assert_eq!(duplicate["data"]["attempt"]["taskId"], accepted["attempt"]["taskId"]);
+    let child = ResidentChild::spawn(
+        &storage, &data, &root.join("control.json"), "", "reply-quotes", root.join("engine.stderr")
+    );
+    let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
+    let input_id = original["turnId"].as_str().unwrap();
+    let check_prompt = |text: &str| {
+        let request = requests.recv_timeout(WATCHDOG).unwrap();
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == text
+        }), "{request}");
+    };
+    check_prompt("[引用1]\nFirst\n[/引用1]\n\n[引用2]\nSecond\n[/引用2]\n\nDiscuss these excerpts");
+    let completed = wait_until("quoted send completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, "browser-quotes", turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    let latest_input = read_turn_record(&client, OWNER_ID, "browser-quotes", input_id).unwrap();
+    body = json!({
+        "commandId":"quote-regenerate","operation":"regenerate",
+        "expectedProjectionRevision":completed["projectionRevision"],
+        "expectedInputProjectionRevision":latest_input["projectionRevision"],
+        "config":{"model":"gpt-4.1"},
+        "inputUpdate":{"content":"Discuss the corrected excerpt","replyQuotes":["Corrected"]},
+    });
+    let response = api.request("POST", &format!("{path}/{turn_id}/attempts"), token, Some(body), 200);
+    let corrected = &response["data"];
+    assert_eq!(corrected["submittedTurn"]["projection"]["replyQuotes"], json!(["Corrected"]));
+    check_prompt("[引用]\nCorrected\n[/引用]\n\nDiscuss the corrected excerpt");
+    let task = corrected["attempt"]["taskId"].as_str().unwrap();
+    wait_until("quoted regenerate completion", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(api);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpoint() {
     let root = unique_test_dir("owned-regenerate");
     let data = root.join("data");

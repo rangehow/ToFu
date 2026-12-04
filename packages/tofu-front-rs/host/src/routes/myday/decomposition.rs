@@ -215,7 +215,10 @@ async fn authorized_text_target(
         .map_err(|_| unavailable.clone())?;
     let options = CompileOptions {
         required_capabilities: vec!["text".into()],
-        required_protocols: vec!["openai".into(), "anthropic".into(), "local".into()],
+        required_protocols: ["openai", "anthropic", "local", "openai_responses"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         required_context: 1,
         price_currency: "USD".into(),
         now: now_seconds() as f64,

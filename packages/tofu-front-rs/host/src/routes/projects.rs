@@ -4434,9 +4434,17 @@ async fn handle_coordination_conversations(
             continue;
         }
         let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-        let source = settings
+        // A matching project row without a recorded coordinator is not a
+        // member of any coordinator group. Never fall through to a missing
+        // proxy for it: the Rust-only server answered the router/watchdog
+        // paths HTTP 404 and the office retried the stream forever
+        // (2026-12-04). The lead's own pinned entry is not in this page.
+        let Some(source) = settings
             .and_then(|s| s.get("_coordinatorSource"))
-            .filter(|v| py_val_truthy(Some(v)))?;
+            .filter(|v| py_val_truthy(Some(v)))
+        else {
+            continue;
+        };
         let coord_id = source
             .as_str()
             .filter(|s| {

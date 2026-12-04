@@ -438,7 +438,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&canonical).unwrap()));
+        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&canonical).unwrap()));
         assert_eq!(catalog["operationsSha256"], digest);
         assert_eq!(STORAGE_OPERATIONS_SHA256, digest);
         for (actual, expected) in STORAGE_OPERATIONS.iter().zip(operations) {

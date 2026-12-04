@@ -5,8 +5,10 @@ crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
 chat, `resource_query` reads registered resource identities and
 `resource_change` prepares reviews. Approved Colab allocations support isolated
-execution and transfers through `resource_execute`. Workspace and service
-migration still require their own runtime wiring.
+execution and transfers through `resource_execute`. Workspace bindings whose
+source and target are registered directories mounted on Home can be moved
+through the same resource review. Node-native transfer and service migration
+still require their own runtime wiring.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -460,6 +462,45 @@ before user code, and a new Turn can start a fresh run after the input is fixed.
 and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
 
+### Moving a Home-mounted workspace
+
+From chat, ask to move a registered workspace to a registered destination.
+`resource_change` drafts the move using `workspace_id`, the `alias` when the
+workspace has several bindings, and `target_resource_id`. An administrator
+confirms it in Resources. The source requires a root read grant and the
+destination requires root read and write grants. The destination is an empty
+directory or an available path in an existing parent. A copy that already
+matches the approved version can be reused after an interrupted request.
+
+The migration holds a Home-wide exclusive lease scoped to the owner,
+workspace, and alias. It measures the source, copies into a private sibling
+directory, and verifies both trees against the same content version before
+publishing the destination. The stamp includes file bytes, names, modes,
+directories, and supported relative symlinks. Source files remain available.
+The original logical workspace ID, alias, and access mode are carried to the
+destination's registered resource. A config CAS switches that binding after
+copy verification. A restart uses the same saved candidate and command
+identity to settle a lost cutover reply.
+
+Use `rollback_workspace` with the original move's `change_id` to request a
+second review. Rollback checks the original and current copies against the
+move receipt and restores the original binding when both match. If either
+side contains newer work, the copies remain available and the receipt
+reports the conflict. Existing conversation project paths that name an
+absolute filesystem folder continue to refer to that folder. Linux Home
+currently drives the data plane for registered locally mounted directories.
+Remote-native and SSH staging require their own adapters. Mount a volume
+above the target directory so the copy can be published by a sibling rename.
+
+Writing the destination tree in place was rejected because interruption could
+make a partially populated tree available under a switched binding. The
+persistent layout is one resource-change record per review, one zero-byte
+lease inode per migrated binding, and the files the operator chose to copy.
+The version stores counts and one SHA-256 digest for the tree. Only an
+unsettled cutover keeps the exact candidate config. The process cleans up
+its staging directory on ordinary failures. A host terminated mid-copy may
+leave a private `.tofu-migration-*` directory beside the target.
+
 ## Verification and limits
 
 ```sh
@@ -474,8 +515,10 @@ npm run typecheck:modules
 
 The HTTP tests exercise scoped projections and version conflicts plus a bound
 node's manifest, stale delta, and a different credential's poll. Live SSH,
-native bridge command delivery, authentic Google Colab execution, and actual
-cross-node cutover are separate runtime exercises.
+native bridge command delivery, authentic Google Colab execution, and cross-node
+cutover over native or SSH transport are separate runtime exercises. The
+workspace migration fixture copies binary files on disk and tests lost-reply
+recovery, conflicting rollback, and a successful rollback.
 
 ## Alternatives considered
 

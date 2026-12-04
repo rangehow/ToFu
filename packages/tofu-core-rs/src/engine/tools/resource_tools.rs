@@ -110,7 +110,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a registration or a Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, workspace move or rollback, or a Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -252,7 +252,11 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace"]},
+            "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
+            "alias":{"type":"string","description":"The binding to move when the workspace has several."},
+            "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
+            "change_id":{"type":"string","description":"The applied workspace move ID to roll back."},
             "requirements": {
                 "type": "object",
                 "description": "Optional Colab hardware constraints. Omit unused constraints.",

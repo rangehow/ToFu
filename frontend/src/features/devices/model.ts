@@ -480,7 +480,9 @@ export type ResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string }
   | { operation: 'register_service'; name: string; endpoint: string }
-  | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> };
+  | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
+  | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
+  | { operation: 'rollback_workspace'; change_id: string };
 
 export interface ResourceChange {
   id: string;
@@ -489,5 +491,7 @@ export interface ResourceChange {
   revision: number | null;
   preview: { resource_id?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
+  workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
+    version: { sha256: string; files: number; bytes: number }; reason?: string | null };
   can_confirm: boolean;
 }

@@ -1,6 +1,8 @@
 //! Owner review and replayable settlement for resource change drafts.
 
 mod colab_allocation;
+#[cfg(unix)]
+mod workspace_migration;
 pub(in crate::routes::devices) use colab_allocation::prepare;
 
 use super::{
@@ -18,6 +20,12 @@ use serde_json::{json, Value};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
+
+struct ReviewRequest<'a> {
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub request_id: &'a str,
+}
 
 async fn read_change(
     routes: &NativeRoutes,
@@ -200,7 +208,7 @@ pub(in crate::routes::devices) async fn confirm(
     if matches!(&record.intent, ChangeIntent::PrepareColab { .. }) {
         return colab_allocation::confirm(
             routes,
-            &colab_allocation::ReviewRequest {
+            &ReviewRequest {
                 method,
                 path,
                 request_id,
@@ -210,6 +218,32 @@ pub(in crate::routes::devices) async fn confirm(
             version,
         )
         .await;
+    }
+    if matches!(
+        &record.intent,
+        ChangeIntent::MoveWorkspace { .. } | ChangeIntent::RollbackWorkspace { .. }
+    ) {
+        #[cfg(unix)]
+        {
+            return workspace_migration::confirm(
+                routes,
+                &ReviewRequest {
+                    method,
+                    path,
+                    request_id,
+                },
+                &principal.key_id,
+                record,
+            )
+            .await;
+        }
+        #[cfg(not(unix))]
+        return v4_bad_request(
+            method,
+            "Workspace migration requires a Unix Home.",
+            path,
+            request_id,
+        );
     }
     if record.settlement == Settlement::AwaitingConfirmation {
         let (existing, revision) = match load_config(routes, owner).await {

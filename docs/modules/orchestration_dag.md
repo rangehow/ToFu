@@ -270,6 +270,8 @@ auto-resumes the boot's retired `auto`-policy runs.
 
 At worker/all-process startup, every non-terminal durable run is settled as `worker_lost` before clients reconnect. GoalRuns also receive an atomic typed `failed / worker_lost` transition event, so their semantic projection never falls back to a bare physical `error`. This is an explicit cross-owner Sidecar **maintenance** operation because all executor threads died with the previous process; ordinary run repositories and mutations remain bound to an explicit owner and tenant. [Flow recovery](../TASK_EXECUTION_MODES.md#durable-flow-restart-recovery) creates an owner-scoped successor from committed effect receipts. Startup recovery must never impersonate the personal owner or weaken request-time owner predicates.
 
+The native `POST /api/v4/orchestrations/tasks/{runId}/resume` can recover an interrupted deterministic control graph on TofuDB and a writable SQLite Sidecar that advertises control recovery. The owner request uses the original definition and input and verifies a complete opening journal with no inherited or entered effects. The selected store verifies the source status and event cursor, then commits the recovery claim and the terminal successor in one transaction. Concurrent calls and later retries return the same successor. The original run keeps its interruption status. Recovery returns a conflict for incomplete evidence, model or tool effects, and other paths that require a different recovery authority.
+
 ## Invariants
 
 - One graph interpreter; plans and UI projections may inspect but not execute a

@@ -276,6 +276,8 @@ Native durable task starts admit one human gate surrounded by linear determinist
 
 Older runtimes wrote the expiry event separately from the aborted state. When an overdue approval still has exactly that matching event at the end of its pause journal, reads preserve the event and the Run's existing final text while atomically recording the missing receipt and terminal state.
 
+Stop can also close a supported Run paused on an approval or an input. The owner stop records cancellation with no answer and preserves any final text already on the Run. A stop and a concurrent answer share the same event cursor fence. An approval that has already expired uses the deadline settlement, and a later stop reports that the Run is terminal.
+
 ## Invariants
 
 - One graph interpreter; plans and UI projections may inspect but not execute a

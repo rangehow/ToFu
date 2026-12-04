@@ -657,14 +657,6 @@ pub fn plan_continuation_resolution(
     }
 
     let detail = request.get("continuation").and_then(Value::as_object);
-    let key = detail
-        .and_then(|d| d.get("key"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let input_hash = detail
-        .and_then(|d| d.get("input_hash"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
     let mut context = detail
         .and_then(|d| d.get("context"))
         .and_then(Value::as_str)
@@ -687,27 +679,6 @@ pub fn plan_continuation_resolution(
         context.push_str(&format!("[Human input \u{2014} {name}]\n{ans_str}"));
     }
     let aborted = expired || (mode == "approve" && answer.as_bool() != Some(true));
-    let record = json!({
-        "kind": "human",
-        "input_hash": input_hash,
-        "result": {
-            "context": context,
-            "aborted": aborted,
-        },
-    });
-    let claim = json!({
-        "type": "execution_effect_completed",
-        "key": key,
-        "kind": "human",
-        "input_hash": input_hash,
-        "result": {
-            "context": context,
-            "aborted": aborted,
-        },
-        "decision_request_id": request_id,
-        "decision_answer": answer,
-        "continuation_claim": claim_hex,
-    });
     let resolution = if expired {
         "cancelled"
     } else if mode == "input" {
@@ -717,11 +688,47 @@ pub fn plan_continuation_resolution(
     } else {
         "rejected"
     };
+    human_wait_completion(request, answer, claim_hex, &context, aborted, resolution)
+}
+
+pub fn plan_cancel_human_wait(request: &Value, claim_hex: &str) -> Option<Value> {
+    if request["type"] != "human_request"
+        || !matches!(request["mode"].as_str(), Some("approve" | "input"))
+    {
+        return None;
+    }
+    let context = request["continuation"]["context"].as_str()?;
+    let mut plan =
+        human_wait_completion(request, &Value::Null, claim_hex, context, true, "cancelled");
+    plan["resolved_request"]["cancelled_by_owner"] = json!(true);
+    Some(plan)
+}
+
+fn human_wait_completion(
+    request: &Value,
+    answer: &Value,
+    claim_hex: &str,
+    context: &str,
+    aborted: bool,
+    resolution: &str,
+) -> Value {
+    let request_id = &request["request_id"];
+    let key = request["continuation"]["key"].as_str().unwrap_or_default();
+    let input_hash = request["continuation"]["input_hash"]
+        .as_str()
+        .unwrap_or_default();
+    let result = json!({"context":context,"aborted":aborted});
+    let record = json!({"kind":"human","input_hash":input_hash,"result":result});
+    let claim = json!({
+        "type":"execution_effect_completed","key":key,"kind":"human","input_hash":input_hash,
+        "result":result,"decision_request_id":request_id,"decision_answer":answer,
+        "continuation_claim":claim_hex,
+    });
     let resolved_request = json!({
         "type": "human_resolved",
         "request_id": request_id,
         "node_id": request.get("node_id").cloned().unwrap_or(Value::Null),
-        "mode": mode,
+        "mode": request["mode"],
         "resolution": resolution,
     });
     json!({

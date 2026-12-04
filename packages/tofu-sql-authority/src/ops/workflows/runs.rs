@@ -571,7 +571,7 @@ fn settle_human_gate(
         );
     };
     scoped.insert("status".into(), json!(status));
-    if !proof.legacy_expiry {
+    if !proof.legacy_expiry && !proof.owner_cancel {
         scoped.insert(
             "final".into(),
             json!(proof.final_text().unwrap_or_default()),

@@ -385,7 +385,9 @@ without constructing an executor or requiring an execution grant that may
 already be revoked. Configuration/authorization failure before entry has a
 terminal Turn receipt and creates no fictitious task-result or exit witness.
 After entry, physical exit and accounting retain their existing proof
-requirements. Preparation failures preserve their actionable model/provider
+requirements. Local Stop acceptance and terminal settlement check the same
+task state under one lock, so a Stop that arrives after settlement cannot
+claim a cancellation. Preparation failures preserve their actionable model/provider
 cause while unknown external effects prohibit automatic replay. Startup errors
 arrive through the same canonical Turn projection after HTTP acceptance.
 

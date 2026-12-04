@@ -578,7 +578,9 @@ and other conversations in a project with a coordinator binding history keep
 their canonical source/report Turns, Attempts, binding and budget references.
 For them the same request returns 200 with `scheduled: true` and records one
 durable owner-scoped marker, also while a task runs; no summary is purchased
-and no archive or Turn changes in the request. The conversation's next model
+and no archive or Turn changes in the request. The route checks the owner's
+project binding history even after unbinding. A failed check stops admission
+before it creates a marker, archive or summary. The conversation's next model
 call compacts its working view, and ordinary checkpoint publication adopts it,
 which retires the marker. Repeating the request while it is pending returns the
 same `requestId` with `alreadyScheduled: true`. Ordinary conversations keep the

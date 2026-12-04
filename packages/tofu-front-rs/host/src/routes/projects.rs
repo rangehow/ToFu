@@ -644,7 +644,7 @@ fn python_ascii_json_string(s: &str) -> String {
 }
 
 /// Mirror `routes/api_v1/project_brain.py:_safe_route_error_response`.
-enum ProjectRouteError {
+pub(super) enum ProjectRouteError {
     BadRequest(String),
     Forbidden,
     Storage(RouteStorageError),
@@ -656,7 +656,7 @@ impl From<RouteStorageError> for ProjectRouteError {
     }
 }
 
-fn project_error_response(
+pub(super) fn project_error_response(
     method: &Method,
     path: &str,
     request_id: &str,
@@ -1231,7 +1231,13 @@ async fn read_coordination_binding(
     let Some(conv_id) = val.get("conversationId").and_then(Value::as_str) else {
         return Err(integrity_err("Invalid coordination binding").into());
     };
-    let revision = json_i64(row.get("version"));
+    let Some(revision) = row
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|version| *version > 0)
+    else {
+        return Err(integrity_err("Invalid coordination binding revision").into());
+    };
     let availability = if conv_id.is_empty() {
         "unbound"
     } else {
@@ -1265,6 +1271,26 @@ async fn read_coordination_binding(
         revision,
         availability,
     })
+}
+
+/// Return the compaction scheduling reason and public protection label.
+pub(super) async fn project_compaction_protection(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: &str,
+    conversation_id: &str,
+) -> Result<Option<(&'static str, &'static str)>, ProjectRouteError> {
+    let binding = read_coordination_binding(routes, owner, project_path).await?;
+    if binding.conversation_id == conversation_id {
+        Ok(Some((
+            "coordinator_context_compaction_unsupported",
+            "coordinator",
+        )))
+    } else if binding.revision > 0 {
+        Ok(Some(("project_context_compaction_unsupported", "project")))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn handle_coordination(

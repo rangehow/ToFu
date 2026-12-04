@@ -150,6 +150,9 @@ impl TaskControl {
     /// Accept a Stop. Returns true only for the first acceptance.
     pub fn cancel(&self, reason: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.status.is_terminal() {
+            return false;
+        }
         let accepted = self.cancel.cancel(reason);
         if accepted {
             state.abort_reason = Some(reason.to_owned());

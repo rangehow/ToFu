@@ -1268,3 +1268,96 @@ fn compact_detects_empty_conversation_from_real_storage_metadata() {
         .any(|(operation, _)| operation == "turn.compact"
             || operation == "compaction_archive.create"));
 }
+
+#[test]
+fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
+    use sha2::{Digest, Sha256};
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("project-compaction");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let project = "/fixture/compaction/project";
+    let invalid_project = "/fixture/compaction/invalid-project";
+    for (id, project_path) in [
+        ("owned-router", project.to_owned()),
+        ("project-member", format!("{project}/")),
+        ("historical-member", project.to_owned()),
+        ("unverified-member", invalid_project.to_owned()),
+    ] {
+        let create = json!({"conv_id":id, "settings":{"projectPath":project_path}});
+        client
+            .command("conversation.create", create.as_object(), Some(id), None)
+            .unwrap();
+    }
+    let write_binding = |command_id, project: &str, conversation_id, owner, expected_version| {
+        let key = format!("1:{:x}", Sha256::digest(project.as_bytes()));
+        let put = json!({
+            "namespace":"project.coordination.binding.v1",
+            "key":key,
+            "expected_version":expected_version,
+            "value":{"user_id":owner,"projectPath":project,"conversationId":conversation_id},
+        });
+        client
+            .command("record.put", put.as_object(), Some(command_id), None)
+            .unwrap();
+    };
+    write_binding("bind-router-for-compaction", project, "owned-router", 1, 0);
+    write_binding("mismatched-binding-for-compaction", invalid_project, "", 99, 0);
+
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let compact = |conversation: &str, status| {
+        let response = request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/conversations/{conversation}/compact"),
+            None,
+            "{}",
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let coordinator = compact("owned-router", 200);
+    assert_eq!(coordinator["data"]["scheduled"], true);
+    assert_eq!(coordinator["data"]["protection"], "coordinator");
+    let member = compact("project-member", 200);
+    assert_eq!(member["data"]["scheduled"], true);
+    assert_eq!(member["data"]["protection"], "project");
+    let duplicate = compact("project-member", 200);
+    assert_eq!(duplicate["data"]["alreadyScheduled"], true);
+    assert_eq!(duplicate["data"]["requestId"], member["data"]["requestId"]);
+
+    write_binding("unbind-router-for-compaction", project, "", 1, 1);
+    let historical = compact("historical-member", 200);
+    assert_eq!(historical["data"]["scheduled"], true);
+    assert_eq!(historical["data"]["protection"], "project");
+    let invalid = compact("unverified-member", 500);
+    assert_eq!(invalid["code"], "storage_unavailable");
+
+    let seen = authority.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .filter(|(operation, payload)| {
+                operation == "record.put"
+                    && payload["namespace"] == "conversation.working_view_compaction.v1"
+            })
+            .count(),
+        3
+    );
+    assert!(!seen.iter().any(|(operation, _)| {
+        operation == "turn.compact" || operation == "compaction_archive.create"
+    }));
+}

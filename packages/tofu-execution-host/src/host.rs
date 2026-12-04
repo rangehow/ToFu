@@ -132,7 +132,6 @@ impl NativeExecutionHost {
                 entry.owner_user_id == owner_user_id
                     && entry.control.identity().conversation_id == conversation_id
                     && entry.registered_at <= stop_at
-                    && !entry.control.status().is_terminal()
                     && entry.control.cancel("user_abort")
             })
             .count()
@@ -426,7 +425,7 @@ impl ExecutionHostPort for NativeExecutionHost {
             return Ok(AbortReceipt {
                 task_id: request.task_id,
                 accepted,
-                already_cancelled: !accepted,
+                already_cancelled: !accepted && control.cancel_token().is_cancelled(),
             });
         }
         self.task_visible(request.owner_user_id, &request.task_id)?;

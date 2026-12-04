@@ -1050,23 +1050,27 @@ pub(crate) async fn handle(
             )),
         };
         routes.note_desktop_poll();
+        if let Some(version) = negotiated_version {
+            return Some(raw_json_response(method, StatusCode::OK, &json!({
+                "protocol_version": version,
+                "server_time": now_seconds(),
+                "commands": [],
+                "manifest_resync_required": manifest_resync_required,
+            })));
+        }
         let node_id = frame
             .get("agent_id")
             .or_else(|| frame.get("node_id"))
             .and_then(Value::as_str)
             .unwrap_or("desktop")
             .to_owned();
-        let mut reply = json!({
+        let reply = json!({
             "ok": true,
             "node_id": node_id,
             "commands": [],
             "manifest_resync_required": manifest_resync_required,
             "server_time_ms": now_millis(),
         });
-        if let Some(version) = negotiated_version {
-            reply["protocol_version"] = json!(version);
-            reply["server_time"] = json!(now_seconds());
-        }
         return Some(raw_json_response(method, StatusCode::OK, &reply));
     }
 

@@ -1397,8 +1397,8 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let response = poll(&attached, envelope(frame.clone())).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(response["node_id"], "gpu-01");
     assert_eq!(response["protocol_version"], 3);
+    assert_eq!(response.as_object().unwrap().len(), 4);
     assert!(response["server_time"].as_f64().unwrap() >= now);
     assert_eq!(response["commands"], json!([]));
     assert_eq!(response["manifest_resync_required"], false);

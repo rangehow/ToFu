@@ -209,22 +209,6 @@ fn store_archive_blocking(
     }
 }
 
-pub(super) fn knowledge_source_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
-    routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner_id.to_string())
-        .join("sources")
-}
-
-fn knowledge_asset_root(routes: &NativeRoutes, owner_id: i64) -> PathBuf {
-    routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner_id.to_string())
-        .join("assets")
-}
-
 pub(super) fn is_safe_basename(name: &str) -> bool {
     !name.is_empty()
         && Path::new(name)
@@ -393,7 +377,7 @@ pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
     result
 }
 
-async fn fetch_doc_metadata(
+pub(super) async fn fetch_doc_metadata(
     routes: &NativeRoutes,
     owner_id: i64,
     doc_id: &str,
@@ -431,7 +415,7 @@ pub(crate) async fn delete_knowledge_document_and_files(
         .await?;
     if result["scope_mismatch"] == true {
         return Err(crate::routes::RouteStorageError::new(
-            "database_conflict", "Attachment is already retained", false, None, None,
+            "database_conflict", "Knowledge document scope changed before deletion", false, None, None,
         ));
     }
     let Some(deleted) = result.get("document").and_then(Value::as_object) else {
@@ -457,14 +441,13 @@ pub(crate) async fn delete_knowledge_document_and_files(
             }
         }
     }
-    let src_root = knowledge_source_root(routes, owner_id);
-    let asset_root = knowledge_asset_root(routes, owner_id);
+    let data_dir = routes.data_dir().to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
         if is_safe_basename(&stored_name) {
-            let _ = std::fs::remove_file(src_root.join(&stored_name));
+            let _ = super::knowledge_source::unlink_original(&data_dir, owner_id, &stored_name);
         }
         for name in asset_names {
-            let _ = std::fs::remove_file(asset_root.join(&name));
+            let _ = super::knowledge_source::unlink_asset(&data_dir, owner_id, &name);
         }
     })
     .await;

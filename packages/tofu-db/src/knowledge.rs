@@ -2604,8 +2604,13 @@ pub(crate) fn retain_turn_documents(
         let record = read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
         let projection = document_projection(id, &metadata_json(&record, &AssetCounts::default()))
             .ok_or_else(unavailable)?;
-        if record.scope == "draft" {
-            document_patch(database, transaction, id, Some("attachment"), None, None, now_unix_ms)?
+                    let retained_scope = match record.scope.as_str() {
+                "draft" => Some("attachment"),
+                "library" => Some("shared"),
+                _ => None,
+            };
+            if let Some(retained_scope) = retained_scope {
+            document_patch(database, transaction, id, Some(retained_scope), None, None, now_unix_ms)?
                 .ok_or_else(unavailable)?;
         }
         Ok(projection)

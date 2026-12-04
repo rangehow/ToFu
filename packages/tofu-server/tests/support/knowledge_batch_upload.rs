@@ -3,7 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
-const OTHER_KEY: &str = "tofu_live_knowledge_batch_other_fixture";
+pub(super) const OTHER_KEY: &str = "tofu_live_knowledge_batch_other_fixture";
 const LIBRARY: &str = "/api/v4/knowledge/documents";
 const COMPOSER: &str = "/api/v4/media/attachments";
 
@@ -50,7 +50,7 @@ fn uploads_knowledge_batch_through_sqlite() {
     verify_batch(root, owner, other);
 }
 
-fn seed_other(seed: impl Fn(&str, Value, &str) -> Value) {
+pub(super) fn seed_other(seed: impl Fn(&str, Value, &str) -> Value) {
     let account = seed(
         "tenant.user.create",
         json!({
@@ -72,7 +72,7 @@ fn seed_other(seed: impl Fn(&str, Value, &str) -> Value) {
     );
 }
 
-fn multipart(server: &RunningServer, path: &str, files: &[(&str, &str, &[u8])]) -> String {
+pub(super) fn multipart(server: &RunningServer, path: &str, files: &[(&str, &str, &[u8])]) -> String {
     multipart_with_token(server, path, files, None)
 }
 
@@ -105,7 +105,7 @@ fn multipart_with_token(
     response
 }
 
-fn json_response(response: &str, status: u16) -> Value {
+pub(super) fn json_response(response: &str, status: u16) -> Value {
     assert!(
         response.starts_with(&format!("HTTP/1.1 {status} ")),
         "{response}"

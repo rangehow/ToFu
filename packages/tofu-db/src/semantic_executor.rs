@@ -3967,6 +3967,7 @@ struct ResearchResumeIndex {
     index_version: u64,
     record_version: u64,
     budget_key: String,
+    discovery: Option<(String, tofu_contracts::research_discovery::PublicationEvidence)>,
 }
 
 fn research_resume_index(
@@ -3982,6 +3983,15 @@ fn research_resume_index(
         .and_then(Value::as_object)
         .ok_or(SemanticExecutionError::InvalidPayload)?;
     let task = required_text(record, "task_id", 160)?;
+    let protocol = payload.get("expected_version").and_then(Value::as_str);
+    let budgeted = protocol == Some(tofu_contracts::research_discovery::publication_protocol());
+    let expected_protocol = if budgeted && payload.contains_key("publication_pair") {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if payload.contains_key("publication_pair") {
+        "research-published-resume/v2"
+    } else {
+        "research-published-resume/v1"
+    };
     let created_at = record
         .get("created_at")
         .and_then(Value::as_u64)
@@ -3999,12 +4009,7 @@ fn research_resume_index(
             Some("done" | "degraded")
         )
         || record.get("published_resume_v1") != Some(&Value::Bool(true))
-        || payload.get("expected_version").and_then(Value::as_str)
-            != Some(if payload.contains_key("publication_pair") {
-                "research-published-resume/v2"
-            } else {
-                "research-published-resume/v1"
-            })
+        || protocol != Some(expected_protocol)
     {
         return Err(SemanticExecutionError::InvalidPayload);
     }
@@ -4032,12 +4037,21 @@ fn research_resume_index(
         .and_then(Value::as_u64)
         .filter(|version| *version > 0)
         .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let discovery = if budgeted {
+        let evidence = tofu_contracts::research_discovery::PublicationEvidence::from_terminal(
+            &payload["value"], crate::research::discovery_publication::hash,
+        ).ok_or(SemanticExecutionError::InvalidPayload)?;
+        Some((task.to_owned(), evidence))
+    } else {
+        None
+    };
     Ok(Some(ResearchResumeIndex {
         logical_key: format!("{owner}:{created_at:013}:{task}"),
         summary: Value::Object(summary),
         index_version,
         record_version,
         budget_key: format!("{owner}:{:x}", Sha256::digest(task.as_bytes())),
+        discovery,
     }))
 }
 
@@ -4219,17 +4233,14 @@ fn compile_record(
                 slot: 0,
             }];
             if let Some(index) = index {
-                steps.insert(
-                    0,
-                    TransactionIrStep::EntityRequireAbsent {
-                        key: record_key(
-                            tenant_id,
-                            owner_user_id,
-                            "research.model_budget_bindings.v1",
-                            &index.budget_key,
-                        )?,
+                let guard = match index.discovery {
+                    Some((task, evidence)) => TransactionIrStep::ResearchDiscoveryPublication { task, evidence },
+                    None => TransactionIrStep::EntityRequireAbsent {
+                        key: record_key(tenant_id, owner_user_id,
+                            tofu_contracts::research_discovery::BUDGETS, &index.budget_key)?,
                     },
-                );
+                };
+                steps.insert(0, guard);
                 let namespace = "research.run_index.v1";
                 steps.push(TransactionIrStep::VersionedDocumentPut {
                     key: record_key(tenant_id, owner_user_id, namespace, &index.logical_key)?,

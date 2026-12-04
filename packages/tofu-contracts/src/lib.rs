@@ -10,4 +10,5 @@ pub mod generated_events_v1;
 pub mod live_guidance;
 pub mod pending_guidance;
 pub mod project_dispatch;
+pub mod research_discovery;
 pub mod wire;

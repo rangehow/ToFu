@@ -43,6 +43,9 @@ mod manual_compaction_sql;
 mod document_attachments;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
+#[cfg(target_os = "linux")]
+#[path = "support/research_discovery_budget.rs"]
+mod research_discovery_budget;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

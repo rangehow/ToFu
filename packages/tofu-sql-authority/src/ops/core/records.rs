@@ -532,10 +532,16 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
     Ok(receipt)
 }
 
+mod discovery_publication;
+
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
     let publication = payload.get("publication_pair");
-    let expected_protocol = if publication.is_some() {
+    let budgeted = payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_discovery::publication_protocol());
+    let expected_protocol = if budgeted && publication.is_some() {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if publication.is_some() {
         "research-published-resume/v2"
     } else {
         "research-published-resume/v1"
@@ -574,7 +580,9 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return protocol("Invalid Research resume identity or version");
     }
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
-    if !record_get_value(session, "research.model_budget_bindings.v1", &budget_key)?.is_null() {
+    if budgeted {
+        discovery_publication::verify(session, owner as u64, &task, &payload["value"])?;
+    } else if !record_get_value(session, tofu_contracts::research_discovery::BUDGETS, &budget_key)?.is_null() {
         return fail("database_conflict", "Research recovery has a retained budget binding");
     }
     let mut summary = Map::new();

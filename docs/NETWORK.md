@@ -50,10 +50,14 @@ policy read. `tofu_core_lib::network_auth::route_health` owns the native
 probe claims, healthy route ranking, backoff, and per-origin observations.
 A cold managed plan yields probe work and an empty attempt list until a route
 responds. A superseded probe cannot replace a newer request result or survive
-a topology change. The resident must run and report these probes through the
-shared request transport and supply the verified machine-egress listener.
-The evaluator and health table use no network I/O. Run their tests with
-`cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml --test network_route_policy --test network_route_health`.
+a topology change. `tofu_core_lib::network_auth::route_service` composes
+these owners for authenticated host callbacks `network.route_candidates` and
+`network.report`. It races probes through an injected transport and binds a
+report to the admitted origin, route and one-use ticket. Runtime wiring must
+supply the production probe transport, the authorized vault reader and the
+verified machine-egress listener. The callback test uses only loopback TCP.
+Run the Rust test suite with
+`cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml`.
 
 Problem: only known subscription endpoints received route selection and
 connection failover, while generic and async requests could repeatedly select

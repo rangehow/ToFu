@@ -1611,6 +1611,24 @@ fn handle_run_human_input(
     ))
 }
 
+pub(super) fn completed_live_abort(
+    method: &Method,
+    task_id: &str,
+    exists: bool,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let (status, reason, run_status, detail) = if exists {
+        (StatusCode::CONFLICT, "terminal", "done", "Run is already terminal")
+    } else {
+        (StatusCode::NOT_FOUND, "not_found", "", "Run not found")
+    };
+    let mutation = orch_mutation_envelope(
+        "abort_run", false, reason, task_id, run_status, exists.then_some(true),
+        Some(exists), false, true,
+    );
+    raw_mutation_error(method, status, detail, mutation, request_id)
+}
+
 fn raw_mutation_error(
     method: &Method,
     status: StatusCode,

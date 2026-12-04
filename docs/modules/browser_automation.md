@@ -429,7 +429,9 @@ a device-neutral Turn can choose among its owner's devices. A read or write
 resolves Chrome's document identity and verifies the parent and selected
 frame against live policy before dispatch. Click and fill require an exact
 domain, device and profile write grant. The default snapshot is compact.
-The browser settings endpoints read the same owner-scoped device registry.
+The browser settings endpoints read the same owner-scoped device registry. The
+front-host Wave 4 suite exercises a grant for the connected profile and checks
+that a stale profile or another owner cannot create it.
 
 ### Task Stop at the browser queue
 

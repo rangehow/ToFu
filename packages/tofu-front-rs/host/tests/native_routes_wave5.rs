@@ -1564,7 +1564,9 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_co
     // 1. meta: public GET /api/v4/openapi.json
     let r = send(server.addr, "GET", "/api/v4/openapi.json", &[]).await;
     assert_eq!(r.status, 200);
-    assert!(r.json()["openapi"].is_string());
+    let source: Value = serde_yaml::from_str(include_str!("../../../../contracts/api_v4.yaml"))
+        .expect("valid v4 bootstrap contract");
+    assert_eq!(r.json(), source);
 
     // 2. users: POST /api/v4/users/logout
     let r = send_body(

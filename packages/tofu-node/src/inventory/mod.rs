@@ -65,6 +65,23 @@ pub struct PollFrameInput<'a> {
     pub active_tasks: usize,
 }
 
+fn removed_resource_ids(previous: &Value, current: &Value, key: &str) -> Vec<Value> {
+    let current: std::collections::HashSet<&str> = current
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.get(key).and_then(Value::as_str))
+        .collect();
+    previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.get(key).and_then(Value::as_str))
+        .filter(|id| !current.contains(id))
+        .map(|id| Value::String(id.into()))
+        .collect()
+}
+
 impl InventoryTracker {
     pub fn new() -> Self {
         Self {
@@ -199,6 +216,20 @@ impl InventoryTracker {
             delta.insert("capabilities".into(), caps.clone());
             if !observations.is_empty() {
                 delta.insert("network_observations".into(), Value::Array(observations));
+            }
+            let removed_roots =
+                removed_resource_ids(&self.last_roots["roots"], &storage["roots"], "id");
+            let removed_models = removed_resource_ids(&self.last_models, &models, "resource_id");
+            let removed_services =
+                removed_resource_ids(&self.last_services, &services, "service_id");
+            if !removed_roots.is_empty() {
+                delta.insert("removed_root_ids".into(), Value::Array(removed_roots));
+            }
+            if !removed_models.is_empty() {
+                delta.insert("removed_model_ids".into(), Value::Array(removed_models));
+            }
+            if !removed_services.is_empty() {
+                delta.insert("removed_service_ids".into(), Value::Array(removed_services));
             }
             if let Some(roots) = storage.get("roots").and_then(Value::as_array) {
                 delta.insert("added_roots".into(), Value::Array(roots.clone()));

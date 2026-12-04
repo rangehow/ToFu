@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{Cancellation, ClientConfig, StorageV2Client};
+use tofu_storage_client::{Cancellation, StorageV2Client};
 
 use crate::wire::Protocol;
 
@@ -152,75 +152,17 @@ fn random_hex(byte_len: usize) -> String {
     out
 }
 
-fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) || hex.is_empty() {
-        return Err("token_hex must be non-empty even-length hex".into());
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    for pair in pairs {
-        let s = std::str::from_utf8(pair).map_err(|_| "invalid UTF-8 in token_hex")?;
-        let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit in token_hex")?;
-        out.push(byte);
-    }
-    Ok(out)
-}
-
 struct StorageAuthority {
     client: Arc<StorageV2Client>,
     owner_user_id: u64,
 }
 
 fn load_storage_config(path: &Path) -> Result<StorageAuthority, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed reading storage config {}: {err}", path.display()))?;
-    let cfg: Value =
-        serde_json::from_str(&raw).map_err(|err| format!("invalid storage config JSON: {err}"))?;
-    let host = cfg
-        .get("host")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1");
-    if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-        return Err(format!(
-            "storage config host must be loopback, got {host:?}"
-        ));
-    }
-    let port = cfg
-        .get("port")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&p| p > 0)
-        .ok_or_else(|| "storage config requires positive port".to_owned())?;
-    let owner_user_id = cfg
-        .get("owner_user_id")
-        .or_else(|| cfg.get("ownerId"))
-        .and_then(Value::as_u64)
-        .filter(|&id| id > 0)
-        .ok_or_else(|| "storage config requires positive owner_user_id/ownerId".to_owned())?;
-    let tenant_id = cfg
-        .get("tenant_id")
-        .or_else(|| cfg.get("tenantId"))
-        .and_then(Value::as_u64);
-    let token = if let Some(hex) = cfg.get("token_hex").and_then(Value::as_str) {
-        decode_hex_token(hex)?
-    } else if let Some(raw_token) = cfg
-        .get("token")
-        .or_else(|| cfg.get("authToken"))
-        .and_then(Value::as_str)
-    {
-        raw_token.as_bytes().to_vec()
-    } else {
-        return Err("storage config requires token, authToken, or token_hex".into());
-    };
+    let config = tofu_storage_client::read_connection_file(path)?;
+    let owner_user_id = config.owner_id;
     let client = Arc::new(
-        StorageV2Client::new(ClientConfig::new(
-            host,
-            port,
-            &token,
-            owner_user_id,
-            tenant_id,
-        ))
-        .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
+        StorageV2Client::new(config)
+            .map_err(|err| format!("StorageV2Client init failed: {}", err.message))?,
     );
     Ok(StorageAuthority {
         client,
@@ -2898,10 +2840,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         config.data_root.clone()
     };
     let redactor = install_redactor(&authority.client, &config.data_root);
-    let mcp_client = McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), None)
-        .map(|binary| {
-            McpHostClient::with_native_network(binary, authority.owner_user_id, config_dir.clone())
-        });
+    let mcp_client = McpHostClient::discover_binary(
+        config.mcp_host_bin.as_deref(),
+        config.data_root.parent(),
+    )
+    .map(|binary| {
+        McpHostClient::with_native_channels(
+            binary,
+            authority.owner_user_id,
+            config_dir.clone(),
+            config.storage_config.clone(),
+        )
+    });
     let search_cli_bin = SearchCliClient::discover_binary(config.search_cli_bin.as_deref(), None);
     let search_cli = search_cli_bin.clone().map(SearchCliClient::new);
     let web_config = WebToolConfig {
@@ -2943,6 +2893,28 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }));
     }
 
+    let channel_stop = CancelToken::new();
+    let first_channel_wake = mcp_client.as_ref().map(|mcp| {
+        let mcp = Arc::clone(mcp);
+        let owner = authority.owner_user_id;
+        let stop = channel_stop.clone();
+        let wake = Arc::new(move || {
+            let mcp = Arc::clone(&mcp);
+            let stop = stop.clone();
+            let _ = thread::Builder::new()
+                .name("tofu-channel-wake".into())
+                .spawn(move || {
+                    let _ = mcp.request(
+                        "channel_outbox_wake",
+                        json!({"owner_user_id": owner}),
+                        Some(&stop),
+                    );
+                });
+        });
+        handler.register_channel_executor(owner, "github", wake.clone());
+        wake
+    });
+
     let control_server = CommandControlServer::start(
         service_id.clone(),
         handler.clone(),
@@ -2963,11 +2935,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let stop_registry = Arc::clone(&registry);
         let stop_swarms = Arc::clone(&handler.swarms);
         let stop_browser = Arc::clone(&browser);
+        let stop_channels = channel_stop.clone();
         Arc::new(move |reason: &str| {
             stop_flag.store(true, Ordering::SeqCst);
             stop_watch.wake();
             stop_registry.cancel_all(reason);
             stop_swarms.cancel_all(reason);
+            stop_channels.cancel(reason);
             stop_browser.close();
         })
     };
@@ -3139,6 +3113,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
+
+    if !shutdown.load(Ordering::SeqCst) {
+        if let Some(wake) = first_channel_wake {
+            wake();
+        }
+    }
 
     // Seed initial commit-watch cursor so no enqueue racing our first horizon probe is missed.
     if !shutdown.load(Ordering::SeqCst) {

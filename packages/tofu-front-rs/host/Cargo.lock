@@ -1464,6 +1464,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "serde",
  "serde_json",
  "serde_yaml",
  "sha2",
@@ -1474,6 +1475,7 @@ dependencies = [
  "tofu-orchestration",
  "tofu-project",
  "tofu-research",
+ "tofu-resource-fabric",
  "tofu-storage-client",
  "tokio",
  "url",
@@ -1550,6 +1552,17 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "url",
+]
+
+[[package]]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

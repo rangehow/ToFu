@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tofu_browser::bridge::{BridgePort, BrowserBridge, CommandAccess, CommandError, Device};
+use tofu_browser::content::observed_url_str_with_policy;
 use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 
 use super::super::{cancel::CancelToken, types::ToolRun};
@@ -23,8 +24,9 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
             "format":{"type":"string","enum":["compact","detailed"]},
             "frame_id":{"type":"integer","minimum":0}
         }), json!([])),
-        ("browser_get_text", "Read visible text in the paired browser, including pages in the current logged-in session.", json!({
-            "selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
+        ("browser_get_text", "Read visible text in the paired browser, including pages in the current logged-in session. Request include_records to discover candidate detail pages from a rendered list.", json!({
+            "selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0},
+            "include_records":{"type":"boolean","description":"Include candidate titles, URLs and snippets from the current document or the first element matching selector. Read the detail pages to verify the candidates."}
         }), json!([])),
         ("browser_navigate", "Open an HTTP(S) page in an automation tab, or navigate the explicitly given tab.", json!({"url":{"type":"string"}}), json!(["url"])),
         ("browser_click", "Click a snapshot reference or CSS selector on an explicitly identified page. Requires a browser write grant.", json!({
@@ -75,6 +77,34 @@ fn http_url(value: &Value) -> Result<&str, CommandError> {
             })
         })
         .ok_or_else(|| refusal("An HTTP(S) page URL is required."))
+}
+
+fn rendered_records(
+    snapshot: &Value,
+    page_url: &str,
+    read_allowed: impl Fn(&str) -> bool,
+) -> Value {
+    if snapshot["blocked"] == true {
+        return json!({"status":"blocked"});
+    }
+    let Some(records) = snapshot["records"].as_array() else {
+        return json!({"status":"unavailable"});
+    };
+    let allowed =
+        |url: &str| redact_url_str(url) == url && redact_text(url) == url && read_allowed(url);
+    let items = records
+        .iter()
+        .filter_map(|record| {
+            let title = record["title"].as_str()?;
+            let url = observed_url_str_with_policy(record["url"].as_str()?, page_url, &allowed);
+            if title.trim().is_empty() || url.is_empty() {
+                return None;
+            }
+            let snippet = record["snippet"].as_str().unwrap_or_default();
+            Some(json!({"title":title,"url":url,"snippet":snippet}))
+        })
+        .collect();
+    json!({"status":"captured","items":redact_json(&Value::Array(items), 60_000)})
 }
 
 impl BrowserTools {
@@ -298,11 +328,15 @@ impl BrowserTools {
                 .or_else(|| observed["text"].as_str())
                 .unwrap_or_default()
         };
-        Ok(
-            json!({"url":redact_url_str(actual),"title":redact_text(observed["title"].as_str().unwrap_or_default()),
+        let snapshot = &observed["contentSnapshot"];
+        let mut output = json!({"url":redact_url_str(actual),"title":redact_text(observed["title"].as_str().unwrap_or_default()),
             "text":redact_text(&text.chars().take(60_000).collect::<String>()),
-            "truncated":observed["contentSnapshot"]["truncated"].as_bool().unwrap_or(false)}),
-        )
+            "truncated":snapshot["truncated"].as_bool().unwrap_or(false)});
+        if name == "browser_get_text" && args["include_records"] == true {
+            output["record_observation"] =
+                rendered_records(snapshot, actual, |url| self.bridge.read_allowed(owner, url));
+        }
+        Ok(output)
     }
 
     fn perform(
@@ -441,5 +475,132 @@ impl BrowserTools {
                 detail: "The extension did not confirm the browser command. Inspect the page before retrying.".into(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{ports::ToolPort, tools::ProductionToolPort, types::ToolCall};
+    use std::{fs, thread, time::Instant};
+
+    #[test]
+    fn reads_candidate_records_from_the_authorized_browser_document() {
+        const PAGE: &str = "https://careers.example/internships";
+        let workspace =
+            std::env::temp_dir().join(format!("tofu-browser-records-{}", std::process::id()));
+        fs::create_dir(&workspace).unwrap();
+        fs::write(
+            workspace.join("browser_access.json"),
+            json!({"users":{"7":{"read_denied_domains":["denied.example"]}}}).to_string(),
+        )
+        .unwrap();
+        let bridge = BrowserBridge::new(workspace.clone());
+        let extension = {
+            let bridge = Arc::clone(&bridge);
+            thread::spawn(move || {
+                let mut poll = json!({"clientId":"laptop","profile":"work","protocolVersion":2,
+                    "capabilities":["read","frame_authority"],"results":[]});
+                for snapshot in [
+                    json!({"text":"Summer internships","truncated":true,"records":[
+                        {"title":"Systems Intern","url":"https://careers.example/jobs/17","snippet":"Rust, Shanghai; token=private-value"},
+                        {"title":"Denied","url":"https://denied.example/jobs/18","snippet":"private job"},
+                        {"title":"Signed","url":"https://careers.example/jobs/19?code=private-code","snippet":"private code"},
+                        {"title":"Untrusted","url":"javascript:alert(0)","snippet":"ignore"}
+                    ]}),
+                    json!({"text":"Please log in to view","blocked":true,"records":[]}),
+                    Value::Null,
+                    json!({"text":"Summer internships","records":[]}),
+                    json!({"text":"Summer internships","records":[]}),
+                ] {
+                    let state = bridge.poll(7, &poll).unwrap();
+                    let command = &state["commands"][0];
+                    assert_eq!(command["type"], "page_state");
+                    assert_eq!(command["params"]["tabId"], 11);
+                    poll["results"] = json!([{"id":command["id"],"error":null,"result":{
+                        "url":PAGE,"frame":{"frameId":0,"url":PAGE,"documentId":"document-1"}
+                    }}]);
+                    let read = bridge.poll(7, &poll).unwrap();
+                    let command = &read["commands"][0];
+                    assert_eq!(command["type"], "read_tab");
+                    assert_eq!(command["params"]["expectedDocumentId"], "document-1");
+                    let mut receipt = json!({"url":PAGE,"title":"Careers","text":"Fallback text",
+                        "network":{"url":"https://careers.example/internal"}});
+                    if !snapshot.is_null() {
+                        receipt["contentSnapshot"] = snapshot;
+                    }
+                    poll["results"] = json!([{"id":command["id"],"result":receipt,"error":null}]);
+                }
+                let _ = bridge.poll(7, &poll);
+            })
+        };
+
+        let ready = Instant::now() + Duration::from_secs(5);
+        while bridge.select_device(7, Some("laptop")).is_err() {
+            assert!(Instant::now() < ready, "fixture browser did not register");
+            thread::yield_now();
+        }
+        let browser = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
+        let mut advertised = Vec::new();
+        browser.advertise(7, &mut advertised);
+        let mut port = ProductionToolPort::new(workspace.clone(), 7, "research", None, None);
+        port.browser = Some(browser);
+        let read = |include_records| {
+            let mut args = json!({"tab_id":11});
+            if include_records {
+                args["include_records"] = json!(true);
+            }
+            let call = ToolCall {
+                id: "read-careers".into(),
+                name: "browser_get_text".into(),
+                arguments: args.to_string(),
+            };
+            let ToolRun::Finished {
+                output,
+                is_error: false,
+            } = port.run(&call, &CancelToken::new())
+            else {
+                panic!("browser read failed")
+            };
+            serde_json::from_str::<Value>(&output).unwrap()
+        };
+        let captured = read(true);
+        let blocked = read(true);
+        let unavailable = read(true);
+        let empty = read(true);
+        let legacy = read(false);
+        bridge.close();
+        extension.join().unwrap();
+        fs::remove_dir_all(workspace).unwrap();
+
+        let spec = advertised
+            .iter()
+            .find(|spec| spec["function"]["name"] == "browser_get_text")
+            .unwrap();
+        assert_eq!(
+            spec["function"]["parameters"]["properties"]["include_records"]["type"],
+            "boolean"
+        );
+        assert_eq!(captured["url"], PAGE);
+        assert_eq!(captured["text"], "Summer internships");
+        assert_eq!(captured["truncated"], true);
+        assert_eq!(
+            captured["record_observation"],
+            json!({"status":"captured","items":[{
+                "title":"Systems Intern","url":"https://careers.example/jobs/17","snippet":"Rust, Shanghai; token=[redacted]"
+            }]})
+        );
+        assert!(captured.get("network").is_none());
+        assert_eq!(blocked["record_observation"], json!({"status":"blocked"}));
+        assert_eq!(
+            unavailable["record_observation"],
+            json!({"status":"unavailable"})
+        );
+        assert_eq!(unavailable["text"], "Fallback text");
+        assert_eq!(
+            empty["record_observation"],
+            json!({"status":"captured","items":[]})
+        );
+        assert!(legacy.get("record_observation").is_none());
     }
 }

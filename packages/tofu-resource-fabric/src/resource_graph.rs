@@ -230,7 +230,7 @@ impl ResourceGraph {
                         from: node_entity_id.clone(),
                         to: rt_id,
                         kind: EdgeKind::Provides,
-                        authorized: node_online,
+                        authorized: false,
                         state: None,
                         caveat: None,
                     });
@@ -261,7 +261,7 @@ impl ResourceGraph {
                         from: node_entity_id.clone(),
                         to: acc_id,
                         kind: EdgeKind::Provides,
-                        authorized: node_online,
+                        authorized: false,
                         state: None,
                         caveat: None,
                     });

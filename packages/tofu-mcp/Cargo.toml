@@ -15,13 +15,18 @@ path = "src/main.rs"
 
 [features]
 default = ["native-network"]
-native-network = ["dep:getrandom", "dep:tofu-core-lib", "dep:tofu-storage-client", "reqwest/socks"]
+native-network = ["dep:tofu-channels-router", "dep:getrandom", "dep:tofu-core-lib", "dep:tofu-storage-client", "reqwest/socks"]
+
+[[test]]
+name = "native_github_outbox"
+required-features = ["native-network"]
 
 [[test]]
 name = "native_network"
 required-features = ["native-network"]
 
 [dependencies]
+tofu-channels-router = { path = "../tofu-channels-router", optional = true, features = ["native-outbox"] }
 getrandom = { version = "0.4", optional = true }
 tofu-core-lib = { path = "../tofu-core-lib", optional = true }
 tofu-storage-client = { path = "../tofu-storage-client", optional = true }
@@ -42,4 +47,5 @@ futures = "0.3"
 sse-stream = "0.2"
 
 [dev-dependencies]
+tofu-db = { path = "../tofu-db", default-features = false }
 tempfile = "3"

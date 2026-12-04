@@ -19,6 +19,9 @@ test('one read injection returns extracted HTML and rendered content from the pi
   assert.equal(result.readInjections, 1);
   assert.match(result.read.result.html, /Document contents/);
   assert.equal(result.read.result.contentSnapshot.text, 'Document contents');
+  assert.deepEqual(result.read.result.contentSnapshot.records, [{
+    title: 'Document contents', url: 'https://child.test/detail/17', snippet: 'Document contents',
+  }]);
   assert.equal(result.read.result.network, undefined);
   assert.equal(result.duringRead.result.contentSnapshot.text, 'Document contents');
 });

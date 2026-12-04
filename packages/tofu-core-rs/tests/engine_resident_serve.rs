@@ -3043,3 +3043,101 @@ fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provide
     db.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resident_github_wake_routes_only_the_authenticated_owner_to_its_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_test_dir("github-outbox-wake");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let storage_config = root.join("storage.json");
+    db.write_storage_config(&storage_config);
+    let data = root.join("data");
+    fs::create_dir(&data).unwrap();
+    let control = root.join("control.json");
+    let stderr_path = root.join("engine.log");
+    let mcp_host = root.join("mcp-host.sh");
+    fs::write(
+        &mcp_host,
+        r#"#!/bin/sh
+test "$1" = "--native-network-owner" && test "$2" = "7" || exit 2
+test "$3" = "--native-network-config" && test -d "$4" || exit 3
+test "$5" = "--channel-storage-config" && test -r "$6" || exit 4
+while IFS= read -r line; do
+    case "$line" in
+      *'"method":"channel_outbox_wake"'*'"owner_user_id":7'*)
+        printf x >> "$4/wake-requests"
+        id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        printf '{"id":%s,"result":{"woken":true}}\n' "$id"
+        ;;
+      *) exit 5 ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mcp_host, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+        .args(["serve", "--storage-config"])
+        .arg(&storage_config)
+        .arg("--data-root")
+        .arg(&data)
+        .arg("--control-file")
+        .arg(&control)
+        .arg("--mcp-host-bin")
+        .arg(&mcp_host)
+        .args(["--provider-base-url", "http://127.0.0.1:9"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(File::create(&stderr_path).unwrap()))
+        .spawn()
+        .unwrap();
+    let readiness = wait_for_ready_line(&mut child, &stderr_path);
+    let child = ResidentChild {
+        child,
+        readiness,
+        stderr_path,
+    };
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let log = data.join("wake-requests");
+    wait_until("resident startup GitHub wake", || {
+        (fs::read(&log).ok()?.len() == 1).then_some(())
+    });
+    let foreign = CommandControlClient::call(
+        &endpoint,
+        "channel_outbox_wake",
+        "",
+        OWNER_ID + 1,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(foreign["woken"], false);
+    let channels = CommandControlClient::call(
+        &endpoint,
+        "channel_outbox_state",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(channels["channels"], json!(["github"]));
+    let owner = CommandControlClient::call(
+        &endpoint,
+        "channel_outbox_wake",
+        "",
+        OWNER_ID,
+        json!({}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(owner["woken"], true);
+    wait_until("resident owner GitHub wake", || {
+        (fs::read(&log).ok()?.len() == 2).then_some(())
+    });
+    child.terminate_and_expect_clean_exit();
+    db.shutdown();
+    let _ = fs::remove_dir_all(root);
+}

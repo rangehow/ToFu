@@ -118,6 +118,7 @@ pub struct Request {
 pub enum Body {
     Empty,
     Form(String),
+    Json(Value),
 }
 
 #[derive(Deserialize)]
@@ -236,6 +237,164 @@ pub fn runtime_id(name: &str) -> Option<&str> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte)))
     .then_some(id)
+}
+
+/// A task can request only the constraints it needs. Concrete provider
+/// specifications are selected and shown before a paid creation is approved.
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeRequirement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+}
+
+impl RuntimeRequirement {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        fn valid(value: &str) -> bool {
+            !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+        }
+        if self
+            .variant
+            .as_deref()
+            .is_some_and(|value| !valid(value) || !value.starts_with("VARIANT_"))
+            || self
+                .shape
+                .as_deref()
+                .is_some_and(|value| !valid(value) || !value.starts_with("SHAPE_"))
+            || self
+                .accelerator
+                .as_deref()
+                .is_some_and(|value| !valid(value))
+        {
+            return Err(
+                "Specify Colab hardware using provider variant, shape, or accelerator values.",
+            );
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, spec: &RuntimeSpec) -> bool {
+        self.variant
+            .as_ref()
+            .is_none_or(|value| value == &spec.variant)
+            && self
+                .accelerator
+                .as_ref()
+                .is_none_or(|value| value.eq_ignore_ascii_case(&spec.accelerator))
+            && self.shape.as_ref().is_none_or(|value| value == &spec.shape)
+    }
+
+    pub fn reusable<'a>(&self, runtimes: &'a [Runtime]) -> Option<&'a Runtime> {
+        runtimes
+            .iter()
+            .filter(|runtime| self.matches(&runtime.runtime_spec))
+            .min_by_key(|runtime| (runtime.runtime_spec.preference(), runtime.name.as_str()))
+    }
+
+    pub fn eligible<'a>(&self, specs: &'a [AvailableSpec]) -> Option<&'a RuntimeSpec> {
+        specs
+            .iter()
+            .filter(|spec| spec.eligible && self.matches(&spec.key))
+            .map(|spec| &spec.key)
+            .min_by_key(|spec| spec.preference())
+    }
+}
+
+impl RuntimeSpec {
+    /// Use general-purpose, standard-memory hardware when requirements allow
+    /// it. Provider prices are not inferred from hardware names.
+    fn preference(&self) -> (bool, bool, &Self) {
+        (
+            self.variant != "VARIANT_CPU",
+            self.shape != "SHAPE_STANDARD",
+            self,
+        )
+    }
+}
+
+/// A name shared by competing approvals for an identical specification and
+/// Google grant. Colab's caller-scoped runtime ID uniqueness prevents a
+/// second assignment while concurrent approved requests are still in flight.
+pub fn allocation_runtime_id(grant_id: &str, spec: &RuntimeSpec) -> String {
+    let mut digest = Sha256::new();
+    digest.update(grant_id.as_bytes());
+    digest.update([0]);
+    digest.update(serde_json::to_vec(spec).expect("runtime spec serializes"));
+    let suffix: String = digest.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("tofu-{suffix}")
+}
+
+pub fn get_runtime(name: &str) -> Option<Request> {
+    let id = runtime_id(name)?;
+    Some(Request {
+        url: api(&format!("/v1beta/runtimes/{id}")),
+        body: Body::Empty,
+    })
+}
+
+pub fn create_runtime(runtime_id: &str, request_id: &str, spec: &RuntimeSpec) -> Request {
+    let mut url = api("/v1beta/runtimes");
+    url.query_pairs_mut()
+        .extend_pairs([("runtimeId", runtime_id), ("requestId", request_id)]);
+    Request {
+        url,
+        body: Body::Json(serde_json::json!({"runtimeSpec":spec})),
+    }
+}
+
+pub fn get_operation(name: &str) -> Option<Request> {
+    let path = name.strip_prefix("operations/")?;
+    let mut url = api("/v1/operations");
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        for segment in path.split('/') {
+            if segment.is_empty()
+                || matches!(segment, "." | "..")
+                || segment.chars().any(char::is_control)
+            {
+                return None;
+            }
+            segments.push(segment);
+        }
+    }
+    Some(Request {
+        url,
+        body: Body::Empty,
+    })
+}
+
+pub enum Operation {
+    Pending(String),
+    Succeeded(Runtime),
+    Failed(i64),
+}
+
+pub fn parse_runtime(body: Value) -> Result<Runtime, &'static str> {
+    let runtime: Runtime =
+        serde_json::from_value(body).map_err(|_| "Google returned an invalid Colab runtime.")?;
+    runtime_id(&runtime.name).ok_or("Google returned an invalid Colab runtime name.")?;
+    Ok(runtime)
+}
+
+pub fn parse_operation(body: Value) -> Result<Operation, &'static str> {
+    if body["done"] == true {
+        if let Some(code) = body["error"]["code"].as_i64().filter(|code| *code > 0) {
+            return Ok(Operation::Failed(code));
+        }
+        return parse_runtime(body["response"].clone()).map(Operation::Succeeded);
+    }
+    let name = body["name"]
+        .as_str()
+        .filter(|name| get_operation(name).is_some())
+        .ok_or("Google returned an invalid Colab operation.")?;
+    Ok(Operation::Pending(name.into()))
 }
 
 #[cfg(test)]

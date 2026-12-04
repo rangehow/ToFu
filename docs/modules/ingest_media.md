@@ -123,13 +123,14 @@ survey, evaluated ideas, terminal record and list index together. Existing
 artifacts with identical content can be acknowledged again. An artifact
 conflict or stale record version rolls back the entire transaction.
 
-On NativeDB, action resume can settle a manuscript when the original executor
-is proven dead on its recorded host, the first response carries a matching
-native Responses final-answer item with no tool calls, and the original
-request, usage and workspace revision are verified. The workspace update and normal action terminal result share one
-transaction. The original accounting is retained without a further model call.
-Actions with unfinished model calls, tool effects, later rounds or a different
-storage authority remain outside this recovery path.
+NativeDB and the SQL authority can settle a manuscript when shared kernel
+evidence proves the original executor exited on its recorded host, the first
+response carries a matching native Responses final-answer item with no tool
+calls, and the original request, usage and workspace revision are verified.
+The workspace update and normal action terminal result share one transaction.
+The original accounting is retained without a further model call. Actions
+with unfinished model calls, tool effects or later rounds require their
+resident continuation owner.
 
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
 

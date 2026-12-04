@@ -1660,6 +1660,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-process-identity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-rayon-core"
 version = "1.13.0"
 dependencies = [
@@ -1683,6 +1691,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tiktoken-rs",
+ "tofu-process-identity",
  "tofu-rayon-core",
  "tokio",
 ]

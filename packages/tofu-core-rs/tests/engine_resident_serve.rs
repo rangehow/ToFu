@@ -4488,7 +4488,7 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     assert_eq!(poll["commands"], json!([]));
     if let Some(sidecar) = &sidecar {
         let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
-        app.request("POST", confirm, foreign_owner, Some(json!({})), 403);
+        app.request("POST", confirm, foreign_owner, Some(json!({})), 401);
         write_schema(sidecar, concat!(
             "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
             "WHEN NEW.namespace = 'desktop.device_policy.v1' BEGIN ",

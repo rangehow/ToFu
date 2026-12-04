@@ -95,6 +95,7 @@ impl SessionConnector for SqlConnector {
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
             orchestration_first_edge_checklist: false,
+            orchestration_control_recovery: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -144,6 +145,8 @@ impl SessionConnector for SqlConnector {
         session.orchestration_first_edge_checklist = session.orchestration_first_edge_branch
             && session.orchestration_checklist_role
             && health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1;
+        session.orchestration_control_recovery = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationControlRecovery"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -163,6 +166,7 @@ struct SqlSession {
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
     orchestration_first_edge_checklist: bool,
+    orchestration_control_recovery: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -388,6 +392,11 @@ impl SessionTransport for SqlSession {
         if chain_request && !self.orchestration_role_chain {
             return Ok(refusal("database_unsupported", "SQL Sidecar orchestration role chains are unavailable"));
         }
+        let control_recovery = operation == "orchestration.run.update_status"
+            && payload.contains_key("native_control_recovery");
+        if control_recovery && !self.orchestration_control_recovery {
+            return Ok(refusal("database_unsupported", "SQL Sidecar deterministic orchestration recovery is unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
@@ -406,7 +415,8 @@ impl SessionTransport for SqlSession {
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
             "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
                 || payload.contains_key("native_text_role_finish")
-                || payload.contains_key("native_text_role_stop") => Some("command"),
+                || payload.contains_key("native_text_role_stop")
+                || control_recovery => Some("command"),
             "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
@@ -423,13 +433,24 @@ impl SessionTransport for SqlSession {
             && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
             && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
             && research_keyed_record(self.owner, payload);
+        let discovery_review = operation == "record.put"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version").and_then(Value::as_str)
+                == crate::contract::research_budget()["x-tofu-review-dispatch"].as_str()
+            && payload.get("research_review").is_some_and(Value::is_object)
+            && research_keyed_record(self.owner, payload);
         let kind = if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if role_admission || discovery_publication {
+        } else if role_admission || discovery_publication || discovery_review {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
             && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
+        {
+            Some("command")
+        } else if operation == "knowledge.settings.patch"
+            && payload.get("enabled").is_some_and(Value::is_boolean)
+            && !payload.contains_key("visual_enrichment")
         {
             Some("command")
         } else if operation == "knowledge.document.replace"
@@ -496,7 +517,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication)
+            || (operation == "record.put" && !manual_record && !myday_record && !discovery_publication && !discovery_review)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -531,13 +552,15 @@ impl SessionTransport for SqlSession {
             ));
         }
         let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if (model_routing || role_admission || role_operation.is_some())
+        if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
                 "database_forbidden",
                 if model_routing {
                     "SQL Sidecar model routing escaped the owner-only session"
+                } else if discovery_review {
+                    "SQL Sidecar Research review escaped the owner-only session"
                 } else {
                     "SQL Sidecar orchestration request escaped the owner-only session"
                 },

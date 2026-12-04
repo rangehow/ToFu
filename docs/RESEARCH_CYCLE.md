@@ -1075,11 +1075,39 @@ judge count, budget digest, and the prior attempt ordinal to the original
 rubric input. It selects an unentered review slot, waits on a pending receipt,
 and carries settled responses and usage into the original evaluate checkpoint
 when no unresolved issues remain. A split result adds the historical
-tiebreaker. The public resume route still requires a resident owner to issue
-and persist these facts before it can enter the review phase. Legacy journals
+tiebreaker. The model runner is still needed to enter missing review slots. Legacy journals
 do not identify the judge slot, retain the returned rubric, or freeze the
 judge count, so recovery preserves confirmed prior work without guessing which
 model call to repeat.
+
+The selected storage authority can now reserve and settle an initial-review
+attempt in one transaction per transition. Admission requires the retained
+evaluation plan, the original ideation completion receipt, writer death, and
+a complete journal matching the checkpointed tokens. Both TofuDB and SQLite
+write the versioned run and immutable physical intent together. A later
+command cannot reserve an already-entered slot, even when the owner lost its
+acknowledgement. A sender must create a fresh command identity and nonce for
+each new admission attempt. The matching attempt can settle once with exact provider
+usage and the original response, including a malformed rubric or an actual
+charge above the reservation. Later reservations use the actual cumulative
+charge. Pending intents and unidentified old calls remain held.
+
+The public record resume endpoint also publishes an issue-free evaluation
+whose required review responses have all been settled. It reconstructs the
+exact rubric requests, checks each retained response and derives the evaluation
+checkpoint. The publication transaction rechecks the old producer, original
+checkpoints, review state and both producer segments of the physical journal,
+then writes the results, artifacts and list entry together. Paid responses
+remain retained when their rubric is malformed or the evaluation needs revision.
+
+The transition adds at most three retained review response and usage pairs to
+the run, plus the existing two physical journal records per entered slot. In
+the authority fixture the encoded review state is 775 bytes after the first
+settlement, excluding storage overhead. A reservation of 20 tokens preserves a 25-token actual
+charge, bringing the previous 20-token balance to 45. A later reservation
+against the original 100-token budget refuses 56 tokens. A transaction fault
+between the SQLite journal and run writes rolls back the intent as well.
+
 
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later

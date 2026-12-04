@@ -4544,6 +4544,226 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 }
 
 #[test]
+fn public_tofudb_resume_recovers_one_interrupted_control_run() {
+    public_resume_recovers_one_interrupted_control_run(false);
+}
+
+#[test]
+fn public_sqlite_resume_recovers_one_interrupted_control_run() {
+    public_resume_recovers_one_interrupted_control_run(true);
+}
+
+fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
+    use tofu_orchestration::recovery_runtime::{build_begin_events, recovery_run_id};
+
+    let root = unique_test_dir("public-control-orchestration-recovery");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, body: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, body)
+        } else {
+            client
+                .command(operation, body.as_object(), Some(id), None)
+                .unwrap();
+        }
+    };
+    let token = "tofu_live_public_control_recovery_owner";
+    issue(
+        "credential.create",
+        "control-recovery-owner",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"control-recovery-owner","name":"control recovery",
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let source = "interrupted-control-run";
+    let invalid = "interrupted-mismatched-journal";
+    let unknown = "interrupted-with-unresolved-effect";
+    let claimed = "interrupted-claimed-without-successor";
+    let model = "interrupted-model-run";
+    let human = "interrupted-human-request";
+    let definition = json!({
+        "name":"Interrupted deterministic graph",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Recovered seed"}},
+            {"id":"checkpoint","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"checkpoint"},{"from":"checkpoint","to":"stop"}]
+    });
+    for id in [source, invalid, unknown, claimed, model, human] {
+        let mut shape = definition.clone();
+        if id == model {
+            shape["nodes"][1] = json!({"id":"checkpoint","type":"role","role":"general",
+                "params":{"model_override":"gpt-4.1","tools":[]}});
+        }
+        for (index, node) in shape["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            node["pos"] = json!({"x":index,"y":0});
+        }
+        issue(
+            "orchestration.run.create",
+            &format!("create-{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"orch_id":"durable-control-flow",
+                "name":"Interrupted deterministic graph","definition":shape,"input":"","created_by":"tasks",
+            }),
+        );
+        let mut opening = build_begin_events(&shape, "", &serde_json::Map::new(), "", false, None);
+        if id == invalid {
+            opening[0]["input_hash"] = json!("mismatched history");
+        }
+        let mut events = opening.as_array().unwrap().clone();
+        events
+            .push(json!({"type":"flow_start","name":"Interrupted deterministic graph","nodes":3}));
+        if id == unknown {
+            events.push(json!({"type":"execution_effect_started","key":"unproved","kind":"agent","input_hash":"unproved"}));
+        } else if id == claimed {
+            events.push(
+                json!({"type":"execution_recovery_claim","successor_run_id":recovery_run_id(id)}),
+            );
+        } else if id == human {
+            events.push(json!({
+                "type":"human_request","node_id":"checkpoint","mode":"approve","request_id":"dg.fixture"
+            }));
+        }
+        for (offset, event) in events.into_iter().enumerate() {
+            issue(
+                "orchestration.event.append",
+                &format!("event-{id}-{offset}"),
+                json!({
+                    "run_id":id,"user_id":OWNER_ID,"sequence":offset+1,"event":event,
+                }),
+            );
+        }
+    }
+    issue(
+        "orchestration.run.retire_interrupted",
+        "retire-control-recovery",
+        json!({
+            "user_id":OWNER_ID,"error":{"kind":"worker_lost","source":"orchestration.startup_recovery",
+                "message":"The worker exited before finishing."},
+        }),
+    );
+
+    let path = "/api/v4/orchestrations/tasks";
+    let launch = format!("{path}/{source}/resume");
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let interrupted = app.request("GET", &format!("{path}/{source}"), token, None, 200);
+    assert_eq!(interrupted["data"]["run"]["error"]["kind"], "worker_lost");
+    let successor = recovery_run_id(source);
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.recovery_claim_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_recovery_claim_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'execution_recovery_claim' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure writing recovery claim'); END",
+        ));
+        app.request("POST", &launch, token, None, 500);
+        app.request("GET", &format!("{path}/{successor}"), token, None, 404);
+        write_schema("DROP TRIGGER force_recovery_claim_failure");
+    }
+    let (first, repeat) = thread::scope(|scope| {
+        let concurrent = scope.spawn(|| app.request("POST", &launch, token, None, 200));
+        let first = app.request("POST", &launch, token, None, 200);
+        (first, concurrent.join().unwrap())
+    });
+    for recovered in [first, repeat] {
+        assert_eq!(recovered["data"]["run"]["id"], successor);
+        assert_eq!(recovered["data"]["run"]["final"], "Recovered seed");
+        assert_eq!(recovered["data"]["run"]["status"], "done");
+        assert_eq!(
+            recovered["data"]["run"]["definition"],
+            interrupted["data"]["run"]["definition"]
+        );
+    }
+    for (denied, code) in [
+        (invalid, "conflict"),
+        (unknown, "conflict"),
+        (claimed, "conflict"),
+        (human, "conflict"),
+        (model, "orchestration_runtime_unavailable"),
+    ] {
+        let problem = app.request("POST", &format!("{path}/{denied}/resume"), token, None, 409);
+        assert_eq!(problem["code"], code);
+        app.request(
+            "GET",
+            &format!("{path}/{}", recovery_run_id(denied)),
+            token,
+            None,
+            404,
+        );
+    }
+    drop(app);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let reloaded = app.request("POST", &launch, token, None, 200);
+    assert_eq!(reloaded["data"]["run"]["id"], successor);
+    let source_log = app.request("GET", &format!("{path}/{source}/events"), token, None, 200);
+    let source_events = source_log["data"]["events"].as_array().unwrap();
+    let claims = source_events
+        .iter()
+        .filter(|event| event["type"] == "execution_recovery_claim")
+        .collect::<Vec<_>>();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["successor_run_id"], successor);
+    let replay = app.request(
+        "GET",
+        &format!("{path}/{successor}/events"),
+        token,
+        None,
+        200,
+    );
+    let events = replay["data"]["events"].as_array().unwrap();
+    assert_eq!(events[0]["parent_run_id"], source);
+    assert_eq!(events.last().unwrap()["type"], "flow_complete");
+    drop(app);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_tofudb_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
     public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false, false);
 }

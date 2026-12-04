@@ -1101,6 +1101,12 @@ pub enum TransactionIrStep {
     EntityRequireAbsent {
         key: EntityKey,
     },
+    ResearchReviewTransition {
+        task: String,
+        command: tofu_contracts::research_review_dispatch::DispatchCommand,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     ResearchDiscoveryPublication {
         task: String,
         evidence: tofu_contracts::research_discovery::PublicationEvidence,
@@ -3298,6 +3304,14 @@ impl TransactionIr {
                     }
                 }
                 TransactionIrStep::EntityRequireAbsent { .. } => {}
+                TransactionIrStep::ResearchReviewTransition { task, slot, .. } => {
+                    if self.operation != "record.put" || task.is_empty() || task.len() > 160
+                        || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                    {
+                        return Err(invalid_input("Invalid Research review transition"));
+                    }
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
                 TransactionIrStep::ResearchDiscoveryPublication { task, .. } => {
                     if self.operation != "record.put" || task.is_empty() || task.len() > 160
                         || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -5511,6 +5525,9 @@ impl TransactionIr {
             }
             let identity_bytes = match step {
                 TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),
+                TransactionIrStep::ResearchReviewTransition { task, command, .. } => {
+                    task.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+                }
                 TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                     task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
                 }
@@ -8540,6 +8557,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::EntityRead { key, slot } => {
                 slots[*slot] = Some(database.entity_get(&mut transaction, key)?);
+            }
+            TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_publication::transition_review(
+                    database, &mut transaction, task, command, *updated_at_ms,
+                )?));
             }
             TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                 crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;

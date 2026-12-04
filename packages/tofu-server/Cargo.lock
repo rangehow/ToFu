@@ -2404,6 +2404,7 @@ dependencies = [
  "tofu-licensing",
  "tofu-llm",
  "tofu-model-routing",
+ "tofu-oauth",
  "tofu-orchestration",
  "tofu-project",
  "tofu-research",
@@ -2542,6 +2543,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "tofu-orchestration"
 version = "0.1.0"
 dependencies = [
@@ -2645,6 +2663,7 @@ dependencies = [
  "tofu-mcp",
  "tofu-media-studio",
  "tofu-project",
+ "tofu-research",
  "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tasks-core",

@@ -68,8 +68,29 @@ pub struct CompactionBilling {
     pub margin: f64,
 }
 
+type CodexHeaderFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<http::HeaderMap>> + Send>>;
+pub type AuthorizeCodexHeaders = Arc<dyn Fn() -> CodexHeaderFuture + Send + Sync>;
+pub const MAX_AUXILIARY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const AUXILIARY_TIMEOUT_SECS: u64 = 180;
+
+pub struct CodexTextRequest {
+    pub owner: i64,
+    pub endpoint: String,
+    pub payload: Vec<u8>,
+    pub authorize: AuthorizeCodexHeaders,
+}
+
+pub type CodexTextFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>,
+>;
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
     fn supports_durable_orchestration_role(&self, _owner: i64) -> bool {
         false
     }

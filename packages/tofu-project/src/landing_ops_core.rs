@@ -803,6 +803,7 @@ pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
         drop(f);
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp, p)?;
+        fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
     if res.is_err() {

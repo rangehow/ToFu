@@ -515,3 +515,93 @@ fn timer_delivery_is_atomic_and_preserves_the_live_turn() {
     assert_eq!(query("scheduler.task.get", task_query)["last_execution_status"], "error");
     backend.close();
 }
+
+#[test]
+fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let conversation = "browser-checkpoint-continue";
+    let principal = json!({"kind":"user","subject_id":"account:browser",
+        "owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let config = json!({"model":"fixture","_dispatchRequestStartedAtMs":now,
+        "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}});
+    let source = invoke(&backend, "turn.create_pair", "birth-source", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"birth-source",
+        "input_projection":{"content":"Keep the original question"},
+        "conversation_defaults":{"allowCreate":true},"dispatch_mode":"conversation_executor",
+        "dispatch_worker":true,"dispatch_principal":principal,"config":config,
+    })).unwrap();
+    let attempt = &source["attempt"]["attemptId"];
+    let turn = &source["turn"]["turnId"];
+    let task = &source["attempt"]["taskId"];
+    let job = invoke(&backend, "worker_job.claim_next", "claim-source", json!({
+        "worker_id":"checkpoint-writer","task_kinds":["conversation-attempt"],"now_ms":now,
+        "lease_ms":60000,
+    })).unwrap();
+    let claim = json!({"worker_id":"checkpoint-writer","fencing_token":job["fencingToken"]});
+    let started = invoke(&backend, "turn.attempt.start", "start-source", json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
+    })).unwrap();
+    assert_eq!(started["status"],"running");
+    invoke(&backend, "turn.event.record", "retire-source", json!({
+        "user_id":11,"attempt_id":attempt,"task_id":task,"worker_claim":claim,
+        "event_type":"terminal_settlement","terminal":true,"status":"interrupted",
+        "projection":{"content":"","usage":{"rounds":1,"inputTokens":90}},
+        "settlement":{"outcome":"interrupted","cause":"server_restart",
+            "resumeOptions":[{"operation":"continue","anchor":{}}]},
+    })).unwrap();
+    let tail = invoke(&backend, "turn.append_settled", "preserved-tail", json!({
+        "user_id":11,"conversation_id":conversation,"command_id":"tail","turn_id":"tail",
+        "actor":"assistant","kind":"reply","projection":{"content":"Keep this note"},
+    })).unwrap();
+    let read = |id: &str| backend.query(|session| {
+        (registry()["turn.get"].handler)(session, json!({
+            "user_id":11,"conversation_id":conversation,"turn_id":id,
+        }).as_object().unwrap())
+    }, Instant::now() + Duration::from_secs(10)).unwrap();
+    let before = read(turn.as_str().unwrap());
+    let payload = json!({
+        "user_id":11,"conversation_id":conversation,"turn_id":turn,"command_id":"browser-continue",
+        "expected_conversation_revision":tail["conversationRevision"],
+        "expected_projection_revision":before["projectionRevision"],"operation":"continue",
+        "dispatch_mode":"conversation_executor","dispatch_principal":principal,"config":config,
+        "resume_anchor":{},
+    });
+    let resume = |id| invoke(&backend, "turn.attempt.create", id, payload.clone());
+    assert_eq!(resume("missing-checkpoint").unwrap_err().code, "database_conflict");
+    let archive = format!("ckpt-{}", attempt.as_str().unwrap());
+    invoke(&backend, "compaction_archive.create", "archive", json!({
+        "user_id":11,"conversation_id":conversation,"archive_id":archive,"archive_scope":"",
+        "messages":[],"summary":"","trigger":"checkpoint","task_id":task,
+    })).unwrap();
+    assert_eq!(resume("pending-checkpoint").unwrap_err().code, "database_conflict");
+    invoke(&backend, "compaction_archive.update_summary", "archive-complete", json!({
+        "user_id":11,"archive_id":archive,"archive_scope":"","summary":"","tokens_after":0,"msgs_after":1,
+        "receipt":{"status":"completed","implementation":"suspended_working_context","trigger":"checkpoint",
+            "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn}},
+        "post_messages":[{"role":"user","content":"Keep the original question"}],
+    })).unwrap();
+    let fixture = |sql: &str| backend.command("test.fixture", "", None, &|session| {
+        session.execute(sql, &[])?;
+        Ok(Value::Null)
+    }, Instant::now() + Duration::from_secs(10), false, None).unwrap();
+    fixture("CREATE TRIGGER reject_continue_enqueue BEFORE INSERT ON storage_worker_jobs BEGIN SELECT RAISE(ABORT, 'forced queue failure'); END");
+    assert!(resume("failed-enqueue").is_err());
+    assert_eq!(read(turn.as_str().unwrap()), before);
+    assert_eq!(read("tail"), tail["turn"]);
+    fixture("DROP TRIGGER reject_continue_enqueue");
+    let accepted = resume("accepted").unwrap();
+    assert_eq!(accepted["attempt"]["operation"], "continue");
+    assert_eq!(accepted["deletedTurnIds"], json!([]));
+    assert_eq!(resume("replay").unwrap()["attempt"], accepted["attempt"]);
+    let execution = backend.query(|session| {
+        (registry()["turn.attempt.get"].handler)(session, json!({
+            "user_id":11,"attempt_id":accepted["attempt"]["attemptId"],"include_execution_config":true,
+        }).as_object().unwrap())
+    }, Instant::now() + Duration::from_secs(10)).unwrap();
+    assert_eq!(execution["config"]["_resumeSource"]["attemptId"], *attempt);
+    assert_eq!(execution["config"]["_checkpointArchiveId"], archive);
+    assert_eq!(read("tail"), tail["turn"]);
+    backend.close();
+}

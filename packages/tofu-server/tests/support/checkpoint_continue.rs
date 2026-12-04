@@ -1,0 +1,385 @@
+//! Exercise the public Continue route and its actual resident worker.
+use super::*;
+use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
+use tofu_core_rs::engine::cost::TurnUsageTotals;
+use tofu_core_rs::engine::events::Emitter;
+use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::serve::{run_serve, LiveProjection, ServeConfig};
+use tofu_core_rs::engine::storage_v2::{
+    claim_next_worker_job, complete_worker_job, read_attempt, read_turn_record,
+    retire_attempt_interrupted, start_attempt, CheckpointArchive, SteerRequeue, StorageIdentity,
+    StorageV2DurableStore, WorkerClaim,
+};
+use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+#[test]
+#[ignore = "resident child fixture"]
+fn resident_child() {
+    let root = PathBuf::from(std::env::var_os("TOFU_CHECKPOINT_FIXTURE").unwrap());
+    run_serve(&ServeConfig {
+        storage_config: root.join("resident-storage.json"),
+        data_root: root.join("data"),
+        provider_base_url: Some(std::env::var("TOFU_CHECKPOINT_MOCK").unwrap()),
+        worker_id: Some("checkpoint-fixture-resident".into()),
+        control_file: None,
+        state_file: None,
+        proxy_url: None,
+        mcp_host_bin: None,
+        search_cli_bin: None,
+        search_endpoint: None,
+        pyhost_bin: None,
+        pyhost_worker: None,
+        pyhost_python: None,
+        allow_plugins: Vec::new(),
+        service_id: None,
+        manager_pid: None,
+        manager_start: None,
+        manager_fd: None,
+        lease_fd: None,
+    })
+    .unwrap();
+}
+
+struct Requeue;
+impl SteerRequeue for Requeue {
+    fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn requeue(&self, _: &StorageIdentity, _: &Value, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn post(server: &RunningServer, path: &str, body: &Value, status: u16) -> Value {
+    let response = request_with_body(server.address, "POST", path, None, &body.to_string());
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
+    let root = scratch("browser-checkpoint-continue");
+    let authority = authority_with_database(Some(Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ))));
+    let client = Arc::new(
+        StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            authority.port,
+            TOKEN.as_bytes(),
+            1,
+            Some(1),
+        ))
+        .unwrap(),
+    );
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let server = start_server_in(root.clone(), authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let prepare = |conversation: &str, unreceipted: bool| {
+        let create = json!({"user_id":1,"conv_id":conversation,"settings":{"model":"gpt-4.1"}});
+        client
+            .command(
+                "conversation.create",
+                create.as_object(),
+                Some(conversation),
+                None,
+            )
+            .unwrap();
+        let born = post(
+            &server,
+            &format!("/api/v4/conversations/{conversation}/turns"),
+            &json!({"commandId":conversation,"message":"Use the saved result","config":{"model":"gpt-4.1"}}),
+            200,
+        );
+        let task = born["data"]["attempt"]["taskId"].as_str().unwrap();
+        let attempt = born["data"]["attempt"]["attemptId"].as_str().unwrap();
+        let turn = born["data"]["turn"]["turnId"].as_str().unwrap();
+        let claimed = claim_next_worker_job(
+            &client,
+            "source-fixture",
+            &["conversation-attempt"],
+            now(),
+            60_000,
+            &format!("claim-{conversation}"),
+        )
+        .unwrap();
+        let claim = WorkerClaim::from_job_document(&claimed, "source-fixture").unwrap();
+        assert_eq!(claimed["taskId"], task);
+        start_attempt(
+            &client,
+            1,
+            attempt,
+            task,
+            &claim,
+            None,
+            &format!("start-{conversation}"),
+        )
+        .unwrap();
+        let initial = read_turn_record(&client, 1, conversation, turn).unwrap();
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: conversation.into(),
+            task_id: task.into(),
+            turn_id: turn.into(),
+            attempt_id: attempt.into(),
+        };
+        let durable = StorageV2DurableStore::new(
+            Arc::clone(&client),
+            identity.clone(),
+            CheckpointArchive {
+                archive_id: format!("ckpt-{attempt}"),
+                created_at_ms: now(),
+            },
+            Arc::new(LiveProjection::new(
+                initial["projectionRevision"].as_u64().unwrap(),
+                1,
+                String::new(),
+                String::new(),
+                Vec::new(),
+            )),
+            Arc::new(Requeue),
+        )
+        .unwrap()
+        .with_publication_fence(claim.to_json(), None);
+        let results = "already committed fixture result";
+        let mut events = Emitter::new(task, attempt);
+        let paid = TurnUsageTotals::default().record_round(
+            1,
+            "gpt-4.1",
+            "R1",
+            &json!({"prompt_tokens":90,"completion_tokens":10}),
+        );
+        durable
+            .record_events(&[
+                events.emit("round_start", json!({"roundNum":1})).unwrap(),
+                events.emit("round_usage", paid).unwrap(),
+                events
+                    .emit(
+                        "tool_complete",
+                        json!({"roundNum":1,"toolCallId":"retained",
+                "toolName":"read_file","toolContent":results}),
+                    )
+                    .unwrap(),
+                events
+                    .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
+                    .unwrap(),
+            ])
+            .unwrap();
+        let messages = [
+            ModelMessage::text(Role::User, "Use the saved result"),
+            ModelMessage {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "retained".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+                tool_call_id: None,
+            },
+            ModelMessage::tool_result("retained", results),
+        ];
+        let checkpoint = build_checkpoint(
+            &CheckpointInput {
+                turn_id: turn,
+                attempt_id: attempt,
+                messages: &messages,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "",
+                thinking: "",
+            },
+            None,
+        )
+        .unwrap();
+        durable.save_checkpoint(&checkpoint).unwrap();
+        if unreceipted {
+            durable
+                .record_events(&[events.emit("round_start", json!({"roundNum":2})).unwrap()])
+                .unwrap();
+        }
+        let head = durable.read_turn().unwrap();
+        retire_attempt_interrupted(
+            &client,
+            &identity,
+            head["projectionRevision"].as_u64().unwrap(),
+            head["projection"].as_object().unwrap().clone(),
+            if unreceipted { 6 } else { 5 },
+            "server_restart",
+            now(),
+            Some(&claim),
+            &format!("retire-{conversation}"),
+        )
+        .unwrap();
+        complete_worker_job(
+            &client,
+            task,
+            &claim,
+            "cancelled",
+            task,
+            json!({}),
+            now(),
+            &format!("close-{conversation}"),
+        )
+        .unwrap();
+        let later = json!({"user_id":1,"conversation_id":conversation,"command_id":format!("note-{conversation}"),
+            "turn_id":format!("note-{conversation}"),"actor":"assistant","kind":"reply",
+            "projection":{"content":"Keep this later Turn"}});
+        client
+            .command(
+                "turn.append_settled",
+                later.as_object(),
+                Some(&format!("note-{conversation}")),
+                None,
+            )
+            .unwrap();
+        (turn.to_owned(), attempt.to_owned())
+    };
+    let enqueue = |conversation: &str, turn: &str, old_attempt: &str| {
+        let route = format!("/api/v4/conversations/{conversation}/turns/{turn}/attempts");
+        let before = read_turn_record(&client, 1, conversation, turn).unwrap();
+        let mut body = json!({"commandId":format!("resume-{conversation}"),"operation":"continue",
+            "expectedProjectionRevision":before["projectionRevision"],
+            "resumeAnchor":{"bogus":true},"config":{"model":"gpt-4.1","checkpointArchiveId":"unowned"}});
+        post(&server, &route, &body, 409);
+        body["resumeAnchor"] = json!({});
+        let mut discard = body.clone();
+        discard["discardLaterTurnIds"] = json!([format!("note-{conversation}")]);
+        post(&server, &route, &discard, 400);
+        let accepted = post(&server, &route, &body, 200);
+        assert_eq!(accepted["data"]["deletedTurnIds"], json!([]));
+        let attempt = &accepted["data"]["attempt"];
+        assert_eq!(attempt["operation"], "continue");
+        assert_eq!(attempt["turnId"], turn);
+        assert_eq!(
+            post(&server, &route, &body, 200)["data"]["attempt"],
+            *attempt
+        );
+        let id = attempt["attemptId"].as_str().unwrap();
+        let execution = read_attempt(&client, 1, id, true).unwrap();
+        assert_eq!(
+            execution["config"]["_resumeSource"]["attemptId"],
+            old_attempt
+        );
+        assert_eq!(
+            execution["config"]["_checkpointArchiveId"],
+            format!("ckpt-{old_attempt}")
+        );
+        id.to_owned()
+    };
+    let (good_turn, good_source) = prepare("checked-continue", false);
+    let (held_turn, held_source) = prepare("unreceipted-continue", true);
+    let good = enqueue("checked-continue", &good_turn, &good_source);
+    let held = enqueue("unreceipted-continue", &held_turn, &held_source);
+
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = mock.local_addr().unwrap();
+    let output = mpsc::channel();
+    let (sent, received) = output;
+    let listener = mock.try_clone().unwrap();
+    let serving = thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut wire = BufReader::new(client);
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            wire.read_line(&mut line).unwrap();
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut bytes = vec![0; size];
+        wire.read_exact(&mut bytes).unwrap();
+        sent.send(serde_json::from_slice::<Value>(&bytes).unwrap())
+            .unwrap();
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":"Continued from receipts"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":30,"completion_tokens":5}});
+        let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(wire.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
+    });
+    std::fs::write(
+        root.join("resident-storage.json"),
+        json!({
+            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1,"ownerId":1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let log = std::fs::File::create(root.join("resident.stderr")).unwrap();
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let good_state = read_attempt(&client, 1, &good, false).unwrap();
+        let held_state = read_attempt(&client, 1, &held, false).unwrap();
+        if good_state["status"] == "completed" && held_state["status"] == "failed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "good={good_state} held={held_state}\n{}",
+            std::fs::read_to_string(root.join("resident.stderr")).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let prompt = received.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(prompt["messages"]
+        .to_string()
+        .contains("already committed fixture result"));
+    assert!(!prompt["messages"]
+        .to_string()
+        .contains("Keep this later Turn"));
+    serving.join().unwrap();
+    mock.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(mock.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "unreceipted source must not call the provider"
+    );
+    let result = read_turn_record(&client, 1, "checked-continue", &good_turn).unwrap();
+    assert_eq!(result["projection"]["content"], "Continued from receipts");
+    assert_eq!(result["projection"]["usage"]["inputTokens"], 120);
+    assert_eq!(result["projection"]["usage"]["outputTokens"], 15);
+    let refused = read_turn_record(&client, 1, "unreceipted-continue", &held_turn).unwrap();
+    assert_eq!(
+        refused["settlement"]["error"]["code"],
+        "checkpoint_usage_unconfirmed"
+    );
+    assert_eq!(
+        read_turn_record(&client, 1, "checked-continue", "note-checked-continue").unwrap()
+            ["projection"]["content"],
+        "Keep this later Turn"
+    );
+}

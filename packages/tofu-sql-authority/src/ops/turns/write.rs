@@ -1312,7 +1312,7 @@ pub(super) fn attempt_source(
     let current_id = public["currentAttemptId"].clone();
     let current = if truthy(&current_id) {
         session.fetch_one(
-            "SELECT status, task_id FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
+            "SELECT status, task_id, operation FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
             &params![json_param(&current_id)?, turn.get("conversation_id"), turn.get("turn_id")],
         )?
     } else {
@@ -1341,6 +1341,49 @@ pub(super) fn attempt_resume_anchor(public: &Value, operation: &str, requested_a
         return fail("database_conflict", "The requested resume anchor is not current.");
     };
     Ok(anchor)
+}
+
+fn attended_continue_checkpoint(
+    session: &Session<'_>,
+    turn: &Row,
+    public: &Value,
+    anchor: &Obj,
+    source_id: &Value,
+    source: Option<&Row>,
+) -> OpResult<String> {
+    let unavailable = || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for Continue");
+    let (Some(source_id), Some(source)) = (source_id.as_str(), source) else {
+        return unavailable();
+    };
+    let task_id = format!("conversation-attempt:{source_id}");
+    if turn.text("status") != "interrupted" || source.text("status") != "interrupted"
+        || source.text("task_id") != task_id || source.text("operation") != "generate"
+        || !(anchor.is_empty() || get(anchor, "type") == "replay_only")
+        || truthy(&public["projection"]["content"])
+        || public["projection"]["usageComplete"] == false
+        || truthy(&public["settlement"]["error"]["unknownEffects"])
+        || truthy(&public["projection"]["error"]["unknownEffects"])
+    {
+        return unavailable();
+    }
+    let archive_id = format!("ckpt-{source_id}");
+    let query = json!({
+        "conversation_id":turn.text("conversation_id"),"user_id":turn.int("user_id")?,
+        "archive_id":archive_id,"archive_scope":"","include_messages":false,
+    });
+    let value = crate::ops::archives::archive_get(session, query.as_object().expect("checkpoint lookup"))?;
+    let archive = &value["archive"];
+    let receipt = &archive["receipt"];
+    let turn_id = turn.text("turn_id");
+    if archive["resultStatus"] != "completed" || archive["taskId"] != task_id
+        || receipt["attemptId"] != source_id || receipt["turnId"] != turn_id
+        || receipt["implementation"] != "suspended_working_context" || receipt["trigger"] != "checkpoint"
+        || receipt["resumeWitness"]["version"] != 1 || receipt["resumeWitness"]["turnId"] != turn_id
+        || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
+    {
+        return unavailable();
+    }
+    Ok(archive_id)
 }
 
 pub(super) fn attempt_later_turns(session: &Session<'_>, turn: &Row) -> OpResult<RowSet> {
@@ -1468,23 +1511,32 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let dispatch_principal = payload.get("dispatch_principal");
     let attended_admission = if let Some(principal) = dispatch_principal {
         let identity = &raw_config["_conversationExecutionIdentity"];
-        if operation != "regenerate" || dispatch_mode != "conversation_executor"
-            || get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"
+        let regenerate = operation == "regenerate";
+        if !matches!(operation.as_str(), "regenerate" | "continue") || dispatch_mode != "conversation_executor"
+            || (regenerate && (get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"))
+            || (!regenerate && (!get(payload, "resume_anchor").is_object()
+                || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())))
             || principal["kind"] != "user" || identity["version"] != 1 || identity["attended"] != true
             || identity["principal"] != *principal
             || !raw_config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
         {
-            return fail("database_protocol_error", "Invalid attended regenerate admission");
+            return fail("database_protocol_error", "Invalid attended Attempt admission");
         }
         super::dispatch::validate_dispatch_principal(principal, user_id)?;
         let update = get(payload, "input_update");
         if !update.is_null() {
             let valid = update.as_object().is_some_and(|fields| {
-                fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
-                    && update["content"].as_str().is_some_and(|text| !text.trim().is_empty())
-                    && fields.get("contextSnapshot").is_none_or(|context| {
+                if regenerate {
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot"))
+                        && update["content"].as_str().is_some_and(|text| !text.trim().is_empty())
+                        && fields.get("contextSnapshot").is_none_or(|context| {
+                            context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
+                        })
+                } else {
+                    fields.len() == 1 && fields.get("contextSnapshot").is_some_and(|context| {
                         context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
                     })
+                }
             });
             if !valid || get(payload, "expected_input_projection_revision").as_i64().is_none_or(|revision| revision < 0) {
                 return fail("database_protocol_error", "Invalid attended submitted input edit");
@@ -1550,20 +1602,24 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             return fail("database_integrity", "Attempt command replay references a missing turn");
         };
         if dispatch_principal.is_some()
-            && (attempt_row.text("operation") != "regenerate"
+            && (attempt_row.text("operation") != operation
                 || attempt_row.text("turn_id") != turn_id
                 || attempt_row.text("task_id") != format!("conversation-attempt:{}", attempt_row.text("attempt_id")))
         {
             return fail("turn_lane_advanced", "The attempt command belongs to another Turn operation");
         }
-        let deleted: Vec<Value> = session
+        let deleted: Vec<Value> = if dispatch_principal.is_some() && operation == "continue" {
+            Vec::new()
+        } else {
+            session
             .fetch_all(
                 "SELECT turn_id FROM storage_turn_tombstones WHERE conversation_id=? AND user_id=? AND deleted_at=?",
                 &params![conv_id.clone(), user_id, attempt_row.int("created_at")?],
             )?
             .iter()
             .map(|row| Value::String(row.text("turn_id")))
-            .collect();
+            .collect()
+        };
         let mut response = json!({
             "turn": turn_public(session, &turn_row)?,
             "attempt": attempt_public(&attempt_row)?,
@@ -1628,6 +1684,11 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
+    let checkpoint = if dispatch_principal.is_some() && operation == "continue" {
+        Some(attended_continue_checkpoint(session, &turn, &public, &anchor, &current_id, current.as_ref())?)
+    } else {
+        None
+    };
     let later_rows = attempt_later_turns(session, &turn)?;
     let discarded = if operation == "regenerate" { later_rows } else { RowSet::new() };
     if let Some((_, _, current_revision)) = attended_admission {
@@ -1842,7 +1903,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         projection.insert("thinking".into(), json!(""));
     }
     let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
-    if dispatch_principal.is_some() {
+    if dispatch_principal.is_some() && operation == "regenerate" {
         accepted_config.shift_remove("_resumeSource");
     } else {
         let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
@@ -1855,6 +1916,10 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 "cause": text(cause),
             }),
         );
+    }
+    if let Some(archive_id) = checkpoint {
+        accepted_config.shift_remove("checkpointArchiveId");
+        accepted_config.insert("_checkpointArchiveId".into(), json!(archive_id));
     }
     let new_revision = public_revision + 1;
     let attempt_id = uuid4();

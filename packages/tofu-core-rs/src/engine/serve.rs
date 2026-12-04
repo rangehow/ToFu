@@ -52,7 +52,7 @@ use super::provider_wire::{
 };
 use super::recovery::{
     parse_checkpoint_messages, retire_dead_source_attempt, verify_and_adopt_checkpoint,
-    verify_process_dead, AdoptRecoveryRequest, CheckpointPolicyExpectations, DeadProcessProof,
+    verify_process_dead, AdoptRecoveryRequest, AdoptedRecoveryView, CheckpointPolicyExpectations, DeadProcessProof,
     RetireSourceRequest,
 };
 use super::redaction::SettlementRedactor;
@@ -799,6 +799,13 @@ impl LiveProjection {
     }
 }
 
+impl LiveProjection {
+    fn with_restored_usage(self, usage: TurnUsageTotals) -> Self {
+        self.state.lock().unwrap_or_else(|err| err.into_inner()).usage = usage;
+        self
+    }
+}
+
 impl StorageProjection for LiveProjection {
     fn prepare(
         &self,
@@ -1440,6 +1447,91 @@ fn locate_source_checkpoint_archive(
         })
         .flatten()
     })
+}
+
+fn load_adopted_checkpoint(
+    client: &StorageV2Client,
+    identity: &StorageIdentity,
+    claim: &WorkerClaim,
+    config: &Map<String, Value>,
+) -> Result<AdoptedRecoveryView, (String, String)> {
+    let source_id = config
+        .get("_resumeSource")
+        .and_then(|source| source["attemptId"].as_str())
+        .unwrap_or_default();
+    let archive_id = locate_source_checkpoint_archive(
+        client,
+        identity.owner_user_id,
+        &identity.conversation_id,
+        &identity.turn_id,
+        source_id,
+        config,
+    )
+    .ok_or_else(|| {
+        (
+            "checkpoint_not_found".to_owned(),
+            "The source Attempt has no completed checkpoint".to_owned(),
+        )
+    })?;
+    verify_and_adopt_checkpoint(
+        client,
+        &AdoptRecoveryRequest {
+            owner_user_id: identity.owner_user_id,
+            conversation_id: identity.conversation_id.clone(),
+            turn_id: identity.turn_id.clone(),
+            successor_attempt_id: identity.attempt_id.clone(),
+            successor_task_id: identity.task_id.clone(),
+            claim: claim.clone(),
+            archive_id,
+            expectations: CheckpointPolicyExpectations {
+                forbid_uncertain_effects: true,
+                ..Default::default()
+            },
+            now_ms: now_unix_ms(),
+        },
+    )
+    .map_err(|err| (err.code.as_str().to_owned(), err.detail))
+}
+
+/// Match every durable model entry to an explicit, paid result receipt. A
+/// crash between entry and receipt stands down even with an older checkpoint.
+fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
+    let mut usage = TurnUsageTotals::default();
+    let mut pending = None;
+    for row in events {
+        let event = row.get("event").unwrap_or(row);
+        match event["type"].as_str() {
+            Some("round_start") => {
+                let round = u32::try_from(event["roundNum"].as_u64()?).ok()?;
+                if round != usage.rounds.checked_add(1)? || pending.replace(round).is_some() {
+                    return None;
+                }
+            }
+            Some("round_usage") => {
+                let round = pending.take()?;
+                if event["roundNum"] != round || event["tag"] != format!("R{round}") {
+                    return None;
+                }
+                let model = event["model"].as_str().filter(|name| !name.is_empty())?;
+                let counts = super::cost::extract_usage_counts(&event["usage"]);
+                if counts.input_tokens == 0
+                    && counts.output_tokens == 0
+                    && counts.cache_read_tokens == 0
+                {
+                    return None;
+                }
+                let paid = event["usage"]["estimated_cost_usd"]
+                    .as_f64()
+                    .filter(|amount| amount.is_finite() && *amount >= 0.0)?;
+                let cumulative = usage.estimated_cost_usd + paid;
+                usage.record_round(round, model, event["tag"].as_str()?, &event["usage"]);
+                usage.estimated_cost_usd = cumulative;
+            }
+            Some("model_fallback" | "retry_reset" | "delta_reset") => return None,
+            _ => {}
+        }
+    }
+    (pending.is_none() && usage.rounds > 0).then_some(usage)
 }
 
 fn load_initial_messages(
@@ -2264,6 +2356,53 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         cancel.clone(),
     );
 
+    let identity = StorageIdentity {
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        task_id: task_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+    };
+    let attended_checkpoint = attempt["operation"] == "continue"
+        && attempt_config.get("_checkpointArchiveId").is_some_and(Value::is_string)
+        && attempt_config.get("_conversationExecutionIdentity").is_some_and(|identity| identity["attended"] == true);
+    let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
+    let prepared_checkpoint = (attended_checkpoint && has_resume_source)
+        .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config));
+    let resumed_usage = if attended_checkpoint {
+        match &prepared_checkpoint {
+            Some(Ok(checkpoint))
+                if !checkpoint.announced_without_entry.is_empty()
+                    || checkpoint.settled_tools.iter().any(|tool| tool.effect_state == "unknown")
+                    || checkpoint.checkpoint_receipt["resumeWitness"]["toolRoundCount"]
+                        != checkpoint.settled_tools.len() =>
+            {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_tool_effect_unconfirmed",
+                    "The source Attempt has a tool call without a confirmed result.");
+                return;
+            }
+            Some(Ok(checkpoint)) => match attended_checkpoint_usage(&checkpoint.source_events) {
+                Some(usage) => usage,
+                None => {
+                    settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_usage_unconfirmed",
+                        "The source Attempt has no complete record of its model usage.");
+                    return;
+                }
+            },
+            Some(Err((code, detail))) => {
+                settle_checkpoint_refusal(ctx, &identity, &claim, code, detail);
+                return;
+            }
+            None => {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_source_missing",
+                    "The accepted Continue has no source Attempt.");
+                return;
+            }
+        }
+    } else {
+        TurnUsageTotals::default()
+    };
+
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
@@ -2305,6 +2444,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         Ok(p) => p,
         Err(detail) => {
             eprintln!("tofu-engine serve: provider config failed for {attempt_id}: {detail}");
+            if attended_checkpoint {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "provider_config_invalid", &detail);
+                return;
+            }
             finish_worker_job(
                 &ctx.client,
                 task_id,
@@ -2481,54 +2624,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     };
 
-    let identity = StorageIdentity {
-        owner_user_id: ctx.owner_user_id,
-        conversation_id: conversation_id.to_owned(),
-        task_id: task_id.to_owned(),
-        turn_id: turn_id.to_owned(),
-        attempt_id: attempt_id.to_owned(),
+    let adopted_checkpoint = if attended_checkpoint {
+        prepared_checkpoint
+    } else {
+        has_resume_source.then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
     };
-
-    let has_resume_source = attempt_config
-        .get("_resumeSource")
-        .is_some_and(Value::is_object);
-
-    let outcome: Result<SessionOutcome, (String, String)> = if has_resume_source {
-        let source_attempt_id = attempt_config
-            .get("_resumeSource")
-            .and_then(|s| s.get("attemptId"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        match locate_source_checkpoint_archive(
-            &ctx.client,
-            ctx.owner_user_id,
-            conversation_id,
-            turn_id,
-            source_attempt_id,
-            &attempt_config,
-        ) {
-            None => Err((
-                "checkpoint_not_found".to_owned(),
-                format!("no completed checkpoint archive found for source attempt {source_attempt_id:?}"),
-            )),
-            Some(archive_id) => match verify_and_adopt_checkpoint(
-                &ctx.client,
-                &AdoptRecoveryRequest {
-                    owner_user_id: ctx.owner_user_id,
-                    conversation_id: conversation_id.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    successor_attempt_id: attempt_id.to_owned(),
-                    successor_task_id: task_id.to_owned(),
-                    claim: claim.clone(),
-                    archive_id,
-                    expectations: CheckpointPolicyExpectations {
-                        forbid_uncertain_effects: true,
-                        ..Default::default()
-                    },
-                    now_ms: now_unix_ms(),
-                },
-            ) {
-                Err(err) => Err((err.code.as_str().to_owned(), err.detail)),
+    let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) = adopted_checkpoint {
+        match adopted {
+            Err(err) => Err(err),
                 Ok(adopted) => {
                     let initial_rounds: Vec<Value> = adopted
                         .settled_tools
@@ -2546,9 +2649,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                         adopted.projection_revision,
                         1,
                         adopted.committed_content.clone(),
-                        adopted.committed_thinking.clone(),
+                        if attended_checkpoint { String::new() } else { adopted.committed_thinking.clone() },
                         initial_rounds,
-                    ));
+                    ).with_restored_usage(resumed_usage));
                     match StorageV2DurableStore::new(
                         Arc::clone(&ctx.client),
                         identity,
@@ -2595,7 +2698,6 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                         }
                     }
                 }
-            },
         }
     } else {
         match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
@@ -2718,6 +2820,96 @@ fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration: Duration) 
         return;
     }
     let _ = cv.wait_timeout(guard, duration);
+}
+
+fn settle_checkpoint_refusal(
+    ctx: &ServeContext,
+    identity: &StorageIdentity,
+    claim: &WorkerClaim,
+    code: &str,
+    detail: &str,
+) {
+    let settled = (|| {
+        let turn = read_turn_record(
+            &ctx.client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &identity.turn_id,
+        )
+        .ok()?;
+        if turn["currentAttemptId"] != identity.attempt_id || turn["status"] != "running" {
+            return None;
+        }
+        let revision = turn["projectionRevision"].as_u64()?;
+        let claim_state =
+            verify_worker_claim_state(&ctx.client, &identity.task_id, claim, now_unix_ms()).ok()?;
+        if claim_state["ok"] != true {
+            return None;
+        }
+        if worker_cancellation_requested(&claim_state) {
+            let projection = turn["projection"].as_object()?.clone();
+            let response = retire_attempt_interrupted(
+                &ctx.client,
+                identity,
+                revision,
+                projection,
+                1,
+                "user_abort",
+                now_unix_ms(),
+                Some(claim),
+                &format!(
+                    "stop-checkpoint:{}:{}",
+                    identity.attempt_id, claim.fencing_token
+                ),
+            )
+            .ok()?;
+            return (response["applied"] == true)
+                .then_some(("cancelled", pending_interruption_error("user_abort")));
+        }
+        let error = json!({"code":code, "detail":detail});
+        let mut events = super::events::Emitter::new(&identity.task_id, &identity.attempt_id);
+        let terminal_event = events
+            .emit(
+                "done",
+                json!({
+                    "finishReason":"checkpoint_refused","error":{"kind":code,"detail":detail},
+                }),
+            )
+            .ok()?;
+        let payload = json!({
+            "attempt_id":identity.attempt_id,"task_id":identity.task_id,"user_id":identity.owner_user_id,
+            "worker_claim":claim.to_json(),"terminal":true,"status":"failed",
+            "event_type":"terminal_settlement","error":error,
+            "task_event":{"task_id":identity.task_id,"sequence":1,"user_id":identity.owner_user_id,
+                "event":terminal_event},
+            "settlement":{"outcome":"failed","cause":"checkpoint_refused","error":error,
+                "resumeOptions":[{"operation":"regenerate","anchor":{}}]},
+            "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision.checked_add(1)?,
+                "operations":[{"op":"set","path":[],"value":turn["projection"]}]},
+        });
+        ctx.client
+            .command(
+                "turn.event.record",
+                payload.as_object(),
+                Some(&format!(
+                    "checkpoint-refused:{}:{}",
+                    identity.attempt_id, claim.fencing_token
+                )),
+                None,
+            )
+            .ok()
+            .filter(|result| result["applied"] == true)
+            .map(|_| ("failed", error))
+    })();
+    if let Some((status, error)) = settled {
+        ctx.registry.set_status(&identity.task_id, status);
+        finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+    } else {
+        eprintln!(
+            "tofu-engine serve: checkpoint refusal could not settle {}",
+            identity.attempt_id
+        );
+    }
 }
 
 fn propagate_cancel_hints(client: &StorageV2Client, registry: &ActiveTurnRegistry, reply: &Value) {

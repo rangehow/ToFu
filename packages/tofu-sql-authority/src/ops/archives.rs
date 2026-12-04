@@ -336,7 +336,7 @@ fn archive_get_inner(session: &Session<'_>, payload: &Payload, selection: bool) 
     })
 }
 
-fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(archive_get_inner(session, payload, false)?.unwrap_or(Value::Null))
 }
 

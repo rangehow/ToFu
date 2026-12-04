@@ -2073,3 +2073,6 @@ fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_htt
         .iter()
         .any(|m| m["_isCompactionSummary"] == true));
 }
+
+#[path = "support/checkpoint_continue.rs"]
+mod checkpoint_continue;

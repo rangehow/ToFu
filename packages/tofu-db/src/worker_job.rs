@@ -1200,7 +1200,7 @@ pub(crate) fn require_conversation_publication_claim(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RolePublication {
     Progress,
-    TerminalCheckpoint,
+    TerminalCheckpoint { aborted: bool },
     SavedTerminal,
 }
 
@@ -1232,7 +1232,8 @@ pub(crate) fn require_orchestration_role_claim(
             proof.fencing_token,
             database.worker_lease_now_ms()?,
         )
-        || (publication == RolePublication::Progress && job.cancel_requested_at_ms > 0)
+        || (job.cancel_requested_at_ms > 0
+            && matches!(publication, RolePublication::Progress | RolePublication::TerminalCheckpoint { aborted: false }))
     {
         return Err(refused());
     }
@@ -1240,7 +1241,7 @@ pub(crate) fn require_orchestration_role_claim(
         crate::task_result::orchestration_role_metadata(database, tx, task_id, job.user_id)?
             .ok_or_else(refused)?;
     let compatible_status = match publication {
-        RolePublication::Progress | RolePublication::TerminalCheckpoint => status == "running",
+        RolePublication::Progress | RolePublication::TerminalCheckpoint { .. } => status == "running",
         RolePublication::SavedTerminal => matches!(status.as_str(), "done" | "error" | "aborted"),
     };
     if !compatible_status
@@ -1447,7 +1448,13 @@ pub(crate) fn request_cancel(
     if job.user_id != user_id {
         return Ok(None);
     }
-    if matches!(job.status.as_str(), "succeeded" | "failed" | "cancelled") {
+    let orchestration_role = job.task_kind == crate::orchestration::text_role::TASK_KIND
+        && job.payload["contract"] == crate::orchestration::text_role::CONTRACT
+        && crate::orchestration::text_role::run_id(task_id) == job.payload["runId"].as_str();
+    let role_checkpoint_terminal = orchestration_role
+        && crate::task_result::orchestration_role_metadata(database, transaction, task_id, user_id)?
+            .is_some_and(|(status, _)| matches!(status.as_str(), "done" | "error" | "aborted"));
+    if role_checkpoint_terminal || matches!(job.status.as_str(), "succeeded" | "failed" | "cancelled") {
         return encoded_json_bytes(&json!({
             "accepted": false,
             "alreadyTerminal": true,
@@ -1464,7 +1471,8 @@ pub(crate) fn request_cancel(
         .map(Some);
     }
     let suspended = job.status == "suspended";
-    let domain_cancel = job.status == "queued" && job.task_kind == "conversation-attempt";
+    let domain_cancel = job.status == "queued"
+        && (job.task_kind == "conversation-attempt" || orchestration_role);
     if job.status == "queued" && !domain_cancel {
         remove_queued_index(database, transaction, &job)?;
         job.status = "cancelled".to_owned();

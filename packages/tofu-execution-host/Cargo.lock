@@ -1240,6 +1240,7 @@ dependencies = [
  "tofu-browser",
  "tofu-contracts",
  "tofu-db",
+ "tofu-orchestration",
  "tofu-project",
  "tofu-resource-fabric",
  "tofu-storage-client",

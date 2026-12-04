@@ -168,6 +168,15 @@ impl NativeEnginePortsFactory {
                 }],
             );
         }
+        self.streaming_provider(task, &provider, routes)
+    }
+
+    fn streaming_provider(
+        &self,
+        task: &StartRequest,
+        provider: &serde_json::Map<String, Value>,
+        routes: std::collections::HashMap<String, Vec<WireEndpointTarget>>,
+    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
             HostError::LaunchFailed {
                 detail: format!("provider transport: {error:?}"),

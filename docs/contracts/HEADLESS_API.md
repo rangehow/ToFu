@@ -850,9 +850,11 @@ location and the same events via its `/stream` endpoint. Send the
 `custom_tool_call` event's `callId` to
 `POST /api/v4/tasks/{id}/tool_result` as `call_id`, together with `content`.
 The session resumes the provider using the result and writes the terminal
-record and event together. The current client-tool path accepts a configured
-string model ID or the owner's default. Structured routing and replaying a
-pending client interaction after a process restart remain pending.
+record and event together. Structured model and provider-offering selections
+use the owner's model-routing authority. A plain model ID or an omitted model
+uses the existing direct route selector. The client-tool path currently
+requires routing without context or price constraints. A pending client
+interaction requires its live execution process.
 
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|

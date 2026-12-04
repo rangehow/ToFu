@@ -2005,33 +2005,8 @@ pub(crate) async fn handle(
 
     // ── Response Assets & Surfaces ────────────────────────────────────
     if matches!(method, &Method::GET | &Method::HEAD) {
-        if path == "/api/response-surfaces/providers" {
-            if require_owner_id(principal).is_none() {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "Authentication required",
-                ));
-            }
-            return Some(raw_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "ok": true, "providers": [] }),
-            ));
-        }
-        if path == "/api/response-surfaces/resources" {
-            if require_owner_id(principal).is_none() {
-                return Some(plain_json_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "Authentication required",
-                ));
-            }
-            return Some(raw_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "ok": true, "resources": [] }),
-            ));
+        if matches!(path, "/api/response-surfaces/providers" | "/api/response-surfaces/resources") {
+            return Some(super::response_surfaces::handle(routes, method, path, query, principal).await);
         }
         if let Some(raw_art_id) = path.strip_prefix("/api/response-assets/artifacts/") {
             if !raw_art_id.is_empty() && !raw_art_id.contains('/') {

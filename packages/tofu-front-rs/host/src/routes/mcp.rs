@@ -61,7 +61,7 @@ fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {
         .join(format!("{owner_user_id}.json"))
 }
 
-fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
+pub(super) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
     let path = config_path(routes, owner_user_id);
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
@@ -94,7 +94,7 @@ fn is_overleaf_or_xuecheng(name: &str, cfg: &Map<String, Value>) -> bool {
         || url.contains("xuecheng")
 }
 
-fn has_any_enabled_server(config: &Map<String, Value>) -> bool {
+pub(super) fn has_any_enabled_server(config: &Map<String, Value>) -> bool {
     config.values().any(|v| {
         v.as_object()
             .map(|o| o.get("enabled").and_then(Value::as_bool).unwrap_or(true))

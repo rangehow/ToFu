@@ -192,16 +192,14 @@ pub fn published_discovery_result(record: &Value) -> Result<Value, PublishedResu
             .unwrap_or(default)
             .to_owned()
     };
-    let reason = if truthy(evaluation, "degraded") {
-        reason(evaluation, "research cycle degraded")
-    } else if truthy(&ideas, "degraded") {
-        reason(&ideas, "pipeline degraded")
-    } else {
-        String::new()
-    };
-    if !reason.is_empty() {
+    if truthy(evaluation, "degraded") {
+        let cycle_reason = reason(evaluation, "research cycle degraded");
+        let evaluation_reason = reason(evaluation, "LLM evaluation degraded");
         out["degraded"] = json!(true);
-        out["degraded_reason"] = json!(reason);
+        out["degraded_reason"] = json!(format!("{cycle_reason}; {evaluation_reason}"));
+    } else if truthy(&ideas, "degraded") {
+        out["degraded"] = json!(true);
+        out["degraded_reason"] = json!(reason(&ideas, "pipeline degraded"));
     }
     Ok(out)
 }
@@ -269,7 +267,10 @@ mod tests {
             json!("review unavailable");
         let degraded = published_discovery_result(&source).unwrap();
         assert_eq!(degraded["degraded"], true);
-        assert_eq!(degraded["degraded_reason"], "review unavailable");
+        assert_eq!(
+            degraded["degraded_reason"],
+            "review unavailable; review unavailable"
+        );
     }
 
     #[test]

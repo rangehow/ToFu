@@ -884,6 +884,14 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             .get("tool_call_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if !matches!(object.get("reasoning_blocks"), None | Some(Value::Null))
+            && !object["reasoning_blocks"].as_array().is_some_and(Vec::is_empty)
+            || ["cache_breakpoint", "is_meta"].iter().any(|field| {
+                !matches!(object.get(*field), None | Some(Value::Null | Value::Bool(false)))
+            })
+        {
+            return Err(invalid("messages", "This engine does not support message reasoning metadata."));
+        }
         messages.push(Message {
             role,
             content,
@@ -1315,6 +1323,16 @@ mod tests {
         assert_eq!(failure.status, StatusCode::NOT_FOUND);
         let failure = execution.abort_task(0, "missing").unwrap_err();
         assert_eq!(failure.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn native_message_ingress_rejects_unavailable_reasoning_metadata() {
+        assert!(parse_messages(&json!({"messages":[{"role":"user","content":"hello","reasoning_blocks":[]}]})).is_ok());
+        for extra in [json!({"reasoning_blocks":[{"signature":"must-survive"}]}), json!({"cache_breakpoint":true}), json!({"is_meta":true})] {
+            let mut message = json!({"role":"user","content":"hello"});
+            message.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(parse_messages(&json!({"messages":[message]})).is_err());
+        }
     }
 
     #[test]

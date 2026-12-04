@@ -1224,7 +1224,16 @@ fn run_create(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
-    let definition = Value::Object(object(p, "definition")?);
+    let completed = p.get("completed_control_flow");
+    let definition = match completed {
+        Some(value) => Value::Object(object(
+            value
+                .as_object()
+                .ok_or_else(|| invalid_input("invalid completed control flow"))?,
+            "definition",
+        )?),
+        None => Value::Object(object(p, "definition")?),
+    };
     let now = request.now_ms;
     let core = RunCore {
         id: id.into(),
@@ -1237,8 +1246,47 @@ fn run_create(
         created_by: optional_text(p, "created_by", 256)?,
         created_at: now,
     };
-    let state = initial_state(now);
+    let mut state = initial_state(now);
+    if let Some(completed) = completed {
+        let final_text = completed["final"]
+            .as_str()
+            .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
+        let events = completed["events"]
+            .as_array()
+            .filter(|events| {
+                events.iter().map(|event| event["type"].as_str()).eq([
+                    Some("execution_journal_start"),
+                    Some("execution_journal_ready"),
+                    Some("flow_start"),
+                    Some("flow_complete"),
+                ])
+            })
+            .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
+        if core.created_by == GOAL_CREATED_BY
+            || events[3]["lifecycle_status"] != "done"
+            || events[3]["ok"] != true
+        {
+            return Err(invalid_input("invalid completed control flow outcome"));
+        }
+        state.status = "done".into();
+        state.finished_at = now;
+        state.final_text = final_text.into();
+        for (index, event) in events.iter().enumerate() {
+            append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )?;
+        }
+    }
     create_run(database, tx, &core, &state, now)?;
+    if completed.is_some() {
+        return bounded_response(&json!({"created":true,"completed_control_flow":true}));
+    }
     bounded_response(&json!({"created":true}))
 }
 fn indexed_runs(
@@ -2024,6 +2072,60 @@ mod tests {
             "completed"
         );
         database.commit(terminal).unwrap();
+    }
+
+    #[test]
+    fn completed_control_flow_publishes_terminal_run_and_events_in_one_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut request = Request {
+            operation: "orchestration.run.create".to_owned(),
+            payload: json!({
+                "run_id":"control-run","user_id":11,"tenant_id":"label",
+                "completed_control_flow":{
+                    "definition":{"nodes":[]},
+                    "final":"result",
+                    "events":[
+                        {"type":"execution_journal_start"},
+                        {"type":"execution_journal_ready"},
+                        {"type":"flow_start"},
+                        {"type":"flow_complete","lifecycle_status":"done","ok":true}
+                    ]
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            now_ms: 100,
+        };
+        let mut write = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let receipt = execute(&database, &mut write, &request).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&receipt).unwrap()["completed_control_flow"],
+            true
+        );
+
+        request.payload.remove("completed_control_flow");
+        request.operation = "orchestration.run.get".into();
+        let mut before = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        assert_eq!(
+            execute(&database, &mut before, &request).unwrap(),
+            Some(b"null".to_vec())
+        );
+        drop(before);
+        database.commit(write).unwrap();
+        let mut read = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        let header = execute(&database, &mut read, &request).unwrap().unwrap();
+        let header: Value = serde_json::from_slice(&header).unwrap();
+        assert_eq!(header["status"], "done");
+        assert_eq!(header["final"], "result");
+
+        request.operation = "orchestration.event.page".into();
+        let page = execute(&database, &mut read, &request).unwrap().unwrap();
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 4);
+        assert_eq!(page["events"][3]["type"], "flow_complete");
+        assert_eq!(page["caught_up"], true);
     }
 
     #[test]

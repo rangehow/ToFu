@@ -1467,6 +1467,7 @@ name = "tofu-execution-host"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tofu-browser",
  "tofu-core-rs",
  "tofu-storage-client",
 ]
@@ -1484,6 +1485,7 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "sha2",
+ "tofu-browser",
  "tofu-contracts",
  "tofu-front-push",
  "tofu-licensing",
@@ -1530,6 +1532,8 @@ dependencies = [
  "fs2",
  "http",
  "serde_json",
+ "tofu-browser",
+ "tofu-core-rs",
  "tofu-db",
  "tofu-execution-host",
  "tofu-front-host",

@@ -1203,6 +1203,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tempfile",
+ "tofu-browser",
  "tofu-core-rs",
  "tofu-db",
  "tofu-storage-client",

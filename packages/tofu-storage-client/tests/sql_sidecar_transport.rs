@@ -255,3 +255,251 @@ fn refuses_wrong_sidecar_credentials_or_backend() {
     assert_eq!(backend.code, "database_protocol_error");
     assert!(backend.message.contains("backend does not match"));
 }
+
+#[test]
+fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let foreign = sidecar.client("sqlite", TOKEN, 12);
+    assert_eq!(owner.health(None)["ownerScopedTurnEvents"], 1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let queue = |client: &StorageV2Client, conversation: &str, tenant: Value| {
+        command(
+            client,
+            "conversation.create",
+            conversation,
+            json!({"conv_id":conversation}),
+        );
+        let birth = command(
+            client,
+            "turn.create_pair",
+            &format!("birth:{conversation}"),
+            json!({
+                "conversation_id":conversation,"command_id":format!("birth:{conversation}"),
+                "expected_conversation_revision":0,"input_projection":{"content":"Run"},
+            }),
+        );
+        let attempt = birth["attempt"]["attemptId"].as_str().unwrap();
+        let queued = command(
+            client,
+            "turn.attempt.dispatch_worker",
+            &format!("queue:{conversation}"),
+            json!({
+                "attempt_id":attempt,"now_ms":now,
+                "principal":{"kind":"user","subject_id":"test","owner_user_id":client.owner_id(),"tenant_id":tenant,"scopes":[]},
+            }),
+        );
+        (
+            birth["turn"]["turnId"].clone(),
+            birth["attempt"]["attemptId"].clone(),
+            queued["attempt"]["taskId"].clone(),
+        )
+    };
+    let (_foreign_turn, foreign_attempt, foreign_task) =
+        queue(&foreign, "foreign-events", Value::Null);
+    let (turn, attempt, task) = queue(&owner, "owned-events", Value::Null);
+    let claim = |key| {
+        command(
+            &owner,
+            "worker_job.claim_next",
+            key,
+            json!({
+                "worker_id":"event-worker","task_kinds":["conversation-attempt"],"now_ms":now,"lease_ms":60_000,
+            }),
+        )
+    };
+    let job = claim("claim-owned-event-stream");
+    assert_eq!(job["taskId"], task);
+    let proof = json!({"worker_id":"event-worker","fencing_token":job["fencingToken"]});
+    command(
+        &owner,
+        "turn.attempt.start",
+        "enter-owned-event-stream",
+        json!({
+            "attempt_id":attempt,"task_id":task,"worker_claim":proof,
+        }),
+    );
+    let read_owned_turn = || {
+        query(
+            &owner,
+            "turn.get",
+            json!({
+                "conversation_id":"owned-events","turn_id":turn,
+            }),
+        )
+    };
+    // Read the journal via the Sidecar backend fixture only. The generic
+    // legacy event.list has no owner predicate and is deliberately unwired.
+    let read_events = |task: &Value| {
+        let handler = tofu_sql_authority::ops::registry()["event.list"].handler;
+        sidecar
+            .backend
+            .query(
+                |session| handler(session, json!({"task_id":task}).as_object().unwrap()),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+    };
+    let base = read_owned_turn()["projectionRevision"].as_u64().unwrap();
+    let event = |revision, sequence, content: &str| {
+        json!({
+            "attempt_id":attempt,"task_id":task,"user_id":11,"terminal":false,
+            "status":"running","event_type":"projection_updated","event_payload":{"updateKind":"delta"},
+            "now":now,"worker_claim":proof,
+            "projection_patch":{
+                "version":1,"baseRevision":revision,"targetRevision":revision+1,
+                "operations":[{"op":"set","path":[],"value":{"content":content}}],
+            },
+            "task_event":{
+                "task_id":task,"sequence":sequence,"user_id":11,"event":{"type":"delta","content":content},
+            },
+        })
+    };
+    let write = |client: &StorageV2Client, operation, receipt, payload: &Value| {
+        client.command(operation, payload.as_object(), Some(receipt), None)
+    };
+    let good = event(base, 1, "first");
+    let mut escaped = good.clone();
+    escaped["task_event"]["task_id"] = foreign_task.clone();
+    assert_eq!(
+        write(&owner, "turn.event.record", "escape-carrier", &escaped)
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    let mut spoofed = good.clone();
+    spoofed["task_event"]["user_id"] = json!(12);
+    assert_eq!(
+        write(&owner, "turn.event.record", "escape-owner", &spoofed)
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    let mut witness = good.clone();
+    witness["task_event"]["require_attempts_live"] = json!([foreign_attempt]);
+    assert_eq!(
+        write(
+            &owner,
+            "turn.event.record",
+            "escape-attempt-witness",
+            &witness
+        )
+        .unwrap_err()
+        .code,
+        "database_forbidden"
+    );
+    let mut data = good.clone();
+    data["task_event"]["event"]["taskId"] = foreign_task.clone();
+    assert_eq!(
+        write(&owner, "turn.event.record", "escape-embedded-task", &data)
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    let mut preceding = good.clone();
+    preceding["task_event"]["preceding_events"] = json!([{
+        "task_id":foreign_task,"sequence":0,"event":{"type":"delta","content":"ignored"},
+    }]);
+    assert_eq!(
+        write(
+            &owner,
+            "turn.event.record",
+            "escape-preceding-task",
+            &preceding
+        )
+        .unwrap_err()
+        .code,
+        "database_forbidden"
+    );
+    let mut wrong_owner = good.clone();
+    wrong_owner["user_id"] = json!(12);
+    assert_eq!(
+        write(&foreign, "turn.event.record", "foreign-turn", &wrong_owner).unwrap()["applied"],
+        false
+    );
+    assert_eq!(read_owned_turn()["projectionRevision"], base);
+    assert_eq!(read_events(&foreign_task), json!([]));
+    assert_eq!(read_events(&task), json!([]));
+
+    let ack = write(&owner, "turn.event.record", "first-event", &good).unwrap();
+    assert_eq!(ack["projection_revision"], base + 1);
+    assert_eq!(
+        write(&owner, "turn.event.record", "first-event", &good).unwrap(),
+        ack
+    );
+    assert_eq!(read_events(&task).as_array().unwrap().len(), 1);
+
+    let first = event(base + 1, 2, "second");
+    let second = event(base + 2, 3, "third");
+    let mut invalid = second.clone();
+    invalid["worker_claim"]["fencing_token"] = json!(job["fencingToken"].as_u64().unwrap() + 100);
+    let divergent = json!({"entries":[first,invalid]});
+    assert_eq!(
+        write(&owner, "turn.event.record_batch", "stale-batch", &divergent)
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    assert_eq!(read_owned_turn()["projectionRevision"], base + 1);
+    assert_eq!(read_events(&task).as_array().unwrap().len(), 1);
+    let valid = json!({"entries":[first,second]});
+    let ack = write(&owner, "turn.event.record_batch", "exact-batch", &valid).unwrap();
+    assert_eq!(ack[1]["projection_revision"], base + 3);
+    assert_eq!(
+        write(&owner, "turn.event.record_batch", "exact-batch", &valid).unwrap(),
+        ack
+    );
+
+    let mut terminal = event(base + 3, 4, "answer");
+    terminal["terminal"] = json!(true);
+    terminal["status"] = json!("completed");
+    terminal["event_type"] = json!("terminal_settlement");
+    terminal["task_event"]["event"]["type"] = json!("done");
+    let done = write(&owner, "turn.event.record", "finish-events", &terminal).unwrap();
+    assert_eq!(done["status"], "completed");
+    assert_eq!(
+        write(&owner, "turn.event.record", "finish-events", &terminal).unwrap(),
+        done
+    );
+    assert_eq!(read_events(&task).as_array().unwrap().len(), 4);
+    assert_eq!(read_owned_turn()["projection"]["content"], "answer");
+
+    let (tenant_turn, tenant_attempt, tenant_task) =
+        queue(&owner, "tenant-bound-events", json!("tenant-scope"));
+    let tenant_job = claim("claim-tenant-fixture");
+    assert_eq!(tenant_job["taskId"], tenant_task);
+    let tenant_proof =
+        json!({"worker_id":"event-worker","fencing_token":tenant_job["fencingToken"]});
+    command(
+        &owner,
+        "turn.attempt.start",
+        "enter-tenant-fixture",
+        json!({
+            "attempt_id":tenant_attempt,"task_id":tenant_task,"worker_claim":tenant_proof,
+        }),
+    );
+    let tenant_base = query(
+        &owner,
+        "turn.get",
+        json!({"conversation_id":"tenant-bound-events","turn_id":tenant_turn}),
+    )["projectionRevision"]
+        .as_u64()
+        .unwrap();
+    let mut tenant = event(tenant_base, 1, "cross-tenant");
+    tenant["attempt_id"] = tenant_attempt;
+    tenant["task_id"] = tenant_task.clone();
+    tenant["worker_claim"] = tenant_proof;
+    tenant["task_event"]["task_id"] = tenant_task.clone();
+    assert_eq!(
+        write(&owner, "turn.event.record", "tenant-event", &tenant)
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    assert_eq!(read_events(&tenant_task), json!([]));
+}

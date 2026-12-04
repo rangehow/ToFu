@@ -442,6 +442,9 @@ impl Server {
             ("health", "system.health") => {
                 let mut health = self.backend.health();
                 health["ownerScopedWorkerClaims"] = json!(1);
+                if self.backend.backend_name() == "sqlite" {
+                    health["ownerScopedTurnEvents"] = json!(1);
+                }
                 if let Some(pipeline) = self.backend.logical_outbox() {
                     health["logical_outbox"] = pipeline.status();
                     if !pipeline.health_ready() {
@@ -496,7 +499,9 @@ impl Server {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
         let spec = self.resolve(&operation, &kind)?;
-        let receipt_required = spec.requires_receipt(payload);
+        let receipt_required = spec.requires_receipt(payload) ||
+            (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
+                && payload.get("_nativeOwnerScope") == Some(&Value::Bool(true)));
         let execute = |session: &crate::session::Session<'_>| {
             let result = (spec.handler)(session, payload)?;
             match spec.after {

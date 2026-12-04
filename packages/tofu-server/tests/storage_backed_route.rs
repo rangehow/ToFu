@@ -36,6 +36,28 @@ struct FakeAuthority {
     pause: Arc<Mutex<Option<PausedStorageCommand>>>,
 }
 
+#[path = "support/manual_compaction_sql.rs"]
+mod manual_compaction_sql;
+
+fn pause_before_command(
+    pause: &Mutex<Option<PausedStorageCommand>>,
+    operation: &str,
+    payload: &Value,
+    command_id: Option<String>,
+) -> bool {
+    let mut pending = pause.lock().unwrap();
+    let current = pending.as_ref().is_some_and(|fault| {
+        operation == fault.operation && fault.kind.is_none_or(|kind| payload["kind"] == kind)
+    }).then(|| pending.take()).flatten();
+    drop(pending);
+    if let Some(fault) = current {
+        let _ = fault.arrived.send(command_id);
+        let _ = fault.release.recv_timeout(Duration::from_secs(20));
+        return true;
+    }
+    false
+}
+
 fn fake_authority() -> FakeAuthority {
     fake_authority_for_project(None)
 }
@@ -95,15 +117,7 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
-        let mut pending = pause.lock().unwrap();
-        let current = pending.as_ref().is_some_and(|fault| {
-            request.operation == fault.operation
-                && fault.kind.is_none_or(|kind| payload["kind"] == kind)
-        }).then(|| pending.take()).flatten();
-        drop(pending);
-        if let Some(fault) = current {
-            let _ = fault.arrived.send(request.command_id.clone());
-            let _ = fault.release.recv_timeout(Duration::from_secs(20));
+        if pause_before_command(pause, &request.operation, &payload, request.command_id.clone()) {
             return;
         }
         if let Some(database) = database {
@@ -212,12 +226,18 @@ fn start_server_in(
     authority_port: u16,
     configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
+    start_server_at_connection(root, json!({
+        "host":"127.0.0.1","port":authority_port,"token":TOKEN,"tenantId":1,
+    }), configure)
+}
+
+fn start_server_at_connection(
+    root: PathBuf,
+    storage_connection: Value,
+    configure: impl FnOnce(&Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
-    std::fs::write(
-        &connection,
-        format!(r#"{{"host":"127.0.0.1","port":{authority_port},"token":"{TOKEN}","tenantId":1}}"#),
-    )
-    .expect("write connection document");
+    std::fs::write(&connection, storage_connection.to_string()).expect("write connection document");
     let data_dir = root.join("data");
     let mut command = Command::new(binary());
     command
@@ -1867,17 +1887,17 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
 
 #[test]
 fn manual_compaction_uses_owned_zero_price_and_commits_archive_and_turn_over_http() {
-    manual_compaction_over_http(false, true, None);
+    manual_compaction_over_http(false, true, None, false);
 }
 
 #[test]
 fn paid_manual_compaction_reserves_settles_and_commits_over_http() {
-    manual_compaction_over_http(true, true, None);
+    manual_compaction_over_http(true, true, None, false);
 }
 
 #[test]
 fn paid_manual_compaction_holds_unknown_usage_and_refuses_duplicate_over_http() {
-    manual_compaction_over_http(true, false, None);
+    manual_compaction_over_http(true, false, None, false);
 }
 
 #[derive(Clone, Copy)]
@@ -1888,52 +1908,93 @@ enum CompactionCrash {
 
 #[test]
 fn paid_manual_compaction_recovers_a_frozen_response_before_invoice() {
-    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforeInvoice));
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforeInvoice), false);
 }
 
 #[test]
 fn paid_manual_compaction_recovers_an_already_settled_response_before_publish() {
-    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish));
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish), false);
 }
 
-fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<CompactionCrash>) {
+#[test]
+fn sqlite_paid_compaction_reserves_settles_and_commits_over_http() {
+    manual_compaction_over_http(true, true, None, true);
+}
+
+#[test]
+fn sqlite_paid_compaction_recovers_settled_response_before_publish_over_http() {
+    manual_compaction_over_http(true, true, Some(CompactionCrash::BeforePublish), true);
+}
+
+#[test]
+fn sqlite_paid_compaction_keeps_unknown_usage_pending_over_http() {
+    manual_compaction_over_http(true, false, None, true);
+}
+
+fn manual_compaction_over_http(
+    paid: bool,
+    complete_usage: bool,
+    crash: Option<CompactionCrash>,
+    sqlite: bool,
+) {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
-    let directory = scratch(match (paid, complete_usage, crash) {
-        (_, _, Some(CompactionCrash::BeforeInvoice)) => "manual-compaction-crash-invoice",
-        (_, _, Some(CompactionCrash::BeforePublish)) => "manual-compaction-crash-publish",
-        (false, _, None) => "manual-compaction-free-http",
-        (true, true, None) => "manual-compaction-paid-http",
-        (true, false, None) => "manual-compaction-pending-http",
+    let directory = scratch(match (paid, complete_usage, crash, sqlite) {
+        (_, _, Some(_), true) => "sqlite-manual-compaction-crash",
+        (_, false, None, true) => "sqlite-manual-compaction-pending",
+        (_, true, None, true) => "sqlite-manual-compaction-paid",
+        (_, _, Some(CompactionCrash::BeforeInvoice), false) => "manual-compaction-crash-invoice",
+        (_, _, Some(CompactionCrash::BeforePublish), false) => "manual-compaction-crash-publish",
+        (false, _, None, false) => "manual-compaction-free-http",
+        (true, true, None, false) => "manual-compaction-paid-http",
+        (true, false, None, false) => "manual-compaction-pending-http",
     });
-    let database = Arc::new(Mutex::new(
-        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
-    ));
     let owner = if paid { 2 } else { 1 };
-    let authority = authority_with_owner(Some(database), owner);
-    let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1",
-        authority.port,
-        TOKEN.as_bytes(),
-        owner,
-        Some(1),
-    ))
-    .unwrap();
+    let sqlite_sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&directory));
+    let tofu_authority = (!sqlite).then(|| {
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+        ));
+        authority_with_owner(Some(database), owner)
+    });
+    let authority = sqlite_sidecar.as_ref().map(|sidecar| &sidecar.authority)
+        .or(tofu_authority.as_ref()).unwrap();
+    let connection = if sqlite {
+        json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+            "port":authority.port,"token":TOKEN,"ownerId":owner})
+    } else {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
+    };
+    let config = if sqlite {
+        let path = directory.join("test-client-connection.json");
+        std::fs::write(&path, connection.to_string()).unwrap();
+        tofu_storage_client::read_connection_file(&path).unwrap()
+    } else {
+        ClientConfig::new("127.0.0.1", authority.port, TOKEN.as_bytes(), owner, Some(1))
+    };
+    let client = StorageV2Client::new(config).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let seed = |operation: &str, payload: Value, command: &str| {
+        if let Some(sidecar) = &sqlite_sidecar {
+            sidecar.seed(operation, payload, command)
+        } else {
+            client.command(operation, payload.as_object(), Some(command), None).unwrap()
+        }
+    };
     let wallet = "manual-compact-wallet";
     let key = "tofu_live_manual_compact_fixture";
     if paid {
         use sha2::{Digest, Sha256};
-        let account = client.command("tenant.user.create", json!({
+        let account = seed("tenant.user.create", json!({
             "user_id":wallet, "email":"manual-compact@example.test", "password_hash":"fixture",
             "display_name":"Paid Compaction", "role":"user", "created_at":100,
-        }).as_object(), Some("manual-wallet-owner"), None).unwrap();
+        }), "manual-wallet-owner");
         assert_eq!(account["owner_user_id"], owner);
-        client.command("credential.create", json!({
+        seed("credential.create", json!({
             "owner_user_id":owner,"tenant_id":"","credential_id":"compact-test-key","account_user_id":wallet,
             "name":"Compaction fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(key)),
             "scopes":["conversations"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
-        }).as_object(),Some("manual-wallet-key"),None).unwrap();
+        }), "manual-wallet-key");
     }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -1957,14 +2018,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
         let payload = json!({
             "owner_user_id":owner,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
         });
-        client
-            .command(
-                "model_routing.commit",
-                payload.as_object(),
-                Some(&format!("manual-route-{expected}")),
-                None,
-            )
-            .unwrap();
+        seed("model_routing.commit", payload, &format!("manual-route-{expected}"));
     };
     put_routing(&routing, 0);
     let source = format!(
@@ -1985,6 +2039,17 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
             .command("turn.append_settled", payload.as_object(), Some(id), None)
             .unwrap();
     }
+    if sqlite {
+        let health = client.health(None);
+        assert_eq!(health["backend"], "sqlite");
+        assert_eq!(health["ownerScopedManualCompaction"], 1);
+        let mut foreign = tofu_storage_client::read_connection_file(&directory.join("test-client-connection.json")).unwrap();
+        foreign.owner_id = owner + 1;
+        let other = StorageV2Client::new(foreign).unwrap();
+        let refused = other.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(refused.code, "database_forbidden");
+    }
     let before = json!({"conv_id":conversation,"user_id":owner,"derive_messages":true});
     let original = client
         .query("conversation.get", before.as_object(), None, None)
@@ -2000,7 +2065,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
             std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         }
     };
-    let mut server = start_server_in(directory.clone(), authority.port, configure);
+    let mut server = start_server_at_connection(directory.clone(), connection.clone(), configure);
     let compact = |address| {
         let response = request_with_body(
             address,
@@ -2036,10 +2101,10 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
     );
 
     if paid {
-        client.command("billing.wallet.apply", json!({
+        seed("billing.wallet.apply", json!({
             "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
             "ref_id":"paid-compaction-funds","ledger_id":"paid-compaction-funds"
-        }).as_object(),Some("paid-compaction-funds"),None).unwrap();
+        }), "paid-compaction-funds");
     } else {
         routing["revision"] = json!(2);
         routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
@@ -2156,8 +2221,13 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
         if matches!(crash, CompactionCrash::BeforePublish) {
             use sha2::{Digest, Sha256};
             let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
-            assert_eq!(command_id, format!("manual-compaction:manual-compact-{:x}",
-                Sha256::digest(key.to_string())));
+            let id = format!("manual-compaction:manual-compact-{:x}", Sha256::digest(key.to_string()));
+            let expected = if sqlite {
+                format!("native-sql:{owner}:{:x}", Sha256::digest(id.as_bytes()))
+            } else {
+                id
+            };
+            assert_eq!(command_id, expected);
         }
         assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
 
@@ -2176,7 +2246,7 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
         routing["revision"] = json!(2);
         routing["offerings"][0]["enabled"] = json!(false);
         put_routing(&routing, 1);
-        server = start_server_in(directory, authority.port, configure);
+        server = start_server_at_connection(directory, connection, configure);
     }
 
     let (response, success) = compact(server.address);

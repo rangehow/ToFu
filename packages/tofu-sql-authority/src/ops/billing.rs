@@ -462,6 +462,32 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }))
 }
 
+pub(crate) fn verify_compaction_settlement(
+    session: &Session<'_>,
+    payload: &Payload,
+    owner: i64,
+    wallet: &str,
+    request: &str,
+) -> OpResult<()> {
+    let reserved = int_min(payload, "reserved_micro", 1)?;
+    let actual = int_min(payload, "actual_micro", 0)?;
+    let hold = ledger_find_row(session, wallet, "reserve", "reserve", request)?;
+    let invoice = ledger_find_row(session, wallet, REQUEST_INVOICE_KIND, "reserve", request)?;
+    let invoice = invoice.and_then(|entry| {
+        entry.get("note").as_str().and_then(|note| serde_json::from_str::<Value>(note).ok())
+    });
+    let verified = hold.is_some_and(|entry| entry.opt_int("amount_micro") == reserved.checked_neg())
+        && invoice.is_some_and(|proof| {
+            proof["owner_user_id"] == owner && proof["wallet_user_id"] == wallet
+                && proof["request_id"] == request && proof["reserved_micro"] == reserved
+                && proof["cost_micro"] == actual && proof["prepared_attempt_count"] == 1
+        });
+    if !verified {
+        return fail("database_conflict", "Compaction wallet settlement differs from its hold or invoice");
+    }
+    Ok(())
+}
+
 pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let ref_id = text(payload, "ref_id", 300, true)?;

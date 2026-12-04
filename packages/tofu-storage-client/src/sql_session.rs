@@ -340,6 +340,30 @@ fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) 
             }))
 }
 
+fn desktop_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list" | "credential.list") {
+        return None;
+    }
+    let namespace = payload.get("namespace");
+    let registry = namespace.and_then(Value::as_str) == Some(tofu_db::desktop_pairing_contract::NODES);
+    let policy = namespace == Some(crate::contract::desktop_device_policy_namespace());
+    let in_partition = match operation {
+        "credential.list" => payload.get("owner_user_id").and_then(Value::as_u64) == Some(owner),
+        "record.get" if policy => {
+            payload.get("key").and_then(Value::as_str) == Some(owner.to_string().as_str())
+        }
+        "record.get" | "record.list" if registry => {
+            tofu_db::desktop_pairing_contract::sqlite_record(owner, operation, payload)
+        }
+        _ => return None,
+    };
+    Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
+}
+
 fn research_task_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 160
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -487,6 +511,10 @@ impl SessionTransport for SqlSession {
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
         }
+        let desktop_read = desktop_read_scope(self.owner, operation, payload);
+        if desktop_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -524,12 +552,14 @@ impl SessionTransport for SqlSession {
             && payload.get("tenant_id").is_none_or(|value| value == "")
             && research_keyed_record(self.owner, payload);
         use tofu_db::desktop_pairing_contract as desktop;
-        let desktop_record = self.desktop_pairing && desktop::sqlite_record(self.owner, operation, payload);
+        let desktop_record = desktop_read.is_none()
+            && self.desktop_pairing
+            && desktop::sqlite_record(self.owner, operation, payload);
         let kind = if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
         } else if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if research_index {
+        } else if research_index || desktop_read == Some(true) {
             Some("query")
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
@@ -633,6 +663,7 @@ impl SessionTransport for SqlSession {
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && !myday_record
+                && desktop_read != Some(true)
                 && !desktop_record
                 && !manual_record
                 && !(role_record && role_operation.is_some())
@@ -663,7 +694,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if desktop_record {
+        if desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {

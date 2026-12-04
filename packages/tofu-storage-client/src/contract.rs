@@ -35,6 +35,16 @@ pub(crate) fn research_publication() -> &'static Value {
     &research_budget()["x-tofu-publication"]
 }
 
+pub(crate) fn desktop_device_policy_namespace() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/device_routing_v1.schema.json"
+        ))
+        .expect("Device routing contract")
+    })["x-namespace"]
+}
+
 /// One bounded-progress rule (`applicationSemantics.boundedProgressOperations`).
 #[derive(Clone, Debug)]
 pub struct BoundedProgress {

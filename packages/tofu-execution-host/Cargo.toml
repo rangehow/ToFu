@@ -20,6 +20,7 @@ tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

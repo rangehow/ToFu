@@ -9074,29 +9074,34 @@ async fn handle_compact_conversation(
         }
     }
 
-    if is_split_execution()
-        || routes.has_execution_activity()
-        || conversation_has_active_worker_job(routes, owner_id, conv_id).await
-    {
-        return None;
-    }
-    let msg_count = conv_obj
-        .get("msgCount")
-        .or_else(|| conv_obj.get("msg_count"))
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    if msg_count == 0 {
+    let Some(execution) = routes.task_execution().cloned() else {
         return Some(v4_problem_with_code(
-            method,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "nothing_to_compact",
-            "nothing_to_compact",
-            path,
-            request_id,
+            method, StatusCode::CONFLICT, "compaction_requires_execution_host",
+            "Compaction unavailable", path, request_id,
         ));
-    }
-    // Non-empty ordinary idle conversation calls LLM summarizer -> fall through.
-    None
+    };
+    let document = match get_document(routes, conv_id, owner_id, 0, None).await {
+        Ok(Some(document)) => Value::Object(document),
+        Ok(None) => return Some(v4_problem_with_code(
+            method, StatusCode::NOT_FOUND, "not_found", "not_found", path, request_id,
+        )),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let conversation = conv_id.to_owned();
+    let tenant = crate::routes::tenant_id_str(principal);
+    let result = tokio::task::spawn_blocking(move || {
+        execution.compact_idle_conversation(owner_id, &tenant, &conversation, &document)
+    }).await;
+    Some(match result {
+        Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Ok(Err(error)) => v4_problem(
+            method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+        ),
+        Err(_) => v4_problem_with_code(
+            method, StatusCode::SERVICE_UNAVAILABLE, "compaction_execution_failed",
+            "Compaction execution failed", path, request_id,
+        ),
+    })
 }
 
 fn compute_usage_recovery_budget(

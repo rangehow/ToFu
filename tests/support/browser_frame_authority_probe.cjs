@@ -27,10 +27,11 @@ module.exports = async function frameAuthorityProbe({context, chrome, vm}) {
       found: true, success: true, clicked: true, elements: []};
     if (details.func.name === '_extractContent') {
       const text = {nodeType: 3, nodeValue: 'Document contents'};
-      const body = {nodeType: 1, tagName: 'BODY', firstChild: text, innerText: text.nodeValue};
+      const link = {nodeType: 1, tagName: 'A', href: 'https://child.test/detail/17', firstChild: text};
+      const body = {nodeType: 1, tagName: 'BODY', firstChild: link, innerText: text.nodeValue};
       const document = {
         title: result.title, body,
-        documentElement: {outerHTML: '<body>Document contents</body>'},
+        documentElement: {outerHTML: `<body><a href="${link.href}">${text.nodeValue}</a></body>`},
         querySelector: () => body,
         querySelectorAll: () => [],
       };

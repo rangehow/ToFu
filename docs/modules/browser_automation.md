@@ -139,6 +139,23 @@ navigation between them from producing a partial or mismatched receipt.
 Fetch and deep research reuse the corresponding extraction in their existing
 worlds and keep their document and origin checks.
 
+Rendered lists can contain links to detail pages that the plain text projection
+omits. `browser_get_text` accepts `include_records: true` to expose titles, URLs,
+and snippets from the same document receipt. A selector scopes the record
+capture to its first matching element. The resident browser owner applies the
+user's read policy to each destination and filters URLs that require redaction so
+returned URLs can be used for follow-up reads. `record_observation.status` is
+`captured`, `blocked`, or `unavailable`. A captured observation can have an
+empty `items` array. The existing `truncated` flag describes the bounded rendered
+snapshot. Read the detail page to verify a candidate from a list.
+
+The paired browser already collects these records in the document-bound read.
+Projecting them on request preserves their source along with the text. A separate
+link scan could see a different document or collect destinations outside the
+rendered list. The Rust browser tool test covers the model schema, owner policy,
+and command and result exchange. The extension test verifies that the same
+injection returns text and records for the pinned frame.
+
 `page_snapshot` accepts `format: "compact"` for one line per heading or
 control, with names derived from the page's labels. Control lines carry
 the same refs used by page click, fill, press and select. Compact snapshots

@@ -600,6 +600,9 @@ impl ToolPort for ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                "timer_manage" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_timer_manage(ctx, &args, cancel)
+                }),
                 "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_spawn_agents(ctx, &args, cancel)
                 }),

@@ -1830,6 +1830,7 @@ fn timer_manage_runs_through_the_native_owner_storage_port() {
         "timer_id":"managed-timer","user_id":OWNER_ID,
     }).as_object(), None, None).unwrap();
     assert_eq!(row["status"], "cancelled");
+    assert!(row["cancelled_at"].as_str().is_some_and(|time| time.ends_with('Z')));
     let other_owner = ProductionToolPort::new(dir.clone(), 999, "t-foreign", None, None)
         .with_storage(Arc::clone(&client), "conv-timer");
     let attempt = other_owner.run(&ToolCall {

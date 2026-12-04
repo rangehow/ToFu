@@ -1,5 +1,6 @@
 //! My Day auxiliary dispatch on the existing account-generation and network authorities.
 
+use crate::routes::devices::DesktopCommands;
 use crate::routes::execution::{AuthorizeCodexHeaders, CodexTextRequest, SharedTaskExecutionPort};
 use crate::routes::{now_seconds, RouteStore};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -12,9 +13,13 @@ use tofu_oauth::accounts::{
 };
 use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
 use tofu_oauth::codex_native::validate_codex_account_snapshot;
-use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_native_headers};
+use tofu_oauth::flow_manager::{
+    validate_codex_destination, validate_desktop_snapshot, validate_scoped_native_headers,
+};
 use tofu_oauth::jwt::account_fingerprint;
-use tofu_oauth::token_store::{read_legacy_codex_login, LocalCodexFiles};
+use tofu_oauth::token_store::{
+    read_desktop_codex_reference, read_legacy_codex_login, DesktopCodexReference, LocalCodexFiles,
+};
 
 mod refresh;
 
@@ -31,6 +36,17 @@ enum Credential {
     RefreshLegacy {
         source_binding: Value,
     },
+    Desktop {
+        reference: DesktopCodexReference,
+        issued: Option<DesktopBearer>,
+    },
+}
+
+#[derive(Clone)]
+struct DesktopBearer {
+    transport: Arc<DesktopCommands>,
+    credential: String,
+    snapshot: Value,
 }
 
 #[derive(Clone)]
@@ -85,6 +101,11 @@ impl Route {
             if let Some(snapshot) = legacy_snapshot(config, owner, &tenant).await {
                 Credential::Legacy {
                     bearer_digest: bearer_digest(&snapshot)?,
+                }
+            } else if let Some(reference) = desktop_reference(config, owner, &tenant).await {
+                Credential::Desktop {
+                    reference,
+                    issued: None,
                 }
             } else {
                 let source_binding = refresh::eligible(config, owner, &tenant).await?;
@@ -164,6 +185,31 @@ impl Route {
                 self.current_document(store).await?;
                 let fingerprint = account_fingerprint(token["account_id"].as_str()?);
                 (token, vec![fingerprint])
+            }
+            Credential::Desktop { reference, issued } => {
+                let issued = issued.as_ref()?;
+                if desktop_reference(config, self.owner, &self.tenant)
+                    .await
+                    .as_ref()
+                    != Some(reference)
+                    || issued
+                        .transport
+                        .codex_binding(store, self.owner, &self.tenant, &reference.node_id)
+                        .await
+                        .as_deref()
+                        != Some(&issued.credential)
+                {
+                    return None;
+                }
+                self.current_document(store).await?;
+                let subject = account_fingerprint(&reference.account_id);
+                let snapshot = validate_desktop_snapshot(
+                    Some(&issued.snapshot),
+                    &reference.account_id,
+                    now_seconds(),
+                );
+                let token = validate_codex_account_snapshot(snapshot.as_object(), &subject).ok()?;
+                (token, vec![subject])
             }
             Credential::RefreshLegacy { .. } => return None,
         };
@@ -260,6 +306,7 @@ impl Route {
         config: &Path,
         execution: Option<&SharedTaskExecutionPort>,
         messages: &[Value],
+        desktop: Option<Arc<DesktopCommands>>,
     ) -> Result<String, StatusCode> {
         let execution = execution.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if let Credential::RefreshLegacy { source_binding } = &self.source {
@@ -268,6 +315,39 @@ impl Route {
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             let bearer_digest = bearer_digest(&snapshot).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             self.source = Credential::Legacy { bearer_digest };
+        } else if let Credential::Desktop { reference, .. } = &self.source {
+            let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+            if desktop_reference(config, self.owner, &self.tenant)
+                .await
+                .as_ref()
+                != Some(reference)
+            {
+                return Err(unavailable);
+            }
+            self.current_document(store).await.ok_or(unavailable)?;
+            let transport = desktop.ok_or(unavailable)?;
+            let credential = transport
+                .codex_binding(store, self.owner, &self.tenant, &reference.node_id)
+                .await
+                .ok_or(unavailable)?;
+            let snapshot = transport
+                .read_codex_login(
+                    self.owner,
+                    &self.tenant,
+                    &reference.node_id,
+                    &credential,
+                    &reference.account_id,
+                )
+                .await
+                .ok_or(unavailable)?;
+            self.source = Credential::Desktop {
+                reference: reference.clone(),
+                issued: Some(DesktopBearer {
+                    transport,
+                    credential,
+                    snapshot,
+                }),
+            };
         }
         let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
             messages,
@@ -363,6 +443,21 @@ async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Valu
             now_seconds(),
             Some(local_files),
         )
+    })
+    .await
+    .ok()?
+}
+
+async fn desktop_reference(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+) -> Option<DesktopCodexReference> {
+    let personal = personal_owner(owner)?;
+    let config = config.to_owned();
+    let tenant = tenant.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_desktop_codex_reference(&config, owner, &tenant, Some(personal))
     })
     .await
     .ok()?
@@ -587,6 +682,190 @@ mod tests {
         }
     }
 
+    struct DesktopFixture;
+
+    impl ApiStoragePort for DesktopFixture {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "model_routing.get" {
+                assert_eq!(payload["owner_user_id"], 1);
+                assert_eq!(payload["tenant_id"], "team");
+                return Ok(json!({"revision":4,"document":{}}));
+            }
+            assert_eq!(operation, "record.get");
+            assert_eq!(payload["user_id"], 1);
+            Ok(match payload["namespace"].as_str().unwrap() {
+                "desktop.device_policy.v1" => json!({"version":1,"value":{
+                    "version":1,"owner":1,"defaults":{"browser":null,"computer":null,"server":null},
+                    "ceilings":{"node-fixture":{"write":false,"exec":false,"gui":false,
+                        "egress":false,"codex_login":true}}}}),
+                "desktop.node.v1" => json!({"version":1,"value":{
+                    "version":1,"owner":1,"nodeId":"node-fixture","state":"active",
+                    "credentialId":"bridge-fixture","name":"Desktop"}}),
+                "desktop.resource_manifest.v1" => Value::Null,
+                _ => Value::Null,
+            })
+        }
+
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            panic!("desktop bearer access must not write to the storage authority")
+        }
+    }
+
+    struct DesktopExecution;
+
+    impl TaskExecutionPort for DesktopExecution {
+        fn send_codex_text(&self, request: CodexTextRequest) -> CodexTextFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(request.owner, 1);
+                assert!(validate_codex_destination(&request.endpoint));
+                let headers = (request.authorize)()
+                    .await
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                assert_eq!(headers["chatgpt-account-id"], "acct-test");
+                assert_eq!(
+                    headers["authorization"].to_str().unwrap(),
+                    format!("Bearer {TOKEN}")
+                );
+                assert!(headers["authorization"].is_sensitive());
+                let completed = json!({
+                    "type":"response.completed",
+                    "response":{"status":"completed","output":[{"type":"message","role":"assistant",
+                        "content":[{"type":"output_text","text":"hello"}]}]},
+                });
+                Ok(format!("data: {completed}\n\n").into_bytes())
+            })
+        }
+
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+    }
+
+    async fn desktop_poll(routes: &crate::routes::NativeRoutes, results: Value) -> Value {
+        use crate::auth::AuthContext;
+        use http::{header::CONTENT_TYPE, Method};
+        use http_body_util::BodyExt;
+
+        let principal = AuthContext {
+            key_id: "bridge-fixture".into(),
+            name: "desktop fixture".into(),
+            scopes: ["agents:bridge".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: Some("team".into()),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/desktop/poll",
+                None,
+                &headers,
+                serde_json::to_vec(&json!({
+                    "agent":{"protocol_version":3,"agent_id":"node-fixture","execution_slots":0,
+                        "active_command_ids":[],"protocol_features":{"resource_manifest":1},
+                        "capabilities":{"codex_login":1}},
+                    "results":results,"streams":[]
+                }))
+                .unwrap()
+                .into(),
+                Some(&principal),
+                "node-poll-fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn myday_shared_desktop_codex_polls_the_bound_node_and_rechecks_the_reference() {
+        let config = tempfile::tempdir().unwrap();
+        let oauth = config.path().join("oauth");
+        std::fs::create_dir(&oauth).unwrap();
+        let token_file = oauth.join("codex.json");
+        let saved = json!({"codex_shared_reference":{
+            "kind":"desktop","owner_user_id":1,"tenant_id":"team",
+            "account_id":"acct-test","agent_id":"node-fixture"
+        }});
+        write_private_file(&token_file, &saved);
+        assert!(read_desktop_codex_reference(config.path(), 2, "team", Some(1)).is_none());
+        assert!(read_desktop_codex_reference(config.path(), 1, "other-tenant", Some(1)).is_none());
+        let routes = crate::routes::NativeRoutes::with_store(Arc::new(DesktopFixture));
+        assert_eq!(
+            desktop_poll(&routes, json!([])).await["commands"],
+            json!([])
+        );
+        let messages = [json!({"role":"user","content":"test"})];
+        let execution: SharedTaskExecutionPort = Arc::new(DesktopExecution);
+        for (account, disable, expected) in [
+            ("acct-test", false, Ok("hello".to_owned())),
+            ("other-account", false, Err(StatusCode::SERVICE_UNAVAILABLE)),
+            ("acct-test", true, Err(StatusCode::SERVICE_UNAVAILABLE)),
+        ] {
+            let route = Route::issue(
+                &json!({}), &json!({"credential":{"credential_id":"test"}}),
+                &json!({
+                    "metadata":{"provider_id":"codex-fixture","wire_model":"gpt-test"},
+                    "private":{"endpoint":"https://chatgpt.com/backend-api/codex/responses","headers":{}}
+                }),
+                json!({"owner_user_id":1,"tenant_id":"team"}), 4, config.path(),
+            ).await.unwrap();
+            assert!(matches!(route.source, Credential::Desktop { .. }));
+            let model = route.complete(
+                routes.route_store(),
+                config.path(),
+                Some(&execution),
+                &messages,
+                Some(routes.desktop_commands.clone()),
+            );
+            let node = async {
+                let delivery = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let polled = desktop_poll(&routes, json!([])).await;
+                        if let Some(command) = polled["commands"].as_array().unwrap().first() {
+                            break command.clone();
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(delivery["type"], "codex_login_read");
+                assert_eq!(delivery["target_agent_id"], "node-fixture");
+                assert_eq!(delivery["params"]["account_id"], "acct-test");
+                if disable {
+                    std::fs::write(oauth.join("codex.json.shared-disabled"), b"").unwrap();
+                }
+                let result = json!([{"id":delivery["id"],"error":null,
+                    "result":{"account_id":account,"access_token":TOKEN,"expire":now_seconds()+60.0}}]);
+                assert_eq!(desktop_poll(&routes, result).await["commands"], json!([]));
+            };
+            let (actual, ()) = tokio::join!(model, node);
+            assert_eq!(actual, expected);
+        }
+        let persisted: Value = serde_json::from_slice(&std::fs::read(token_file).unwrap()).unwrap();
+        assert_eq!(persisted, saved);
+    }
+
     struct RefreshExecution {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         reply: Vec<u8>,
@@ -728,7 +1007,7 @@ mod tests {
         assert_eq!(
             route
                 .clone()
-                .complete(&store, config.path(), Some(&transport), &messages)
+                .complete(&store, config.path(), Some(&transport), &messages, None)
                 .await,
             Ok("suggestion".into())
         );
@@ -739,7 +1018,7 @@ mod tests {
         assert_eq!(
             route
                 .clone()
-                .complete(&store, config.path(), Some(&truncated), &messages)
+                .complete(&store, config.path(), Some(&truncated), &messages, None)
                 .await,
             Err(StatusCode::BAD_GATEWAY)
         );
@@ -747,7 +1026,7 @@ mod tests {
         assert_eq!(
             route
                 .clone()
-                .complete(&store, config.path(), Some(&transport), &messages)
+                .complete(&store, config.path(), Some(&transport), &messages, None)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
@@ -757,7 +1036,7 @@ mod tests {
         assert_eq!(
             route
                 .clone()
-                .complete(&store, config.path(), Some(&rejected), &messages)
+                .complete(&store, config.path(), Some(&rejected), &messages, None)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
@@ -774,7 +1053,7 @@ mod tests {
         fixture.replace_on_commit.store(true, Ordering::SeqCst);
         assert_eq!(
             route
-                .complete(&store, config.path(), Some(&rejected), &messages)
+                .complete(&store, config.path(), Some(&rejected), &messages, None)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
@@ -823,7 +1102,7 @@ mod tests {
         assert_eq!(
             legacy
                 .clone()
-                .complete(&store, config.path(), Some(&transport), &messages)
+                .complete(&store, config.path(), Some(&transport), &messages, None)
                 .await,
             Ok("suggestion".into())
         );
@@ -841,7 +1120,7 @@ mod tests {
             assert_eq!(
                 legacy
                     .clone()
-                    .complete(&store, config.path(), Some(&transport), &messages)
+                    .complete(&store, config.path(), Some(&transport), &messages, None)
                     .await,
                 Err(StatusCode::SERVICE_UNAVAILABLE),
                 "changed field {field}",
@@ -881,8 +1160,8 @@ mod tests {
         let second = select().await;
         let refreshed = make_refresh(None, false);
         let (first, second) = tokio::join!(
-            first.complete(&store, config.path(), Some(&refreshed), &messages),
-            second.complete(&store, config.path(), Some(&refreshed), &messages),
+            first.complete(&store, config.path(), Some(&refreshed), &messages, None),
+            second.complete(&store, config.path(), Some(&refreshed), &messages, None),
         );
         assert_eq!(first, Ok("suggestion".into()));
         assert_eq!(second, Ok("suggestion".into()));
@@ -913,7 +1192,13 @@ mod tests {
         assert_eq!(
             select()
                 .await
-                .complete(&store, config.path(), Some(&rejected_bearer), &messages)
+                .complete(
+                    &store,
+                    config.path(),
+                    Some(&rejected_bearer),
+                    &messages,
+                    None
+                )
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
@@ -929,7 +1214,7 @@ mod tests {
         assert_eq!(
             select()
                 .await
-                .complete(&store, config.path(), Some(&refreshed), &messages)
+                .complete(&store, config.path(), Some(&refreshed), &messages, None)
                 .await,
             Ok("suggestion".into())
         );
@@ -941,7 +1226,7 @@ mod tests {
         assert_eq!(
             select()
                 .await
-                .complete(&store, config.path(), Some(&rejected), &messages)
+                .complete(&store, config.path(), Some(&rejected), &messages, None)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
@@ -955,7 +1240,7 @@ mod tests {
         assert_eq!(
             select()
                 .await
-                .complete(&store, config.path(), Some(&logged_out), &messages)
+                .complete(&store, config.path(), Some(&logged_out), &messages, None)
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );

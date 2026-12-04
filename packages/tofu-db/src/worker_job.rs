@@ -1197,6 +1197,36 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
+pub(crate) fn require_research_harvest_claim(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task: &str,
+    proof: &PublicationClaim,
+) -> io::Result<()> {
+    use tofu_contracts::research_discovery_birth as birth;
+
+    let refused = || {
+        crate::semantic_executor::conflict_fence("Worker claim cannot publish this Research harvest")
+    };
+    let owner = transaction.owner_user_id();
+    let job = read_job(database, transaction, &birth::job_id(owner, task))?.ok_or_else(refused)?;
+    if job.user_id != owner
+        || job.task_kind != birth::HARVEST_JOB
+        || job.payload["researchTaskId"] != task
+        || job.cancel_requested_at_ms > 0
+        || !live_claim_matches(
+            database,
+            &job,
+            &proof.worker_id,
+            proof.fencing_token,
+            database.worker_lease_now_ms()?,
+        )
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RolePublication {
     Progress,

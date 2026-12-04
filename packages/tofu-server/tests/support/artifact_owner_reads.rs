@@ -141,7 +141,7 @@ fn seed_artifacts(turns: &[String; 2]) -> [(Value, String); 2] {
         (
             json!({
                 "artifact_id":id,"conv_id":conversation,"msg_id":turn,
-                "source":"inline_fence","format":"markdown","title":id,
+                "source":"inline_fence","format":fixture_format(id),"title":id,
                 "content":raw_fixture(id),"created_at":created_at,
             }),
             id.to_owned(),
@@ -153,7 +153,18 @@ fn seed_artifacts(turns: &[String; 2]) -> [(Value, String); 2] {
     ]
 }
 
+fn fixture_format(id: &str) -> &'static str {
+    if id == "foreign-artifact" {
+        "html"
+    } else {
+        "markdown"
+    }
+}
+
 fn raw_fixture(id: &str) -> String {
+    if fixture_format(id) == "html" {
+        return "<h1>产物 HTML preview</h1><script>/* ignored preview script */</script>".into();
+    }
     format!("# {id}\n\n产物原文 <b>retained source</b>\n")
 }
 
@@ -199,6 +210,31 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value) {
         assert_eq!(detail["data"]["id"], artifact);
         assert_eq!(detail["data"]["conv_id"], conversation);
         assert!(detail["data"].get("content").is_none());
+        let view_path = format!("/api/artifacts/{artifact}/view");
+        let view = read(&view_path);
+        let (headers, rendered) = view.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{view}");
+        assert!(headers.contains("content-type: text/html; charset=utf-8"));
+        assert!(headers.contains("cache-control: private, no-store"));
+        assert!(headers.contains("x-content-type-options: nosniff"));
+        assert!(headers.contains("frame-ancestors 'self'"));
+        assert!(headers.contains("script-src 'none'"));
+        assert!(rendered.starts_with("<!doctype html>"), "{rendered}");
+        if fixture_format(artifact) == "markdown" {
+            assert!(rendered.contains("产物原文 &lt;b&gt;retained source&lt;/b&gt;"));
+        } else {
+            assert!(rendered.contains("<h1>产物 HTML preview</h1>"));
+            assert!(!rendered.contains("ignored preview script"));
+        }
+        let view_head = request_with_token(address, "HEAD", &view_path, token);
+        let (headers, body) = view_head.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{view_head}");
+        assert!(headers.contains(&format!("content-length: {}", rendered.len())));
+        assert!(body.is_empty());
+        json_response(
+            &read(&format!("/api/artifacts/{foreign_artifact}/view")),
+            404,
+        );
         let raw = read(&format!("/api/artifacts/{artifact}/raw"));
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 "), "{raw}");
@@ -318,10 +354,12 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
     assert_ne!(original, replacement, "dedup crossed artifact owners");
     let replacement_uri = format!("{ARTIFACTS}/{replacement}");
     json_response(&read_foreign(&previous_uri), 404);
-    json_response(
-        &read_foreign(&format!("/api/artifacts/{original}/raw")),
-        404,
-    );
+    for action in ["raw", "view"] {
+        json_response(
+            &read_foreign(&format!("/api/artifacts/{original}/{action}")),
+            404,
+        );
+    }
     json_response(&read_foreign(&replacement_uri), 200);
     json_response(&get(server.address, &replacement_uri), 404);
     let hidden_content = foreign_storage
@@ -350,7 +388,7 @@ fn sqlite_artifact_claim_survives_turn_removal_and_rejects_reused_conversations(
 }
 
 #[test]
-fn artifact_raw_requires_an_active_conversation_and_inline_text() {
+fn artifact_text_delivery_requires_an_active_conversation_and_inline_text() {
     let root = scratch("artifact-raw-tofudb");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -385,15 +423,36 @@ fn artifact_raw_requires_an_active_conversation_and_inline_text() {
             .unwrap();
         assert_eq!(receipt["artifact"]["id"], id);
     }
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><title>Preview</title><script>/* ignored SVG script */</script></svg>"#;
+    let receipt = storage.command(
+        "artifact.create",
+        json!({
+            "artifact_id":"inline-svg-artifact","conv_id":"valid-parent","source":"inline_fence",
+            "format":"svg","title":"SVG Preview","content":svg,"created_at":1000,
+        })
+        .as_object(),
+        Some("inline-svg-artifact"),
+        None,
+    ).unwrap();
+    assert_eq!(receipt["artifact"]["id"], "inline-svg-artifact");
     let server = start_server_at_connection(root, connection, |_, _| {});
     for id in [
         "orphan-artifact",
         "published-file-artifact",
         "published-asset-artifact",
     ] {
-        json_response(
-            &get(server.address, &format!("/api/artifacts/{id}/raw")),
-            404,
-        );
+        for action in ["raw", "view"] {
+            json_response(
+                &get(server.address, &format!("/api/artifacts/{id}/{action}")),
+                404,
+            );
+        }
     }
+    let svg = get(server.address, "/api/artifacts/inline-svg-artifact/view");
+    let (headers, view) = svg.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{svg}");
+    assert!(headers.contains("script-src 'none'"));
+    assert!(view.contains("<svg xmlns="));
+    assert!(view.contains("<title>Preview</title>"));
+    assert!(!view.contains("ignored SVG script"));
 }

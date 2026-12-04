@@ -432,10 +432,11 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         .map_err(|_| ())
 }
 
-async fn handle_artifact_raw(
+async fn handle_inline_artifact(
     routes: &NativeRoutes,
     method: &Method,
     artifact_id: &str,
+    action: &str,
     principal: Option<&AuthContext>,
 ) -> Response<BoxBody> {
     let Some(owner_id) = require_owner_id(principal) else {
@@ -458,12 +459,13 @@ async fn handle_artifact_raw(
     if matches!(
         row.get("source").and_then(Value::as_str),
         Some("response_file" | "response_asset")
-    ) || !matches!(
-        row.get("format").and_then(Value::as_str),
-        Some("markdown" | "html" | "svg")
     ) {
         return missing();
     }
+    let Some(format @ ("markdown" | "html" | "svg")) = row.get("format").and_then(Value::as_str)
+    else {
+        return missing();
+    };
     let Some(conversation_id) = row
         .get("conv_id")
         .and_then(Value::as_str)
@@ -481,16 +483,57 @@ async fn handle_artifact_raw(
         Ok(_) => return missing(),
         Err(error) => return plain_json_error(method, error.http_status(), &error.message),
     }
-    let Some(Value::String(content)) = row.remove("content") else {
+    let format = format.to_owned();
+    let Some(Value::String(mut content)) = row.remove("content") else {
         return missing();
+    };
+    let preview = action == "view";
+    let mime = if preview {
+        let mut state = tofu_core_utils::rpc::RpcState;
+        let render_failed = || {
+            plain_json_error(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Artifact preview failed",
+            )
+        };
+        if format == "svg" {
+            let Ok(Value::String(stripped)) = tofu_core_utils::artifacts::dispatch(
+                &mut state,
+                "art_pdf_strip_scripts",
+                &json!({"html":content}),
+            ) else {
+                return render_failed();
+            };
+            content = stripped;
+        }
+        let Ok(Value::String(rendered)) = tofu_core_utils::artifacts::dispatch(
+            &mut state,
+            "art_pdf_build_print_html",
+            &json!({"format":format,"title":row.get("title"),"content":content}),
+        ) else {
+            return render_failed();
+        };
+        content = rendered;
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
     };
     let mut response = text_body_response(
         method,
         StatusCode::OK,
-        "text/plain; charset=utf-8",
+        mime,
         "private, no-store",
         content.into_bytes(),
     );
+    if preview {
+        response.headers_mut().insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox",
+            ),
+        );
+    }
     response
         .headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -543,22 +586,6 @@ async fn handle_artifact_non_v4(
     };
     let _ = headers;
     let mut resp = match action {
-        "view" => {
-            let mut r = text_body_response(
-                method,
-                StatusCode::OK,
-                mime,
-                "private, no-store",
-                content.into_bytes(),
-            );
-            r.headers_mut().insert(
-                CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox allow-scripts",
-                ),
-            );
-            r
-        }
         "raw" => text_body_response(
             method,
             StatusCode::OK,
@@ -783,8 +810,10 @@ pub(crate) async fn handle(
             if let Some((raw_id, action)) = rest.split_once('/') {
                 if !raw_id.is_empty() && matches!(action, "view" | "raw" | "download" | "export") {
                     let id = percent_decode_segment(raw_id).unwrap_or_default();
-                    if action == "raw" {
-                        return Some(handle_artifact_raw(routes, method, &id, principal).await);
+                    if matches!(action, "view" | "raw") {
+                        return Some(
+                            handle_inline_artifact(routes, method, &id, action, principal).await,
+                        );
                     }
                     return Some(
                         handle_artifact_non_v4(routes, method, headers, &id, action, principal)

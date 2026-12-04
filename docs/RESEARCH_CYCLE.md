@@ -1110,8 +1110,9 @@ atomically writes the run, index, original model budget and harvest job. It
 pins the selected conversation model, the original two-judge policy, and the
 parsed-text digest of each saved source. Retrying the same tool operation
 returns its original job. The worker checks the pinned sources again before
-committing the harvest checkpoint. A changed or missing source leaves a failed
-harvest without a model charge. The cached harvest records zero Research
+committing the harvest checkpoint. The same transaction verifies the job's
+current lease and rejects a stale or cancelled worker. A changed or missing
+source leaves a failed harvest without a model charge. The cached harvest records zero Research
 model tokens and stops at Survey. The fixture pins three source witnesses in
 841 JSON bytes and adds their single digest to the harvest artifact.
 

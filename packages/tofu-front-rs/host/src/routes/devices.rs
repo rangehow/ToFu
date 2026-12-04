@@ -49,8 +49,10 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod distribution;
+mod dispatch;
 mod fabric;
 mod poll;
+pub(in crate::routes) use dispatch::DesktopCommands;
 pub(super) use fabric::ResourcePresence;
 pub(super) use poll::poll_device;
 
@@ -544,6 +546,13 @@ async fn read_device_policy(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(Map<String, Value>, i64), RouteStorageError> {
+    read_device_policy_from_store(routes.route_store(), owner).await
+}
+
+async fn read_device_policy_from_store(
+    store: &super::RouteStore,
+    owner: i64,
+) -> Result<(Map<String, Value>, i64), RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -551,7 +560,7 @@ async fn read_device_policy(
     );
     payload.insert("key".to_owned(), Value::String(owner.to_string()));
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok((empty_policy_record(owner), 0));
     }
@@ -2974,6 +2983,14 @@ async fn read_node_row(
     owner: i64,
     node_id: &str,
 ) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
+    read_node_row_from_store(routes.route_store(), owner, node_id).await
+}
+
+async fn read_node_row_from_store(
+    store: &super::RouteStore,
+    owner: i64,
+    node_id: &str,
+) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
     if !valid_node_id(node_id) {
         return Ok(None);
     }
@@ -2987,7 +3004,7 @@ async fn read_node_row(
         Value::String(format!("{owner}:{node_id}")),
     );
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok(None);
     }

@@ -137,3 +137,84 @@ fn sqlite_timer_controls_use_the_owned_authority() {
         .unwrap_err();
     assert_eq!(error.code, "database_forbidden");
 }
+
+#[test]
+fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
+    let root = scratch("sqlite-native-timer-check");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root,
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    let now = "2026-12-04T09:00:00";
+    sidecar.seed(
+        "conversation.create",
+        json!({
+            "conv_id":"checked-timer-conversation","user_id":1,
+            "settings":{"model":"gpt-4.1"},
+        }),
+        "checked-timer-conversation",
+    );
+    for (id, verdict, reason) in [
+        ("checked-ready", "ready", "Committed readiness"),
+        ("checked-wait", "wait", "Condition has not passed"),
+    ] {
+        sidecar.seed(
+            "timer.create",
+            json!({
+                "timer_id":id,"user_id":1,"conv_id":"checked-timer-conversation",
+                "check_instruction":"Test readiness","continuation_message":"Checked continuation",
+                "created_at":now,"updated_at":now,
+            }),
+            id,
+        );
+        sidecar.seed(
+            "timer.poll.commit",
+            json!({
+                "timer_id":id,"user_id":1,"poll_id":format!("{id}.p1"),"poll_time":now,
+                "decision":verdict,"reason":reason,
+            }),
+            &format!("{id}-poll"),
+        );
+    }
+    let post = |path| request_with_body(server.address, "POST", path, None, "{}");
+    let ready = json_response(&post("/api/v4/timer/checked-ready/check"), 200);
+    let data = &ready["data"];
+    assert_eq!(data["ready"], true);
+    assert_eq!(data["decision"], "ready");
+    assert_eq!(data["reason"], "Committed readiness");
+    assert_eq!(data["delivery"], "started");
+    let job = sidecar.query_fixture(
+        "worker_job.get",
+        json!({
+            "user_id":1, "task_id":data["execution_task_id"],
+        }),
+    );
+    assert_eq!(
+        job["payload"]["conversationId"],
+        "checked-timer-conversation"
+    );
+    let ready = json_response(
+        &get(server.address, "/api/v4/timer/checked-ready/status"),
+        200,
+    );
+    assert_eq!(ready["data"]["timer"]["poll_count"], 1);
+    assert_eq!(ready["data"]["poll_log"].as_array().unwrap().len(), 1);
+    json_response(&post("/api/v4/timer/checked-ready/check"), 409);
+
+    let wait = json_response(&post("/api/v4/timer/checked-wait/check"), 503);
+    assert_eq!(wait["code"], "timer_readiness_unavailable");
+    let still_waiting = sidecar.query_fixture(
+        "timer.get",
+        json!({
+            "timer_id":"checked-wait", "user_id":1,
+        }),
+    );
+    assert_eq!(still_waiting["status"], "active");
+    assert_eq!(still_waiting["poll_count"], 1);
+    assert_eq!(still_waiting["last_poll_decision"], "wait");
+}

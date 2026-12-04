@@ -578,6 +578,7 @@ pub enum Request {
     Deliver {
         timer_id: String,
         config: Map<String, Value>,
+        only_if_ready: bool,
         expected_revision: Option<u64>,
         now: String,
         updated_at_ms: u64,
@@ -722,12 +723,14 @@ fn valid_poll_document(poll: &Map<String, Value>, require_time: bool) -> bool {
         && serde_json::to_vec(poll).is_ok_and(|raw| raw.len() <= MAX_TIMER_POLL_DOCUMENT_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     timer_id: &str,
     config: &Map<String, Value>,
     expected_revision: Option<u64>,
+    only_if_ready: bool,
     now: &str,
     at_ms: u64,
 ) -> io::Result<Value> {
@@ -737,6 +740,9 @@ fn deliver(
     let status = text_field(&timer, "status")?;
     if status != "active" {
         return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    if only_if_ready && timer.get("last_poll_decision").and_then(Value::as_str) != Some("ready") {
+        return Ok(json!({"outcome":"not_ready"}));
     }
     let conversation = text_field(&timer, "conv_id")?;
     let mode = config.get("planMode").and_then(Value::as_bool).unwrap_or(false);
@@ -798,6 +804,9 @@ fn deliver(
         ("started", json!(task))
     };
 
+    let reason = only_if_ready.then(|| {
+        timer.get("last_poll_reason").and_then(Value::as_str).unwrap_or("").to_owned()
+    });
     delete_indexes(database, tx, &timer)?;
     timer.insert("updated_at".into(), json!(now));
     if outcome == "target_missing" {
@@ -815,7 +824,11 @@ fn deliver(
     put_document(database, tx, timer_id, &timer, at_ms, None)?;
     write_indexes(database, tx, &timer)?;
     adjust_active_count(database, tx, true, false)?;
-    Ok(json!({"outcome":outcome,"execution_task_id":task}))
+    let mut result = json!({"outcome":outcome,"execution_task_id":task});
+    if let Some(reason) = reason {
+        result["reason"] = json!(reason);
+    }
+    Ok(result)
 }
 
 pub(crate) fn execute(
@@ -923,8 +936,8 @@ pub(crate) fn execute(
             adjust_active_count(database, tx, was_active, is_active)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
-        Request::Deliver { timer_id, config, expected_revision, now, updated_at_ms } => {
-            let value = deliver(database, tx, timer_id, config, *expected_revision, now, *updated_at_ms)?;
+        Request::Deliver { timer_id, config, expected_revision, only_if_ready, now, updated_at_ms } => {
+            let value = deliver(database, tx, timer_id, config, *expected_revision, *only_if_ready, now, *updated_at_ms)?;
             Ok(Some(serde_json::to_vec(&value)
                 .map_err(|_| invalid_data("timer delivery response cannot be encoded"))?))
         }

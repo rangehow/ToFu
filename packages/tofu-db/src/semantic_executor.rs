@@ -7774,13 +7774,16 @@ fn compile_timer(
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let delivery = payload["delivery"].as_object()
-                .filter(|delivery| delivery.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision")))
+                .filter(|delivery| delivery.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision" | "only_if_ready")))
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             let config = delivery.get("config").and_then(Value::as_object)
                 .cloned().ok_or(SemanticExecutionError::InvalidPayload)?;
             crate::timer::Request::Deliver {
                 timer_id: timer_id(&payload)?,
                 config,
+                only_if_ready: delivery.get("only_if_ready").map(|flag| {
+                    flag.as_bool().ok_or(SemanticExecutionError::InvalidPayload)
+                }).transpose()?.unwrap_or(false),
                 expected_revision: delivery.get("expected_revision").map(|revision| {
                     revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload)
                 }).transpose()?,

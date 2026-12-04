@@ -40448,11 +40448,17 @@ pub type ApiV1SchedulerV4TimerCheck13PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/timer/{timer_id}/check`.
 pub type ApiV1SchedulerV4TimerCheck13PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/timer/{timer_id}/check`.
+pub type ApiV1SchedulerV4TimerCheck13PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/timer/{timer_id}/check`.
 pub type ApiV1SchedulerV4TimerCheck13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/timer/{timer_id}/check`.
 pub type ApiV1SchedulerV4TimerCheck13PostResponseN500 = Problem;
+
+/// `503` JSON response of `POST /api/v4/timer/{timer_id}/check`.
+pub type ApiV1SchedulerV4TimerCheck13PostResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/swarm/status/{task_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

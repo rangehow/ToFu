@@ -232,7 +232,6 @@ const EXECUTION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v4/project/coordination/assignments/dispatch"),
     ("POST", "/api/v4/project/coordination/batches/dispatch"),
     ("POST", "/api/v4/research/actions/{task_id}/resume"),
-    ("POST", "/api/v4/research/records/{task_id}/resume"),
     ("POST", "/api/v4/agents/swarm/abort/{task_id}"),
     ("POST", "/api/v4/swarm/abort/{task_id}"),
     (

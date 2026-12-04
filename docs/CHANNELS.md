@@ -1046,8 +1046,11 @@ written, and editable, by many people.
   GitHub user ID and the marker match. A negative read keeps an ambiguous item
   pending because a delayed or removed comment can be absent from history.
   The pass accepts the established outbound policy and credential resolver
-  through `GitHubOutbound`; the resident composition must bind that port and
-  schedule startup/wake/retry passes before enabling actual delivery.
+  through `GitHubOutbound`. `GitHubVault` resolves the current enabled
+  owner's credential before each routed request using the same Rust vault
+  reader as Settings. It verifies the account identity and API origin,
+  including redirects and pagination. The resident still needs to bind the
+  shared outbound route authority and schedule startup/wake/retry passes.
   The Rust integration test uses TofuDB and a loopback GitHub mock and runs
   with `cargo test --locked --offline --manifest-path packages/tofu-channels-router/Cargo.toml --features native-outbox --test github_sender`.
 - **Rate limits.** `retry-after`, else `x-ratelimit-remaining: 0` until

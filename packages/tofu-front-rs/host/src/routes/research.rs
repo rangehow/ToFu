@@ -572,6 +572,18 @@ fn empty_workspace_response(direction: &str, lang: &str) -> Value {
 fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let status = obj.get("status").and_then(Value::as_str)?;
+    if obj.get("published_resume_v1") == Some(&Value::Bool(true))
+        && matches!(status, "done" | "degraded")
+    {
+        let mut out = raw.clone();
+        tofu_research::research::records_action::recover_evidence(&mut out).ok()?;
+        let out = out.as_object_mut()?;
+        out.remove("published_resume_v1");
+        out.remove("checkpoint");
+        out.remove("request");
+        out.insert("resumable".to_owned(), Value::Bool(false));
+        return Some(Value::Object(out.clone()));
+    }
     if !matches!(status, "done" | "degraded") {
         return None;
     }

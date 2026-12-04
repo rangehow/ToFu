@@ -19,8 +19,9 @@ use tofu_execution_host::NativeEnginePortsFactory;
 use tofu_front_host::routes::{
     execution::TaskExecutionFailure,
     motion::{
-        motion_codec_paths, motion_renderer_path, SceneOperation, StartSceneRevision,
-        SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX,
+        motion_codec_paths, motion_renderer_path, SceneOperation, StartMotionFilm,
+        StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX,
+        SUBTITLE_TASK_PREFIX,
     },
 };
 use tofu_front_push::hub::PushHub;
@@ -40,11 +41,15 @@ const BURN_DEADLINE: Duration = Duration::from_secs(1800);
 const OPERATION: &str = "set_subtitle_style";
 const CHANNEL: &str = "motion";
 
+#[path = "motion_film_owner.rs"]
+mod film_owner;
+
 pub(crate) struct MotionSubtitles {
     data_dir: PathBuf,
     push: Arc<PushHub>,
     tasks: Mutex<HashMap<String, Worker>>,
     model_factory: Arc<NativeEnginePortsFactory>,
+    speech_routes: Option<Arc<tofu_front_host::routes::NativeRoutes>>,
 }
 
 struct Worker {
@@ -159,6 +164,7 @@ impl Task {
                             "A required scene codec operation timed out."),
                         ("regen", _) => ("motion_scene_revision_failed",
                             "The motion scene revision could not be completed."),
+                        ("render", _) => ("motion_film_render_failed", "The motion film could not be completed."),
                         (_, io::ErrorKind::AlreadyExists) => ("motion_subtitle_source_changed",
                             "The film or its subtitle inputs changed while the revision was running."),
                         (_, io::ErrorKind::TimedOut) => ("motion_subtitle_codec_timeout",
@@ -195,12 +201,18 @@ impl MotionSubtitles {
         data_dir: PathBuf,
         push: Arc<PushHub>,
         model_factory: Arc<NativeEnginePortsFactory>,
+        storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
     ) -> Self {
+        let speech_routes = storage.map(|storage| {
+            tofu_front_host::routes::NativeRoutes::with_storage_client(storage)
+                .with_data_dir(data_dir.clone())
+        });
         Self {
             data_dir,
             push,
             tasks: Mutex::new(HashMap::new()),
             model_factory,
+            speech_routes,
         }
     }
 
@@ -437,6 +449,10 @@ impl SubtitleTaskPort for MotionSubtitles {
             Ok(result)
         })?;
         Ok(start)
+    }
+
+    fn start_film(&self, request: StartMotionFilm) -> Result<Value, TaskExecutionFailure> {
+        film_owner::start(self, request)
     }
 
     fn poll(

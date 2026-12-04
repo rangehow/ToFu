@@ -12,7 +12,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-const PAPER_FANIN_MAX_PAPERS: usize = 40;
+pub(crate) const PAPER_FANIN_MAX_PAPERS: usize = 40;
 const PAPER_FANIN_MAX_TEXT_CHARS: i64 = 6_000;
 const PAPER_QA_MAX_SOURCE_CHARS: i64 = 1_000_000;
 
@@ -161,7 +161,7 @@ pub(super) fn paper_library_get(session: &Session<'_>, payload: &Payload) -> OpR
     }
 }
 
-pub(super) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let paper_id = required_text(payload, "id", 256)?;
     let row = session.fetch_one(
@@ -174,7 +174,7 @@ pub(super) fn paper_library_reader(session: &Session<'_>, payload: &Payload) -> 
     }
 }
 
-pub(super) fn paper_library_inputs(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn paper_library_inputs(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let max_text_chars = integer(payload, "max_text_chars", Some(0), Some(0), Some(PAPER_FANIN_MAX_TEXT_CHARS))?;
     let offered = match get(payload, "arxiv_ids") {

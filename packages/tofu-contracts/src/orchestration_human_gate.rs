@@ -125,6 +125,8 @@ pub struct HumanGateDecision {
     pub events: [Value; 3],
     #[serde(default)]
     pub legacy_expiry: bool,
+    #[serde(default)]
+    pub owner_cancel: bool,
 }
 
 impl HumanGateDecision {
@@ -149,7 +151,7 @@ impl HumanGateDecision {
         }
         let events = page["events"].as_array()?;
         let request = if self.legacy_expiry {
-            if !self.answer.is_null() {
+            if !self.answer.is_null() || self.owner_cancel {
                 return None;
             }
             legacy_expiry_pause(events)?
@@ -160,8 +162,13 @@ impl HumanGateDecision {
             return None;
         }
         let deadline = request["continuation"]["expires_at"].as_f64()?;
-        let automatic_expiry = self.answer.is_null();
+        if self.owner_cancel && !self.answer.is_null() {
+            return None;
+        }
+        let automatic_expiry = self.answer.is_null() && !self.owner_cancel;
         let resolution = match self.mode.as_str() {
+            "approve" if self.owner_cancel && deadline > now_seconds => "cancelled",
+            "input" if self.owner_cancel && deadline == 0.0 => "cancelled",
             "approve" if automatic_expiry && deadline > 0.0 && now_seconds >= deadline => {
                 "cancelled"
             }
@@ -204,7 +211,8 @@ impl HumanGateDecision {
             || resolved["mode"] != self.mode
             || resolved["resolution"] != resolution
             || (resolved["continuation_expired"] == true) != automatic_expiry
-            || (automatic_expiry
+            || (resolved["cancelled_by_owner"] == true) != self.owner_cancel
+            || (self.answer.is_null()
                 && self.final_text() != request["continuation"]["context"].as_str())
             || complete["type"] != "flow_complete"
             || complete["lifecycle_status"] != terminal

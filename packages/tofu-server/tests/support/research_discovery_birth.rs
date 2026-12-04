@@ -1,0 +1,294 @@
+//! Exercise produce_research via a public Turn, the resident worker and both stores.
+
+use super::*;
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
+
+const SEEDS: [&str; 3] = ["2210.00001", "2210.00002", "2210.00003"];
+
+#[test]
+fn sqlite_public_produce_research_creates_and_harvests_a_frozen_run() {
+    verify(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_public_produce_research_creates_and_harvests_a_frozen_run() {
+    verify(false);
+}
+
+fn verify(sqlite: bool) {
+    let root = scratch("research-public-birth");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = match &sql {
+        Some(sql) => json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        None => json!({"host":"127.0.0.1","port":native.as_ref().unwrap().address.port(),
+            "token":TOKEN,"tenantId":1,"ownerId":1}),
+    };
+    let config = root.join("resident-storage.json");
+    std::fs::write(&config, connection.to_string()).unwrap();
+    let store = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
+    store.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let command = |operation: &str, payload: Value, id: &str| {
+        store.command(operation, payload.as_object(), Some(id), None)
+    };
+    let query = |operation: &str, payload: Value| {
+        store
+            .query(operation, payload.as_object(), None, None)
+            .unwrap()
+    };
+    let text = "Toy method, controlled comparison and measured outcome";
+    let put_paper = |index: usize, text: &str, command_id: &str| {
+        let id = format!("fixture-paper-{index}");
+        let paper = json!({"id":id,"user_id":1,"arxiv_id":SEEDS[index],"title":id,
+            "paper_hash":format!("{:x}", Sha256::digest(id.as_bytes())),
+            "parsed_text":text,"parser_version":"fixture","page_count":1,"created_at":1,"updated_at":1});
+        if let Some(sql) = &sql {
+            sql.seed("paper.library.put", paper, command_id);
+        } else {
+            command("paper.library.put", paper, command_id).unwrap();
+        }
+    };
+    for index in 0..SEEDS.len() {
+        put_paper(index, text, &format!("seed-paper-{index}"));
+    }
+    let rejected = |digest: &str, seeds: Value, id: &str| {
+        let task = format!("research-{digest}");
+        let payload = json!({"namespace":"research.runs.v1","key":format!("1:{task}"),"user_id":1,
+        "expected_version":"research-discovery-birth/v1","research_birth":{
+          "direction":"Compare toy methods","lang":"en","n_ideas":6,"seed_arxiv_ids":seeds,
+          "conversation_id":"research-conversation","source_tool":digest,"model":"fixture","primary_judges":2
+        }});
+        assert!(command("record.put", payload, id).is_err());
+        for (namespace, key) in [
+            ("research.runs.v1", format!("1:{task}")),
+            (
+                "research.model_budget_bindings.v1",
+                format!("1:{:x}", Sha256::digest(task.as_bytes())),
+            ),
+        ] {
+            assert!(query("record.get", json!({"namespace":namespace,"key":key})).is_null());
+        }
+    };
+    rejected(
+        &"a".repeat(64),
+        json!(["2210.00001", "2210.00002", "2210.00099"]),
+        "unowned-seed",
+    );
+    if let Some(sql) = &sql {
+        sql.execute_fixture_sql("CREATE TRIGGER fail_research_enqueue BEFORE INSERT ON storage_worker_jobs
+            WHEN NEW.task_kind='research-discovery-harvest' BEGIN SELECT RAISE(ABORT, 'forced Research enqueue failure'); END");
+        rejected(&"b".repeat(64), json!(SEEDS), "failed-harvest-job");
+        let index = query(
+            "record.list",
+            json!({"namespace":"research.run_index.v1","prefix":"1:","limit":10}),
+        );
+        assert_eq!(index, json!([]));
+        sql.execute_fixture_sql("DROP TRIGGER fail_research_enqueue");
+    }
+
+    let changed_digest = "c".repeat(64);
+    let changed_task = format!("research-{changed_digest}");
+    let changed_key = format!("1:{changed_task}");
+    let pending = json!({"namespace":"research.runs.v1","key":changed_key,"user_id":1,
+    "expected_version":"research-discovery-birth/v1","research_birth":{
+      "direction":"Compare pinned toy material","lang":"en","n_ideas":6,"seed_arxiv_ids":SEEDS,
+      "conversation_id":"research-conversation","source_tool":changed_digest,"model":"fixture","primary_judges":2
+    }});
+    let accepted = command("record.put", pending.clone(), "pinned-research").unwrap();
+    let dedup = command("record.put", pending, "pinned-research-retry").unwrap();
+    assert_eq!(accepted["task_id"], changed_task);
+    assert_eq!(dedup["job"]["taskId"], accepted["job"]["taskId"]);
+    assert_eq!(dedup["deduped"], true);
+    let changed = text.replacen("Toy", "Two", 1);
+    assert_eq!(changed.len(), text.len());
+    put_paper(0, &changed, "change-only-parsed-bytes");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (seen, captured) = mpsc::channel();
+    let mock = thread::spawn(move || {
+        for first in [true, false] {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut size = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = length.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            seen.send(body).unwrap();
+            let data = if first {
+                let args = json!({"direction":"Compare toy methods","seed_arxiv_ids":SEEDS});
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"research-tool",
+                    "type":"function","function":{"name":"produce_research","arguments":args.to_string()}}]},
+                    "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}})
+            } else {
+                json!({"choices":[{"index":0,"delta":{"content":"Research accepted."},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})
+            };
+            let stream = format!("data: {data}\n\ndata: [DONE]\n\n");
+            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
+        }
+        listener.set_nonblocking(true).unwrap();
+        listener
+    });
+    let server = start_server_at_connection(root.clone(), connection, |_, command| {
+        command
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_PROJECT_PATH");
+    });
+    let state = root.join("data/execution-service.json");
+    let log = root.join("research-birth-resident.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{endpoint}"))
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address: endpoint,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !state.exists() {
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let response = request_with_body(server.address, "POST", "/api/v4/conversations/research-conversation/turns", None,
+        &json!({"commandId":"start-native-research","message":"Start research on the three saved papers",
+            "conversation":{"allowCreate":true},"config":{"model":"fixture"}}).to_string());
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let first = captured
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
+    assert!(first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["function"]["name"] == "produce_research"));
+    let second = captured
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
+    let tool_result = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let tool_result: Value =
+        serde_json::from_str(tool_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(tool_result["ok"], true, "{tool_result}");
+    let task = tool_result["task_id"].as_str().unwrap();
+    let key = format!("1:{task}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let job = query(
+            "worker_job.get",
+            json!({"task_id":format!("research-harvest:1:{task}"),"user_id":1}),
+        );
+        if job["status"] == "succeeded" {
+            break;
+        }
+        assert!(
+            job["status"] != "failed" && Instant::now() < deadline,
+            "{job}: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let changed = query(
+        "record.get",
+        json!({"namespace":"research.runs.v1","key":changed_key}),
+    );
+    assert_eq!(changed["value"]["status"], "error", "{changed}");
+    assert!(changed["value"]["checkpoint"]["stages"]["harvest"].is_null());
+    let run = query(
+        "record.get",
+        json!({"namespace":"research.runs.v1","key":key}),
+    );
+    assert_eq!(run["version"], 2);
+    assert_eq!(run["value"]["status"], "interrupted");
+    assert_eq!(
+        run["value"]["checkpoint"]["native_discovery_plan_v1"]["admission"]["model"],
+        "fixture"
+    );
+    assert_eq!(
+        run["value"]["checkpoint"]["native_discovery_plan_v1"]["admission"]["primary_judges"],
+        2
+    );
+    let harvest = &run["value"]["checkpoint"]["stages"]["harvest"]["artifact"];
+    assert_eq!(harvest["arxiv_ids"], json!(SEEDS));
+    assert_eq!(harvest["cache_hits"], 3);
+    let inputs = &run["value"]["checkpoint"]["native_discovery_plan_v1"]["inputs"];
+    assert_eq!(
+        inputs[0]["parsedTextSha256"],
+        format!(
+            "{:x}",
+            Sha256::digest(text.replacen("Toy", "Two", 1).as_bytes())
+        )
+    );
+    let mut canonical_inputs = inputs.clone();
+    canonical_inputs.sort_all_objects();
+    assert_eq!(
+        harvest["inputs_sha256"],
+        format!(
+            "{:x}",
+            Sha256::digest(canonical_inputs.to_string().as_bytes())
+        )
+    );
+    assert_eq!(harvest["usage"]["total_tokens"], 0);
+    assert!(run["value"]["checkpoint"]["stages"]["survey"].is_null());
+    assert!(run["value"]["checkpoint"]["evaluation_plan_v1"].is_null());
+    let budget_key = format!("1:{:x}", Sha256::digest(task.as_bytes()));
+    let budget = query(
+        "record.get",
+        json!({"namespace":"research.model_budget_bindings.v1","key":budget_key}),
+    );
+    assert_eq!(budget["version"], 1);
+    assert_eq!(
+        budget["value"]["execution_limits"]["max_tokens"],
+        Value::Null
+    );
+    let detail = get(server.address, &format!("/api/v4/research/records/{task}"));
+    assert!(
+        detail.starts_with("HTTP/1.1 200 ")
+            && detail.contains("stage_done")
+            && !detail.contains("native_discovery_plan_v1"),
+        "{detail}"
+    );
+    let index = get(server.address, "/api/v4/research/records");
+    assert!(
+        index.starts_with("HTTP/1.1 200 ") && index.contains(task),
+        "{index}"
+    );
+    assert_eq!(
+        mock.join().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

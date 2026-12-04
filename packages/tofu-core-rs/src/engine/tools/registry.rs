@@ -264,6 +264,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Research (`tofu-research-cli`) ────────────────────────────────────
+        "produce_research" => Some(ToolRoute::Storage),
         "research_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_search",

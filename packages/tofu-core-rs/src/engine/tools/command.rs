@@ -34,8 +34,6 @@ use super::fs_ops::resolve_confined_path;
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 /// Grace window between `SIGTERM` and `SIGKILL` when reaping a process group.
 const REAP_GRACE_MS: u64 = 200;
-/// Command text displayed by the existing prompt event.
-const COMMAND_PREVIEW_CHARS: usize = 300;
 
 /// Exact sensitive variable names withheld from child processes
 /// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
@@ -545,7 +543,7 @@ pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutco
                     let mut lines: Vec<_> = preview.trim_end().lines().rev().take(5).collect();
                     lines.reverse();
                     fields["prompt"] = json!(lines.join("\n"));
-                    fields["command"] = json!(crate::pyjson::py_prefix(&spec.command, COMMAND_PREVIEW_CHARS));
+                    fields["command"] = json!(crate::pyjson::py_prefix(&spec.command, crate::engine::session::ARGUMENT_PREVIEW_CHARS));
                 }
                 publish(kind, fields)
             };

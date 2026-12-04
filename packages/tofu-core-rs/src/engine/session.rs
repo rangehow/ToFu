@@ -63,7 +63,7 @@ use crate::pyjson::{dumps_spaced, py_prefix};
 pub use super::fallback::AUTO_TURN_RETRY_MAX;
 
 /// `_execute._argument_preview`: `json.dumps(args)[:300]`.
-const ARGUMENT_PREVIEW_CHARS: usize = 300;
+pub(crate) const ARGUMENT_PREVIEW_CHARS: usize = 300;
 
 pub struct SessionConfig {
     pub task_id: String,
@@ -913,7 +913,8 @@ impl Loop<'_> {
                 })
                 .collect();
             drop(events);
-            for (kind, mut fields, tool_call_id, ack) in live_events {
+            for (kind, fields, tool_call_id, ack) in live_events {
+                let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
                 fields["roundNum"] = json!(round);
                 fields["toolCallId"] = json!(tool_call_id);
                 self.emit(kind, fields);

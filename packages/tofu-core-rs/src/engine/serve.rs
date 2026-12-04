@@ -1988,7 +1988,12 @@ fn recover_crashed_running_attempt(
 
     // Project authorization names the original physical Attempt. Only the
     // project continuation owner can admit a successor under that grant.
-    if project_dispatch || worker_cancellation_requested(&closed) || ctx.shutdown.load(Ordering::SeqCst)
+    // A second recovery of an explicit checkpoint Continue would need the
+    // paid lineage of more than one source Attempt, so retain its interrupted head.
+    if project_dispatch
+        || config_map.get("_attendedCheckpointContinue") == Some(&Value::Bool(true))
+        || worker_cancellation_requested(&closed)
+        || ctx.shutdown.load(Ordering::SeqCst)
     {
         return;
     }
@@ -2364,8 +2369,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_id: attempt_id.to_owned(),
     };
     let attended_checkpoint = attempt["operation"] == "continue"
-        && attempt_config.get("_checkpointArchiveId").is_some_and(Value::is_string)
-        && attempt_config.get("_conversationExecutionIdentity").is_some_and(|identity| identity["attended"] == true);
+        && attempt_config.get("_attendedCheckpointContinue") == Some(&Value::Bool(true));
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
     let prepared_checkpoint = (attended_checkpoint && has_resume_source)
         .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config));

@@ -14271,7 +14271,9 @@ pub(crate) fn attempt_create(
             "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
         }));
     }
+    accepted_config.remove("_attendedCheckpointContinue");
     if let Some(archive_id) = checkpoint {
+        accepted_config.insert("_attendedCheckpointContinue".to_owned(), Value::Bool(true));
         accepted_config.remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".to_owned(), Value::String(archive_id));
     }

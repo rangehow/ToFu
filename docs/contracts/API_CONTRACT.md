@@ -1102,8 +1102,9 @@ paid usage against the source task log before dispatch. An open model round,
 missing usage receipt, uncertain effect or invalid checkpoint produces a
 terminal refusal before a new model call. Resumed usage includes the
 confirmed source usage. This route covers ordinary interrupted generation
-without an unfinished prose tail; specialized workflow operations retain
-their separate execution boundary.
+without an unfinished prose tail. If its successor also dies, storage retains
+the interruption for review. Specialized workflow operations retain their
+separate execution boundary.
 
 ### 2.16 Content-addressed Paper report start
 

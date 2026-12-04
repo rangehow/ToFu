@@ -1917,7 +1917,9 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             }),
         );
     }
+    accepted_config.shift_remove("_attendedCheckpointContinue");
     if let Some(archive_id) = checkpoint {
+        accepted_config.insert("_attendedCheckpointContinue".into(), Value::Bool(true));
         accepted_config.shift_remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".into(), json!(archive_id));
     }

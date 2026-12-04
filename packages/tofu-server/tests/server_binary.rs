@@ -402,7 +402,7 @@ fn push_socket_does_not_require_an_upstream_bridge() {
     assert!(output.status.success(), "{:?}", output.stderr);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("boot report");
     assert_eq!(report["push"]["socketDoor"], true);
-    assert_eq!(report["push"]["controlRpc"], false);
+    assert_eq!(report["push"]["controlRpc"], true);
 }
 
 #[test]

@@ -232,7 +232,7 @@ impl BootReport {
             "push": {
                 "wakeHub": true,
                 "socketDoor": true,
-                "controlRpc": false,
+                "controlRpc": true,
             },
             "execution": {
                 "available": self.execution.available,

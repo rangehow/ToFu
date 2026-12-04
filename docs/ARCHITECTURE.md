@@ -178,9 +178,11 @@ falls back to `503 execution_host_unavailable` once the native owner is
 composed, and no Python child is spawned. The independent server upgrades
 `/api/push` after authenticating the owner in the front host. The socket
 shares the producers' in-process hub, routes subscriptions by owner and uses
-the native task port for chat aborts. The boot report exposes `controlRpc:
-false`; requests for JSON-RPC methods receive method-not-found until that
-session is composed. Restart/rollback remains with the external `tofu-manager`
+the native task port for chat aborts. The connection's control-RPC session
+serves the allowlisted `project.browse` method through the same directory
+reader as HTTP. The session applies the request, response and deadline
+limits in [the control-RPC contract](../contracts/control_rpc_v1.yaml).
+Restart/rollback remains with the external `tofu-manager`
 supervisor; the process reports `restartSupported: false` instead of acquiring
 manager duties it does not implement.
 

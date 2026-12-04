@@ -34,7 +34,7 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use rpc::{BridgeRpcLane, RpcLane, UnavailableRpcLane};
+use rpc::{BridgeRpcLane, RpcLane};
 use socket::{
     admit, admit_request, serve_socket, websocket_config, AbortTask, Admitted, PushTiming,
     PUSH_PATH,
@@ -50,7 +50,7 @@ pub type PushBody = BoxBody<Bytes, hyper::Error>;
 pub struct PushFrontDoor {
     hub: Arc<PushHub>,
     bridge: Option<Arc<Bridge>>,
-    rpc: Arc<dyn RpcLane>,
+    bridge_rpc: Option<Arc<dyn RpcLane>>,
     timing: PushTiming,
     queue_capacity: usize,
 }
@@ -87,7 +87,7 @@ impl PushFrontDoor {
         Self {
             bridge: Some(Bridge::new(upstream, secret_key, Arc::clone(&hub))),
             hub,
-            rpc: Arc::new(BridgeRpcLane),
+            bridge_rpc: Some(Arc::new(BridgeRpcLane)),
             timing: PushTiming::default(),
             queue_capacity: client::resolve_event_queue_capacity(
                 std::env::var("TOFU_PUSH_EVENT_QUEUE_CAPACITY")
@@ -102,7 +102,7 @@ impl PushFrontDoor {
         Self {
             hub,
             bridge: None,
-            rpc: Arc::new(UnavailableRpcLane),
+            bridge_rpc: None,
             timing: PushTiming::default(),
             queue_capacity: client::resolve_event_queue_capacity(
                 std::env::var("TOFU_PUSH_EVENT_QUEUE_CAPACITY")
@@ -118,7 +118,7 @@ impl PushFrontDoor {
 
     /// Replace the default control-RPC lane.
     pub fn with_rpc_lane(mut self, rpc: Arc<dyn RpcLane>) -> Self {
-        self.rpc = rpc;
+        self.bridge_rpc = Some(rpc);
         self
     }
 
@@ -152,7 +152,7 @@ impl PushFrontDoor {
     }
 
     pub async fn handle(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<PushBody> {
-        let Some(bridge) = &self.bridge else {
+        let (Some(bridge), Some(rpc)) = (&self.bridge, &self.bridge_rpc) else {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         let snapshot = admit_request(request.headers(), request.uri().query(), peer);
@@ -162,7 +162,7 @@ impl PushFrontDoor {
                 return empty(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
             }
         };
-        self.upgrade(request, admitted)
+        self.upgrade(request, admitted, Arc::clone(rpc))
     }
 
     /// The host supplies a validated owner and its permitted task-abort port.
@@ -172,6 +172,7 @@ impl PushFrontDoor {
         owner: i64,
         request_id: String,
         abort_task: Option<AbortTask>,
+        rpc: Arc<dyn RpcLane>,
     ) -> Response<PushBody> {
         if !self.is_native() || owner <= 0 {
             return empty(StatusCode::UNAUTHORIZED);
@@ -204,10 +205,16 @@ impl PushFrontDoor {
                 abort_task,
                 subprotocol,
             },
+            rpc,
         )
     }
 
-    fn upgrade(&self, mut request: Request<Incoming>, admitted: Admitted) -> Response<PushBody> {
+    fn upgrade(
+        &self,
+        mut request: Request<Incoming>,
+        admitted: Admitted,
+        rpc: Arc<dyn RpcLane>,
+    ) -> Response<PushBody> {
         let key = request
             .headers()
             .get("sec-websocket-key")
@@ -230,7 +237,6 @@ impl PushFrontDoor {
         let upgrade = hyper::upgrade::on(&mut request);
         let hub = Arc::clone(&self.hub);
         let bridge = self.bridge.clone();
-        let rpc = Arc::clone(&self.rpc);
         let timing = self.timing;
         tokio::spawn(async move {
             match upgrade.await {

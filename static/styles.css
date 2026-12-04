@@ -30635,6 +30635,12 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
 
 /* ── 7. Mobile Composer Control Harmony ────────────────────────────────── */
 @media (max-width: 768px) {
+  .input-area .input-actions {
+    column-gap: var(--space-1);
+  }
+  .input-actions > .input-group:has(#submenuConvTools) {
+    flex: none;
+  }
   #presetToggle {
     max-inline-size: min(100%, 150px);
   }

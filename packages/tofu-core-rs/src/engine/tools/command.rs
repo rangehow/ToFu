@@ -778,19 +778,21 @@ mod stdin_tests {
             cancel: cancel.clone(), pid: None,
         }).unwrap();
         let (prompt, prompts) = mpsc::channel();
-        let _events = registry.attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-            prompt.send((kind, fields)).ok()?;
-            let (confirmed, ack) = mpsc::sync_channel(1);
-            confirmed.send(true).ok()?;
-            Some(ack)
-        })).unwrap();
         let spec = CommandSpec {
             command: "printf 'first prompt: '; IFS= read -r reply; printf 'accepted=<%s>\n' \"$reply\"; printf 'second prompt: '; if ! IFS= read -r more; then printf 'EOF received\n'; fi".into(),
             cwd: std::env::temp_dir(), timeout: Some(Duration::from_secs(10)),
             extra_env: Default::default(), owner_user_id: 7, task_id: "t".into(),
             tool_call_id: "call".into(), registry: Some(Arc::clone(&registry)),
         };
-        let child = thread::spawn(move || execute_command(&spec, &cancel));
+        let child = thread::spawn(move || {
+            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
+                prompt.send((kind, fields)).ok()?;
+                let (confirmed, ack) = mpsc::sync_channel(1);
+                confirmed.send(true).ok()?;
+                Some(ack)
+            })).unwrap();
+            execute_command(&spec, &cancel)
+        });
         let (kind, first) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
         assert!(first["prompt"].as_str().unwrap().contains("first prompt"));
@@ -823,11 +825,6 @@ mod stdin_tests {
             cancel: cancel.clone(), pid: None,
         }).unwrap();
         let (prompt, prompts) = mpsc::channel();
-        let _events = registry.attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-            let (confirmed, ack) = mpsc::sync_channel(1);
-            prompt.send((kind, fields, confirmed)).ok()?;
-            Some(ack)
-        })).unwrap();
         let spec = CommandSpec {
             command: "IFS= read -r reply".into(), cwd: std::env::temp_dir(),
             timeout: Some(Duration::from_secs(10)), extra_env: Default::default(),
@@ -835,7 +832,14 @@ mod stdin_tests {
             registry: Some(Arc::clone(&registry)),
         };
         let child_cancel = cancel.clone();
-        let child = thread::spawn(move || execute_command(&spec, &child_cancel));
+        let child = thread::spawn(move || {
+            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
+                let (confirmed, ack) = mpsc::sync_channel(1);
+                prompt.send((kind, fields, confirmed)).ok()?;
+                Some(ack)
+            })).unwrap();
+            execute_command(&spec, &child_cancel)
+        });
         let (kind, request, _pending_publication) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
         cancel.cancel("user_abort");

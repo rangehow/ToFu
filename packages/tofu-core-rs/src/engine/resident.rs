@@ -398,7 +398,7 @@ struct ActiveTurnEntry {
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
     command_rounds: HashMap<String, u32>,
-    command_events: HashMap<String, (String, super::ports::ToolEventPublisher)>,
+    command_events: HashMap<(String, std::thread::ThreadId), (String, super::ports::ToolEventPublisher)>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -455,14 +455,14 @@ pub struct ActiveTurnRegistry {
 pub(crate) struct CommandEventsGuard {
     registry: Arc<ActiveTurnRegistry>,
     task: String,
-    call: String,
+    occurrence: (String, std::thread::ThreadId),
 }
 
 impl Drop for CommandEventsGuard {
     fn drop(&mut self) {
         let mut turns = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(&self.task) {
-            turn.command_events.remove(&self.call);
+            turn.command_events.remove(&self.occurrence);
         }
     }
 }
@@ -581,7 +581,7 @@ impl ActiveTurnRegistry {
     ) -> Option<(String, super::ports::ToolEventPublisher)> {
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
             .filter(|turn| turn.owner_user_id == owner && !turn.conversation_id.is_empty())?
-            .command_events.get(call).cloned()
+            .command_events.get(&(call.to_owned(), std::thread::current().id())).cloned()
     }
 
     pub(crate) fn attach_command_events(
@@ -590,14 +590,15 @@ impl ActiveTurnRegistry {
     ) -> Option<CommandEventsGuard> {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get_mut(task)?;
-        let std::collections::hash_map::Entry::Vacant(slot) = turn.command_events.entry(call.to_owned()) else {
+        let occurrence = (call.to_owned(), std::thread::current().id());
+        let std::collections::hash_map::Entry::Vacant(slot) = turn.command_events.entry(occurrence.clone()) else {
             return None;
         };
         slot.insert((operation_id.to_owned(), publisher));
         Some(CommandEventsGuard {
             registry: Arc::clone(self),
             task: task.to_owned(),
-            call: call.to_owned(),
+            occurrence,
         })
     }
 

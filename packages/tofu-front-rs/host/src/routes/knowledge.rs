@@ -11,8 +11,7 @@
 //! - `GET` / `HEAD` `/api/v4/knowledge/documents/{document_id}/content`
 //! - `DELETE` `/api/v4/knowledge/documents/{document_id}` (unshares `shared`
 //!   docs to `attachment`, or removes `library` docs + files cleanly)
-//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` (raw non-thumbnail
-//!   reads; `?thumbnail=1|true|yes` falls through to Python for Pillow resizing)
+//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` serves the original for asset and preview URLs.
 //!
 //! Intentionally kept proxied to Python:
 //! - `POST /api/v4/knowledge/documents` (multipart ingest, PDF/OOXML/OCR/HTML parsing)
@@ -278,10 +277,7 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            handle_asset(
-                routes, method, path, &asset_id, query, principal, request_id,
-            )
-            .await
+            Some(handle_asset(routes, method, path, &asset_id, principal, request_id).await)
         }
     }
 }
@@ -653,19 +649,11 @@ async fn handle_asset(
     method: &Method,
     path: &str,
     asset_id: &str,
-    query: Option<&str>,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
-    // Thumbnail generation uses Pillow in Python; proxy cleanly when requested.
-    if let Some(thumb) = query_param(query, "thumbnail") {
-        if matches!(thumb.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
-            return None;
-        }
-    }
-
+) -> Response<BoxBody> {
     let Some(owner) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
 
     let mut payload = Map::new();
@@ -674,16 +662,16 @@ async fn handle_asset(
 
     let raw = match routes.query("knowledge.asset.get", payload).await {
         Ok(value) => value,
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
     let Some(row) = raw.as_object() else {
-        return Some(v4_not_found(
+        return v4_not_found(
             method,
             "Knowledge asset not found",
             path,
             request_id,
-        ));
+        );
     };
     let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("").to_owned();
     let data_dir = routes.data_dir().to_path_buf();
@@ -700,12 +688,12 @@ async fn handle_asset(
     let (len, bytes) = match result {
         Ok(Ok(original)) => original,
         _ => {
-            return Some(v4_not_found(
+            return v4_not_found(
                 method,
                 "Knowledge asset not found",
                 path,
                 request_id,
-            ));
+            );
         }
     };
 
@@ -730,7 +718,7 @@ async fn handle_asset(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
-    Some(response)
+    response
 }
 
 // ── Knowledge writes & lexical search ──────────────────────────────────

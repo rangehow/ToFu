@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-use super::{audio_cues::sha256_file, gates, srt, subtitle};
+use super::{audio_cues::sha256_file, gates, srt, subtitle, subtitle_publication::SourceState};
 
 const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
 
@@ -16,6 +16,9 @@ pub struct SubtitleRevision {
     pub style: PathBuf,
     pub duration: f64,
     pub media_digest: String,
+    pub(super) source: SourceState,
+    pub(super) style_digest: String,
+    pub(super) owner: u64,
 }
 
 pub struct SubtitleRevisionRequest<'a> {
@@ -45,18 +48,8 @@ pub fn prepare_subtitle_revision(
             "subtitle candidates must stay in the owned job directory",
         ));
     }
-    let manifest: Value = serde_json::from_slice(&fs::read(owned_input(&job, "job.json")?)?)?;
-    let owner = manifest["user_id"].as_u64().or_else(|| {
-        manifest["user_id"]
-            .as_str()
-            .and_then(|value| value.trim().parse().ok())
-    });
-    if request.owner_user_id == 0 || owner != Some(request.owner_user_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "motion job not found",
-        ));
-    }
+    let manifest = owned_manifest(&job, request.owner_user_id)?;
+    let source = SourceState::capture(&job)?;
     if !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
         || manifest["burn_in"] != true
     {
@@ -163,6 +156,9 @@ pub fn prepare_subtitle_revision(
             media,
             style,
             media_digest,
+            source,
+            style_digest: sha256_file(&stage.join("subtitle_style.json"))?,
+            owner: request.owner_user_id,
             duration: verified["duration"].as_f64().unwrap_or(duration),
         })
     })();
@@ -170,6 +166,22 @@ pub fn prepare_subtitle_revision(
         let _ = fs::remove_dir_all(request.candidate_dir);
     }
     result
+}
+
+pub(super) fn owned_manifest(job: &Path, owner_id: u64) -> io::Result<Value> {
+    let manifest: Value = serde_json::from_slice(&fs::read(owned_input(job, "job.json")?)?)?;
+    let owner = manifest["user_id"].as_u64().or_else(|| {
+        manifest["user_id"]
+            .as_str()
+            .and_then(|value| value.trim().parse().ok())
+    });
+    if owner_id == 0 || owner != Some(owner_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion job not found",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn owned_input(job: &Path, name: &str) -> io::Result<PathBuf> {

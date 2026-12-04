@@ -65,11 +65,25 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>) {
         let payload: Value = serde_json::from_slice(&request.payload).unwrap_or(Value::Null);
         seen.lock()
             .unwrap()
-            .push((request.operation.clone(), payload));
+            .push((request.operation.clone(), payload.clone()));
         let answer = match request.operation.as_str() {
             "credential.exists" => json!({"exists": false}),
-            "credential.validate" => Value::Null,
+            "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
             "credential.touch" => json!({"ok": true}),
+            "scheduler.task.get" => match payload["task_id"].as_str() {
+                Some("scheduled") => json!({
+                    "task_type": "agent", "target_conv_id": "conversation",
+                    "tools_config": {"search": true},
+                }),
+                Some("command") => json!({"task_type": "command"}),
+                _ => Value::Null,
+            },
+            "conversation.get" => json!({
+                "metadata": {"rev": 7, "settings": {"model": "gpt-4.1"}},
+            }),
+            "scheduler.task.update" => json!({
+                "outcome": "started", "execution_task_id": "resident-task",
+            }),
             other => json!({"ok": true, "operation": other}),
         };
         let response = Message::Response(Response {
@@ -139,6 +153,7 @@ fn start_server(name: &str, authority_port: u16) -> RunningServer {
         .env("TOFU_DATA_DIR", &data_dir)
         .env("TOFU_STORAGE_CONNECTION_FILE", &connection)
         .env("TOFUDB_OWNER_ID", "1")
+        .env("TOFU_AUTH_MODE", "open")
         .env("HOME", &root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -197,19 +212,90 @@ fn start_server(name: &str, authority_port: u16) -> RunningServer {
 }
 
 fn get(address: SocketAddr, path: &str) -> String {
+    request(address, "GET", path)
+}
+
+fn request(address: SocketAddr, method: &str, path: &str) -> String {
+    request_with_token(address, method, path, None)
+}
+
+fn request_with_token(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+) -> String {
     let mut stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
+        .write_all(format!(
+            "{method} {path} HTTP/1.1\r\nHost: test\r\n{authorization}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ).as_bytes())
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     String::from_utf8_lossy(&response).into_owned()
+}
+
+#[test]
+fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
+    let authority = fake_authority();
+    let server = start_server("licensing", authority.port);
+    for (method, path, status) in [
+        ("GET", "/api/v4/licensing/status", 200),
+        ("GET", "/api/v4/licensing/admin/overview", 200),
+        ("GET", "/api/v4/licensing/admin/mint", 405),
+    ] {
+        let response = request(server.address, method, path);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+    }
+    let denied = request_with_token(
+        server.address,
+        "GET",
+        "/api/v4/licensing/admin/overview",
+        Some("tofu_live_licensing_reader"),
+    );
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+}
+
+#[test]
+fn scheduler_manual_trigger_reaches_the_authority_through_the_standalone_server() {
+    let authority = fake_authority();
+    let server = start_server("scheduler-trigger", authority.port);
+    for (task, status) in [("missing", 404), ("command", 400), ("scheduled", 200)] {
+        let path = format!("/api/v4/scheduler/tasks/{task}/trigger");
+        let response = request(server.address, "POST", &path);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        if status == 200 {
+            assert!(
+                response.contains("\"execution_task_id\":\"resident-task\""),
+                "{response}"
+            );
+        }
+    }
+    let seen = authority.seen.lock().unwrap();
+    let mut writes = seen.iter().filter(|(op, _)| op == "scheduler.task.update");
+    let (_, payload) = writes.next().expect("manual delivery reached storage");
+    assert!(writes.next().is_none());
+    assert_eq!(payload["user_id"], 1);
+    assert_eq!(payload["task_id"], "scheduled");
+    let delivery = &payload["manual_delivery"];
+    assert_eq!(delivery["target"], "conversation");
+    assert_eq!(delivery["expected_revision"], 7);
+    assert_eq!(delivery["tools_config"], json!({"search": true}));
+    assert_eq!(delivery["config"]["model"], "gpt-4.1");
 }
 
 fn process_children(pid: u32) -> Vec<(u32, String)> {

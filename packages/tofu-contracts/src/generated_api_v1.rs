@@ -23,7 +23,7 @@ pub struct Operation {
     pub method: &'static str,
     /// OpenAPI path; `None` for registered routes outside the published surface.
     pub path: Option<&'static str>,
-    /// Framework rule of the serving Python handler (`<int:id>` converters).
+    /// Registered route rule, including converters such as `<int:id>`.
     pub rule: &'static str,
     pub operation_id: Option<&'static str>,
     pub transport: Transport,
@@ -5160,6 +5160,246 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/knowledge.py",
         handler: "knowledge_settings_v1",
+    },
+    Operation {
+        method: "DELETE",
+        path: Some("/api/v4/licensing/activate"),
+        rule: "/api/v4/licensing/activate",
+        operation_id: Some("licensing_deactivate"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_deactivate",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/activate"),
+        rule: "/api/v4/licensing/activate",
+        operation_id: Some("licensing_activate"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_activate",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/admin/init-key"),
+        rule: "/api/v4/licensing/admin/init-key",
+        operation_id: Some("licensing_admin_init_key"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_admin_init_key",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/admin/mint"),
+        rule: "/api/v4/licensing/admin/mint",
+        operation_id: Some("licensing_admin_mint"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_admin_mint",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/admin/overview"),
+        rule: "/api/v4/licensing/admin/overview",
+        operation_id: Some("licensing_admin_overview"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_admin_overview",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/admin/revoke"),
+        rule: "/api/v4/licensing/admin/revoke",
+        operation_id: Some("licensing_admin_revoke"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_admin_set_revoked",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/admin/unrevoke"),
+        rule: "/api/v4/licensing/admin/unrevoke",
+        operation_id: Some("licensing_admin_unrevoke"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_admin_set_revoked",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/certificate"),
+        rule: "/api/v4/licensing/certificate",
+        operation_id: Some("licensing_certificate"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_certificate",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/check"),
+        rule: "/api/v4/licensing/check",
+        operation_id: Some("licensing_check"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_check",
+    },
+    Operation {
+        method: "DELETE",
+        path: Some("/api/v4/licensing/devices"),
+        rule: "/api/v4/licensing/devices",
+        operation_id: Some("licensing_revoke_device"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_revoke_device",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/devices"),
+        rule: "/api/v4/licensing/devices",
+        operation_id: Some("licensing_list_devices"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_list_devices",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/devices"),
+        rule: "/api/v4/licensing/devices",
+        operation_id: Some("licensing_register_device"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_register_device",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/licensing/export-gate"),
+        rule: "/api/v4/licensing/export-gate",
+        operation_id: Some("licensing_export_gate"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_export_gate",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/ledger"),
+        rule: "/api/v4/licensing/ledger",
+        operation_id: Some("licensing_ledger"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_ledger",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/licensing/status"),
+        rule: "/api/v4/licensing/status",
+        operation_id: Some("licensing_status"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some(""),
+        public: Some(false),
+        required_scopes: Some(&[]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
+        handler: "handle_status",
     },
     Operation {
         method: "GET",
@@ -25387,6 +25627,51 @@ pub type ApiV1CapabilitiesV4SystemPromptBlocks3GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/system-prompt/blocks`.
 pub type ApiV1CapabilitiesV4SystemPromptBlocks3GetResponseN500 = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/status`.
+pub type LicensingStatusResponseDefault = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/check`.
+pub type LicensingCheckResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/activate`.
+pub type LicensingActivateResponseDefault = Problem;
+
+/// `default` JSON response of `DELETE /api/v4/licensing/activate`.
+pub type LicensingDeactivateResponseDefault = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/devices`.
+pub type LicensingListDevicesResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/devices`.
+pub type LicensingRegisterDeviceResponseDefault = Problem;
+
+/// `default` JSON response of `DELETE /api/v4/licensing/devices`.
+pub type LicensingRevokeDeviceResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/export-gate`.
+pub type LicensingExportGateResponseDefault = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/ledger`.
+pub type LicensingLedgerResponseDefault = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/certificate`.
+pub type LicensingCertificateResponseDefault = Problem;
+
+/// `default` JSON response of `GET /api/v4/licensing/admin/overview`.
+pub type LicensingAdminOverviewResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/admin/init-key`.
+pub type LicensingAdminInitKeyResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/admin/mint`.
+pub type LicensingAdminMintResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/admin/revoke`.
+pub type LicensingAdminRevokeResponseDefault = Problem;
+
+/// `default` JSON response of `POST /api/v4/licensing/admin/unrevoke`.
+pub type LicensingAdminUnrevokeResponseDefault = Problem;
 
 /// `200` JSON response of `GET /api/v4/keys/whoami`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

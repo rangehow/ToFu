@@ -1,7 +1,19 @@
 //! Tests the real native process, paired poll, raw HTTP stream, storage CAS,
 //! and rollback against isolated directories.
 use super::*;
-use std::{process::Stdio, time::Duration};
+use std::{
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+struct FixtureNode(Child);
+
+impl Drop for FixtureNode {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
@@ -110,21 +122,22 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
 
     let log_path = scratch.path().join("native-node.log");
     let log = std::fs::File::create(&log_path).unwrap();
-    let mut node = tokio::process::Command::new(binary)
-        .env("TOFU_DESKTOP_CONFIG", &node_config)
-        .args([
-            "--server",
-            &format!("http://{address}"),
-            "--bridge-token",
-            "fixture-bridge-token",
-            "--allow-write",
-        ])
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut node = FixtureNode(
+        Command::new(binary)
+            .env("TOFU_DESKTOP_CONFIG", &node_config)
+            .args([
+                "--server",
+                &format!("http://{address}"),
+                "--bridge-token",
+                "fixture-bridge-token",
+                "--allow-write",
+            ])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -142,7 +155,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             if ready {
                 break;
             }
-            assert!(node.try_wait().unwrap().is_none(), "Native client exited");
+            assert!(node.0.try_wait().unwrap().is_none(), "Native client exited");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -259,7 +272,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         payload
     );
 
-    node.kill().await.unwrap();
+    drop(node);
     let _ = shutdown.send(());
     let _ = server.await;
 }

@@ -1050,6 +1050,12 @@ work. The worker job carries the admitted owner and tenant. Project and Worker
 bindings, external runtimes, media inputs, and active-lane injection have
 separate admission rules.
 
+The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
+the same authority while a resident job is queued or running. The reference
+view defers eligible settled tool results behind owner- and revision-bound
+URLs, preserves live projection data for replay, and omits the provider-only
+fields also omitted by the browser event stream.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

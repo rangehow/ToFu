@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
 use super::context::{
-    enforce_context_before_round_with_usage, maybe_offload_large_tool_result, ArtifactOffloadPort,
+    enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
     ContextBudgetConfig, ContextEnforcement, DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
@@ -298,7 +298,7 @@ impl Loop<'_> {
             if let Some(ref budget_cfg) = self.runtime.context_budget {
                 let active_model = self.fallback.model_for_request(false).to_owned();
                 let mut summary_usage = None;
-                let enforcement = enforce_context_before_round_with_usage(
+                let enforcement = enforce_context_before_round(
                     budget_cfg,
                     &active_model,
                     round,

@@ -292,32 +292,10 @@ pub enum ContextEnforcement {
 
 /// Enforce context admission budget on `messages` before dispatching round `round_num`.
 /// Performs automatic L2 summary compaction when over ceiling and archives the
-/// original history durably before adopting the compacted view.
+/// original history durably before adopting the compacted view. Reports the
+/// provider's usage even when the summary cannot be adopted.
 #[allow(clippy::too_many_arguments)]
 pub fn enforce_context_before_round(
-    cfg: &ContextBudgetConfig,
-    model: &str,
-    round_num: u32,
-    messages: &mut Vec<Message>,
-    provider: &dyn ProviderPort,
-    store: &dyn DurableStore,
-    cancel: &CancelToken,
-) -> ContextEnforcement {
-    enforce_context_before_round_with_usage(
-        cfg,
-        model,
-        round_num,
-        messages,
-        provider,
-        store,
-        cancel,
-        &mut None,
-    )
-}
-
-/// Return the provider's reported usage even when a summary cannot be adopted.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn enforce_context_before_round_with_usage(
     cfg: &ContextBudgetConfig,
     model: &str,
     round_num: u32,

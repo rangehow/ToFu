@@ -1,8 +1,6 @@
 //! Detached owner-scoped model flights for My Day goal decomposition.
 
-use super::{
-    cas_update_goal, get_goal_row, load_newest_dispatch_rows, project_unlinked_goal_view, GoalError,
-};
+use super::{cas_update_goal, get_goal_row, load_newest_dispatch_rows, GoalError};
 use crate::auth::AuthContext;
 use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarget};
 use crate::routes::llm_live::auxiliary_chat_text;
@@ -15,7 +13,7 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tofu_business_domains::myday::{dispatch, MyDayState};
+use tofu_business_domains::myday::{dispatch, goal_view, MyDayState};
 use tofu_knowledge_studio::daily_report::llm::extract_json;
 use tokio::sync::watch;
 
@@ -178,7 +176,7 @@ async fn run(routes: &NativeRoutes, (owner, tenant, goal_id): &Key) -> Completio
     if updated.get("text") != goal.get("text") || updated.get("link") != goal.get("link") {
         return Err(Failure::Stale);
     }
-    Ok(project_unlinked_goal_view(&updated))
+    Ok(goal_view(&Value::Object(updated), None, false))
 }
 
 fn call(operation: &str, payload: &Value) -> Result<Value, Failure> {

@@ -154,6 +154,33 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
 
     if action == Action::RemoveNode {
         let remove = format!("/api/v4/desktop/nodes/{NODE}");
+        let client = if let Some(sidecar) = &sql {
+            sidecar.client(&storage)
+        } else {
+            native.as_ref().unwrap().client()
+        };
+        let stale = json!({
+            "namespace":"desktop.pairing.v1", "user_id":OWNER_ID,
+            "native_desktop_token_detach":{
+                "credential_id":active_id, "tenant":"", "removal":{"node_id":NODE,"version":1}
+            },
+        });
+        let failure = client
+            .command(
+                "record.put",
+                stale.as_object(),
+                Some("remove-stale-node-witness"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "database_conflict");
+        drop(client);
+        assert!(poll(&app, active_token, 200).get("node").is_none());
+        assert_eq!(
+            poll(&app, pending_token, 200)["node"]["fingerprint"],
+            pending["fingerprint"]
+        );
+
         if let Some(sidecar) = &sql {
             let write_schema = |statement: &str| {
                 sidecar
@@ -254,6 +281,31 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         assert!(stored_policy["value"]["defaults"]["server"].is_null());
         assert_eq!(stored_policy["value"]["ceilings"][OTHER_NODE], ceiling);
         assert_eq!(stored_policy["value"]["defaults"]["computer"], OTHER_NODE);
+        if action == Action::RemoveNode {
+            let rejected = pair(&app, "A first pairing to reject");
+            let rejected_id = rejected["id"].as_str().unwrap();
+            let rejected_token = rejected["token"].as_str().unwrap();
+            assert_eq!(
+                poll(&app, rejected_token, 200)["node"]["state"],
+                "pending_confirmation"
+            );
+            let rejection = app.request(
+                "POST",
+                &format!("/api/v4/desktop/nodes/{NODE}/reject"),
+                OWNER_TOKEN,
+                Some(json!({})),
+                200,
+            );
+            assert_eq!(rejection["data"]["state"], "removed");
+            assert_eq!(
+                rejection["data"]["revoked_credentials"],
+                json!([rejected_id])
+            );
+            assert_eq!(rejection["data"]["disconnected"], json!([]));
+            poll(&app, rejected_token, 401);
+            assert!(node().is_null());
+            assert!(binding(rejected_id).is_null());
+        }
     } else {
         assert_eq!(node()["state"], "active");
         assert_eq!(node()["credentialId"], active_id);

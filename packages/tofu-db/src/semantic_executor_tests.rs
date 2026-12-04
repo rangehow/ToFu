@@ -15958,6 +15958,79 @@
     }
 
     #[test]
+    fn manual_turn_compaction_finalizes_only_its_owned_pending_archive() {
+        let vfs = prepared_vfs();
+        let mut database = seeded_turn_compaction_database(vfs.clone());
+        let conversation = "fault-compact-conversation";
+        let view = request("conversation.get", 11, json!({
+            "conv_id": conversation, "user_id": 11
+        }), None);
+        let before = execute(&mut database, &view, 1_300).unwrap();
+        let other = "separate-compaction-conversation";
+        execute(&mut database, &request("conversation.create", 11, json!({
+            "conv_id":other, "user_id":11,
+        }), Some("other-compaction-conv")), 1_301).unwrap();
+        for (archive_id, conv_id) in [("manual-other", other), ("manual-owned", conversation)] {
+            let create = request("compaction_archive.create", 11, json!({
+                "archive_id": archive_id,
+                "conversation_id": conv_id,
+                "user_id": 11,
+                "trigger": "manual",
+                "messages": before["messages"],
+                "receipt": {"status":"pending","sourceConversationRevision":3}
+            }), Some(archive_id));
+            execute(&mut database, &create, 1_400).unwrap();
+        }
+        let archive_view = |archive_id, conv_id| request("compaction_archive.get", 11, json!({
+            "archive_id": archive_id, "conversation_id": conv_id, "user_id":11,
+            "include_post_messages": true,
+        }), None);
+        let manual = |archive_id, revision, receipt_complete: bool, command_id: &str| {
+            let mut command = turn_compaction_fault_request();
+            let mut payload: Value = serde_json::from_slice(&command.payload).unwrap();
+            payload["expected_conversation_revision"] = json!(revision);
+            payload["summary_projection"]["compaction"] =
+                json!({"blockId":"compaction", "archiveId":archive_id, "trigger":"manual"});
+            payload["manual_archive"] = json!({
+                "summary": "folded history",
+                "tokens_after": 7,
+                "receipt": {"status":"completed","trigger":"manual","summary":{
+                    "complete":receipt_complete, "accepted":true
+                }},
+                "post_messages": [{"role":"assistant","content":"folded history"},
+                    {"role":"user","content":"retained"}]
+            });
+            command.payload = serde_json::to_vec(&payload).unwrap();
+            command.command_id = Some(command_id.to_owned());
+            command
+        };
+        let pending = execute(&mut database, &archive_view("manual-owned", conversation), 1_500).unwrap();
+        let foreign = execute(&mut database, &archive_view("manual-other", other), 1_500).unwrap();
+        let wrong_archive = manual("manual-other", 3, true, "wrong-manual-archive");
+        assert_eq!(execute(&mut database, &wrong_archive, 1_601).unwrap_err().code(), "database_conflict");
+        let stale = manual("manual-owned", 2, true, "stale-manual-archive");
+        assert_eq!(execute(&mut database, &stale, 1_602).unwrap()["applied"], false);
+        let truncated = manual("manual-owned", 3, false, "incomplete-manual-archive");
+        assert_eq!(execute(&mut database, &truncated, 1_603).unwrap_err().code(), "database_protocol_error");
+        assert_eq!(execute(&mut database, &view, 1_604).unwrap(), before);
+        assert_eq!(execute(&mut database, &archive_view("manual-other", other), 1_605).unwrap(), foreign);
+        assert_eq!(execute(&mut database, &archive_view("manual-owned", conversation), 1_606).unwrap(), pending);
+
+        let accepted = manual("manual-owned", 3, true, "accepted-manual-archive");
+        let result = execute(&mut database, &accepted, 1_700).unwrap();
+        assert_eq!(result["applied"], true);
+        assert_eq!(result["conversationRevision"], 4);
+        assert_eq!(execute(&mut database, &accepted, 1_701).unwrap(), result);
+        drop(database);
+        let mut recovered =
+            AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+        let published = execute(&mut recovered, &archive_view("manual-owned", conversation), 1_800).unwrap();
+        assert_eq!(published["archive"]["receipt"]["status"], "completed");
+        assert_eq!(published["postMessages"][0]["content"], "folded history");
+        assert_eq!(execute(&mut recovered, &view, 1_801).unwrap()["metadata"]["rev"], 4);
+    }
+
+    #[test]
     fn every_turn_compaction_commit_fault_recovers_one_complete_graph() {
         let command = turn_compaction_fault_request();
         let baseline_vfs = prepared_vfs();

@@ -5110,6 +5110,11 @@ impl TransactionIr {
                         .checked_add(request.conversation_id.len())
                         .and_then(|bytes| bytes.checked_add(request.summary_turn_id.len()))
                         .and_then(|bytes| bytes.checked_add(request.summary_projection_json.len()))
+                        .and_then(|bytes| {
+                            bytes.checked_add(
+                                request.manual_archive_json.as_ref().map_or(0, Vec::len),
+                            )
+                        })
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
                         })?;

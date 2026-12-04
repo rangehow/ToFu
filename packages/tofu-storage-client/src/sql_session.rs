@@ -96,6 +96,7 @@ impl SessionConnector for SqlConnector {
             orchestration_checklist_role: false,
             orchestration_first_edge_checklist: false,
             orchestration_control_recovery: false,
+            orchestration_human_gate: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -147,6 +148,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1;
         session.orchestration_control_recovery = session.orchestration_role_execution
             && health["ownerScopedOrchestrationControlRecovery"] == 1;
+        session.orchestration_human_gate = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationHumanGate"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -167,6 +170,7 @@ struct SqlSession {
     orchestration_checklist_role: bool,
     orchestration_first_edge_checklist: bool,
     orchestration_control_recovery: bool,
+    orchestration_human_gate: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -419,6 +423,11 @@ impl SessionTransport for SqlSession {
         if control_recovery && !self.orchestration_control_recovery {
             return Ok(refusal("database_unsupported", "SQL Sidecar deterministic orchestration recovery is unavailable"));
         }
+        let human_decision = operation == "orchestration.run.update_status"
+            && payload.contains_key("native_human_gate_decision");
+        if human_decision && !self.orchestration_human_gate {
+            return Ok(refusal("database_unsupported", "SQL Sidecar durable human decisions are unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
@@ -438,7 +447,7 @@ impl SessionTransport for SqlSession {
             "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
                 || payload.contains_key("native_text_role_finish")
                 || payload.contains_key("native_text_role_stop")
-                || control_recovery => Some("command"),
+                || control_recovery || human_decision => Some("command"),
             "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,

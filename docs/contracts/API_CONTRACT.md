@@ -1521,6 +1521,9 @@ owned inline Markdown, HTML and SVG under a safe attachment filename with
 Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
 `GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
 inert text after checking the current conversation owner.
+`GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
+only PDF. The Rust handler returns `503 pdf_render_failed` while the isolated
+browser rendering worker is unavailable.
 Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
 origin conversation; download reads decode the same snapshot, never its source path.
 No dependency fetching, directory hosting, storage migration or second lifecycle

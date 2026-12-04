@@ -1332,6 +1332,7 @@ fn scan_owner_assets(
     Ok(assets)
 }
 
+#[derive(Default)]
 struct AssetCounts {
     total: u64,
     pending: u64,
@@ -1902,6 +1903,7 @@ pub enum KnowledgeRequest {
     },
     DocumentDelete {
         document_id: String,
+        expected_scope: Option<String>,
     },
     SettingsGet,
     SettingsPatch {
@@ -1982,12 +1984,19 @@ impl KnowledgeRequest {
             | Self::EnrichmentActivity
             | Self::OwnerClear => 0,
             Self::DocumentGet { document_id }
-            | Self::DocumentMetadata { document_id }
-            | Self::DocumentDelete { document_id, .. } => {
+            | Self::DocumentMetadata { document_id } => {
                 if !valid_document_id(document_id) {
                     return Err(invalid_input("invalid knowledge document identity"));
                 }
                 document_id.len()
+            }
+            Self::DocumentDelete { document_id, expected_scope } => {
+                if !valid_document_id(document_id)
+                    || expected_scope.as_deref().is_some_and(|scope| !DOCUMENT_SCOPES.contains(&scope))
+                {
+                    return Err(invalid_input("invalid knowledge document delete condition"));
+                }
+                document_id.len() + expected_scope.as_ref().map_or(0, String::len)
             }
             Self::DocumentAssets {
                 document_id,
@@ -2544,10 +2553,37 @@ fn document_replace(
     encode_response(&response).map(Some)
 }
 
+/// Resolve and retain attended document input in the owning Turn transaction.
+pub(crate) fn retain_turn_documents(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attachments: &Value,
+    now_unix_ms: u64,
+) -> io::Result<Vec<Value>> {
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
+
+    let ids = submitted_document_ids(attachments).map_err(invalid_input)?;
+    let unavailable = || crate::semantic_executor::conflict_fence(
+        "A submitted document attachment is unavailable",
+    );
+    ids.into_iter().map(|id| {
+        let record = read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
+        let projection = document_projection(id, &metadata_json(&record, &AssetCounts::default()))
+            .ok_or_else(unavailable)?;
+        if record.scope == "draft" {
+            document_patch(database, transaction, id, Some("attachment"), None, now_unix_ms)?
+                .ok_or_else(unavailable)?;
+        }
+        Ok(projection)
+    }).collect()
+}
+
 fn document_delete(
+
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     document_id: &str,
+    expected_scope: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let Some(record) = read_document_record(database, transaction, document_id)? else {
         return encode_response(&json!({
@@ -2555,6 +2591,9 @@ fn document_delete(
             "document": Value::Null,
         }));
     };
+    if expected_scope.is_some_and(|scope| scope != record.scope) {
+        return encode_response(&json!({"deleted": false, "scope_mismatch": true}));
+    }
     let counts = document_asset_counts(database, transaction, document_id)?;
     let assets = list_document_assets(database, transaction, document_id)?;
     let mut document = metadata_json(&record, &counts);
@@ -3360,8 +3399,8 @@ pub(crate) fn execute(
             document,
             now_unix_ms,
         } => document_replace(database, transaction, document, *now_unix_ms),
-        KnowledgeRequest::DocumentDelete { document_id } => {
-            document_delete(database, transaction, document_id).map(Some)
+        KnowledgeRequest::DocumentDelete { document_id, expected_scope } => {
+            document_delete(database, transaction, document_id, expected_scope.as_deref()).map(Some)
         }
         KnowledgeRequest::SettingsGet => settings_get(database, transaction).map(Some),
         KnowledgeRequest::SettingsPatch {

@@ -8,6 +8,7 @@ use tofu_conversation_sync::command_policy::{
     plan_create_turn_phase2, validate_create_turn_input,
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
+use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -76,7 +77,7 @@ struct TextInput<'a> {
     text: &'a str,
     quotes: Option<&'a Value>,
     references: Option<&'a Value>,
-}
+    attachments: Option<&'a Value>,}
 
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
@@ -87,15 +88,15 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         _ => return None,
     };
     if let Some(text) = input.as_str() {
-        return Some(TextInput { text, quotes: None, references: None });
+        return Some(TextInput { text, quotes: None, references: None, attachments: None });
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
             "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx"
-            | "replyQuotes" | "convRefs" => false,
+            | "replyQuotes" | "convRefs" | "attachments" => false,
             "role" => value != "user",
             "type" => value != "text" && value != "message",
-            "images" | "attachments" | "pdfTexts" | "videos" => {
+            "images" | "pdfTexts" | "videos" => {
                 meaningful(value)
             }
             _ => true,
@@ -106,6 +107,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             text: input.get(content_key).and_then(Value::as_str)?,
             quotes: input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
             references: input.get("convRefs").filter(|refs| !refs.is_null()),
+            attachments: input.get("attachments"),
         })
     }
 }
@@ -189,12 +191,27 @@ pub(super) fn scoped_tenant(
         .ok_or(AdmissionError::Unavailable)
 }
 
+/// The SQLite transport binds the owner and cannot assert a tenant.
+pub(super) fn attended_tenant(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+) -> Result<Option<String>, AdmissionError> {
+    if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        if u64::try_from(owner).ok() != Some(bound_owner) || principal.tenant_id.is_some() {
+            return Err(AdmissionError::TenantMismatch);
+        }
+        return Ok(None);
+    }
+    scoped_tenant(routes, principal).map(Some)
+}
+
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
     principal: &AuthContext,
     owner: i64,
     conversation_id: &str,
-    tenant: &str,
+    tenant: Option<&str>,
     config: &Map<String, Value>,
     stored_settings: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, AdmissionError> {
@@ -267,7 +284,7 @@ pub(super) fn ordinary_config(
         owner,
         "user",
         &subject_id,
-        Some(tenant),
+        tenant,
         &[],
         false,
     ) {
@@ -280,7 +297,7 @@ pub(super) fn ordinary_config(
     };
     let tenant_root = root
         .join("conversation-tenants")
-        .join(sha256_hex(tenant.as_bytes()));
+        .join(sha256_hex(tenant.unwrap_or_default().as_bytes()));
     let resolved = match resolve_workspace_config(
         &identity,
         conversation_id,
@@ -372,13 +389,23 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some(TextInput { text, quotes, references }) = text_input(&parsed) else {
+    let Some(TextInput { text, quotes, references, attachments }) = text_input(&parsed) else {
         return unsupported("Only ordinary text Turns are available here");
     };
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
         return bad_request("replyQuotes must be an array of strings");
     }
-    let tenant = match scoped_tenant(routes, principal) {
+    let attachments = attachments.unwrap_or(&Value::Null);
+    if attachments.as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| entry["kind"].is_string() && entry["kind"] != "document")
+    }) {
+        return unsupported("This attachment requires its declared execution owner");
+    }
+    let attachment_ids = match submitted_document_ids(attachments) {
+        Ok(ids) => ids,
+        Err(message) => return bad_request(message),
+    };
+    let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
     };
@@ -445,15 +472,17 @@ pub(super) async fn submit(
         Ok(references) => references,
         Err(error) => return error.response(method, path, request_id),
     };
-    if text.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty) {
-        return bad_request("A message or conversation reference is required");
+    if text.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
+        && attachment_ids.is_empty()
+    {
+        return bad_request("A message, document attachment or conversation reference is required");
     }
     let mut config = match ordinary_config(
         routes,
         principal,
         owner,
         conversation_id,
-        &tenant,
+        tenant.as_deref(),
         config,
         stored_settings,
     ) {
@@ -509,6 +538,11 @@ pub(super) async fn submit(
     }
     if let Some(references) = references.filter(|references| !references.is_empty()) {
         input_projection["convRefs"] = Value::Array(references);
+    }
+    if !attachment_ids.is_empty() {
+        input_projection["attachments"] = Value::Array(attachment_ids.into_iter().map(|id| {
+            json!({"kind":"document", "attachmentId":id})
+        }).collect());
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
     payload.extend(Map::from_iter([

@@ -39,6 +39,9 @@ struct FakeAuthority {
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
 
+#[path = "support/document_attachments.rs"]
+mod document_attachments;
+
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
     operation: &str,
@@ -616,6 +619,13 @@ fn serves_a_storage_backed_native_route_without_python_or_server_py() {
 
     let health = get(address, "/api/health");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let (_, body) = health.split_once("\r\n\r\n").unwrap();
+    let health: Value = serde_json::from_str(body).unwrap();
+    let fingerprint = &health["codeFingerprint"];
+    assert_eq!(fingerprint["kind"], "executable");
+    let digest = fingerprint["digest"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
 
     // `/api/v4/auth/mode` is public and its body is built from a real
     // `credential.exists` storage.v2 round trip.

@@ -931,6 +931,7 @@ async fn handle_delete_document(
             routes,
             owner,
             document_id,
+            None,
             headers,
             request_id,
         )

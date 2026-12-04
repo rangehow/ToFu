@@ -2,7 +2,7 @@
 //! and EPUB (`container.xml`, OPF package) documents.
 //!
 //! Strictly iterative (no recursion) so arbitrarily deep or 33+ MiB XML documents
-//! parse in O(n) time without stack overflow.
+//! parse and release in O(n) time without using the call stack for nesting.
 
 use encoding_rs::Encoding;
 
@@ -18,6 +18,18 @@ pub struct XmlElement {
     pub raw_name: String,
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XmlNode>,
+}
+
+impl Drop for XmlElement {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(node) = pending.pop() {
+            if let XmlNode::Element(mut child) = node {
+                // Empty the child before its own destructor runs.
+                pending.append(&mut child.children);
+            }
+        }
+    }
 }
 
 impl XmlElement {
@@ -401,6 +413,22 @@ pub fn parse_xml_str(src: &str) -> Result<XmlElement, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_deeply_nested_documents_on_a_small_thread_stack() {
+        let depth = 16_384;
+        let document = format!("{}text{}", "<span>".repeat(depth), "</span>".repeat(depth));
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let root = parse_xml_str(&document).unwrap();
+                assert_eq!(root.itertext(), "text");
+                drop(root);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn test_parse_odf_xml_and_entities() {

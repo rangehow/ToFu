@@ -31,6 +31,7 @@
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
 mod consultation;
+pub(super) use consultation::{read_assignment_history, read_batch_receipt};
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{

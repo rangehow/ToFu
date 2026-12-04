@@ -223,6 +223,13 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
 
 /// `_turn_create_pair`.
 pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if get(payload, "dispatch_mode") == super::project_birth::MODE {
+        return super::project_birth::create_pair(session, payload);
+    }
+    create_pair(session, payload)
+}
+
+pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let dispatch_mode = attempt_dispatch_mode(payload)?;
     let command_id = required_text(payload, "command_id", 256)?;

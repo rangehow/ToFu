@@ -2,6 +2,71 @@
     mod transcript_archive_mutation_tests;
 
     #[test]
+    fn project_consultation_birth_binds_turn_and_receipt_atomically() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut call = |operation, payload, command| {
+            execute(&mut database, &request(operation, 11, payload, command), 2_000)
+        };
+        let project = "/project";
+        for (id, command) in [("lead", "make-lead"), ("worker", "make-worker")] {
+            call("conversation.create", json!({
+                "conv_id":id,"user_id":11,"settings":{"projectPath":project}
+            }), Some(command)).unwrap();
+        }
+        let source = call("turn.append_settled", json!({
+            "conversation_id":"lead","user_id":11,"command_id":"human-source",
+            "actor":"human","kind":"input","projection":{"content":"human"},
+            "turn_id":"source"
+        }), Some("human-source")).unwrap();
+        let key = format!("11:{:x}", Sha256::digest(project.as_bytes()));
+        call("record.put", json!({
+            "namespace":"project.coordination.binding.v1","key":key,
+            "expected_version":0,"value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"}
+        }), Some("project-binding")).unwrap();
+        let row = json!({
+            "id":"assignment","execution":null,
+            "grant":{"owner":11,"tenant":null,"createdAt":1.0,"revoked":false,"revision":2,"bindingRevision":8},
+            "request":{
+                "projectPath":project,"coordinatorId":"lead","recipientId":"worker",
+                "authorizationSource":{"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]},
+                "brief":"Compare both choices","model":"frozen-model",
+                "budget":{"deadline":10.0,"maxTokens":800,"maxModelRequests":1}
+            }
+        });
+        call("project.dispatch.commit", json!({
+            "user_id":11,"project_path":project,"head":{},"expected_revision":0,
+            "changes":[{"collection":"assignments","id":"assignment","expected_version":0,"value":row}]
+        }), Some("project-grant")).unwrap();
+        let mut birth = json!({
+            "user_id":11,"conversation_id":"worker","dispatch_mode":"project_dispatch_birth_v1",
+            "command_id":"project-dispatch:assignment","expected_conversation_revision":1,
+            "project_birth":{"project_path":project,"assignment_id":"assignment","assignment_version":1,"tenant":null}
+        });
+        assert!(call("turn.create_pair", birth.clone(), Some("stale-birth")).is_err());
+        let read_grant = json!({"user_id":11,"project_path":project,"collection":"assignments","id":"assignment"});
+        assert!(call("project.dispatch.get", read_grant.clone(), None).unwrap()["value"]["execution"].is_null());
+        birth["expected_conversation_revision"] = json!(0);
+        let result = call("turn.create_pair", birth.clone(), Some("atomic-birth")).unwrap();
+        let execution = &result["projectExecution"];
+        assert_eq!(execution["turnId"], result["turn"]["turnId"]);
+        assert_eq!(execution["attemptId"], result["attempt"]["attemptId"]);
+        assert_eq!(result["submittedTurn"]["actor"], "virtual_user");
+        assert_eq!(result["_needsStart"], false);
+        let config = call("turn.attempt.get", json!({
+            "user_id":11,"attempt_id":execution["attemptId"],"include_execution_config":true
+        }), None).unwrap();
+        assert_eq!(config["config"]["model"], "frozen-model");
+        assert_eq!(config["config"]["executionLimits"]["max_model_requests"], 1);
+        assert_eq!(config["config"]["executionLimits"]["max_tool_calls"], 0);
+        assert_eq!(call("project.dispatch.get", read_grant, None).unwrap()["value"]["execution"], *execution);
+        let replay = call("turn.create_pair", birth.clone(), Some("replay-birth")).unwrap();
+        assert_eq!(replay["projectExecution"], *execution);
+        birth["expected_conversation_revision"] = json!(1);
+        assert!(call("turn.create_pair", birth, Some("different-birth")).is_err());
+    }
+
+    #[test]
     fn large_agent_checkpoint_uses_blob_budget_and_compact_outbox() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

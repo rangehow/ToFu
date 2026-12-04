@@ -225,6 +225,7 @@ pub struct CreatePairQueueBinding {
 #[derive(Clone, Debug)]
 pub struct CreatePairRequest {
     pub dispatch_worker: bool,
+    pub(crate) project_birth: Option<project_birth::Request>,
     pub conversation_id: String,
     pub command_id: String,
     pub dispatch_mode: String,
@@ -5324,11 +5325,17 @@ fn stage_created_attempt(
     Ok(())
 }
 
+#[path = "turn/project_birth.rs"]
+pub(crate) mod project_birth;
+
 pub(crate) fn create_pair(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: &CreatePairRequest,
 ) -> io::Result<Vec<u8>> {
+    if let Some(birth) = &request.project_birth {
+        return project_birth::create_pair(database, transaction, request, birth);
+    }
     let command_key =
         attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
     if let Some(existing_id) = database.entity_get(transaction, &command_key)? {

@@ -511,9 +511,33 @@ fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls(
 #[test]
 fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() {
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path();
+    use sha2::{Digest, Sha256};
+
+    let config_path = directory.path().join("config");
+    std::fs::create_dir(&config_path).unwrap();
+    let config = config_path.as_path();
     let (mut github, port) = https_fixture(config, Fixture::Inbox);
     let storage = Storage::start(config);
+    let router_home = directory.path().join("router").join(OWNER.to_string());
+    std::fs::create_dir_all(&router_home).unwrap();
+    let router_home = router_home
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let create = json!({"conv_id":"fixture-global-router","title":"Router fixture",
+        "settings":{"projectPath":router_home}});
+    storage
+        .client
+        .command("conversation.create", create.as_object(), None, None)
+        .unwrap();
+    let key = format!("{OWNER}:{:x}", Sha256::digest(&router_home));
+    let binding = json!({"namespace":"project.coordination.binding.v1","key":key,
+        "value":{"user_id":OWNER,"projectPath":router_home,"conversationId":"fixture-global-router"}});
+    storage
+        .client
+        .command("record.put", binding.as_object(), None, None)
+        .unwrap();
     write_local_github_vault(config);
     let account = "u7/account/github";
     let frontier = 1_735_776_000_000_i64;
@@ -546,7 +570,7 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
             .env_remove("https_proxy")
             .env_remove("HTTPS_PROXY")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -578,7 +602,60 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
         1_735_776_003_000_i64
     );
 
-    host.0.stdin.take();
+    let forged = "1735776003200000000000000000322";
+    let forged_key = tofu_channels_router::channels::model::order_key(forged).unwrap();
+    let mut forged_event = event["value"].clone();
+    forged_event["eventId"] = json!(format!("github:foo/bar#12/{forged}"));
+    forged_event["externalId"] = json!(forged);
+    forged_event["ingressSource"]["tenantId"] = json!(2);
+    forged_event["text"] = json!("other tenant evidence");
+    storage.put(
+        &format!("u7/event/github:foo/bar#12/{forged_key}"),
+        forged_event,
+    );
+    let mut input = host.0.stdin.take().unwrap();
+    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
+    let mut get_plan = |id, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"method":"channel_pending_delivery_plan","params":params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    assert!(get_plan(1, json!({"owner_user_id":OWNER + 1}))["error"].is_object());
+    assert!(get_plan(
+        2,
+        json!({"owner_user_id":OWNER,"conversationId":"arbitrary"})
+    )["error"]
+        .is_object());
+    let plan = get_plan(3, json!({"owner_user_id":OWNER}));
+    let plan = &plan["result"];
+    assert_eq!(plan["state"], "planned");
+    assert_eq!(plan["ownerUserId"], OWNER);
+    assert_eq!(plan["tenantId"], 1);
+    assert_eq!(plan["plans"].as_array().unwrap().len(), 1);
+    let delivery = &plan["plans"][0];
+    assert_eq!(delivery["kind"], "turn");
+    assert_eq!(delivery["conversationId"], "fixture-global-router");
+    assert_eq!(delivery["conversationRevision"], 0);
+    let projection = &delivery["payload"]["projection"];
+    assert_eq!(projection["origin"]["initiator"], "channel");
+    assert_eq!(
+        projection["origin"]["channel"]["eventIds"],
+        json!([format!("github:foo/bar#12/{ext}")])
+    );
+    assert!(projection["content"]
+        .as_str()
+        .unwrap()
+        .contains("@local-owner fixture"));
+    assert_eq!(storage.get(&key)["value"]["state"], "pending");
+    assert_eq!(storage.get(&key)["value"]["deliveries"], json!([]));
+    drop(input);
     let stop_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(exited) = host.0.try_wait().unwrap() {

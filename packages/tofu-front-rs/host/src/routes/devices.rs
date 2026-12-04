@@ -51,6 +51,7 @@ mod distribution;
 mod dispatch;
 mod fabric;
 mod poll;
+pub(crate) mod pairing_redeem;
 pub(in crate::routes) use dispatch::DesktopCommands;
 pub(super) use fabric::ResourcePresence;
 pub(super) use poll::poll_device;
@@ -1884,7 +1885,11 @@ async fn claim_pairing_index(
         Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
     );
     get_payload.insert("key".to_owned(), Value::String(key.clone()));
-    let current = routes.query("record.get", get_payload).await?;
+    let current = match routes.query("record.get", get_payload).await {
+        Ok(current) => current,
+        Err(err) if err.code == "database_conflict" => return Ok(false),
+        Err(err) => return Err(err),
+    };
     let mut version = 0i64;
     if let Some(cur_obj) = current.as_object() {
         let holder_key = cur_obj

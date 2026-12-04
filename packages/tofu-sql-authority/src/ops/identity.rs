@@ -410,7 +410,7 @@ fn account_rejected(session: &Session<'_>, account_user_id: &str, owner_user_id:
     })
 }
 
-fn credential_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let credential_id = required_text(payload, "credential_id", 128)?;
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let account_user_id = optional_text(payload, "account_user_id", 256)?;
@@ -662,7 +662,7 @@ fn credential_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     credential_get(session, payload)
 }
 
-fn credential_revoke(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn credential_revoke(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let credential_id = required_text(payload, "credential_id", 128)?;
     let row = session.fetch_one(

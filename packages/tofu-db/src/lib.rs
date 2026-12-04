@@ -56,6 +56,8 @@ pub mod control_ops;
 mod conversation_header;
 mod credential;
 pub mod daemon;
+mod desktop_pairing;
+pub use tofu_contracts::desktop_pairing as desktop_pairing_contract;
 mod daily_cost;
 mod daily_cost_migration;
 mod desktop_egress_migration;

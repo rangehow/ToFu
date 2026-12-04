@@ -1,0 +1,422 @@
+//! My Day auxiliary dispatch on the existing account-generation and network authorities.
+
+use crate::routes::execution::{AuthorizeCodexHeaders, CodexTextRequest, SharedTaskExecutionPort};
+use crate::routes::{now_seconds, RouteStore};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::sync::Arc;
+use tofu_llm::sse_framer::{SseFramer, MAX_SSE_EVENT_BYTES};
+use tofu_oauth::accounts::{accounts_revalidate_row, issued_for_account_row, ACCOUNT_FIELD};
+use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
+use tofu_oauth::codex_native::validate_codex_account_snapshot;
+use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_native_headers};
+
+#[derive(Clone)]
+pub(super) struct Route {
+    owner: i64,
+    tenant: String,
+    revision: i64,
+    provider: String,
+    credential: String,
+    endpoint: String,
+    model: String,
+    account: String,
+    generation: String,
+    grants: Vec<String>,
+    headers: Map<String, Value>,
+}
+
+impl Route {
+    pub(super) fn issue(
+        document: &Value,
+        candidate: &Value,
+        binding: &Value,
+        scope: Value,
+        revision: i64,
+    ) -> Option<Self> {
+        let private = &binding["private"];
+        let endpoint = private["endpoint"].as_str()?.to_owned();
+        if !validate_codex_destination(&endpoint) {
+            return None;
+        }
+        let account = candidate["subscription_account_id"].as_str()?.to_owned();
+        let generation = issued_for_account_row(document, "codex", "codex", &account).ok()?;
+        let generation = generation["secret_reference"].as_str()?.to_owned();
+        let grants: Vec<_> = private["codex_account_fingerprints"]
+            .as_array()?
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?;
+        let subject = current_subject(document, &account, &generation)?;
+        if !grants.contains(&subject) {
+            return None;
+        }
+        Some(Self {
+            owner: scope["owner_user_id"].as_i64()?,
+            tenant: scope["tenant_id"].as_str()?.to_owned(),
+            revision,
+            provider: binding["metadata"]["provider_id"].as_str()?.to_owned(),
+            credential: candidate["credential"]["credential_id"]
+                .as_str()?
+                .to_owned(),
+            endpoint,
+            model: binding["metadata"]["wire_model"].as_str()?.to_owned(),
+            account,
+            generation,
+            grants,
+            headers: private["headers"].as_object()?.clone(),
+        })
+    }
+
+    async fn subject(&self, store: &RouteStore) -> Option<String> {
+        let request = json!({"owner_user_id":self.owner,"tenant_id":self.tenant});
+        let row = store
+            .query("model_routing.get", request.as_object()?.clone())
+            .await
+            .ok()?;
+        if row["revision"].as_i64()? != self.revision {
+            return None;
+        }
+        current_subject(&row["document"], &self.account, &self.generation)
+    }
+
+    async fn authorize(&self, store: &RouteStore, config: &Path) -> Option<HeaderMap> {
+        let snapshot = super::read_key_health(config).await.ok()?;
+        let key = format!(
+            "owner:{}:{}::{}",
+            self.owner, self.provider, self.credential
+        );
+        if !super::key_is_enabled(&snapshot, &key, &self.model).ok()? {
+            return None;
+        }
+        let subject = self.subject(store).await?;
+        let secret = super::resolve_secret_plaintext(
+            store,
+            config,
+            self.owner,
+            &self.tenant,
+            &self.generation,
+        )
+        .await?;
+        if self.subject(store).await? != subject {
+            return None;
+        }
+        let plaintext: Value = serde_json::from_str(&secret).ok()?;
+        let token = validate_codex_account_snapshot(plaintext.as_object(), &subject).ok()?;
+        let mut codex_headers = build_codex_headers(
+            &Map::new(),
+            &self.model,
+            CODEX_CLIENT_VERSION,
+            CODEX_USER_AGENT,
+            None,
+            token["account_id"].as_str()?,
+            "",
+        );
+        codex_headers.insert("Content-Type".into(), json!("application/json"));
+        codex_headers.insert(
+            "Authorization".into(),
+            json!(format!("Bearer {}", token["access_token"].as_str()?)),
+        );
+        let headers =
+            tofu_model_routing::headers::merge_header_layers(&[&self.headers, &codex_headers]);
+        validate_scoped_native_headers(&Value::Object(headers.clone()), &self.grants).ok()?;
+        headers
+            .into_iter()
+            .map(|(name, value)| {
+                let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+                let mut header = HeaderValue::from_str(value.as_str()?).ok()?;
+                if name == http::header::AUTHORIZATION {
+                    header.set_sensitive(true);
+                }
+                Some((name, header))
+            })
+            .collect()
+    }
+
+    pub(super) async fn complete(
+        self,
+        store: &RouteStore,
+        config: &Path,
+        execution: Option<&SharedTaskExecutionPort>,
+        messages: &[Value],
+    ) -> Result<String, StatusCode> {
+        let execution = execution.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
+            messages,
+            &mut Map::new(),
+            &Map::new(),
+            false,
+            false,
+            &Default::default(),
+            false,
+            "auto",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut envelope = tofu_llm::responses_outbound::build_responses_envelope(&json!({
+            "body":{"model":self.model},
+            "profile":"codex",
+            "prof":{"instructions":"","parallel_tool_calls":true},
+            "stream":true,
+        }))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        envelope["out"]["input"] = input["items"].clone();
+        let payload =
+            serde_json::to_vec(&envelope["out"]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let owner = self.owner;
+        let endpoint = self.endpoint.clone();
+        let store = store.clone();
+        let config = config.to_path_buf();
+        let authorize: AuthorizeCodexHeaders = Arc::new(move || {
+            let (route, store, config) = (self.clone(), store.clone(), config.clone());
+            Box::pin(async move { route.authorize(&store, &config).await })
+        });
+        let stream = execution
+            .send_codex_text(CodexTextRequest {
+                owner,
+                endpoint,
+                payload,
+                authorize,
+            })
+            .await?;
+        completed_text(stream).ok_or(StatusCode::BAD_GATEWAY)
+    }
+}
+
+fn current_subject(document: &Value, account: &str, generation: &str) -> Option<String> {
+    accounts_revalidate_row(
+        document[ACCOUNT_FIELD].as_array()?,
+        "codex",
+        account,
+        generation,
+        now_seconds(),
+    )
+    .ok()
+    .filter(|subject| !subject.is_empty())
+}
+
+fn completed_text(bytes: Vec<u8>) -> Option<String> {
+    let mut framer = SseFramer::new(MAX_SSE_EVENT_BYTES).ok()?;
+    let mut events = framer.feed(bytes).ok()?;
+    events.extend(framer.finalize());
+    if framer.drain_issues().count != 0 {
+        return None;
+    }
+    for event in events {
+        if event.data == "[DONE]" {
+            break;
+        }
+        let value: Value = serde_json::from_str(&event.data).ok()?;
+        match value["type"].as_str() {
+            Some("response.completed") if value["response"]["status"] == "completed" => {
+                let converted = tofu_llm::responses_inbound::responses_response_to_openai(
+                    &value["response"],
+                    &Default::default(),
+                    false,
+                    &Default::default(),
+                );
+                return converted["choices"][0]["message"]["content"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned);
+            }
+            Some("error" | "response.failed" | "response.incomplete") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::execution::{CodexTextFuture, TaskExecutionFailure, TaskExecutionPort};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use tofu_oauth::jwt::account_fingerprint;
+
+    // The fixture token has a synthetic ChatGPT subject and no usable signature.
+    const TOKEN: &str = "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+
+    struct Store {
+        document: Value,
+        ciphertext: String,
+        route_secret: String,
+        revision: AtomicI64,
+    }
+
+    impl ApiStoragePort for Store {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(payload["owner_user_id"], 7);
+            assert_eq!(payload["tenant_id"], "team");
+            Ok(match operation {
+                "model_routing.get" => {
+                    json!({"revision":self.revision.load(Ordering::SeqCst),"document":self.document})
+                }
+                "model_routing.secret.get" => match payload["secret_reference"].as_str() {
+                    Some("oauth_test_generation") => json!({"ciphertext":self.ciphertext}),
+                    Some("mrs_codex_test") => json!({"ciphertext":self.route_secret}),
+                    other => panic!("unexpected secret reference {other:?}"),
+                },
+                other => panic!("unexpected query {other}"),
+            })
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            panic!("authorization may only read")
+        }
+    }
+
+    struct Execution(Vec<u8>);
+
+    impl TaskExecutionPort for Execution {
+        fn send_codex_text(&self, request: CodexTextRequest) -> CodexTextFuture<'_> {
+            Box::pin(async move {
+                assert!(validate_codex_destination(&request.endpoint));
+                assert_eq!(request.owner, 7);
+                let body: Value = serde_json::from_slice(&request.payload).unwrap();
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["store"], false);
+                assert_eq!(body["instructions"], "");
+                assert!(body.get("max_output_tokens").is_none());
+                assert_eq!(body["input"][0]["role"], "user");
+                let headers = (request.authorize)()
+                    .await
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                assert_eq!(headers["chatgpt-account-id"], "acct-test");
+                assert_eq!(headers["accept"], "text/event-stream");
+                assert_eq!(
+                    headers["authorization"].to_str().unwrap(),
+                    format!("Bearer {TOKEN}")
+                );
+                assert!(headers["authorization"].is_sensitive());
+                Ok(self.0.clone())
+            })
+        }
+
+        fn start_task(&self, _owner: i64, _body: &Value) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn abort_task(&self, _owner: i64, _task: &str) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_uses_exact_generation_and_requires_completed_output() {
+        let config = tempfile::tempdir().unwrap();
+        let subject = account_fingerprint("acct-test");
+        let document = json!({
+            "contract_version":"tofu.model-routing/v2","revision":4,
+            "creators":[{"creator_id":"openai","name":"OpenAI"}],
+            "models":[{"creator_id":"openai","model_id":"gpt-test","display_name":"Test","capabilities":["text"],"context_window":8192}],
+            "providers":[{"provider_id":"codex-sub","name":"Codex","scope":"public"}],
+            "provider_accesses":[{"provider_access_id":"codex-test","provider_id":"codex-sub","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"codex-test","provider_access_id":"codex-test","base_url":"https://chatgpt.com/backend-api/codex","protocol":"openai_responses","responses_profile":"codex","enabled":true}],
+            "credentials":[{"credential_id":"test-credential","provider_access_id":"codex-test","kind":"oauth","enabled":true,"secret_reference":"mrs_codex_test","authorization":{
+                "connection_ids":["codex-test"],
+                "models":[],
+                "codex_account_grants":{(&subject):[{"creator_id":"openai","model_id":"gpt-test","wire_model_id":"gpt-test"}]}
+            }}],
+            "offerings":[{"offering_id":"codex-test","provider_access_id":"codex-test","identity_state":"confirmed","model":{"creator_id":"openai","model_id":"gpt-test"},"capabilities":["text"],"context_window":8192,"enabled":true}],
+            "deployments":[{"deployment_id":"codex-test","offering_id":"codex-test","connection_id":"codex-test","wire_model_id":"gpt-test","identity_confidence":"high","probe_status":"passed"}],
+            (ACCOUNT_FIELD):[{
+            "provider":"codex","account_id":"linked",
+            "secret_reference":"oauth_test_generation","method":"oauth",
+            "subject_fingerprint":subject,"expires_at":now_seconds() + 3600.0
+        }]});
+        let mut binding = json!({
+            "metadata":{"provider_id":"codex-sub","wire_model":"gpt-test"},
+            "private":{
+                "endpoint":"https://chatgpt.com/backend-api/codex/responses",
+                "headers":{"authorization":"untrusted","accept":"application/json"},
+                "codex_account_fingerprints":[subject],
+            }
+        });
+        let candidate = json!({
+            "subscription_account_id":"linked",
+            "credential":{"credential_id":"test-credential"}
+        });
+        let scope = json!({"owner_user_id":7,"tenant_id":"team"});
+        binding["private"]["endpoint"] = json!("https://example.test/backend-api/codex/responses");
+        assert!(Route::issue(&document, &candidate, &binding, scope, 4).is_none());
+        let ciphertext = crate::routes::fernet::seal_bound_secret(
+            config.path(),
+            &json!({"account_id":"acct-test","access_token":TOKEN}).to_string(),
+            "model-routing-credential",
+            7,
+            "oauth_test_generation",
+        )
+        .unwrap();
+        let route_secret = crate::routes::fernet::seal_bound_secret(
+            config.path(),
+            "oauth:codex",
+            "model-routing-credential",
+            7,
+            "mrs_codex_test",
+        )
+        .unwrap();
+        let fixture = Arc::new(Store {
+            document,
+            ciphertext,
+            route_secret,
+            revision: AtomicI64::new(4),
+        });
+        let store = RouteStore(fixture.clone());
+        let route = match super::super::authorized_text_target(
+            &store,
+            config.path(),
+            7,
+            "team",
+            true,
+        )
+        .await
+        {
+            Ok(super::super::TextTarget::Codex(route)) => route,
+            _ => panic!("My Day did not select the configured Codex route"),
+        };
+        let messages = [json!({"role":"user","content":"Make a checklist"})];
+        let completed = json!({
+            "type":"response.completed",
+            "response":{"status":"completed","output":[{"type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"suggestion"}]}]},
+        });
+        let transport: SharedTaskExecutionPort =
+            Arc::new(Execution(format!("data: {completed}\n\n").into_bytes()));
+        assert_eq!(
+            route
+                .clone()
+                .complete(&store, config.path(), Some(&transport), &messages)
+                .await,
+            Ok("suggestion".into())
+        );
+        let truncated: SharedTaskExecutionPort = Arc::new(Execution(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"suggestion\"}\n\n"
+                .to_vec(),
+        ));
+        assert_eq!(
+            route
+                .clone()
+                .complete(&store, config.path(), Some(&truncated), &messages)
+                .await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+        fixture.revision.store(5, Ordering::SeqCst);
+        assert_eq!(
+            route
+                .complete(&store, config.path(), Some(&transport), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+}

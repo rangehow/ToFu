@@ -31,9 +31,9 @@ pub(crate) mod task_journal;
 use task_journal::TaskJournal;
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
-const MAX_UPSTREAM_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
 const MAX_IMAGE_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_LLM_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_LLM_TIMEOUT_SECS: u64 = super::execution::AUXILIARY_TIMEOUT_SECS;
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST

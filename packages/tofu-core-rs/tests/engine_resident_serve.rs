@@ -4738,7 +4738,10 @@ fn exercise_fenced_project_consultation(
     put_binding: impl FnOnce(Value),
 ) -> Value {
     let project = "/project";
-    let mut conversations = vec!["lead", "consult", "rejected", "revoked"];
+    let mut conversations = vec![
+        "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
+        "after-withdrawal", "queued-before-withdrawal",
+    ];
     if sql_backend.is_some() {
         conversations.extend(["busy", "unsupported", "undersized"]);
     }
@@ -4971,6 +4974,152 @@ fn exercise_fenced_project_consultation(
         "conversation_id":"consult","turn_id":settled["value"]["execution"]["turnId"],"user_id":OWNER_ID,
     }).as_object(), None, None).unwrap();
     assert_eq!(stored_turn["projection"]["content"], "Bounded answer");
+    let revision = tofu_contracts::project_dispatch::result_revision(&stored_turn).unwrap();
+    let dependency = json!({"assignmentId":"consult","grantRevision":2,"resultRevision":revision});
+    let dependency_grant = |id| {
+        let mut request = request(id);
+        request["dependencies"] = json!([dependency]);
+        assignment(id, request)
+    };
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":1,"head":{},
+        "changes":[dependency_grant("dependent"),dependency_grant("after-review-changed")]
+    }).as_object(), Some("dependent-grants"), None).unwrap();
+    let birth = |id: &str, nonce: &str| {
+        client.command("turn.create_pair", json!({
+            "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
+            "command_id":format!("project-dispatch:{id}"),"expected_conversation_revision":0,
+            "project_birth":{"project_path":project,"assignment_id":id,"assignment_version":1,"tenant":null}
+        }).as_object(), Some(nonce), None)
+    };
+    let enqueue = |id: &str, attempt: &Value, nonce: &str| {
+        client.command("turn.attempt.dispatch_worker", json!({
+            "user_id":OWNER_ID,"attempt_id":attempt,"project_assignment":id,
+            "principal":{"kind":"user","subject_id":OWNER_ID.to_string(),"owner_user_id":OWNER_ID,
+                "tenant_id":null,"scopes":[]}
+        }).as_object(), Some(nonce), None)
+    };
+    if let Some(http) = &http {
+        let pending = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
+        assert_eq!(pending["data"]["dispatch"], "deferred", "{pending}");
+        assert_eq!(pending["data"]["dependencyStates"][0]["status"], "waiting_review");
+    }
+    assert!(birth("dependent", "dependent-before-review").is_err());
+    assert!(read_assignment(&client, "dependent")["value"]["execution"].is_null());
+
+    let review = |id, decision, revision, nonce| {
+        let current = read_assignment(&client, id);
+        let mut row = current["value"].clone();
+        row["review"] = json!({"decision":decision,"note":"","resultRevision":revision});
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"changes":[{
+                "collection":"assignments","id":id,"expected_version":current["version"],"value":row
+            }]
+        }).as_object(), Some(nonce), None).unwrap();
+    };
+    if let Some(http) = &http {
+        let review_request = json!({
+            "projectPath":project,"assignmentId":"consult","expectedRevision":2,
+            "decision":"accept","note":"","resultRevision":revision,
+        });
+        let endpoint = "/api/v4/project/coordination/assignments/review";
+        let mut stale = review_request.clone();
+        stale["resultRevision"] = json!(revision + 1);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(stale), 409);
+        let accepted = http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request.clone()), 200);
+        assert_eq!(accepted["data"]["review"]["decision"], "accept");
+        let version = read_assignment(&client, "consult")["version"].clone();
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
+        assert_eq!(read_assignment(&client, "consult")["version"], version);
+    } else {
+        review("consult", "accept", revision, "review-prerequisite");
+    }
+    let dependent_attempt = if let Some(http) = &http {
+        let accepted = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
+        assert_eq!(accepted["data"]["dispatch"], "accepted", "{accepted}");
+        assert_eq!(accepted["data"]["dependencyStates"][0]["status"], "ready");
+        accepted["data"]["execution"]["attemptId"].clone()
+    } else {
+        let accepted = birth("dependent", "birth-reviewed-dependent").unwrap();
+        let attempt = accepted["projectExecution"]["attemptId"].clone();
+        enqueue("dependent", &attempt, "enqueue-reviewed-dependent").unwrap();
+        attempt
+    };
+    let dependent_task = format!("conversation-attempt:{}", dependent_attempt.as_str().unwrap());
+    let completed = wait_until("reviewed dependency enters the resident", || {
+        let job = read_worker_job(&client, &dependent_task);
+        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+    });
+    assert_eq!(completed["status"], "succeeded", "{completed}");
+    assert_eq!(calls.lock().unwrap().iter().filter(|prompt| *prompt == "dependent").count(), 1);
+
+    let staged = birth("after-review-changed", "birth-before-review-changes").unwrap();
+    let attempt = &staged["projectExecution"]["attemptId"];
+    review("consult", "rework", revision, "request-prerequisite-rework");
+    enqueue("after-review-changed", attempt, "enqueue-after-rework").unwrap();
+    let task = format!("conversation-attempt:{}", attempt.as_str().unwrap());
+    let completed = wait_until("born worker retains its prerequisite", || {
+        let job = read_worker_job(&client, &task);
+        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+    });
+    assert_eq!(completed["status"], "succeeded", "{completed}");
+    child.terminate_and_expect_clean_exit();
+
+    let dependent = read_assignment(&client, "dependent");
+    let dependent_turn = client.query("turn.get", json!({
+        "user_id":OWNER_ID,"conversation_id":"dependent","turn_id":dependent["value"]["execution"]["turnId"],
+    }).as_object(), None, None).unwrap();
+    let dependent_revision = tofu_contracts::project_dispatch::result_revision(&dependent_turn).unwrap();
+    review("dependent", "accept", dependent_revision, "review-dependent");
+    let child_grant = |id| {
+        let mut request = request(id);
+        request["dependencies"] = json!([{
+            "assignmentId":"dependent","grantRevision":2,"resultRevision":dependent_revision,
+        }]);
+        assignment(id, request)
+    };
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":2,"head":{},
+        "changes":[child_grant("after-withdrawal"),child_grant("queued-before-withdrawal")]
+    }).as_object(), Some("transitive-dependency-grants"), None).unwrap();
+    assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
+    review("consult", "accept", revision, "restore-prerequisite-review");
+    let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();
+    let queued = birth("queued-before-withdrawal", "birth-queued-before-withdrawal").unwrap();
+    let queued_attempt = &queued["projectExecution"]["attemptId"];
+    enqueue("queued-before-withdrawal", queued_attempt, "enqueue-before-withdrawal").unwrap();
+    if let Some(http) = &http {
+        let endpoint = "/api/v4/project/coordination/assignments/revoke";
+        let request = json!({"projectPath":project,"assignmentId":"consult","expectedRevision":2});
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request.clone()), 200);
+        let revoked = read_assignment(&client, "consult");
+        assert_eq!(revoked["value"]["grant"]["revoked"], true);
+        assert_eq!(revoked["value"]["grant"]["revision"], 3);
+        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request), 200);
+        assert_eq!(revoked["version"], read_assignment(&client, "consult")["version"]);
+    } else {
+        let current = read_assignment(&client, "consult");
+        let mut withdrawn = current["value"].clone();
+        withdrawn["grant"]["revoked"] = json!(true);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"changes":[{
+                "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
+            }]
+        }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
+    assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
+    let child = ResidentChild::spawn(
+        storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
+        "worker-review-withdrawn", root.join("withdrawn-engine.stderr"),
+    );
+    let task = format!("conversation-attempt:{}", queued_attempt.as_str().unwrap());
+    let terminal = wait_until("withdrawn transitive prerequisite fences paid entry", || {
+        let job = read_worker_job(&client, &task);
+        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+    });
+    assert_ne!(terminal["status"], "succeeded", "{terminal}");
+    assert!(read_assignment(&client, "queued-before-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
+    assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "queued-before-withdrawal"));
     child.terminate_and_expect_clean_exit();
     drop(provider);
     settled["value"]["execution"].clone()

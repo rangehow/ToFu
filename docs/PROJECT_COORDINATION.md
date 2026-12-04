@@ -8233,9 +8233,12 @@ The Rust server accepts `POST /api/v4/project/coordination/assignments/dispatch`
 and `POST /api/v4/project/coordination/batches/dispatch` for existing grants on
 a TofuDB or SQLite authority that advertises consultation dispatch. A supported grant
 freezes one model request, a finite token allowance, a deadline, a human source
-Turn, and the exact recipient. Explicit execution profiles, delegated work,
-attachments, acceptance checks, and dependencies require their own admission
-path. An authority or assignment outside this scope receives
+Turn, and the exact recipient. An authority advertising text prerequisites
+can also admit a consultation after the referenced native text results and
+their ancestors are reviewed at the pinned revisions. Explicit execution
+profiles, delegated work, attachments, acceptance checks, and dependencies
+that require a file delivery receipt use separate admission evidence.
+An authority or assignment outside this scope receives
 `project_dispatch_scope_unavailable`.
 
 The route validates the authenticated chat owner, tenant, project binding,
@@ -8245,6 +8248,18 @@ matches the current Attempt against that receipt, frozen request, and grant.
 Retries reuse the Attempt and its deterministic worker job. The execution host
 reserves the frozen budget and rechecks authorization before the model request.
 The HTTP `accepted` status records durable queue admission.
+
+Both storage authorities verify the prerequisite graph in the same transaction
+as Turn birth. They recheck withdrawal at enqueue and paid entry. Review or
+result changes can defer an unborn assignment without revoking evidence a
+born worker already consumed. A predecessor Stop or revoked grant still
+fences a born descendant. The shared contract uses owned Turn metadata
+and settled model receipts, so these checks do not load prior result text.
+The public consultation review endpoint writes the immutable decision against
+the exact completed result. It commits the assignment version and the Turn
+witness together, and an exact retry reads back the existing review.
+The revoke endpoint advances the grant revision once and can retry cancellation
+of its bound worker after the durable revocation completes.
 
 Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.

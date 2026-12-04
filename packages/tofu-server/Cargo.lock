@@ -2354,6 +2354,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "tofu-contracts",
  "toml 1.1.6+spec-1.1.0",
  "uuid",
  "zeroize",
@@ -2388,6 +2389,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "tempfile",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-channels-router",
@@ -2396,6 +2398,7 @@ dependencies = [
  "tofu-core-lib",
  "tofu-core-utils",
  "tofu-front-push",
+ "tofu-knowledge-studio",
  "tofu-licensing",
  "tofu-orchestration",
  "tofu-project",
@@ -2425,6 +2428,30 @@ dependencies = [
  "tofu-contracts",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "tofu-knowledge-studio"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "fancy-regex",
+ "flate2",
+ "hex",
+ "indexmap",
+ "memchr",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "unicode-normalization",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2513,6 +2540,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "url",
 ]
 

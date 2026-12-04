@@ -58,6 +58,22 @@ fn probe_output(audio: bool) -> Output {
     success(serde_json::to_vec(&json!({"streams":streams})).unwrap())
 }
 
+fn simulated_frame(command: &Command, ink_column: Option<usize>) -> io::Result<Option<Output>> {
+    let args: Vec<_> = command.get_args().collect();
+    if !args.contains(&OsStr::new("rawvideo")) {
+        return Ok(None);
+    }
+    let frame_path = Path::new(args.last().unwrap());
+    let mut frame = vec![32; 640 * 360];
+    if frame_path.file_name() == Some(OsStr::new("subtitle-candidate.gray")) {
+        if let Some(ink_column) = ink_column {
+            frame[200 * 640 + ink_column] = 96;
+        }
+    }
+    fs::write(frame_path, frame)?;
+    Ok(Some(success(Vec::new())))
+}
+
 #[test]
 fn stages_verified_subtitles_without_modifying_the_published_film() {
     let job = Job::new();
@@ -84,6 +100,9 @@ fn stages_verified_subtitles_without_modifying_the_published_film() {
                     !drop_audio || output == job.0.join("final.mp4"),
                 ));
             }
+            if let Some(frame) = simulated_frame(command, Some(320))? {
+                return Ok(frame);
+            }
             assert!(args.contains(&OsStr::new("1:a?")));
             assert!(args.contains(&OsStr::new("ass=subtitles.ass")));
             let ass = fs::read_to_string(candidate_dir.join("subtitles.ass")).unwrap();
@@ -106,7 +125,11 @@ fn stages_verified_subtitles_without_modifying_the_published_film() {
             io::ErrorKind::NotFound,
         );
         let result = prepare_subtitle_revision(&request, &mut run);
-        assert_eq!(seen, ["probe-fixture", "render-fixture", "probe-fixture"]);
+        let mut expected = vec!["probe-fixture", "render-fixture", "probe-fixture"];
+        if !drop_audio {
+            expected.extend(["render-fixture", "render-fixture"]);
+        }
+        assert_eq!(seen, expected);
         assert_eq!(
             fs::read_to_string(job.0.join("final.mp4")).unwrap(),
             "published"
@@ -132,7 +155,7 @@ fn stages_verified_subtitles_without_modifying_the_published_film() {
 #[test]
 fn admitted_revision_cleans_staging_and_settles_only_a_verified_candidate() {
     let job = Job::new();
-    for cancel_after_probe in [true, false] {
+    for cancel_after_frames in [true, false] {
         let candidate_dir = job.0.join(".candidate");
         let overrides = json!({"font_px":20});
         let request = SubtitleRevisionRequest {
@@ -149,17 +172,22 @@ fn admitted_revision_cleans_staging_and_settles_only_a_verified_candidate() {
         let mut run = |command: &mut Command| {
             let output = Path::new(command.get_args().last().unwrap());
             if command.get_program() == "probe-fixture" {
-                if cancel_after_probe && output.starts_with(&candidate_dir) {
+                return Ok(probe_output(true));
+            }
+            if let Some(frame) = simulated_frame(command, Some(320))? {
+                if cancel_after_frames
+                    && output.file_name() == Some(OsStr::new("subtitle-candidate.gray"))
+                {
                     cancelled.set(true);
                 }
-                return Ok(probe_output(true));
+                return Ok(frame);
             }
             fs::write(output, "revised film")?;
             Ok(success(Vec::new()))
         };
         let outcome = revise_subtitles(&request, &mut run, || cancelled.get());
         assert!(!candidate_dir.exists());
-        if cancel_after_probe {
+        if cancel_after_frames {
             assert_eq!(outcome.err().unwrap().kind(), io::ErrorKind::Interrupted);
             assert_eq!(
                 fs::read_to_string(job.0.join("final.mp4")).unwrap(),
@@ -226,4 +254,46 @@ fn restyle_uses_saved_fonts_and_refuses_a_missing_glyph_fallback() {
     );
     assert!(!candidate_dir.exists());
     assert!(fonts.is_dir());
+}
+
+#[test]
+fn an_empty_or_out_of_bounds_burn_preserves_the_published_film() {
+    let job = Job::new();
+    let candidate_dir = job.0.join(".candidate");
+    let overrides = json!({"font_px": 20});
+    let request = SubtitleRevisionRequest {
+        workdir: &job.0,
+        candidate_dir: &candidate_dir,
+        task_id: "film-1",
+        owner_user_id: 1,
+        overrides: &overrides,
+        font_name: "Sans",
+        ffmpeg: Path::new("render-fixture"),
+        ffprobe: Path::new("probe-fixture"),
+    };
+    for (ink, diagnostic) in [(None, "did not render"), (Some(0), "outside the safe box")] {
+        let mut run = |command: &mut Command| {
+            if command.get_program() == "probe-fixture" {
+                return Ok(probe_output(true));
+            }
+            if let Some(frame) = simulated_frame(command, ink)? {
+                return Ok(frame);
+            }
+            fs::write(
+                Path::new(command.get_args().last().unwrap()),
+                "candidate with defective subtitles",
+            )?;
+            Ok(success(Vec::new()))
+        };
+        let error = revise_subtitles(&request, &mut run, || false)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(diagnostic));
+        assert_eq!(
+            fs::read_to_string(job.0.join("final.mp4")).unwrap(),
+            "published"
+        );
+        assert!(!candidate_dir.exists());
+        assert!(!job.0.join("subtitle_style.json").exists());
+    }
 }

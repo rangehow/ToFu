@@ -1427,6 +1427,86 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
 }
 
 #[test]
+fn text_export_reads_only_the_owned_head_and_tail_from_real_storage() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("bounded-text-export");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let conversation = "text-export-conversation";
+    client
+        .command(
+            "conversation.create",
+            json!({"conv_id":conversation, "title":"Reference fixture"}).as_object(),
+            Some("create-text-export"),
+            None,
+        )
+        .unwrap();
+    for index in 0..70 {
+        let command = format!("export-turn-{index}");
+        let result = client
+            .command(
+                "turn.append_settled",
+                json!({
+                    "conversation_id":conversation, "user_id":1,
+                    "command_id":command, "turn_id":command, "actor":"human",
+                    "projection":{"content":[{"type":"text","text":format!("fragment_{index:02}_end")}]}
+                })
+                .as_object(),
+                Some(&command),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result["turn"]["turnId"], command);
+    }
+
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let path = format!("/api/v4/conversations/{conversation}/export");
+    let response = get(server.address, &path);
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let text = body["data"]["text"].as_str().unwrap();
+    assert!(text.contains("Reference fixture"));
+    for index in [0, 1, 2, 10, 69] {
+        assert!(text.contains(&format!("fragment_{index:02}_end")), "{text}");
+    }
+    for index in 3..10 {
+        assert!(!text.contains(&format!("fragment_{index:02}_end")), "{text}");
+    }
+    assert!(text.contains("7 message(s) omitted"), "{text}");
+    {
+        let seen = authority.seen.lock().unwrap();
+        let reads: Vec<_> = seen
+            .iter()
+            .filter(|(operation, payload)| {
+                operation == "conversation.get" && payload["conv_id"] == conversation
+            })
+            .map(|(_, payload)| (&payload["message_window"], &payload["before_sequence"]))
+            .collect();
+        assert_eq!(reads, [(&json!(60), &Value::Null), (&json!(3), &json!(3))]);
+    }
+    let head = request(server.address, "HEAD", &path);
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
+    let markdown = get(server.address, &format!("{path}?format=markdown"));
+    assert!(markdown.starts_with("HTTP/1.1 200 "), "{markdown}");
+    assert!(markdown.contains("fragment_05_end"), "{markdown}");
+}
+
+#[test]
 fn compact_detects_empty_conversation_from_real_storage_metadata() {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 

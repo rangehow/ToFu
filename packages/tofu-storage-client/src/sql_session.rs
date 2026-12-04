@@ -171,6 +171,8 @@ fn supported_kind(
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
+        | "compaction_archive.get"
+        | "compaction_archive.list"
         | "turn.get"
         | "turn.attempt.get"
         | "worker_job.get"
@@ -180,6 +182,8 @@ fn supported_kind(
         | "record.get" => Some("query"),
         "conversation.create"
         | "credential.touch"
+        | "compaction_archive.create"
+        | "compaction_archive.update_summary"
         | "turn.append_settled"
         | "turn.create_pair"
         | "project.dispatch.commit"

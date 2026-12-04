@@ -75,7 +75,7 @@ const MAX_TURN_HISTORY_PAGE: i64 = 256;
 const WINDOW_BYTES_MIN: i64 = 65_536;
 const WINDOW_BYTES_MAX: i64 = 16_777_216;
 const STREAMING_HEAD_READ_ATTEMPTS: usize = 4;
-const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
+pub(super) const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 
 const HEADER_X_TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count");
 

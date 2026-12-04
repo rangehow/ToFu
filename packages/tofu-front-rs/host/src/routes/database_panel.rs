@@ -9,12 +9,13 @@
 //! - `POST` `/api/v4/update/restart` (human-approval gate + validation native)
 //! - `POST` `/api/v4/update/shutdown` (human-approval gate + validation native)
 
+use super::lifecycle_restart::{self, ApprovalError, Submission};
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
-    is_personal_deployment, local_iso_now, now_seconds, parse_json_body, random_hex,
+    is_personal_deployment, now_seconds, parse_json_body, random_hex, raw_json_response,
     require_owner_id, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
     v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -536,9 +537,9 @@ async fn handle_update_lifecycle(
     request_id: &str,
     action: &'static str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     if !principal.is_some_and(|p| p.has_scope(ADMIN_SCOPE)) {
         return Some(v4_forbidden(
             method,
@@ -593,52 +594,52 @@ async fn handle_update_lifecycle(
             "running_tasks": 0,
             "credential": has_cred,
         });
-        let new_id = random_hex(12).unwrap_or_else(|_| "000000000000000000000000".to_owned());
+        let Ok(new_id) = random_hex(12) else {
+            return Some(v4_internal_error(
+                method,
+                "Could not generate an approval ID",
+                path,
+                request_id,
+            ));
+        };
         let now_s = now_seconds();
-        let created_iso = local_iso_now();
         let rec = json!({
             "id": new_id,
             "action": action,
             "status": "pending",
-            "createdAt": now_s,
-            "createdAtIso": created_iso,
-            "expiresAt": now_s + APPROVAL_TTL_SEC,
+            "requested_at": now_s,
+            "expires_at": now_s + APPROVAL_TTL_SEC,
             "origin": origin,
-            "decidedAt": null,
-            "decidedBy": null,
-            "reason": "",
         });
         let rec_clone = rec.clone();
         let res = tokio::task::spawn_blocking(move || {
-            update_json_file_atomic(
-                &approvals_path,
-                json!({ "requests": [], "last_restart_at": 0.0 }),
-                false,
-                |current| {
-                    let mut root = current.as_object().cloned().unwrap_or_default();
-                    let mut reqs = root
-                        .get("requests")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    reqs.insert(0, rec_clone.clone());
-                    if reqs.len() > APPROVAL_HISTORY_CAP {
-                        reqs.truncate(APPROVAL_HISTORY_CAP);
+            update_json_file_atomic(&approvals_path, json!({"records": []}), true, |mut root| {
+                let records = root
+                    .as_object_mut()
+                    .ok_or(())?
+                    .entry("records")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or(())?;
+                records.push(rec_clone);
+                if records.len() > APPROVAL_HISTORY_CAP {
+                    if let Some(settled) = records.iter().position(|r| {
+                        matches!(
+                            r["status"].as_str(),
+                            Some("consumed" | "denied" | "expired")
+                        )
+                    }) {
+                        records.remove(settled);
                     }
-                    root.insert("requests".to_owned(), Value::Array(reqs));
-                    Ok::<_, ()>((Some(Value::Object(root)), ()))
-                },
-            )
+                }
+                Ok::<_, ()>((Some(root), ()))
+            })
         })
         .await;
-        if let Err(_)
-        | Ok(Err(
-            JsonFileError::Io(_) | JsonFileError::Corrupt(_) | JsonFileError::Mutator(()),
-        )) = res
-        {
+        if !matches!(res, Ok(Ok(()))) {
             return Some(v4_internal_error(
                 method,
-                "internal_error",
+                "Could not register the lifecycle approval",
                 path,
                 request_id,
             ));
@@ -658,41 +659,141 @@ async fn handle_update_lifecycle(
         ));
     }
 
-    // Verify existing approvalId before falling through to live restart/shutdown.
-    let existing = std::fs::read_to_string(&approvals_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("requests").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-    let Some(found) = existing
-        .iter()
-        .find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id.as_str()))
-    else {
-        return Some(v4_forbidden(
+    if action != "restart" {
+        return Some(v4_problem_with_code(
             method,
-            &format!("Unknown approvalId '{approval_id}'"),
+            StatusCode::CONFLICT,
+            "lifecycle_action_unavailable",
+            "Shutdown is owned by the lifecycle manager CLI",
+            path,
+            request_id,
+        ));
+    }
+    let Some(port) = routes.restart_supervisor_port else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "restart_supervisor_unavailable",
+            "No restart supervisor is attached.",
             path,
             request_id,
         ));
     };
-    let status = found.get("status").and_then(Value::as_str).unwrap_or("");
-    let rec_action = found.get("action").and_then(Value::as_str).unwrap_or("");
-    if rec_action != action {
-        return Some(v4_forbidden(
-            method,
-            &format!("Approval '{approval_id}' is for '{rec_action}', not '{action}'"),
-            path,
-            request_id,
-        ));
+    if !force {
+        let query = Map::from_iter([
+            ("user_id".to_owned(), json!(owner_id)),
+            (
+                "task_kinds".to_owned(),
+                json!([super::conversations::CONVERSATION_TASK_KIND]),
+            ),
+        ]);
+        match routes.query("worker_job.active.list", query).await {
+            Ok(Value::Array(rows)) => {
+                let siblings: Vec<_> = rows
+                    .iter()
+                    .filter(|row| {
+                        conv_id.is_empty()
+                            || row
+                                .get("conversationId")
+                                .or_else(|| row.get("convId"))
+                                .and_then(Value::as_str)
+                                != Some(conv_id.as_str())
+                    })
+                    .map(|row| json!({"taskId": row["taskId"], "convId": row["conversationId"]}))
+                    .collect();
+                if !siblings.is_empty() {
+                    let mut response = raw_json_response(
+                        method,
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "type": "urn:tofu:problem:restart_running_tasks",
+                            "title": "Restart confirmation required",
+                            "status": 409,
+                            "detail": "Other conversations have active tasks.",
+                            "instance": path,
+                            "code": "restart_running_tasks",
+                            "requestId": request_id,
+                            "needsForce": true,
+                            "runningTasks": siblings,
+                        }),
+                    );
+                    response.headers_mut().insert(
+                        http::header::CONTENT_TYPE,
+                        http::HeaderValue::from_static("application/problem+json"),
+                    );
+                    return Some(response);
+                }
+            }
+            _ => {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "restart_activity_unavailable",
+                    "The server could not check for other running tasks.",
+                    path,
+                    request_id,
+                ))
+            }
+        }
     }
-    if status != "approved" {
-        return Some(v4_conflict(
+
+    let claim_path = approvals_path.clone();
+    let claim_id = approval_id.clone();
+    let requested_at =
+        match tokio::task::spawn_blocking(move || lifecycle_restart::claim(&claim_path, &claim_id))
+            .await
+        {
+            Ok(Ok(requested_at)) => requested_at,
+            Ok(Err(ApprovalError::Missing)) => {
+                return Some(v4_conflict(
+                    method,
+                    "A current, unused restart approval is required.",
+                    path,
+                    request_id,
+                ))
+            }
+            _ => {
+                return Some(v4_internal_error(
+                    method,
+                    "Could not consume the restart approval",
+                    path,
+                    request_id,
+                ))
+            }
+        };
+    let project = routes.project_root();
+    match lifecycle_restart::submit(port, &project, requested_at).await {
+        Submission::Accepted => Some(v4_json_response(
             method,
-            &format!("Approval '{approval_id}' is '{status}', not approved"),
-            path,
+            StatusCode::ACCEPTED,
+            &json!({"restartAccepted": true, "previousBootId": super::non_v4::boot_id()}),
             request_id,
-        ));
+        )),
+        Submission::Refused(detail) => {
+            if !matches!(
+                tokio::task::spawn_blocking(move || lifecycle_restart::release(
+                    &approvals_path,
+                    &approval_id,
+                    requested_at
+                ))
+                .await,
+                Ok(Ok(()))
+            ) {
+                return Some(v4_internal_error(
+                    method,
+                    "The manager refused restart and the approval could not be restored.",
+                    path,
+                    request_id,
+                ));
+            }
+            Some(v4_conflict(method, &detail, path, request_id))
+        }
+        Submission::Unknown => Some(v4_json_response(
+            method,
+            StatusCode::ACCEPTED,
+            &json!({"restartAccepted": false, "acknowledgementUnknown": true,
+                "previousBootId": super::non_v4::boot_id()}),
+            request_id,
+        )),
     }
-    // Pre-approved live restart/shutdown falls through to Python's process controller.
-    None
 }

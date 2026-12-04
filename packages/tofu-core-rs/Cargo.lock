@@ -2268,6 +2268,7 @@ name = "tofu-front-host"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "fs2",
  "hex",
  "hmac",
  "http",

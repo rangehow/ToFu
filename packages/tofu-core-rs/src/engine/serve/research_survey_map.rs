@@ -58,6 +58,16 @@ fn run(
                 .filter(|ordinal| *ordinal >= 3)
                 .ok_or("research_survey_invalid_job")?,
         ),
+        Some(map::REDUCE_GROUP_JOB) => Phase::ReduceGroup {
+            ordinal: job["payload"]["surveyReduceOrdinal"]
+                .as_u64()
+                .filter(|ordinal| *ordinal >= 4)
+                .ok_or("research_survey_invalid_job")?,
+            group: job["payload"]["surveyReduceGroup"]
+                .as_u64()
+                .filter(|group| *group >= 2)
+                .ok_or("research_survey_invalid_job")?,
+        },
         Some(map::SYNTHESIS_JOB) => Phase::Synthesis,
         _ => return Err("research_survey_invalid_job".into()),
     };
@@ -100,7 +110,8 @@ fn run(
     let plan = &run["checkpoint"][PLAN];
     let input = match phase {
         Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, current_claim)?,
-        Phase::Reduce(ordinal) => prepare_reduce(task, run, &request, ordinal)?,
+        Phase::Reduce(_) => prepare_reduce(task, run, &request, phase, 1)?,
+        Phase::ReduceGroup { group, .. } => prepare_reduce(task, run, &request, phase, group)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
     };
     let identity = json!([
@@ -190,6 +201,11 @@ fn run(
             ordinal,
             intent: intent.clone(),
         },
+        Phase::ReduceGroup { ordinal, group } => Transition::ReserveReduceGroup {
+            ordinal,
+            group,
+            intent: intent.clone(),
+        },
         Phase::Synthesis => Transition::ReserveSynthesis(intent.clone()),
     };
     let receipt = command(version, reserve, "reserve")?;
@@ -256,6 +272,11 @@ fn run(
         },
         Phase::Reduce(ordinal) => Transition::SettleReduce {
             ordinal,
+            settlement,
+        },
+        Phase::ReduceGroup { ordinal, group } => Transition::SettleReduceGroup {
+            ordinal,
+            group,
             settlement,
         },
         Phase::Synthesis => Transition::SettleSynthesis(settlement),
@@ -422,13 +443,15 @@ fn prepare_reduce(
     task: &str,
     run: &Value,
     request: &tofu_contracts::research_discovery_birth::BirthRequest,
-    ordinal: u64,
+    phase: Phase,
+    group: u64,
 ) -> Result<SurveyInput, String> {
     let summaries = map::reduction_summaries(task, run).ok_or("research_survey_unverified_map")?;
-    if ordinal != summaries.len() as u64 + 1 {
+    if (summaries.len() as u64).checked_add(group) != Some(phase.ordinal()) {
         return Err("research_survey_invalid_job".into());
     }
-    let group = survey::reduce_groups(&summaries)["groups"][0]
+    let index = usize::try_from(group - 1).map_err(|_| "research_survey_invalid_job")?;
+    let group = survey::reduce_groups(&summaries)["groups"][index]
         .as_array()
         .ok_or("research_survey_reduce_not_needed")?
         .clone();

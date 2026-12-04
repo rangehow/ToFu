@@ -291,6 +291,7 @@ fn supported_kind(
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
         | "model_routing.commit"
+        | "model_routing.secret.delete"
         | "turn.append_settled"
         | "turn.create_pair"
         | "project.dispatch.commit"
@@ -817,7 +818,7 @@ impl SessionTransport for SqlSession {
         }
         let model_routing = matches!(
             operation,
-            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get"
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.delete"
         );
         if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")

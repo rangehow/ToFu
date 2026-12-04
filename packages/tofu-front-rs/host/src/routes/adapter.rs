@@ -14,11 +14,13 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     parse_json_body, query_param, require_owner_id, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_unauthorized, NativeRoutes,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 const DESKTOP_NODE_NAMESPACE: &str = "desktop.node.v1";
 
@@ -272,6 +274,195 @@ fn project_adapter(agent: &str, status: Option<&Value>, catalog: Option<&Value>)
     }
     (out, policy)
 }
+async fn stop_adapter(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    owner: i64,
+    tenant: &str,
+    node: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let failure = |error: &str| {
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"ok":false,"error":error}),
+            request_id,
+        )
+    };
+    if !tofu_contracts::desktop_pairing::node_id(node) {
+        return v4_bad_request(method, "unknown agent_id", path, request_id);
+    }
+    let agents = match super::devices::online_adapter_agents(routes, owner, tenant).await {
+        Ok(agents) => agents,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let binding = agents
+        .iter()
+        .filter_map(adapter_identity)
+        .find(|(id, _)| id == node);
+    let Some((_, credential)) = binding else {
+        let query = json!({"namespace":DESKTOP_NODE_NAMESPACE,"key":format!("{owner}:{node}"),"user_id":owner});
+        return match routes
+            .query("record.get", query.as_object().unwrap().clone())
+            .await
+        {
+            Ok(row) if row["value"]["owner"] == owner && row["value"]["nodeId"] == node => failure(
+                "The selected adapter node is offline or its egress permission is unavailable",
+            ),
+            Ok(_) => v4_bad_request(method, "unknown agent_id", path, request_id),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        };
+    };
+
+    let Some(result) = routes
+        .desktop_commands
+        .stop_adapter(owner, tenant, node, &credential)
+        .await
+    else {
+        return failure("The selected adapter did not confirm that it stopped");
+    };
+    if result["running"] != false || result["active"] != false || !result["error"].is_null() {
+        return failure("The selected adapter did not confirm that it stopped");
+    }
+    let agents = match super::devices::online_adapter_agents(routes, owner, tenant).await {
+        Ok(agents) => agents,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if !agents
+        .iter()
+        .filter_map(adapter_identity)
+        .any(|(id, key)| id == node && key == credential)
+    {
+        return failure("The selected node's authorization changed during the stop");
+    }
+    if let Err(error) = retire_adapter_catalog(routes, owner, tenant, node).await {
+        if error.code == "database_conflict" {
+            return v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "conflict",
+                "The adapter stopped but its catalog entry changed during the update",
+                path,
+                request_id,
+            );
+        }
+        return v4_storage_problem(method, &error, path, request_id, false);
+    }
+
+    let (mut view, policy) = project_adapter(node, Some(&result), None);
+    if !policy.as_object().is_none_or(Map::is_empty) {
+        view["policy"] = policy;
+    }
+    v4_json_response(method, StatusCode::OK, &view, request_id)
+}
+
+async fn retire_adapter_catalog(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    node: &str,
+) -> Result<(), RouteStorageError> {
+    let invalid = || {
+        RouteStorageError::new(
+            "database_integrity",
+            "Invalid adapter model catalog",
+            false,
+            None,
+            None,
+        )
+    };
+    let conflict = || {
+        RouteStorageError::new(
+            "database_conflict",
+            "The adapter shares a provider access with another connection",
+            false,
+            None,
+            None,
+        )
+    };
+    let query = json!({"owner_user_id":owner,"tenant_id":tenant});
+    let row = routes
+        .query("model_routing.get", query.as_object().unwrap().clone())
+        .await?;
+    if row.is_null() {
+        return Ok(());
+    }
+    let (revision, document) =
+        super::model_routing::validate_stored_document(&row).ok_or_else(invalid)?;
+    let provider =
+        tofu_desktop::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
+            .map_err(|_| invalid())?;
+    let provider_id = provider.as_str().ok_or_else(invalid)?;
+    let owned: BTreeSet<_> = document["provider_accesses"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .filter(|row| row["provider_id"] == provider_id)
+        .filter_map(|row| row["provider_access_id"].as_str())
+        .collect();
+    let connections = document["connections"].as_array().ok_or_else(invalid)?;
+    let selected: BTreeSet<String> = connections
+        .iter()
+        .filter(|row| row["adapter"]["agent_id"] == node)
+        .filter_map(|row| row["provider_access_id"].as_str())
+        .filter(|id| owned.contains(id))
+        .map(str::to_owned)
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if connections.iter().any(|row| {
+        row["adapter"]["agent_id"] != node
+            && row["provider_access_id"]
+                .as_str()
+                .is_some_and(|id| selected.contains(id))
+    }) {
+        return Err(conflict());
+    }
+
+    let mut candidate = document.clone();
+    let retired_secrets: BTreeSet<_> = tofu_model_routing::providers::remove_provider_accesses(
+        &mut candidate,
+        provider_id,
+        &selected,
+    )
+    .into_iter()
+    .collect();
+    let next = revision.checked_add(1).ok_or_else(invalid)?;
+    candidate.insert("revision".into(), next.into());
+    let nonce = super::random_hex(16)
+        .map_err(|error| RouteStorageError::new("database_unavailable", error, true, None, None))?;
+    let payload = json!({
+        "owner_user_id":owner, "tenant_id":tenant, "expected_revision":revision,
+        "document":candidate, "updated_at":super::now_seconds(),
+    });
+    let reply = routes
+        .command(
+            "model_routing.commit",
+            payload.as_object().unwrap().clone(),
+            Some(format!("adapter-stop-catalog:{owner}:{nonce}")),
+        )
+        .await?;
+    if reply["revision"] != next {
+        return Err(invalid());
+    }
+    for (index, secret_reference) in retired_secrets.into_iter().enumerate() {
+        let payload =
+            json!({"owner_user_id":owner, "tenant_id":tenant, "secret_reference":secret_reference});
+        let _ = routes
+            .command(
+                "model_routing.secret.delete",
+                payload.as_object().unwrap().clone(),
+                Some(format!("adapter-stop-secret:{owner}:{nonce}:{index}")),
+            )
+            .await;
+    }
+    routes.notify_model_routing_changed(owner);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -357,6 +548,10 @@ pub(crate) async fn handle(
                 Ok(v) => v,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
+            if path == "/api/v4/adapter/stop" {
+                let tenant = super::tenant_id_str(principal);
+                return Some(stop_adapter(routes, method, path, owner_id, &tenant, &agent_id, request_id).await);
+            }
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));
             }

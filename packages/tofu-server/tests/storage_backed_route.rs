@@ -873,7 +873,7 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
     assert_eq!(replay["attempt"]["taskId"], task);
     assert_eq!(submit("competing-send", 409)["code"], "turn_in_progress");
     let query = json!({"user_id":1,"task_id":task});
-    let job = client.query("worker_job.get", query.as_object(), None).unwrap();
+    let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
     assert_eq!(job["status"], "queued");
     assert_eq!(job["payload"]["attemptId"], attempt);
     assert_eq!(job["payload"]["principal"]["owner_user_id"], 1);

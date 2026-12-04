@@ -1163,6 +1163,7 @@ dependencies = [
  "tofu-db",
  "tofu-project",
  "tofu-resource-fabric",
+ "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tools",
  "url",
@@ -1200,6 +1201,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-process-identity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-project"
 version = "0.1.0"
 dependencies = [
@@ -1222,6 +1231,26 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "tofu-sql-authority"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "flate2",
+ "hex",
+ "hmac",
+ "libc",
+ "regex",
+ "rusqlite",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tofu-process-identity",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

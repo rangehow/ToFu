@@ -130,15 +130,21 @@ fn confirmed_final_answer(message: &Value) -> Option<&str> {
         .then_some(text)
 }
 
-/// Return the updated workspace and the original accounted result for a
-/// first-call manuscript whose provider returned a final JSON object.
-pub fn prepare_manuscript_settlement(
-    journal: &ManuscriptJournal<'_>,
+pub(super) struct VerifiedFirstAnswer<'a> {
+    pub(super) payload: Value,
+    pub(super) usage: &'a Value,
+    direction: String,
+    lang: &'a str,
+    revision: i64,
+}
+
+pub(super) fn verify_first_answer<'a>(
+    journal: &'a ManuscriptJournal<'a>,
+    action: &str,
     owner_id: u64,
     task_id: &str,
     workspace: &Value,
-    now: i64,
-) -> Result<Value, ManuscriptResumeError> {
+) -> Result<VerifiedFirstAnswer<'a>, ManuscriptResumeError> {
     use ManuscriptResumeError::{InvalidJournal, InvalidManuscript, Unsupported, WorkspaceChanged};
     let binding = &journal.admission["value"]["binding"];
     bound_row(journal.admission, binding)?;
@@ -197,7 +203,7 @@ pub fn prepare_manuscript_settlement(
         &intent["request_digest"],
     )?;
     let definition = &request["action_definition"];
-    if definition["action"] != "manuscript" || definition["confirm_external_writes"] != false {
+    if definition["action"] != action || definition["confirm_external_writes"] != false {
         return Err(Unsupported);
     }
     let direction = definition["direction"].as_str().ok_or(InvalidJournal)?;
@@ -265,9 +271,7 @@ pub fn prepare_manuscript_settlement(
         },
     )
     .map_err(InvalidManuscript)?;
-    if !proposal.is_object()
-        || !(proposal["manuscript"].is_object() || proposal["source_updates"].is_array())
-    {
+    if !proposal.is_object() {
         return Err(Unsupported);
     }
 
@@ -291,10 +295,53 @@ pub fn prepare_manuscript_settlement(
     if workspace["revision"] != revision || *basis != current_basis {
         return Err(WorkspaceChanged);
     }
-    let updated = apply_action_result_core(
+    Ok(VerifiedFirstAnswer {
+        payload: proposal,
+        usage: snapshot,
+        direction: direction.into(),
+        lang,
+        revision,
+    })
+}
+
+/// Return the updated workspace and the original accounted result for a
+/// first-call manuscript whose provider returned a final JSON object.
+pub fn prepare_manuscript_settlement(
+    journal: &ManuscriptJournal<'_>,
+    owner_id: u64,
+    task_id: &str,
+    workspace: &Value,
+    now: i64,
+) -> Result<Value, ManuscriptResumeError> {
+    let response = verify_first_answer(journal, "manuscript", owner_id, task_id, workspace)?;
+    if !(response.payload["manuscript"].is_object()
+        || response.payload["source_updates"].is_array())
+    {
+        return Err(ManuscriptResumeError::Unsupported);
+    }
+    prepare_verified_update(
         "manuscript",
         workspace,
-        &proposal,
+        &response.payload,
+        &response,
+        task_id,
+        now,
+    )
+}
+
+pub(super) fn prepare_verified_update(
+    action: &str,
+    workspace: &Value,
+    proposal: &Value,
+    response: &VerifiedFirstAnswer<'_>,
+    task_id: &str,
+    now: i64,
+) -> Result<Value, ManuscriptResumeError> {
+    use ManuscriptResumeError::{InvalidJournal, InvalidManuscript};
+    let updated = apply_action_result_core(
+        action,
+        workspace,
+        proposal,
         &[],
         task_id,
         &[],
@@ -306,15 +353,15 @@ pub fn prepare_manuscript_settlement(
         "",
     )
     .map_err(InvalidManuscript)?;
-    let next = revision.checked_add(1).ok_or(InvalidJournal)?;
-    let mut saved =
-        normalize_workspace(direction, lang, &updated, next).map_err(InvalidManuscript)?;
+    let next = response.revision.checked_add(1).ok_or(InvalidJournal)?;
+    let mut saved = normalize_workspace(&response.direction, response.lang, &updated, next)
+        .map_err(InvalidManuscript)?;
     saved["updated_at"] = json!(now);
     let readiness = readiness(&saved).map_err(InvalidManuscript)?;
     Ok(json!({
-        "action":"manuscript", "summary": proposal["summary"].as_str().unwrap_or_default(),
+        "action":action, "summary": proposal["summary"].as_str().unwrap_or_default(),
         "workspace": saved, "readiness": readiness, "tool_receipts": [],
-        "binding_problems": [], "usage_snapshot": snapshot,
+        "binding_problems": [], "usage_snapshot": response.usage,
     }))
 }
 

@@ -1,5 +1,6 @@
 //! Pure-Rust research domain modules (`lib/research/` cutover).
 
+pub mod analysis_resume;
 pub mod contracts;
 pub mod decisions;
 pub mod discovery_lit;

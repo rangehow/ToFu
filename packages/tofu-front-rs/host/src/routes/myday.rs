@@ -16,7 +16,8 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError, RouteStore,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError, RouteStore,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -328,6 +329,7 @@ fn project_unlinked_goal_view(goal: &Map<String, Value>) -> Value {
 #[derive(Clone)]
 enum GoalError {
     NotFound,
+    LinkChanged,
     BadRequest(String),
     Storage(RouteStorageError),
     Fallthrough,
@@ -342,6 +344,14 @@ impl GoalError {
     ) -> Option<Response<BoxBody>> {
         match self {
             Self::Fallthrough => None,
+            Self::LinkChanged => Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "goal_link_changed",
+                "The goal link changed. Refresh the goal and try again.",
+                path,
+                request_id,
+            )),
             Self::NotFound => Some(v4_not_found(method, "Unknown goal", path, request_id)),
             Self::BadRequest(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
             Self::Storage(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -829,10 +839,6 @@ async fn handle_update_item(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if item_id.starts_with("w-") {
-        // Worker evidence item overrides need live evidence lookup in Python.
-        return None;
-    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -905,6 +911,23 @@ async fn handle_update_item(
     }
     if !is_valid_item_id(item_id) {
         return Some(v4_bad_request(method, "Unknown item", path, request_id));
+    }
+
+    if item_id.starts_with("w-") {
+        if text_opt.is_some() || proposal_opt.is_some()
+            || (parsed.contains_key("followEvidence") && (!follow_evidence || parsed.len() != 1))
+        {
+            return Some(v4_bad_request(method, "Set a Worker status or follow its evidence", path, request_id));
+        }
+        let store = routes.route_store();
+        let updated = match update_worker_status(store, owner_id, goal_id, item_id, status_opt.as_deref(), follow_evidence).await {
+            Ok(goal) => goal,
+            Err(error) => return error.into_opt_response(method, path, request_id),
+        };
+        let busy = evidence::busy(store, owner_id).await.ok();
+        let active = routes.myday_decompositions.active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+        let view = evidence::project_goal(store, owner_id, &updated, busy.as_deref(), active.contains(goal_id)).await;
+        return Some(v4_json_response(method, StatusCode::OK, &json!({"goal":view}), request_id));
     }
 
     let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
@@ -1005,6 +1028,46 @@ async fn handle_update_item(
         &json!({"goal": view}),
         request_id,
     ))
+}
+
+async fn update_worker_status(
+    store: &RouteStore,
+    owner: i64,
+    goal_id: &str,
+    item_id: &str,
+    status: Option<&str>,
+    follow_evidence: bool,
+) -> Result<Map<String, Value>, GoalError> {
+    use tofu_business_domains::myday::{dispatch, evidence_item_id, MyDayState};
+
+    let unknown = || GoalError::BadRequest("Unknown Worker item".to_owned());
+    let (goal, _) = get_goal_row(store, owner, goal_id).await?;
+    let link = goal.get("link").filter(|link| !link.is_null()).ok_or_else(unknown)?;
+    let (workers, _) = evidence::linked_workers(store, owner, link, &[]).await.map_err(GoalError::Storage)?;
+    let worker = workers.iter().find(|worker| {
+        worker["assignmentId"].as_str().is_some_and(|id| evidence_item_id(id) == item_id)
+    }).ok_or_else(unknown)?;
+    cas_update_goal(store, owner, goal_id, true, |current| {
+        if current.get("link") != Some(link) {
+            return Err(GoalError::LinkChanged);
+        }
+        if let Some(item) = current.get("items").and_then(Value::as_array)
+            .and_then(|items| items.iter().find(|item| item["id"].as_str() == Some(item_id)))
+        {
+            if item["origin"] != "evidence" || item["assignmentId"] != worker["assignmentId"] {
+                return Err(unknown());
+            }
+        }
+        let mutation = dispatch(&mut MyDayState, "myday_goal_mutate_update_item", &json!({
+            "goal":current, "item_id":item_id, "evidence":worker, "status":status,
+            "follow_evidence":follow_evidence, "now_ms":now_millis(),
+        })).map_err(|error| GoalError::BadRequest(error.message))?;
+        if let Value::Object(next) = mutation {
+            *current = next;
+            return Ok(true);
+        }
+        Ok(false)
+    }).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1261,7 +1324,7 @@ async fn handle_unlink(
         Err(GoalError::Storage(err)) => {
             return v4_storage_problem(method, &err, path, request_id, false);
         }
-        Err(GoalError::Fallthrough) => unreachable!(),
+        Err(GoalError::Fallthrough | GoalError::LinkChanged) => unreachable!(),
     };
     let view = project_unlinked_goal_view(&updated);
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)

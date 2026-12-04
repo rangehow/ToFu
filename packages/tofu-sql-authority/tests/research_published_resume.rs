@@ -1,0 +1,60 @@
+//! SQL transaction parity for Research's terminal run and list-index CAS.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+use tofu_sql_authority::{
+    backend::{Backend, Config},
+    ops::registry,
+};
+
+#[test]
+fn research_terminal_record_and_its_summary_commit_in_one_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(dir.path().to_owned())).unwrap();
+    let end = || Instant::now() + Duration::from_secs(10);
+    let put = |id, payload: Value| {
+        let op = &registry()["record.put"];
+        let payload = payload.as_object().unwrap();
+        backend.command(
+            "record.put",
+            &hex::encode(Sha256::digest(serde_json::to_vec(payload).unwrap())),
+            Some(id),
+            &|session| (op.handler)(session, payload),
+            end(),
+            op.receipt_required,
+            op.transaction_timeout_s,
+        )
+    };
+    let get = |payload: Value| {
+        let op = &registry()["record.get"];
+        backend.query(|session| (op.handler)(session, payload.as_object().unwrap()), end()).unwrap()
+    };
+    let run = json!({"namespace":"research.runs.v1","key":"11:research_task"});
+    let index = json!({"namespace":"research.run_index.v1","key":"11:9999999999989:research_task"});
+    let mut initial = run.clone();
+    initial["value"] = json!({"task_id":"research_task","status":"aborted","created_at":10});
+    put("initial", initial).unwrap();
+    let recovery = json!({
+        "namespace":"research.runs.v1","key":"11:research_task","user_id":11,
+        "expected_version":"research-published-resume/v1",
+        "research_resume_record_version":1,"research_resume_index_version":0,
+        "value":{"schema_version":1,"task_id":"research_task","created_at":10,"updated_at":12,
+            "status":"done","direction":"Test","lang":"en","published_resume_v1":true,
+            "request":{"secret":"private"},"result":{"ideas":[]}},
+    });
+    let mut stale = recovery.clone();
+    stale["research_resume_index_version"] = json!(3);
+    assert!(put("stale-index", stale).is_err());
+    assert_eq!(get(run.clone())["value"]["status"], "aborted");
+    assert_eq!(get(index.clone()), Value::Null);
+    let receipt = put("resume", recovery.clone()).unwrap();
+    assert_eq!(receipt[0]["version"], 2);
+    assert_eq!(receipt[1]["version"], 1);
+    assert_eq!(put("resume", recovery).unwrap(), receipt);
+    assert_eq!(get(run)["value"]["status"], "done");
+    let summary = get(index);
+    assert_eq!(summary["value"]["status"], "done");
+    assert!(summary["value"].get("request").is_none());
+    backend.close();
+}

@@ -31,8 +31,6 @@ it('normalizes exact raw history without changing durable evidence or guessing s
 it.each([
   { input: code }, JSON.stringify({ input: code }),
   { input: '{"other": 1}' },
-  { input: '{"other":1,"calls":[],"calls":[]}' },
-  { input: '{"other":{"x":1,"x":2},"calls":[]}' },
 ])('renders unified JavaScript gateway input as a program (%j)', toolArgs => {
   const row = { ...raw, toolName: 'execute', toolArgs };
   const expectedCode = typeof toolArgs === 'string' ? JSON.parse(toolArgs).input : toolArgs.input;
@@ -55,6 +53,8 @@ it.each([
   { input: '{"execution":"parallel", "calls": []}' },
   { input: '{"extra":1, "calls":[]}' },
   { input: '{"calls":[], "calls":[]}' },
+  { input: '{"other":1,"calls":[],"calls":[]}' },
+  { input: '{"other":{"x":1,"x":2},"calls":[]}' },
   { input: '{"calls": [' },
   { input: code, calls: [] },
 ])('does not mistake unified JSON batch or rejected arguments for a program (%j)', toolArgs => {

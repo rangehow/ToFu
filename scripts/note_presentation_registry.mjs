@@ -26,8 +26,10 @@ function executable(file) {
 
 export function resolveRegistryCli(root) {
   const override = (process.env.TOFU_TASKS_RUNTIME_CLI || '').trim();
+  const cargoTarget = process.env.CARGO_TARGET_DIR?.trim();
   const candidates = [
     override,
+    cargoTarget && path.resolve(root, cargoTarget, 'debug', CLI_NAME),
     path.join(root, 'packages/tofu-tasks-runtime/target/release', CLI_NAME),
     path.join(root, 'packages/tofu-tasks-runtime/target/debug', CLI_NAME),
     path.join(root, 'target/release', CLI_NAME),

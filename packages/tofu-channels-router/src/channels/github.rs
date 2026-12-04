@@ -81,13 +81,12 @@ pub fn outbox_marker(body: &str) -> String {
     let mut pos = 0;
     while let Some(rel) = body[pos..].find(prefix) {
         let item_start = pos + rel + prefix.len();
-        if item_start + 34 <= body.len() {
-            let candidate = &body[item_start..item_start + 34];
-            if candidate.starts_with("ob")
-                && candidate[2..]
+        if let Some(candidate) = body.get(item_start..item_start + 34) {
+            if candidate.strip_prefix("ob").is_some_and(|suffix| {
+                suffix
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                && body[item_start + 34..].starts_with(suffix)
+            }) && body[item_start + 34..].starts_with(suffix)
             {
                 last = candidate.to_string();
                 pos = item_start + 34 + suffix.len();
@@ -317,17 +316,17 @@ pub fn rate_limit_resume_ms(
     }
     if !retry_after.is_empty() && retry_after.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(sec) = retry_after.parse::<i64>() {
-            return Some(now + sec * 1000);
+            return Some(now.saturating_add(sec.saturating_mul(1000)));
         }
     }
     if remaining == "0" && !reset.is_empty() && reset.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(sec) = reset.parse::<i64>() {
             let base = date_ms.unwrap_or(now);
-            return Some(now + (sec * 1000 - base).max(0));
+            return Some(now.saturating_add(sec.saturating_mul(1000).saturating_sub(base).max(0)));
         }
     }
     if status == 429 || message.to_lowercase().contains("rate limit") {
-        return Some(now + secondary_rate_limit_wait_ms());
+        return Some(now.saturating_add(secondary_rate_limit_wait_ms()));
     }
     None
 }

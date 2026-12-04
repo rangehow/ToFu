@@ -1015,6 +1015,26 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
+        self.handle_with_peer_at(
+            method, path, query, headers, body, peer_ip, principal, request_id, now_millis(),
+        )
+        .await
+    }
+
+    /// Dispatch with the timestamp captured before HTTP authentication and body reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_with_peer_at(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: Bytes,
+        peer_ip: Option<std::net::IpAddr>,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+        request_started_at_ms: i64,
+    ) -> Option<Response<BoxBody>> {
         if let Some(response) = pages::handle(self, method, path, headers, request_id).await {
             return Some(response);
         }
@@ -1072,7 +1092,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = conversations_ext::handle(
-            self, method, path, query, headers, &body, principal, request_id,
+            self, method, path, query, headers, &body, principal, request_id, request_started_at_ms,
         )
         .await
         {

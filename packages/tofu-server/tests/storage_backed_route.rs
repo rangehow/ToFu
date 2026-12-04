@@ -830,6 +830,60 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
 }
 
 #[test]
+fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
+    let root = scratch("conversation-stop-inflight-body");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let conversation = "stop-during-body";
+    let route = format!("/api/v4/conversations/{conversation}/turns");
+    let body = |id| {
+        json!({"commandId":id,"message":{"text":"Plain input"},
+            "config":{"model":"fixture"},"conversation":{"allowCreate":true}}).to_string()
+    };
+    let older = body("received-before-stop");
+    let mut pending = BufReader::new(TcpStream::connect_timeout(
+        &server.address,
+        Duration::from_secs(5),
+    ).unwrap());
+    pending.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        pending.get_mut(),
+        "POST {route} HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        older.len(),
+    ).unwrap();
+    let mut interim = String::new();
+    pending.read_line(&mut interim).unwrap();
+    assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
+    pending.read_line(&mut interim).unwrap();
+    assert!(interim.ends_with("\r\n\r\n"), "{interim}");
+    let stop = request_with_body(
+        server.address, "POST", &format!("/api/v4/chat/abort-conv/{conversation}"), None, "",
+    );
+    assert!(stop.starts_with("HTTP/1.1 200 "), "{stop}");
+    // Separate the two observations even when the server rounds its timestamps
+    // to milliseconds. The interim response establishes the earlier ordering.
+    thread::sleep(Duration::from_millis(2));
+    pending.get_mut().write_all(older.as_bytes()).unwrap();
+    let mut rejected = String::new();
+    pending.read_to_string(&mut rejected).unwrap();
+    assert!(rejected.starts_with("HTTP/1.1 200 "), "{rejected}");
+    let rejected: Value = serde_json::from_str(rejected.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(rejected["data"]["aborted"], true, "{rejected}");
+    assert!(rejected["data"].get("attempt").is_none());
+
+    let fresh = request_with_body(server.address, "POST", &route, None, &body("received-after-stop"));
+    assert!(fresh.starts_with("HTTP/1.1 200 "), "{fresh}");
+    let fresh: Value = serde_json::from_str(fresh.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(fresh["data"]["submittedTurn"]["projection"]["content"], "Plain input", "{fresh}");
+    assert!(fresh["data"]["attempt"]["taskId"].is_string(), "{fresh}");
+}
+
+#[test]
 fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 

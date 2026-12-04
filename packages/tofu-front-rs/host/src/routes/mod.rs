@@ -316,6 +316,14 @@ pub struct NativeRoutes {
 struct RouteStore(Arc<dyn ApiStoragePort>);
 
 impl RouteStore {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        self.0.bound_tenant_id()
+    }
+
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        self.0.bound_sqlite_owner()
+    }
+
     async fn query(
         &self,
         operation: &'static str,
@@ -912,8 +920,8 @@ impl NativeRoutes {
         self.push_hub.as_ref()
     }
 
-    fn owned_store(&self) -> RouteStore {
-        RouteStore(Arc::clone(&self.store))
+    fn route_store(&self) -> &RouteStore {
+        &self.store
     }
 
     pub(crate) async fn query(

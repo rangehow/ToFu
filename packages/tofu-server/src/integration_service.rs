@@ -13,13 +13,33 @@ use tofu_project::git_landing_engine::queue::LandingQueue;
 use tofu_storage_client::StorageV2Client;
 
 use crate::Logger;
+use crate::{composition::Composition, ServerError};
 
 pub(crate) struct IntegrationService {
     stop: Arc<AtomicBool>,
 }
 
 impl IntegrationService {
-    pub(crate) fn start(
+    pub(crate) fn from_environment(
+        composition: &Composition,
+        logger: Arc<Logger>,
+    ) -> Result<Option<Self>, ServerError> {
+        let Some(path) =
+            std::env::var_os("TOFU_INTEGRATION_CHECKOUT").filter(|path| !path.is_empty())
+        else {
+            return Ok(None);
+        };
+        let storage = composition.integration_storage().ok_or_else(|| {
+            ServerError::Serve(
+                "the integration driver requires the selected storage authority".into(),
+            )
+        })?;
+        Self::start(Path::new(&path), storage, logger)
+            .map(Some)
+            .map_err(ServerError::Serve)
+    }
+
+    fn start(
         checkout: &Path,
         client: Arc<StorageV2Client>,
         logger: Arc<Logger>,

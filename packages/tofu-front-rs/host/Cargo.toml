@@ -37,6 +37,7 @@ tofu-storage-client = { path = "../../tofu-storage-client" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 tofu-tasks-handlers = { path = "../../tofu-tasks-handlers" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal"] }
 hyper = { version = "1.12", features = ["server", "http1", "client"] }

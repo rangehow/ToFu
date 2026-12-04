@@ -5,10 +5,10 @@
 use crate::error::{StudioError, StudioResult};
 use crate::knowledge::assets::detect_image_mime_bytes;
 use crate::knowledge::chunking::{py_splitlines, py_trim, py_trim_start};
+use crate::knowledge::open_payload_source;
 use crate::knowledge::search::py_casefold;
 use crate::knowledge::tables::render_markdown_table;
 use crate::knowledge::xml_lite::{parse_xml_bytes, XmlElement, XmlNode};
-use crate::knowledge::{open_payload_source, ByteSource};
 use crate::util::char_prefix;
 use crate::zip_util::ZipReader;
 use regex::Regex;
@@ -266,7 +266,7 @@ fn sniff_ole_stream_paths<R: Read + Seek>(src: &mut R) -> Result<HashSet<String>
     Ok(paths)
 }
 
-fn safe_package_kind(src: &mut ByteSource) -> StudioResult<&'static str> {
+fn safe_package_kind<R: Read + Seek>(src: &mut R) -> StudioResult<&'static str> {
     src.seek(SeekFrom::Start(0)).map_err(|e| {
         StudioError::knowledge_ingest_error(format!("Invalid ZIP/Office container: {e}"))
     })?;
@@ -348,10 +348,18 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         .get("filename")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let mut source = open_payload_source(payload, "path", "bytes_b64")?;
+    detect_document_kind(filename, &mut source).map(Value::String)
+}
+
+pub(super) fn detect_document_kind<R: Read + Seek>(
+    filename: &str,
+    src: &mut R,
+) -> StudioResult<String> {
     let ext = py_splitext_ext(filename);
-    let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let probe = src
-        .read_prefix(8192)
+    let mut probe = Vec::with_capacity(8192);
+    src.seek(SeekFrom::Start(0))
+        .and_then(|_| src.take(8192).read_to_end(&mut probe))
         .map_err(|e| StudioError::os_error(format!("failed to read probe bytes: {e}")))?;
 
     let image_mime = detect_image_mime_bytes(&probe);
@@ -365,17 +373,17 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
             _ => "",
         };
         if !img_ext.is_empty() {
-            return Ok(Value::String(img_ext.to_owned()));
+            return Ok(img_ext.to_owned());
         }
     }
 
     if probe.starts_with(b"%PDF-") {
-        return Ok(Value::String(".pdf".into()));
+        return Ok(".pdf".into());
     }
     if probe.starts_with(b"PK\x03\x04") {
-        let kind = safe_package_kind(&mut src)?;
+        let kind = safe_package_kind(src)?;
         if !kind.is_empty() {
-            return Ok(Value::String(kind.to_owned()));
+            return Ok(kind.to_owned());
         }
         return Err(StudioError::knowledge_ingest_error(
             "ZIP archives are not knowledge documents",
@@ -383,17 +391,17 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
     }
     if probe.starts_with(OLE_MAGIC) {
         if matches!(ext.as_str(), ".doc" | ".xls" | ".ppt") {
-            return Ok(Value::String(ext));
+            return Ok(ext);
         }
-        if let Ok(paths) = sniff_ole_stream_paths(&mut src) {
+        if let Ok(paths) = sniff_ole_stream_paths(src) {
             if paths.contains("worddocument") {
-                return Ok(Value::String(".doc".into()));
+                return Ok(".doc".into());
             }
             if paths.contains("workbook") || paths.contains("book") {
-                return Ok(Value::String(".xls".into()));
+                return Ok(".xls".into());
             }
             if paths.contains("powerpoint document") {
-                return Ok(Value::String(".ppt".into()));
+                return Ok(".ppt".into());
             }
         }
         return Err(StudioError::knowledge_ingest_error(
@@ -407,19 +415,19 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         || probe.starts_with(b"\xff\xfe\x00\x00")
         || probe.starts_with(b"\x00\x00\xfe\xff")
     {
-        return Ok(Value::String(if is_plain_ext(&ext) {
+        return Ok(if is_plain_ext(&ext) {
             ext
         } else {
             ".txt".into()
-        }));
+        });
     }
 
     let trimmed = trim_ascii_whitespace_start(&probe);
     if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"{\\rtf") {
-        return Ok(Value::String(".rtf".into()));
+        return Ok(".rtf".into());
     }
     if is_plain_ext(&ext) || ext == ".rtf" || ext == ".eml" {
-        return Ok(Value::String(ext));
+        return Ok(ext);
     }
 
     if probe.is_empty() {
@@ -432,7 +440,7 @@ pub fn op_detect_kind(payload: &Value) -> StudioResult<Value> {
         .count();
     let probe_len = probe.len() as f64;
     if (nul_count as f64 / probe_len) < 0.08 && (controls as f64 / probe_len) < 0.20 {
-        return Ok(Value::String(".txt".into()));
+        return Ok(".txt".into());
     }
     let label = if ext.is_empty() {
         "unknown"
@@ -459,7 +467,7 @@ fn rtf_multi_nl_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid rtf nl regex"))
 }
 
-fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
+pub(super) fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
     let destinations: &[&str] = &[
         "fonttbl",
         "colortbl",
@@ -1073,7 +1081,11 @@ pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
     src.read_to_end(&mut raw)
         .map_err(|e| StudioError::os_error(format!("failed to read delimited file: {e}")))?;
 
-    let (decoded, mut warnings) = decode_plaintext_bytes(&raw, limit);
+    Ok(delimited_text_bytes(&raw, kind, limit))
+}
+
+pub(super) fn delimited_text_bytes(raw: &[u8], kind: &str, limit: usize) -> Value {
+    let (decoded, mut warnings) = decode_plaintext_bytes(raw, limit);
     let sample = char_prefix(&decoded, 65_536);
     let default_delim = if kind == ".tsv" { '\t' } else { ',' };
     let delimiter = match sniff_delimiter(sample) {
@@ -1117,13 +1129,13 @@ pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
 
     let joined = rendered.join("\n\n");
     let text = py_trim(char_prefix(&joined, limit)).to_owned();
-    Ok(json!({
+    json!({
         "text": text,
         "kind": kind,
         "method": "delimited-table-local",
         "warnings": dedup_preserve_order(warnings),
         "pages": 1,
-    }))
+    })
 }
 
 fn page_sep_re() -> &'static Regex {

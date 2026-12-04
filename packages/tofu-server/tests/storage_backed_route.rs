@@ -41,6 +41,8 @@ mod manual_compaction_sql;
 
 #[path = "support/document_attachments.rs"]
 mod document_attachments;
+#[path = "support/knowledge_reindex.rs"]
+mod knowledge_reindex;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

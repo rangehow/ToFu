@@ -50,6 +50,8 @@ pub(crate) mod fernet;
 pub mod folders;
 pub(crate) mod http_client;
 pub mod knowledge;
+mod knowledge_reindex;
+mod knowledge_source;
 pub mod licensing;
 mod lifecycle_restart;
 pub mod llm_live;

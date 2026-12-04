@@ -1460,7 +1460,12 @@ outcome are required; default estimated prices cannot fund an invoice.
 `request_invoice` freezes the complete cost/usage evidence before wallet
 settlement. Its closed schema and 4,000-character storage limit come from the
 billing section of `contracts/tofudb_ir_v1.json`. The existing janitor consumes
-that invoice idempotently without repricing. Unknown spend, missing invoices,
+that invoice idempotently without repricing. The Rust execution host now owns
+the invoice persistence and recovery port in `direct_billing.rs`. It verifies
+the wallet owner and exact original hold, then confirms the debit and release
+from the ledger after settlement. The scheduled reserve sweep and paid model
+entry points still require native composition. The legacy SQL Sidecar
+transport also requires scoped wallet operation support. Unknown spend, missing invoices,
 overflow and lost acknowledgements retain the original hold. Explicit zero
 usage and proven unsent attempts remain distinct from unknown usage. Verified
 HTTP responses expose `billing_status=pending_usage` or `pending_settlement`

@@ -1,0 +1,164 @@
+//! Route ordinary human reply regeneration to the atomic Attempt admission.
+
+use tofu_conversation_sync::command_policy::{
+    validate_create_attempt_request, ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
+};
+
+use super::turn_submit::{meaningful, ordinary_config, protected, scoped_tenant, AdmissionError};
+use super::*;
+use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn submit(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    principal: &AuthContext,
+    owner: i64,
+    conversation_id: &str,
+    turn_id: &str,
+    parsed: Map<String, Value>,
+    request_started_at_ms: i64,
+) -> Response<BoxBody> {
+    let bad_request = |message: &str| v4_bad_request(method, message, path, request_id);
+    let unsupported = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "This Turn requires its declared regeneration owner",
+            path,
+            request_id,
+        )
+    };
+    let unavailable = || AdmissionError::Unavailable.response(method, path, request_id);
+    let normalized = match validate_create_attempt_request(&parsed, true, 0) {
+        Ok(value) => value,
+        Err((_, message)) => return bad_request(&message),
+    };
+    let Some(command) = normalized["commandId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.trim() == *id && id.chars().count() <= 256)
+    else {
+        return bad_request("Invalid commandId");
+    };
+    let Some(projection_revision) = parsed
+        .get("expectedProjectionRevision")
+        .and_then(Value::as_u64)
+    else {
+        return bad_request("Invalid expectedProjectionRevision");
+    };
+    let Some(config) = parsed.get("config").and_then(Value::as_object) else {
+        return bad_request("config object required");
+    };
+    if parsed.iter().any(|(field, value)| match field.as_str() {
+        "commandId" | "operation" | "expectedProjectionRevision" | "config" | "resumeAnchor" => {
+            false
+        }
+        "discardLaterTurnIds" => meaningful(value),
+        "inputUpdate" | "expectedInputProjectionRevision" => !value.is_null(),
+        _ => true,
+    }) || protected(conversation_id, config)
+        || [
+            "externalRuntime",
+            "tools",
+            "_explicitToolSchemas",
+            "providerRoute",
+            "autoTranslate",
+        ]
+        .iter()
+        .any(|key| config.get(*key).is_some_and(meaningful))
+    {
+        return unsupported();
+    }
+    let tenant = match scoped_tenant(routes, principal) {
+        Ok(tenant) => tenant,
+        Err(error) => return error.response(method, path, request_id),
+    };
+    let document = match load_conversation_meta(routes, owner, conversation_id, false).await {
+        Ok(Some(document)) => document,
+        Ok(None) => return v4_not_found(method, "Conversation not found", path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let Some(metadata) = document.get("metadata").and_then(Value::as_object) else {
+        return unavailable();
+    };
+    let settings = document
+        .get("settings")
+        .or_else(|| metadata.get("settings"))
+        .and_then(Value::as_object);
+    if protected(conversation_id, metadata)
+        || settings.is_some_and(|settings| protected(conversation_id, settings))
+    {
+        return unsupported();
+    }
+    let Some(conversation_revision) = metadata.get("rev").and_then(Value::as_u64) else {
+        return unavailable();
+    };
+    let mut config = match ordinary_config(
+        routes,
+        principal,
+        owner,
+        conversation_id,
+        &tenant,
+        config,
+        settings,
+    ) {
+        Ok(config) => config,
+        Err(error) => return error.response(method, path, request_id),
+    };
+    config.insert(
+        ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
+        json!(request_started_at_ms),
+    );
+    let payload = json!({
+        "conversation_id":conversation_id, "turn_id":turn_id, "user_id":owner, "command_id":command,
+        "expected_conversation_revision":conversation_revision,
+        "expected_projection_revision":projection_revision,
+        "operation":"regenerate", "dispatch_mode":"conversation_executor",
+        "target_actor":"assistant", "target_kind":"reply",
+        "resume_anchor":parsed.get("resumeAnchor"),
+        "dispatch_principal":config["_conversationExecutionIdentity"]["principal"], "config":config,
+    });
+    let receipt_id = format!(
+        "conversation-regenerate:{}",
+        sha256_hex(format!("{conversation_id}\n{turn_id}\n{command}").as_bytes())
+    );
+    match routes
+        .command(
+            "turn.attempt.create",
+            payload.as_object().expect("regenerate payload").clone(),
+            Some(receipt_id),
+        )
+        .await
+    {
+        Ok(Value::Object(mut result)) => {
+            let aborted = result.get("aborted") == Some(&Value::Bool(true));
+            if aborted {
+                result.insert("conversationRevision".into(), json!(conversation_revision));
+            } else if !result
+                .get("attempt")
+                .is_some_and(|attempt| attempt["taskId"].as_str().is_some_and(|id| !id.is_empty()))
+            {
+                return unavailable();
+            }
+            result.remove("_needsStart");
+            result.insert("conversationId".into(), json!(conversation_id));
+            v4_json_response(method, StatusCode::OK, &Value::Object(result), request_id)
+        }
+        Ok(_) => unavailable(),
+        Err(error) if error.code == "database_not_found" => {
+            v4_not_found(method, "Turn not found", path, request_id)
+        }
+        Err(error) if error.http_status() == StatusCode::CONFLICT => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            &error.code,
+            "Conversation Turn changed before regeneration",
+            path,
+            request_id,
+        ),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}

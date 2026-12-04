@@ -97,6 +97,78 @@ fn stopped_sql_turn_birth_returns_the_abort_receipt_without_sync_or_worker_write
 }
 
 #[test]
+fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let conversation = "browser-regenerate";
+    invoke(&backend, "conversation.create", "new-conversation", json!({
+        "conv_id":conversation,"user_id":11,"title":"Regenerate fixture",
+    })).unwrap();
+    invoke(&backend, "turn.append_settled", "input", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"input","turn_id":"input",
+        "actor":"human","kind":"input","projection":{"content":"Original text"},
+    })).unwrap();
+    let source = invoke(&backend, "turn.append_settled", "reply", json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"reply","turn_id":"reply",
+        "actor":"assistant","kind":"reply","projection":{"content":"Original answer"},
+    })).unwrap();
+    let principal = json!({"kind":"user","subject_id":"account:browser",
+        "owner_user_id":11,"tenant_id":"7","scopes":[]});
+    let payload = json!({
+        "conversation_id":conversation,"user_id":11,"command_id":"retry","turn_id":"reply",
+        "expected_conversation_revision":source["conversationRevision"],
+        "expected_projection_revision":source["turn"]["projectionRevision"],
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+        "config":{"model":"fixture","_dispatchRequestStartedAtMs":1000,
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+    });
+    let fixture_sql = |statement: &str| {
+        backend.command("test.setup", "", None, &|session| {
+            session.execute(statement, &[])?;
+            Ok(Value::Null)
+        }, Instant::now() + Duration::from_secs(10), false, None).unwrap();
+    };
+    fixture_sql("CREATE TRIGGER reject_regenerate_enqueue BEFORE INSERT ON storage_worker_jobs BEGIN SELECT RAISE(ABORT, 'forced regenerate queue failure'); END");
+    assert!(invoke(&backend, "turn.attempt.create", "retry", payload.clone()).is_err());
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let old = backend.query(|session| {
+        assert!(session.fetch_one(
+            "SELECT attempt_id FROM storage_generation_attempts WHERE command_id='retry'", &[],
+        )?.is_none());
+        (registry()["turn.get"].handler)(session, json!({
+            "conversation_id":conversation,"turn_id":"reply","user_id":11,
+        }).as_object().unwrap())
+    }, deadline()).unwrap();
+    assert_eq!(old, source["turn"]);
+    fixture_sql("DROP TRIGGER reject_regenerate_enqueue");
+    let accepted = invoke(&backend, "turn.attempt.create", "retry", payload.clone()).unwrap();
+    assert_eq!(accepted["turn"]["turnId"], "reply");
+    assert_eq!(accepted["turn"]["status"], "pending");
+    assert_eq!(accepted["_needsStart"], false);
+    assert_eq!(accepted["turn"]["projection"]["content"], "");
+    let replay = invoke(&backend, "turn.attempt.create", "retry-replay", payload).unwrap();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"], accepted["attempt"]);
+    let job = backend.query(|session| {
+        (registry()["worker_job.get"].handler)(session, json!({
+            "user_id":11,"task_id":accepted["attempt"]["taskId"],
+        }).as_object().unwrap())
+    }, deadline()).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["principal"], principal);
+    assert_eq!(job["payload"]["operation"], "regenerate");
+    let execution = backend.query(|session| {
+        (registry()["turn.attempt.get"].handler)(session, json!({
+            "user_id":11,"attempt_id":accepted["attempt"]["attemptId"],"include_execution_config":true,
+        }).as_object().unwrap())
+    }, deadline()).unwrap();
+    assert_eq!(execution["config"]["model"], "fixture");
+    assert!(execution["config"].get("_resumeSource").is_none());
+    backend.close();
+}
+
+#[test]
 fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();

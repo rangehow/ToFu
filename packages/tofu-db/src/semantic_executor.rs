@@ -1524,6 +1524,25 @@ fn validate_conversation_dispatch_principal(
     Ok(tenant_label)
 }
 
+fn validate_attended_dispatch(
+    raw: &Value,
+    identity: &Value,
+    user_id: u64,
+    tenant_id: u64,
+) -> Result<String, SemanticExecutionError> {
+    let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+    let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+    if principal.get("kind").and_then(Value::as_str) != Some("user")
+        || identity["version"] != 1
+        || identity["attended"] != true
+        || identity["principal"] != *raw
+        || tenant_label != tenant_id.to_string()
+    {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    Ok(tenant_label)
+}
+
 fn compile_turn(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2280,6 +2299,25 @@ fn compile_turn(
         };
         let attempt_id =
             deterministic_attempt_id(admitted, &conversation_id, &turn_id, &command_id)?;
+        let attended_dispatch = payload.get("dispatch_principal").map(|principal| {
+            if operation != "regenerate" || dispatch_mode != "conversation_executor"
+                || target_actor.as_deref() != Some("assistant")
+                || target_kind.as_deref() != Some("reply")
+                || input_update.is_some()
+                || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+                || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let tenant_label = validate_attended_dispatch(
+                principal, &config["_conversationExecutionIdentity"], user_id, tenant_id,
+            )?;
+            let conversation_revision = payload.get("expected_conversation_revision")
+                .and_then(Value::as_u64).ok_or(SemanticExecutionError::InvalidPayload)?;
+            Ok(crate::turn::AttendedRegenerateDispatch {
+                principal: principal.clone(), tenant_label, conversation_revision,
+            })
+        }).transpose()?;
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,
@@ -2287,6 +2325,7 @@ fn compile_turn(
             operation_kind: admitted.operation.kind,
             steps: vec![TransactionIrStep::TurnAttemptCreate {
                 request: crate::turn::AttemptCreateRequest {
+                    attended_dispatch,
                     conversation_id,
                     turn_id,
                     attempt_id,
@@ -2638,16 +2677,11 @@ fn compile_turn(
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let dispatch_principal = payload.get("dispatch_principal").map(|raw| {
-                let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
-                let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
-                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
-                if !dispatch_worker || project_birth.is_some()
-                    || input_actor != "human" || principal.get("kind").and_then(Value::as_str) != Some("user")
-                    || identity["version"] != 1 || identity["attended"] != true || identity["principal"] != *raw
-                    || tenant_label != tenant_id.to_string()
-                {
+                if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
+                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
+                let tenant_label = validate_attended_dispatch(raw, identity, user_id, tenant_id)?;
                 Ok((raw.clone(), tenant_label))
             }).transpose()?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
@@ -10231,6 +10265,7 @@ fn compile_task_result(
         }
     };
     let mut compact_checkpoint_outbox = None;
+    let mut role_terminal_receipt = false;
     let (steps, result) = match admitted.operation.name {
         "record.get" => (
             vec![TransactionIrStep::TaskResultRecordGet {
@@ -10272,11 +10307,13 @@ fn compile_task_result(
             if guarded && value.get("task_id").and_then(Value::as_str) != Some(task_id.as_str()) {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            let role = crate::orchestration::text_role::is_task_id(&task_id);
+            let status = value.get("status").and_then(Value::as_str);
             let headless_event = match payload.get("headless_event") {
-                None => None,
-                Some(event) if guarded && !require_parent && !payload.contains_key("worker_claim") => {
-                    let event_type = match (value.get("status").and_then(Value::as_str), expected_version) {
-                        (Some("running"), 0) => "start",
+                None if !role || status == Some("running") => None,
+                Some(event) if guarded && !require_parent && role == payload.contains_key("worker_claim") => {
+                    let event_type = match (status, expected_version) {
+                        (Some("running"), 0) if !role => "start",
                         (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
                         _ => return Err(SemanticExecutionError::InvalidPayload),
                     };
@@ -10285,10 +10322,11 @@ fn compile_task_result(
                     {
                         return Err(SemanticExecutionError::InvalidPayload);
                     }
+                    role_terminal_receipt = role;
                     let append = json!({"task_id":task_id, "sequence":event["seq"], "event":event});
                     Some(compile_event_item(append.as_object().expect("appended event"), authority_now_ms)?)
                 }
-                Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+                _ => return Err(SemanticExecutionError::InvalidPayload),
             };
             let cache_prefix_hwm = value
                 .get("cache_prefix_hwm")
@@ -10550,11 +10588,15 @@ fn compile_task_result(
         _ => return Err(SemanticExecutionError::UnsupportedOperation),
     };
     let command_effects = if admitted.operation.kind.mutates_state() {
-        Some(if let Some(outbox) = compact_checkpoint_outbox {
+        let mut effects = if let Some(outbox) = compact_checkpoint_outbox {
             command_effects_with_outbox(admitted, &payload, authority_now_ms, outbox)?
         } else {
             command_effects(admitted, &payload, authority_now_ms)?
-        })
+        };
+        // A completed role is immutable, so a lost terminal ACK must replay
+        // the receipt even after its worker lease has expired.
+        effects.store_receipt |= role_terminal_receipt;
+        Some(effects)
     } else {
         None
     };

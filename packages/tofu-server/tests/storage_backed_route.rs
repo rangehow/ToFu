@@ -1054,6 +1054,69 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
 }
 
 #[test]
+fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let root = scratch("native-browser-regenerate");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1", authority.port, TOKEN.as_bytes(), 1, Some(1),
+    )).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let store = |operation: &str, receipt: &str, body: Value| {
+        client.command(operation, body.as_object(), Some(receipt), None).unwrap()
+    };
+    let conversation = "native-browser-regenerate";
+    store("conversation.create", "regenerate-fixture", json!({
+        "conv_id":conversation,"user_id":1,"settings":{"model":"fixture"},
+    }));
+    store("turn.append_settled", "input-fixture", json!({
+        "conversation_id":conversation,"user_id":1,"command_id":"input","turn_id":"original-input",
+        "actor":"human","kind":"input","projection":{"content":"Original input"},
+    }));
+    let source = store("turn.append_settled", "reply-fixture", json!({
+        "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
+        "actor":"assistant","kind":"reply","projection":{"content":"Previous response"},
+    }));
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let route = format!("/api/v4/conversations/{conversation}/turns/original-answer/attempts");
+    let body = json!({
+        "commandId":"browser-regenerate","operation":"regenerate",
+        "expectedProjectionRevision":source["turn"]["projectionRevision"],
+        "config":{"model":"fixture","modelRef":null},
+    });
+    let submit = |body: &Value, status| {
+        let response = request_with_body(server.address, "POST", &route, None, &body.to_string());
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let mut editing = body.clone();
+    editing["inputUpdate"] = json!({"content":"changed"});
+    assert_eq!(submit(&editing, 501)["code"], "execution_operation_unsupported");
+    let result = submit(&body, 200)["data"].clone();
+    assert_eq!(result["conversationId"], conversation);
+    assert_eq!(result["turn"]["turnId"], "original-answer");
+    assert_eq!(result["turn"]["status"], "pending");
+    assert_eq!(result["attempt"]["operation"], "regenerate");
+    let task = result["attempt"]["taskId"].as_str().unwrap();
+    assert_eq!(task, format!("conversation-attempt:{}", result["attempt"]["attemptId"].as_str().unwrap()));
+    assert_eq!(submit(&body, 200)["data"]["attempt"], result["attempt"]);
+    let mut stale = body.clone();
+    stale["commandId"] = json!("stale-browser-retry");
+    assert_eq!(submit(&stale, 409)["code"], "turn_projection_stale");
+    let query = json!({"user_id":1,"task_id":task});
+    let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["principal"]["tenant_id"], "1");
+    assert_eq!(job["payload"]["operation"], "regenerate");
+}
+
+#[test]
 fn motion_creation_publishes_and_serves_an_owned_film() {
     use std::os::unix::fs::PermissionsExt;
     let authority = fake_authority();

@@ -1,7 +1,6 @@
 //! Headless HTTP admission and callback through the real Rust execution/store.
 
 use super::*;
-use serde_json::Map;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
@@ -14,39 +13,12 @@ use tofu_execution_host::{
     NativeEnginePortsFactory,
 };
 use tofu_front_host::auth::AuthContext;
-use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::routes::NativeRoutes;
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 const OWNER: u64 = 7;
 const TOKEN: &[u8] = b"0123456789abcdef0123456789abcdef";
 const DEADLINE: Duration = Duration::from_secs(10);
-
-struct TestStore {
-    storage: Arc<StorageV2Client>,
-    route: Value,
-}
-
-impl ApiStoragePort for TestStore {
-    fn query(&self, name: &str, body: &Map<String, Value>) -> Result<Value, RouteStorageError> {
-        if name == "model_routing.get" {
-            return Ok(self.route.clone());
-        }
-        self.storage
-            .query(name, Some(body), None, None)
-            .map_err(RouteStorageError::from_storage_error)
-    }
-
-    fn command(
-        &self,
-        name: &str,
-        body: &Map<String, Value>,
-        id: Option<&str>,
-    ) -> Result<Value, RouteStorageError> {
-        self.storage
-            .command(name, Some(body), id, None)
-            .map_err(RouteStorageError::from_storage_error)
-    }
-}
 
 struct Events(mpsc::Sender<Value>);
 impl EventSink for Events {
@@ -126,10 +98,44 @@ async fn headless_client_tool_http_round_trip() {
 
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}/v1", provider.local_addr().unwrap());
-    let route = json!({"document": {
-        "providers": [{"provider_id": "test", "base_url": base, "protocol": "openai"}],
-        "offerings": [{"provider_id": "test", "model_id": "gpt-4.1", "wire_model": "upstream-alias"}],
-    }});
+    let routing = json!({
+        "contract_version": "tofu.model-routing/v2", "revision": 1,
+        "creators": [{"creator_id":"openai","name":"OpenAI"}],
+        "models": [{
+            "creator_id":"openai","model_id":"gpt-4.1","display_name":"GPT-4.1",
+            "capabilities":["text"],"context_window":128000,
+        }],
+        "providers": [{"provider_id":"testing","name":"Test","scope":"public"}],
+        "provider_accesses": [{"provider_access_id":"access","provider_id":"testing","enabled":true,"quota_policy":{}}],
+        "connections": [{
+            "connection_id":"connection","provider_access_id":"access",
+            "base_url":base,"protocol":"openai","enabled":true,
+        }],
+        "credentials": [{
+            "credential_id":"credential","provider_access_id":"access","kind":"local_identity","enabled":true,
+            "authorization":{"connection_ids":["connection"],"models":[{"creator_id":"openai","model_id":"gpt-4.1"}]},
+            "quota_policy":{},
+        }],
+        "offerings": [{
+            "offering_id":"offering","provider_access_id":"access","identity_state":"confirmed",
+            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+            "capabilities":["text"],"context_window":128000,"enabled":true,"stale":false,
+        }],
+        "deployments": [{
+            "deployment_id":"deployment","offering_id":"offering","connection_id":"connection",
+            "wire_model_id":"upstream-alias","identity_confidence":"high","probe_status":"passed",
+        }],
+        "revocation_history":[],
+    });
+    let put = json!({"owner_user_id":OWNER,"tenant_id":"1","expected_revision":0,"document":routing,"updated_at":11.0});
+    client
+        .command(
+            "model_routing.commit",
+            put.as_object(),
+            Some("test-headless-routing"),
+            None,
+        )
+        .unwrap();
     let service = std::thread::spawn(move || {
         let call = json!({"choices":[{"delta":{"tool_calls":[{
             "index":0, "id":"lookup-1", "type":"function",
@@ -188,11 +194,8 @@ async fn headless_client_tool_http_round_trip() {
     ));
     let execution =
         Arc::new(NativeExecution::new(Arc::clone(&host)).with_command_registry(registry));
-    let routes = NativeRoutes::with_store(Arc::new(TestStore {
-        storage: Arc::clone(&client),
-        route,
-    }))
-    .with_task_execution(execution);
+    let routes =
+        NativeRoutes::with_storage_client(Arc::clone(&client)).with_task_execution(execution);
     let owner = principal(OWNER);
     let foreign = principal(OWNER + 1);
     let mut headers = http::HeaderMap::new();
@@ -201,13 +204,33 @@ async fn headless_client_tool_http_round_trip() {
         "application/json".parse().unwrap(),
     );
     let request = json!({
-        "model": "gpt-4.1", "async": true, "prompt": "Look up the sample.",
+        "model": {"creator_id":"openai","model_id":"gpt-4.1"}, "async": true, "prompt": "Look up the sample.",
         "tools": [{
             "type": "function",
             "function": {"name": "custom__lookup", "description": "Lookup", "parameters": {"type": "object"}},
             "execution": {"mode": "client"}
         }]
     });
+    for mismatched in [
+        json!({"creator_id":"wrong-creator","model_id":"upstream-alias"}),
+        json!({"provider_id":"wrong-provider","offering_id":"offering"}),
+    ] {
+        let mut refused = request.clone();
+        refused["model"] = mismatched;
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/agent/run",
+                None,
+                &headers,
+                refused.to_string().into(),
+                Some(&owner),
+                "headless-route-mismatch",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let response = routes
         .handle(
             &Method::POST,

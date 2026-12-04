@@ -1239,24 +1239,31 @@ pub(crate) async fn handle(
             None
         };
         let now = now_seconds();
-        let (manifest_resync_required, commands) =
-            match super::devices::poll_device(routes, principal, frame, batches, now).await {
-                Ok(value) => value,
-                Err(_) => {
-                    return Some(plain_json_error(
-                        method,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Desktop poll could not be processed",
-                    ));
-                }
-            };
+        let poll = match super::devices::poll_device(routes, principal, frame, batches, now).await {
+            Ok(value) => value,
+            Err(_) => {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Desktop poll could not be processed",
+                ));
+            }
+        };
+        if let (Some(version), Some(fingerprint)) = (negotiated_version, &poll.pending_fingerprint) {
+            return Some(raw_json_response(method, StatusCode::OK, &json!({
+                "protocol_version": version,
+                "server_time": now,
+                "commands": [],
+                "node": {"state": "pending_confirmation", "fingerprint": fingerprint},
+            })));
+        }
         routes.note_desktop_poll();
         if let Some(version) = negotiated_version {
             return Some(raw_json_response(method, StatusCode::OK, &json!({
                 "protocol_version": version,
                 "server_time": now,
-                "commands": commands,
-                "manifest_resync_required": manifest_resync_required,
+                "commands": poll.commands,
+                "manifest_resync_required": poll.manifest_resync_required,
             })));
         }
         let node_id = frame
@@ -1269,7 +1276,7 @@ pub(crate) async fn handle(
             "ok": true,
             "node_id": node_id,
             "commands": [],
-            "manifest_resync_required": manifest_resync_required,
+            "manifest_resync_required": poll.manifest_resync_required,
             "server_time_ms": now_millis(),
         });
         return Some(raw_json_response(method, StatusCode::OK, &reply));

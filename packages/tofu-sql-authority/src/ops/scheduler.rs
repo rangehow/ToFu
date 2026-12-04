@@ -2,6 +2,7 @@
 //! operations (`operations_pkg/_timers.py`, scheduler half).
 
 mod isoformat;
+mod manual_delivery;
 
 use serde_json::{json, Map, Value};
 
@@ -335,6 +336,9 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 }
 
 fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key("manual_delivery") {
+        return manual_delivery::deliver(session, payload);
+    }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
     let mut updates: Vec<(&str, SqlValue)> = Vec::new();

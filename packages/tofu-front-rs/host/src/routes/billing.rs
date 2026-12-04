@@ -666,7 +666,7 @@ async fn handle_payments(
 
 // ── Billing write helpers & handlers ───────────────────────────────────
 
-fn billing_enabled(data_dir: &Path) -> bool {
+pub(super) fn billing_enabled(data_dir: &Path) -> bool {
     if let Ok(raw) = std::env::var("TOFU_RELAY_BILLING") {
         if !raw.is_empty() {
             return matches!(
@@ -1399,7 +1399,7 @@ async fn handle_put_pricing(
     )
 }
 
-fn read_default_margin(data_dir: &Path) -> f64 {
+pub(super) fn read_default_margin(data_dir: &Path) -> f64 {
     let pricing_path = data_dir.join("config").join("pricing.json");
     if let Ok(text) = std::fs::read_to_string(&pricing_path) {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {

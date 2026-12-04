@@ -24,7 +24,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
@@ -539,8 +539,9 @@ impl NativeExecution {
 impl TaskExecutionPort for NativeExecution {
     fn compact_idle_conversation(
         &self, owner: i64, tenant: &str, conversation: &str, document: &Value,
+        billing: Option<&CompactionBilling>,
     ) -> Result<Value, TaskExecutionFailure> {
-        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, tenant, conversation, document)
+        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, tenant, conversation, document, billing)
     }
 
     fn control_swarm(

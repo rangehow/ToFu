@@ -40,6 +40,7 @@ pub mod logging;
 pub mod manager;
 pub mod native_execution;
 mod manual_compaction;
+mod direct_model_price;
 pub mod server;
 pub mod storage;
 

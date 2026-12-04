@@ -61,16 +61,17 @@ protection. Executable specifications are the manual engine, core boundary and
 coordinator lifecycle tests.
 
 The Rust HTTP route compacts an ordinary idle conversation with a settled
-plain-text transcript and the owner's saved, keyless loopback model. The
-selected offering must explicitly price input, output, cache reads and cache
-writes at zero in the exact resolved routing revision. The request uses one
-provider exchange and needs a complete summary with explicit input and output
-usage. The authority archives the original transcript before summarization and
-applies the summary, post-compaction snapshot and completed receipt together
-after rechecking conversation revision and project protection. Provider errors
-and incomplete usage preserve the canonical transcript. Paid or unverified
-routes and transcripts with replay or media need further native execution
-support and receive a typed refusal.
+plain-text transcript and the owner's saved, keyless loopback model. Prices
+for input, output, cache reads and cache writes come from the same routing
+revision used by the single provider exchange. Paid requests require the
+authenticated account's wallet and active billing. The authority reserves a
+budget before sending, admits one paid exchange per source revision, and
+settles the frozen price and usage before publishing the compaction. If
+usage is incomplete, the hold and original transcript are preserved.
+The authority archives the original transcript before summarization and applies
+the summary, post-compaction snapshot and completed receipt together after
+rechecking conversation revision and project protection. Unverified prices
+and transcripts with replay or media receive a typed refusal.
 
 ### Coordinator context lifecycle
 

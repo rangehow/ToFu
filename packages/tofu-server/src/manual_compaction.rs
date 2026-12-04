@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::direct_model_price::DirectModelPrice;
 use http::{StatusCode, Uri};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tofu_compaction::{
     anchor::MAX_PRESERVE_TURNS,
     common::{estimate_total_tokens, is_request_message},
@@ -29,7 +31,10 @@ use tofu_core_rs::engine::{
     },
     types::{Message, ProviderOutcome, Role},
 };
-use tofu_front_host::routes::execution::TaskExecutionFailure;
+use tofu_execution_host::direct_billing::{
+    DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
+};
+use tofu_front_host::routes::execution::{CompactionBilling, TaskExecutionFailure};
 use tofu_storage_client::{StorageError, StorageV2Client};
 use tofu_tasks_core::runtime_and_workspace::build_turn_compaction_payload;
 
@@ -75,12 +80,13 @@ fn settlement_unavailable() -> TaskExecutionFailure {
     )
 }
 
-struct ZeroPriceRoute {
+struct CompactionRoute {
     route: ResolvedProviderRoute,
     context_window: u64,
+    price: DirectModelPrice,
 }
 
-impl ZeroPriceRoute {
+impl CompactionRoute {
     fn load(
         client: &Arc<StorageV2Client>,
         owner: u64,
@@ -114,14 +120,7 @@ impl ZeroPriceRoute {
             })
             .ok_or_else(settlement_unavailable)?;
         let pricing = &offering["actual_pricing"];
-        if pricing["currency"] != "USD"
-            || pricing["unit"] != "per_million_tokens"
-            || ["input", "output", "cache_read", "cache_write"]
-                .iter()
-                .any(|name| pricing[*name].as_f64() != Some(0.0))
-        {
-            return Err(settlement_unavailable());
-        }
+        let price = DirectModelPrice::from_offering(pricing).ok_or_else(settlement_unavailable)?;
         let context_window = offering["context_window"]
             .as_u64()
             .filter(|window| *window > 0)
@@ -129,6 +128,7 @@ impl ZeroPriceRoute {
         Ok(Self {
             route,
             context_window,
+            price,
         })
     }
 }
@@ -280,11 +280,10 @@ fn ensure_idle_plain_text(messages: &[Value]) -> Result<(), TaskExecutionFailure
     Ok(())
 }
 
-fn summarize_once(
+fn summary_provider(
     route: ResolvedProviderRoute,
-    prompt: Vec<Message>,
     request_id: &str,
-) -> Result<(String, Value), TaskExecutionFailure> {
+) -> Result<ResilientStreamingProvider<HttpStreamingTransport>, TaskExecutionFailure> {
     let model = route.logical_model_id.clone();
     let rejected = || {
         refused(
@@ -293,7 +292,7 @@ fn summarize_once(
             "The provider did not return a complete summary with observed token usage.",
         )
     };
-    let provider = ResilientStreamingProvider {
+    Ok(ResilientStreamingProvider {
         routes: HashMap::from([(
             model.clone(),
             vec![WireEndpointTarget::from_resolved(
@@ -315,8 +314,15 @@ fn summarize_once(
         trace_id: request_id.to_owned(),
         sleep_fn: None,
         circuit_breaker: None,
-    };
-    let (outcome, attempts) = provider.stream_with_stats(
+    })
+}
+
+fn summarize_once(
+    provider: &ResilientStreamingProvider<HttpStreamingTransport>,
+    model: String,
+    prompt: Vec<Message>,
+) -> (ProviderOutcome, u32) {
+    provider.stream_with_stats(
         &ProviderRequest {
             model,
             messages: prompt,
@@ -324,21 +330,28 @@ fn summarize_once(
         },
         &mut |_| {},
         &CancelToken::new(),
-    );
-    let summary = summary_verdict(&outcome).map_err(|_| rejected())?;
-    let ProviderOutcome::Completed { usage, .. } = outcome else {
-        return Err(rejected());
+    )
+}
+
+fn summary_failed() -> TaskExecutionFailure {
+    refused(
+        StatusCode::BAD_GATEWAY,
+        "compaction_summary_failed",
+        "The provider did not return a complete summary with observed token usage.",
+    )
+}
+
+fn pending_billing(request_id: &str, pending_usage: bool) -> TaskExecutionFailure {
+    let code = if pending_usage {
+        "billing_pending_usage"
+    } else {
+        "billing_pending_settlement"
     };
-    let input = usage["prompt_tokens"]
-        .as_u64()
-        .or_else(|| usage["input_tokens"].as_u64());
-    let output = usage["completion_tokens"]
-        .as_u64()
-        .or_else(|| usage["output_tokens"].as_u64());
-    if attempts != 1 || input.is_none() || output.is_none() {
-        return Err(rejected());
-    }
-    Ok((summary, usage))
+    refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code,
+        &format!("The compaction charge is unresolved. Billing request {request_id}."),
+    )
 }
 
 pub(crate) fn compact(
@@ -347,6 +360,7 @@ pub(crate) fn compact(
     tenant: &str,
     conversation: &str,
     document: &Value,
+    account: Option<&CompactionBilling>,
 ) -> Result<Value, TaskExecutionFailure> {
     let owner_scope = u64::try_from(owner)
         .ok()
@@ -394,10 +408,16 @@ pub(crate) fn compact(
         .or_else(|| document["metadata"].get("settings"))
         .and_then(|settings| settings["model"].as_str())
         .ok_or_else(settlement_unavailable)?;
-    let ZeroPriceRoute {
+    let CompactionRoute {
         route,
         context_window,
-    } = ZeroPriceRoute::load(client, owner_scope, tenant, model)?;
+        price,
+    } = CompactionRoute::load(client, owner_scope, tenant, model)?;
+    let account = if price.is_free() {
+        None
+    } else {
+        Some(account.ok_or_else(settlement_unavailable)?)
+    };
     let output = route.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
     let TextPlan {
         retained_prefix,
@@ -406,25 +426,116 @@ pub(crate) fn compact(
         source_count,
         tokens_before,
     } = plan(messages, context_window, output)?;
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = if account.is_some() {
+        let key = json!([owner_scope, tenant, conversation, revision]);
+        format!("manual-compact-{:x}", Sha256::digest(key.to_string()))
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     let archive_id = format!("manual-{request_id}");
+    let model = route.logical_model_id.clone();
+    let provider_id = route.provider_id.clone();
+    let route_revision = route.revision;
+    let offering_id = route.offering_id.clone();
+    let deployment_id = route.deployment_id.clone();
+    let provider = summary_provider(route, &request_id)?;
+    let billing = if let Some(account) = account {
+        let held = price
+            .reserve(context_window, output, account.margin)
+            .ok_or_else(settlement_unavailable)?;
+        let billing =
+            DirectRequestBilling::new(client, owner_scope, &account.wallet, &request_id, held);
+        match billing
+            .admit(&model, &provider_id)
+            .map_err(storage_failure)?
+        {
+            DirectRequestAdmission::Granted => Some((billing, held)),
+            DirectRequestAdmission::AlreadyAdmitted => {
+                return Err(refused(
+                    StatusCode::CONFLICT,
+                    "compaction_already_admitted",
+                    "This conversation revision already has a paid compaction admission.",
+                ))
+            }
+            DirectRequestAdmission::InsufficientFunds => {
+                return Err(refused(
+                    StatusCode::PAYMENT_REQUIRED,
+                    "insufficient_funds",
+                    "The wallet cannot cover the compaction reservation.",
+                ))
+            }
+        }
+    } else {
+        None
+    };
+    let settle = |quote: Option<&Value>| -> Result<i64, TaskExecutionFailure> {
+        let Some((billing, held)) = &billing else {
+            return Ok(0);
+        };
+        let actual = match quote {
+            Some(quote) => quote["cost_micro"]
+                .as_i64()
+                .ok_or_else(|| pending_billing(&request_id, true))?,
+            None => 0,
+        };
+        let quotes: Vec<_> = quote.into_iter().collect();
+        let result = billing.persist_and_settle(&json!({
+            "version":1,"wallet_user_id":account.map(|account| &account.wallet),
+            "owner_user_id":owner_scope,"request_id":request_id,
+            "reserved_micro":held,"prepared_attempt_count":1,"quotes":quotes,"cost_micro":actual,
+        })).map_err(|_| pending_billing(&request_id, false))?;
+        match result {
+            DirectRequestRecovery::Settled { cost_micro } if cost_micro == actual => Ok(cost_micro),
+            _ => Err(pending_billing(&request_id, false)),
+        }
+    };
     let capture = json!({
         "archive_id": archive_id, "conversation_id": conversation, "user_id": owner,
         "trigger": "manual", "tokens_before": tokens_before, "messages": messages,
         "receipt": {"status": "pending", "trigger": "manual", "sourceConversationRevision": revision}
     });
-    client
-        .command(
-            "compaction_archive.create",
-            capture.as_object(),
-            Some(&archive_id),
-            None,
-        )
-        .map_err(storage_failure)?;
+    if let Err(error) = client.command(
+        "compaction_archive.create",
+        capture.as_object(),
+        Some(&archive_id),
+        None,
+    ) {
+        settle(None)?;
+        return Err(storage_failure(error));
+    }
     let started = Instant::now();
-    let route_evidence = json!({"offeringId": route.offering_id, "deploymentId": route.deployment_id,
-        "modelRoutingRevision": route.revision, "billableMicro": 0, "providerAttempts": 1});
-    let (summary, usage) = summarize_once(route, prompt, &request_id)?;
+    let (outcome, attempts) = summarize_once(&provider, model.clone(), prompt);
+    if attempts == 0 {
+        settle(None)?;
+        return Err(summary_failed());
+    }
+    let unknown_usage = || {
+        if billing.is_some() {
+            pending_billing(&request_id, true)
+        } else {
+            summary_failed()
+        }
+    };
+    let ProviderOutcome::Completed { usage, .. } = &outcome else {
+        return Err(unknown_usage());
+    };
+    if attempts != 1 {
+        return Err(unknown_usage());
+    }
+    let quote = price
+        .quote(
+            &model,
+            &provider_id,
+            usage,
+            account.map_or(0.0, |account| account.margin),
+        )
+        .ok_or_else(unknown_usage)?;
+    let billable = settle(Some(&quote))?;
+    let summary = summary_verdict(&outcome).map_err(|_| summary_failed())?;
+    let route_evidence = json!({
+        "offeringId":offering_id, "deploymentId":deployment_id,
+        "modelRoutingRevision":route_revision, "billableMicro":billable, "providerAttempts":attempts,
+    });
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -466,7 +577,7 @@ pub(crate) fn compact(
     }));
     receipt["summary"]["complete"] = Value::Bool(true);
     receipt["summary"]["accepted"] = Value::Bool(true);
-    receipt["summary"]["providerUsage"] = usage;
+    receipt["summary"]["providerUsage"] = usage.clone();
     receipt["summary"]["route"] = route_evidence;
     let command_id = format!("manual-compaction:{request_id}");
     let mut commit = build_turn_compaction_payload(

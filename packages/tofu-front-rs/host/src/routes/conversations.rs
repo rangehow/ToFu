@@ -9089,8 +9089,15 @@ async fn handle_compact_conversation(
     };
     let conversation = conv_id.to_owned();
     let tenant = crate::routes::tenant_id_str(principal);
+    let billing = principal
+        .filter(|principal| !principal.via_open_mode && !principal.account_user_id.is_empty())
+        .filter(|_| super::billing::billing_enabled(&routes.data_dir()))
+        .map(|principal| super::execution::CompactionBilling {
+            wallet: principal.account_user_id.clone(),
+            margin: super::billing::read_default_margin(&routes.data_dir()),
+        });
     let result = tokio::task::spawn_blocking(move || {
-        execution.compact_idle_conversation(owner_id, &tenant, &conversation, &document)
+        execution.compact_idle_conversation(owner_id, &tenant, &conversation, &document, billing.as_ref())
     }).await;
     Some(match result {
         Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),

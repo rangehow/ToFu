@@ -11,11 +11,12 @@
 //! `execution_operation_unsupported`; they are never proxied or spawned.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
+use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
 use tofu_execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
@@ -24,9 +25,11 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
+
+use tofu_mcp::network::native::NativeNetworkBinding;
 
 use crate::execution::{
     ExecutionCapability, ExecutionError, ExecutionOwner, ExecutionPort, ExecutionReceipt,
@@ -39,12 +42,20 @@ pub struct NativeExecution {
     commands: Option<Arc<ActiveTurnRegistry>>,
     human_gates: Option<Arc<PendingHumanGateRegistry>>,
     resident_control: Option<PathBuf>,
-    compaction_storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
+    compaction_storage: Option<(Arc<tofu_storage_client::StorageV2Client>, PathBuf)>,
+    compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
 }
 
 impl NativeExecution {
     pub fn new(host: Arc<NativeExecutionHost>) -> Self {
-        Self { host, commands: None, human_gates: None, resident_control: None, compaction_storage: None }
+        Self {
+            host,
+            commands: None,
+            human_gates: None,
+            resident_control: None,
+            compaction_storage: None,
+            compaction_network: Mutex::new(None),
+        }
     }
 
     pub(crate) fn with_command_registry(mut self, commands: Arc<ActiveTurnRegistry>) -> Self {
@@ -57,9 +68,28 @@ impl NativeExecution {
         self
     }
 
-    pub(crate) fn with_compaction_storage(mut self, storage: Option<Arc<tofu_storage_client::StorageV2Client>>) -> Self {
-        self.compaction_storage = storage;
+    pub(crate) fn with_compaction_storage(
+        mut self,
+        storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
+        config_dir: PathBuf,
+    ) -> Self {
+        self.compaction_storage = storage.map(|storage| (storage, config_dir));
         self
+    }
+
+    fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
+        let (storage, config_dir) = self.compaction_storage.as_ref()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let mut binding = self.compaction_network.lock().ok()?;
+        if binding.is_none() {
+            *binding = NativeNetworkBinding::for_process(
+                storage.owner_id(),
+                config_dir.clone(),
+                runtime.clone(),
+                None,
+            ).ok();
+        }
+        Some(Arc::new(binding.as_ref()?.provider_transport(runtime, None)))
     }
 
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
@@ -538,9 +568,22 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn compact_idle_conversation(
-        &self, owner: i64, tenant: &str, conversation: &str, document: &Value,
+        &self,
+        owner: i64,
+        tenant: &str,
+        conversation: &str,
+        document: &Value,
+        billing: Option<&CompactionBilling>,
     ) -> Result<Value, TaskExecutionFailure> {
-        crate::manual_compaction::compact(self.compaction_storage.as_ref(), owner, tenant, conversation, document)
+        crate::manual_compaction::compact(
+            self.compaction_storage.as_ref(),
+            owner,
+            tenant,
+            conversation,
+            document,
+            billing,
+            self.compaction_transport(),
+        )
     }
 
     fn control_swarm(

@@ -6,6 +6,7 @@
 mod artifacts;
 pub(crate) use artifacts::publish_artifact_pair;
 mod library;
+pub(crate) use library::{paper_library_inputs, paper_library_reader, PAPER_FANIN_MAX_PAPERS};
 mod notes_costs_podcasts;
 mod reports;
 pub mod workspace;

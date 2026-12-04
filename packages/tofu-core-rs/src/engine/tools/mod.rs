@@ -29,6 +29,7 @@ pub mod registry;
 pub mod search;
 pub mod storage_tools;
 mod resource_tools;
+pub(super) mod research_discovery;
 pub mod web;
 
 use std::collections::HashMap;
@@ -82,6 +83,7 @@ pub struct ProductionToolPort {
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
+    research_discovery_model: Option<String>,
     colab_execution: Option<(PathBuf, Arc<McpHostClient>, resource_tools::colab::HomeWorkspace)>,
     pub web_config: WebToolConfig,
     managed_search_host: Option<Arc<McpHostClient>>,
@@ -115,6 +117,7 @@ impl ProductionToolPort {
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
+            research_discovery_model: None,
             colab_execution: None,
             web_config: WebToolConfig::default(),
             managed_search_host: None,
@@ -170,6 +173,12 @@ impl ProductionToolPort {
 
     pub fn with_human_gates(mut self, gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(gates);
+        self
+    }
+
+    pub(super) fn with_research_discovery(mut self, model: &str) -> Self {
+        self.research_discovery_model = Some(model.to_owned());
+        self.tool_schemas.insert("produce_research".into(), research_discovery::specification()["function"]["parameters"].clone());
         self
     }
 
@@ -539,6 +548,10 @@ impl ToolPort for ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                "produce_research" => match self.research_discovery_model.as_deref() {
+                    Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
+                    None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },
+                },
                 "resource_execute" => match &self.colab_execution {
                     Some((config, host, workspace)) => self.run_storage_tool(call, |ctx| {
                         resource_tools::colab::execute(ctx, host, config, workspace, &args, cancel)

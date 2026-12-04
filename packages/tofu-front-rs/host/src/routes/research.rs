@@ -637,6 +637,11 @@ fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
         out.insert("resumable".to_owned(), Value::Bool(false));
         return Some(Value::Object(out.clone()));
     }
+    if obj.get("native_discovery") == Some(&Value::Bool(true))
+        && matches!(status, "pending" | "running" | "interrupted" | "error")
+    {
+        return Some(tofu_contracts::research_discovery_birth::index(raw));
+    }
     if !matches!(status, "done" | "degraded") {
         return None;
     }

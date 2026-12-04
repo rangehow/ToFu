@@ -633,6 +633,9 @@ he checks items off himself.
   holds the goal's items. Goals are not dated: an unfinished item stays open
   across days, so carry-over needs no copy and nothing is reset per day. The
   day view is derived from item timestamps (`startedAt`, `completedAt`).
+  The SQLite transport admits My Day record reads, owner-prefixed pagination and
+  versioned writes under `myday.goal.v1`. The configured owner, goal key and
+  stored goal identity must agree before the write can reach the Sidecar.
 - Items keep stable IDs: `i-` random for owner items, `a-` derived from the
   goal and normalized text for suggestions, `w-` derived from the assignment
   for Worker evidence. Item status uses the checklist and task-board

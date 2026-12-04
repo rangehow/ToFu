@@ -82,3 +82,26 @@ pub fn matches_document_echo(echo: &Value, retained: &Value) -> bool {
     submitted_document_ids(echo)
         .is_ok_and(|ids| submitted_document_ids(retained).is_ok_and(|stored| ids == stored))
 }
+
+/// Prove a library source is still referenced by an owned, stored human Turn.
+/// Older projections omitted the digest but stored the opaque document ID.
+pub fn references_document(
+    projection: &serde_json::Map<String, Value>,
+    document_id: &str,
+    digest: &str,
+) -> bool {
+    projection
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["kind"] == "document"
+                    && entry["attachmentId"] == document_id
+                    && match entry.get("documentDigest") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(stored)) => stored == digest,
+                        _ => false,
+                    }
+            })
+        })
+}

@@ -8264,8 +8264,8 @@ SQLite Sidecar and a loopback model fixture. It exercises one successful
 request with known usage, one rate-limited request with unknown usage, and a
 revoked grant that never reaches the model. The typed SQL client also supports
 the existing owner-scoped compaction archive create, list, read, and summary
-update operations. Archive persistence and readback are verified independently
-of the successful tool-free Turn, which completes without a recovery checkpoint.
+update operations. The success path records terminal settlement. A separate fixture verifies
+archive persistence and readback.
 The SQLite fixture uses the production model resolver to read the owner's
 stored routing document and encrypted credential, then reaches the loopback
 endpoint. The SQL client restricts model and secret reads to the configured

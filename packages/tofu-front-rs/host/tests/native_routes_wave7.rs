@@ -2274,3 +2274,7 @@ async fn oci_service_starts_after_confirmation_and_registers_only_when_ready() {
     let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
     eprintln!("Settled OCI service record: {bytes} JSON bytes");
 }
+
+#[cfg(unix)]
+#[path = "native_routes_wave7/native_workspace.rs"]
+mod native_workspace;

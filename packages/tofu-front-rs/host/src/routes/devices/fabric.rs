@@ -86,6 +86,7 @@ use tofu_resource_fabric::registered::{self, config_list, CONFIG_NAMESPACE};
 const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
 const CONFIG_FIELDS: &[&str] = &[
     "home_roots",
+    "native_roots",
     "ssh_hosts",
     "service_nodes",
     "grants",

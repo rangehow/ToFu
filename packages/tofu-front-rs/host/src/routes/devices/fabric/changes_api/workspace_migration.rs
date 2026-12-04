@@ -1,6 +1,9 @@
 //! Resume the owner-approved workspace move under its binding lease.
 //! Storage owns the revision and receipt. The data plane retains the source.
 
+mod transport;
+use transport::MoveIo;
+
 use super::{
     build_inventory, integrity_err, load_config, read_change, response, write_change,
     write_config_command, NativeRoutes, ReviewRequest, RouteStorageError,
@@ -13,9 +16,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{io, os::fd::OwnedFd, path::Path, sync::Arc};
 use tofu_resource_fabric::{
-    access::SshAccess,
     changes::{ChangeIntent, ChangeRecord, Settlement, WorkspaceMigration},
-    migration::{endpoint_version, transfer_verified, TreeVersion, WorkspaceMove},
+    migration::{TreeVersion, WorkspaceMove},
     Inventory,
 };
 
@@ -234,22 +236,14 @@ async fn settle(
         let version = if let Some(version) = rollback_version {
             version
         } else {
-            let pinned = placement.clone();
-            let source = placement
-                .source
-                .ssh_access(&current)
-                .map_err(Failure::Refused)?
-                .cloned();
-            let data = routes.data_dir();
-            let held = Arc::clone(&lease);
-            tokio::task::spawn_blocking(move || {
-                let _lease = held;
-                workspace_paths(&data, &pinned)?;
-                endpoint_version(Path::new(&pinned.source.root), source.as_ref())
-            })
-            .await
-            .map_err(|_| integrity_err("The workspace version worker stopped."))?
-            .map_err(|error| Failure::Refused(error.to_string()))?
+            let io = MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease)).await?;
+            io.source_version(routes).await.map_err(|error| {
+                if error.kind() == io::ErrorKind::NotConnected {
+                    Failure::CopyUnavailable(error.to_string())
+                } else {
+                    Failure::Refused(error.to_string())
+                }
+            })?
         };
         record.settlement = Settlement::WorkspaceMigration {
             migration: WorkspaceMigration::Copying {
@@ -272,41 +266,28 @@ async fn settle(
     } = record.settlement.clone()
     {
         let (mut config, revision) = load_config(routes, owner).await?;
-        let preparation = if revision == record.base_revision {
-            let inventory = inventory(routes, owner, &config).await?;
-            placement
-                .revalidate(&inventory, copy, now())
+        let result = if revision == record.base_revision {
+            let current = inventory(routes, owner, &config).await?;
+            match placement
+                .revalidate(&current, copy, now())
                 .and_then(|()| placement.apply(&mut config))
-                .and_then(|()| MoveAccess::resolve(&placement, &inventory))
-        } else {
-            Err("The resource configuration changed. Review a new move.".into())
-        };
-        let result = match preparation {
-            Ok(access) => {
-                let pinned = placement.clone();
-                let expected = version.clone();
-                let data = routes.data_dir();
-                let held = Arc::clone(&lease);
-                tokio::task::spawn_blocking(move || {
-                    let _lease = held;
-                    workspace_paths(&data, &pinned)?;
+            {
+                Ok(()) => {
+                    let io = MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease))
+                        .await?;
                     if copy {
-                        transfer_verified(
-                            Path::new(&pinned.source.root),
-                            access.source.as_ref(),
-                            Path::new(&pinned.target.root),
-                            access.target.as_ref(),
-                            &expected,
-                        )?;
-                        Ok(())
+                        io.copy(routes, &version).await
                     } else {
-                        copies_match(&pinned, &access, &expected)
+                        io.verify_copies(routes, &version).await
                     }
-                })
-                .await
-                .map_err(|_| integrity_err("The workspace transfer worker stopped."))?
+                }
+                Err(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
             }
-            Err(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The resource configuration changed. Review a new move.",
+            ))
         };
         let migration = match result {
             Ok(()) => {
@@ -358,18 +339,9 @@ async fn settle(
                 placement
                     .revalidate(&current, copy, now())
                     .map_err(Failure::Refused)?;
-                let access = MoveAccess::resolve(&placement, &current).map_err(Failure::Refused)?;
-                let pinned = placement.clone();
-                let expected = version.clone();
-                let data = routes.data_dir();
-                let held = Arc::clone(&lease);
-                let verified = tokio::task::spawn_blocking(move || {
-                    let _lease = held;
-                    workspace_paths(&data, &pinned)?;
-                    copies_match(&pinned, &access, &expected)
-                })
-                .await
-                .map_err(|_| integrity_err("The workspace verification worker stopped."))?;
+                let io =
+                    MoveIo::bind(routes, owner, &current, &placement, Arc::clone(&lease)).await?;
+                let verified = io.verify_copies(routes, &version).await;
                 if let Err(error) = verified {
                     if error.kind() != io::ErrorKind::InvalidData
                         && error.kind() != io::ErrorKind::InvalidInput
@@ -445,36 +417,6 @@ fn workspace_paths(data: &Path, placement: &WorkspaceMove) -> io::Result<()> {
                 "The registered workspace overlaps Home server storage.",
             ));
         }
-    }
-    Ok(())
-}
-
-struct MoveAccess {
-    source: Option<SshAccess>,
-    target: Option<SshAccess>,
-}
-
-impl MoveAccess {
-    fn resolve(placement: &WorkspaceMove, inventory: &Inventory) -> Result<Self, String> {
-        Ok(Self {
-            source: placement.source.ssh_access(inventory)?.cloned(),
-            target: placement.target.ssh_access(inventory)?.cloned(),
-        })
-    }
-}
-
-fn copies_match(
-    placement: &WorkspaceMove,
-    access: &MoveAccess,
-    version: &TreeVersion,
-) -> io::Result<()> {
-    if endpoint_version(Path::new(&placement.source.root), access.source.as_ref())? != *version
-        || endpoint_version(Path::new(&placement.target.root), access.target.as_ref())? != *version
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "A workspace copy changed since verification. Both copies remain available.",
-        ));
     }
     Ok(())
 }

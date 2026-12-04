@@ -1,0 +1,265 @@
+//! Tests the real native process, paired poll, raw HTTP stream, storage CAS,
+//! and rollback against isolated directories.
+use super::*;
+use std::{process::Stdio, time::Duration};
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
+    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("home-workspace");
+    let target = scratch.path().join("native-workspace");
+    let data = scratch.path().join("server-data");
+    for root in [&source, &target, &data] {
+        std::fs::create_dir(root).unwrap();
+    }
+    let payload: Vec<u8> = (0..3 * 1024 * 1024)
+        .map(|position| (position % 251) as u8)
+        .collect();
+    std::fs::write(source.join("payload.bin"), &payload).unwrap();
+    let node_config = scratch.path().join("node.json");
+    std::fs::write(
+        &node_config,
+        json!({
+            "agent_id":"fixture-native",
+            "share_roots":[{"name":"destination", "path":target, "filesystem_id":"native-volume"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let store = Wave7MockStore::new();
+    {
+        let mut records = store.records.lock().unwrap();
+        records.insert(
+            ("desktop.node.v1".into(), "1:fixture-native".into()),
+            (
+                json!({
+                    "version":1,"owner":1,"nodeId":"fixture-native","state":"active",
+                    "credentialId":"fixture-bridge","name":"Native fixture"
+                }),
+                1,
+            ),
+        );
+        records.insert(
+            ("desktop.device_policy.v1".into(), "1".into()),
+            (
+                json!({
+                    "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
+                    "ceilings":{"fixture-native":{"write":true,"exec":false,"gui":false,"egress":false,"codex_login":false}}
+                }),
+                1,
+            ),
+        );
+        records.insert(("resource_fabric_config".into(), "1".into()), (json!({
+            "home_roots":[{"resource_id":"home-workspace", "name":"Home", "path":source,"filesystem_id":"home-volume"}],
+            "native_roots":[{"node_id":"fixture-native","root":{
+                "resource_id":"fixture-native.destination", "name":"Native destination",
+                "path":target,"filesystem_id":"native-volume"
+            }}],
+            "grants":[
+                {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.write"]},
+                {"id":"node-access","node_id":"fixture-native","resource_id":"fixture-native.destination","capabilities":["workspace.read","workspace.write"]}
+            ],
+            "workspaces":[{"id":"fixture-project","name":"Fixture","bindings":[
+                {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
+            ]}]
+        }), 1));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator {
+            tokens: HashMap::from([
+                (
+                    "fixture-admin-token".into(),
+                    make_principal(1, "fixture-admin", &["admin"], false),
+                ),
+                (
+                    "fixture-bridge-token".into(),
+                    make_principal(1, "fixture-bridge", &["agents:bridge"], false),
+                ),
+                (
+                    "other-bridge-token".into(),
+                    make_principal(1, "other-bridge", &["agents:bridge"], false),
+                ),
+            ]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
+    let host = FrontHost::new(Config {
+        listen: address,
+        upstream: "http://127.0.0.1:1".parse().unwrap(),
+        static_root: scratch.path().into(),
+        index_file: scratch.path().join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, shutting_down) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let _ = serve(listener, host, shutting_down).await;
+    });
+
+    let log_path = scratch.path().join("native-node.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = tokio::process::Command::new(binary)
+        .env("TOFU_DESKTOP_CONFIG", &node_config)
+        .args([
+            "--server",
+            &format!("http://{address}"),
+            "--bridge-token",
+            "fixture-bridge-token",
+            "--allow-write",
+        ])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let ready = store
+                .records
+                .lock()
+                .unwrap()
+                .get(&(
+                    "desktop.resource_manifest.v1".into(),
+                    "1:fixture-native".into(),
+                ))
+                .is_some_and(|(record, _)| {
+                    record["manifest"]["protocol"]["features"]["workspace_transfer"] == 1
+                });
+            if ready {
+                break;
+            }
+            assert!(node.try_wait().unwrap().is_none(), "Native client exited");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "The native node did not publish a manifest: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        )
+    });
+
+    let admin = [
+        ("Authorization", "Bearer fixture-admin-token"),
+        ("Content-Type", "application/json"),
+    ];
+    let collection = "/api/v4/resources/changes";
+    let (status, _, draft) = send_raw(address, "POST", collection, &admin, br#"{
+        "operation":"move_workspace", "workspace_id":"fixture-project", "target_resource_id":"fixture-native.destination"
+    }"#).await;
+    assert_eq!(status, 201, "{draft}");
+    let first = draft["data"]["id"].as_str().unwrap();
+    assert!(!target.join("payload.bin").exists());
+    let confirm = format!("{collection}/{first}/confirm");
+    let (status, _, receipt) = tokio::time::timeout(
+        Duration::from_secs(25),
+        send_raw(address, "POST", &confirm, &admin, b"{}"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Native transfer timed out: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        )
+    });
+    assert_eq!(
+        status,
+        200,
+        "{receipt}\n{}",
+        std::fs::read_to_string(&log_path).unwrap()
+    );
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    assert_eq!(
+        receipt["data"]["workspace_migration"]["version"]["bytes"],
+        payload.len()
+    );
+    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
+    assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), payload);
+
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        collection,
+        &admin,
+        json!({"operation":"rollback_workspace","change_id":first})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    let rollback = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &rollback, &admin, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+
+    // A second migration exercises the native exporter and the Home stream
+    // receiver against a different mounted destination.
+    let replacement = scratch.path().join("from-native");
+    {
+        let mut records = store.records.lock().unwrap();
+        let (config, rev) = records
+            .get_mut(&("resource_fabric_config".into(), "1".into()))
+            .unwrap();
+        config["workspaces"][0]["bindings"][0]["node_id"] = json!("fixture-native");
+        config["workspaces"][0]["bindings"][0]["resource_id"] = json!("fixture-native.destination");
+        config["home_roots"].as_array_mut().unwrap().push(json!({
+            "resource_id":"new-volume","name":"New volume","path":replacement,"filesystem_id":"other-volume"
+        }));
+        config["grants"].as_array_mut().unwrap().push(json!({
+            "id":"new-grant","node_id":"home","resource_id":"new-volume","capabilities":["workspace.read","workspace.write"]
+        }));
+        *rev += 1;
+    }
+    let (status, _, draft) = send_raw(address, "POST", collection, &admin, br#"{
+        "operation":"move_workspace", "workspace_id":"fixture-project", "target_resource_id":"new-volume"
+    }"#).await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = tokio::time::timeout(
+        Duration::from_secs(25),
+        send_raw(address, "POST", &confirm, &admin, b"{}"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Native export timed out: {}",
+            std::fs::read_to_string(&log_path).unwrap()
+        )
+    });
+    assert_eq!(
+        status,
+        200,
+        "{receipt}\n{}",
+        std::fs::read_to_string(&log_path).unwrap()
+    );
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    assert_eq!(
+        std::fs::read(replacement.join("payload.bin")).unwrap(),
+        payload
+    );
+
+    node.kill().await.unwrap();
+    let _ = shutdown.send(());
+    let _ = server.await;
+}

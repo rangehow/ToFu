@@ -1050,11 +1050,32 @@ pub(crate) async fn handle(
             )),
         };
         routes.note_desktop_poll();
+        #[cfg(unix)]
+        let commands = if negotiated_version.is_some()
+            && frame.get("protocol_features")
+                .and_then(|features| features.get(tofu_resource_fabric::native_workspace::FEATURE))
+                .and_then(Value::as_u64).is_some_and(|version| version >= 1)
+        {
+            let node = frame["agent_id"].as_str().unwrap_or_default();
+            let results = obj.get("results").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            match super::devices::resource_node_link(routes, principal, node).await {
+                Ok(Some((link, ceilings))) => match routes.workspace_bridge.poll(&link, frame, results, ceilings) {
+                    Ok(commands) => commands,
+                    Err(_) => return Some(plain_json_error(method, StatusCode::SERVICE_UNAVAILABLE, "Native workspace commands are unavailable")),
+                },
+                Ok(None) => json!([]),
+                Err(_) => return Some(plain_json_error(method, StatusCode::SERVICE_UNAVAILABLE, "The native workspace link could not be checked")),
+            }
+        } else {
+            json!([])
+        };
+        #[cfg(not(unix))]
+        let commands = json!([]);
         if let Some(version) = negotiated_version {
             return Some(raw_json_response(method, StatusCode::OK, &json!({
                 "protocol_version": version,
                 "server_time": now_seconds(),
-                "commands": [],
+                "commands": commands,
                 "manifest_resync_required": manifest_resync_required,
             })));
         }

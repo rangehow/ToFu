@@ -2372,6 +2372,69 @@ paths:
         documented: false
         owner: routes/desktop.py
         handler: desktop_poll
+  /api/desktop/workspace-stream/{transfer_id}:
+    get:
+      operationId: desktop_receive_workspace_stream
+      summary: Stream an approved workspace to the paired node
+      parameters:
+      - name: transfer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Verified workspace transfer stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Paired bridge credential required
+        '404':
+          description: No stream for this credential and transfer ID
+      x-tofu-route:
+        rule: /api/desktop/workspace-stream/<transfer_id>
+        transport: http
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/desktop_workspace.rs
+        handler: stream
+    put:
+      operationId: desktop_send_workspace_stream
+      summary: Receive an approved workspace from the paired node
+      parameters:
+      - name: transfer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '204':
+          description: Stream delivered to the active migration
+        '401':
+          description: Paired bridge credential required
+        '404':
+          description: No stream for this credential and transfer ID
+      x-tofu-route:
+        rule: /api/desktop/workspace-stream/<transfer_id>
+        transport: http
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/desktop_workspace.rs
+        handler: stream
   /api/oauth/login:
     get:
       operationId: oauth_oauth_login_get

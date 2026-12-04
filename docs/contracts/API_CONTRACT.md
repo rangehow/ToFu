@@ -1524,8 +1524,10 @@ inert text after checking the current conversation owner.
 `GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
 only PDF. The Rust handler returns `503 pdf_render_failed` while the isolated
 browser rendering worker is unavailable.
-Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
-origin conversation; download reads decode the same snapshot, never its source path.
+The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
+`conversationId` to match the stored origin for an owned inline artifact. A
+metadata request returns `{artifactId}`. Adding `download=1` rechecks the origin
+and serves the stored bytes with the inline attachment policy.
 No dependency fetching, directory hosting, storage migration or second lifecycle
 is introduced. Preview/code-consent presentation follows [the render contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets).
 

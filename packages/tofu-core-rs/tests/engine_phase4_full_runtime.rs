@@ -782,16 +782,40 @@ fn oauth_token_resolution_auto_refreshes_and_reseals_into_tofudb() {
     let transport = Arc::new(MockOAuthRefresh {
         calls: AtomicUsize::new(0),
     });
-    let mgr = OAuthTokenManager::with_clock(
-        Arc::new(Arc::clone(&client)),
-        Arc::clone(&transport) as Arc<dyn OAuthRefreshTransport>,
-        SecretKeySource::Explicit(key),
-        Arc::new(|| 1_700_000_000.0),
-    );
-    let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), cfg_dir)
-        .with_oauth_manager(mgr);
+    let make_manager = || {
+        OAuthTokenManager::with_clock(
+            Arc::new(Arc::clone(&client)),
+            Arc::clone(&transport) as Arc<dyn OAuthRefreshTransport>,
+            SecretKeySource::Explicit(key.clone()),
+            Arc::new(|| 1_700_000_000.0),
+        )
+    };
+    // Concurrent callers have already read the same expired envelope.
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let resolve = || {
+            start.wait();
+            make_manager()
+                .resolve_access_token(
+                    OWNER_ID,
+                    "",
+                    "oauth_codex_1",
+                    OAuthProviderKind::Codex,
+                    Some(&expired_oauth),
+                )
+                .unwrap()
+                .access_token
+        };
+        let first = scope.spawn(resolve);
+        assert_eq!(resolve(), "oauth-fresh-access-999");
+        assert_eq!(first.join().unwrap(), "oauth-fresh-access-999");
+    });
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
 
-    // 1st resolve: within 300s buffer -> refreshes via MockOAuthRefresh and re-seals into tofu-db!
+    let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), cfg_dir)
+        .with_oauth_manager(make_manager());
+
+    // The normal routing path picks up the same re-sealed token.
     let route1 = resolver
         .resolve(&RouteLookup::for_model(OWNER_ID, "gpt-5.4"))
         .unwrap();
@@ -810,6 +834,34 @@ fn oauth_token_resolution_auto_refreshes_and_reseals_into_tofudb() {
         .resolve(&RouteLookup::for_model(OWNER_ID, "gpt-5.4"))
         .unwrap();
     assert_eq!(route2.api_key, "oauth-fresh-access-999");
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+    let deleted_secret = json!({
+        "owner_user_id": OWNER_ID,
+        "tenant_id": "",
+        "secret_reference": "oauth_codex_1",
+    });
+    client
+        .command(
+            "model_routing.secret.delete",
+            deleted_secret.as_object(),
+            Some("remove-oauth-codex"),
+            None,
+        )
+        .unwrap();
+    let error = make_manager()
+        .resolve_access_token(
+            OWNER_ID,
+            "",
+            "oauth_codex_1",
+            OAuthProviderKind::Codex,
+            Some(&expired_oauth),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.kind,
+        tofu_core_rs::engine::provider_routing::RouteResolveErrorKind::CredentialSecretMissing
+    );
     assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
 
     // Also verify OAuthProviderKind parser covers all 4 families.

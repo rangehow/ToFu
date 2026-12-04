@@ -7,8 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -396,6 +397,39 @@ impl OAuthSecretStore for Arc<StorageV2Client> {
     }
 }
 
+type RefreshScope = (u64, String, String);
+type RefreshLocks = HashMap<RefreshScope, Arc<Mutex<()>>>;
+static ACTIVE_REFRESHES: LazyLock<Mutex<RefreshLocks>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct RefreshGate {
+    scope: RefreshScope,
+    lock: Arc<Mutex<()>>,
+}
+
+impl RefreshGate {
+    fn for_secret(owner_user_id: u64, tenant_id: &str, secret_reference: &str) -> Self {
+        let scope = (owner_user_id, tenant_id.into(), secret_reference.into());
+        let mut active = ACTIVE_REFRESHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let lock = Arc::clone(active.entry(scope.clone()).or_default());
+        Self { scope, lock }
+    }
+}
+
+impl Drop for RefreshGate {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_REFRESHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Keep the shared gate while any caller holds or waits for it.
+        if Arc::strong_count(&self.lock) == 2 {
+            active.remove(&self.scope);
+        }
+    }
+}
+
 /// Pure-Rust OAuth token manager resolving and auto-refreshing per-owner tokens.
 pub struct OAuthTokenManager {
     store: Arc<dyn OAuthSecretStore>,
@@ -451,31 +485,32 @@ impl OAuthTokenManager {
         existing_plaintext: Option<&str>,
     ) -> Result<OAuthTokenRecord, RouteResolveError> {
         let key_bytes = self.key_source.resolve_key_bytes()?;
-        let plaintext = match existing_plaintext {
-            Some(pt) => pt.to_owned(),
-            None => {
-                let ciphertext = self
-                    .store
-                    .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
-                    .ok_or_else(|| {
-                        RouteResolveError::new(
-                            RouteResolveErrorKind::CredentialSecretMissing,
-                            format!("OAuth secret {secret_reference:?} is missing"),
-                        )
-                    })?;
-                open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?
-            }
+        let read_current = || {
+            let ciphertext = self
+                .store
+                .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
+                .ok_or_else(|| {
+                    RouteResolveError::new(
+                        RouteResolveErrorKind::CredentialSecretMissing,
+                        format!("OAuth secret {secret_reference:?} is missing"),
+                    )
+                })?;
+            let plaintext = open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?;
+            parse_token_record(&plaintext, fallback_provider)
         };
+        let record = match existing_plaintext {
+            Some(plaintext) => parse_token_record(plaintext, fallback_provider)?,
+            None => read_current()?,
+        };
+        if !record.needs_refresh(self.now_secs()) {
+            return Ok(record);
+        }
 
-        let parsed: Value = serde_json::from_str(&plaintext).map_err(|_| {
-            RouteResolveError::new(
-                RouteResolveErrorKind::CredentialSecretInvalid,
-                "OAuth secret plaintext is not valid JSON",
-            )
-        })?;
-        let mut record = OAuthTokenRecord::from_json(&parsed, fallback_provider)?;
+        let gate = RefreshGate::for_secret(owner_user_id, tenant_id, secret_reference);
+        let _refresh = gate.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // Waiting callers may hold a snapshot from before a successful rotation.
+        let mut record = read_current()?;
         let now = self.now_secs();
-
         if !record.needs_refresh(now) {
             return Ok(record);
         }
@@ -568,6 +603,19 @@ impl OAuthTokenManager {
 
         Ok(record)
     }
+}
+
+fn parse_token_record(
+    plaintext: &str,
+    fallback_provider: OAuthProviderKind,
+) -> Result<OAuthTokenRecord, RouteResolveError> {
+    let parsed: Value = serde_json::from_str(plaintext).map_err(|_| {
+        RouteResolveError::new(
+            RouteResolveErrorKind::CredentialSecretInvalid,
+            "OAuth secret plaintext is not valid JSON",
+        )
+    })?;
+    OAuthTokenRecord::from_json(&parsed, fallback_provider)
 }
 
 fn build_refresh_body(record: &OAuthTokenRecord) -> (&'static str, Vec<u8>) {

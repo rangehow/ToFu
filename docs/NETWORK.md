@@ -65,6 +65,13 @@ control pipe, and continues to forward unrelated callbacks over that pipe.
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.
 The same child uses the exact transport for the owner's GitHub outbox.
+The opt-in `provider-streaming` adapter exposes the same exact client through
+the Rust provider streaming port. A blocking provider worker receives headers
+and reads SSE incrementally from the owning async runtime. Cancellation drops
+the outstanding network operation, and the provider retry layer preserves the
+outcome of a delivered HTTP error without reopening the POST. Proxy credentials
+come from route admission. The adapter is ready for individual provider owners
+to compose, including operations with their own billing settlement.
 Machine-egress listener registration remains a separate lifecycle operation.
 The callback and transport tests use only loopback TCP.
 Run the Rust test suite with

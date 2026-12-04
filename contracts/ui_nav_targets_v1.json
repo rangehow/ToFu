@@ -576,8 +576,8 @@
       "key": "devices",
       "scheme": "page",
       "name": {
-        "zh": "设备",
-        "en": "Devices"
+        "zh": "资源",
+        "en": "Resources"
       }
     }
   ]

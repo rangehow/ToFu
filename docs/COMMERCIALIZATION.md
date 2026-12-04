@@ -152,16 +152,15 @@ live exclusively in Rust with schema authority at
   provenance toast; Community users can continue with free preview or paste an
   offline Ed25519 license in-place without leaving their document (0 bytes added
   to `main.ts` or `static/styles.css`).
-- **Settings → Edition & License (`edition`) commercial cockpit**
+- **Settings → Edition & License (`edition`)**
   (`frontend/src/features/settings/edition.ts`,
   `frontend/src/settings-panels/edition.html`,
   `frontend/src/styles/settings/17-edition-license.css`,
-  `frontend/src/api/endpoint-registry/licensing.ts`): displays an editorial
-  membership certificate hero, offline Ed25519 license activation vault, live
-  USD/CNY 3-tier pricing gallery, 10-feature entitlement matrix, verified
-  deliverable ledger with provenance certificate copy, active workstation seat
-  manager, and an interactive Research Lab grant-quote builder. Lives strictly
-  inside the lazy `settings` Vite chunk (zero bytes added to first-paint `main.ts`).
+  `frontend/src/api/endpoint-registry/licensing.ts`) opens with the current edition,
+  license status, device limit and the license-code action. Native disclosures
+  expose catalog pricing, current capabilities, licensed devices and export
+  receipts. Prices and the Lab estimate use the returned plan catalog. An
+  unavailable status stays explicit on the screen. The feature loads with Settings.
 - **Startup first-paint optimization:** moving the `highlight.js` `sql` grammar
   from eager `frontend/src/vendor-runtime.ts` to the shared lazy chunk
   `frontend/src/hljs-lazy-langs.ts` reduced `frontend/src/main.ts` from

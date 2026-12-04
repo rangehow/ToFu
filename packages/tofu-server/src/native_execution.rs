@@ -91,6 +91,10 @@ impl NativeExecution {
         }
         let valid = match (result_flag, result[result_flag].as_bool()) {
             ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
+            ("aborted", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
+            ("stopped", Some(true)) => result["status"] == "stopped",
+            ("stopped", Some(false)) => result["reason"] == "not_running"
+                && result["status"].as_str().is_some_and(|status| !status.is_empty()),
             ("interrupted", Some(true)) => result["pid"].as_u64().is_some_and(|pid| pid > 0),
             ("backgrounded", Some(true)) => result["commandId"].as_str().is_some_and(|id| !id.is_empty()),
             ("interrupted" | "backgrounded", Some(false)) => result["reason"].is_string(),
@@ -292,6 +296,7 @@ impl ExecutionPort for NativeExecution {
             || (self.commands.is_some() && task_segment(&request.path, "/tool_result").is_some())
             || task_segment(&request.path, "/abort").is_some()
             || chat_abort_task_id(&request.path).is_some()
+            || swarm_control_target(&request.path).is_some()
             || (self.commands.is_some()
                 && (request.path == "/api/v4/chat/stdin-response"
                     || chat_interrupt_task_id(&request.path).is_some()
@@ -303,8 +308,8 @@ impl ExecutionPort for NativeExecution {
             endpoint,
             owner: ExecutionOwner::NativeCore,
             reason: "start, abort and client-tool callbacks are native; \
-                     orchestration, scheduler/timer, channel outbox, motion, project dispatch, \
-                     research resume and swarm stop still belong to the retained execution host",
+                     orchestration, channel outbox, motion and project dispatch, \
+                     and research resume still need native execution bindings",
         })
     }
 
@@ -392,6 +397,14 @@ impl ExecutionPort for NativeExecution {
                 })?;
             return Ok(ExecutionReceipt { task_id: params.0.trim().to_owned(), accepted: true });
         }
+        if let Some((swarm, agent)) = swarm_control_target(&request.path) {
+            self.send_swarm_control(owner_user_id, swarm, agent).map_err(|failure| {
+                ExecutionError::NativeRefusal {
+                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
+                }
+            })?;
+            return Ok(ExecutionReceipt { task_id: swarm.to_owned(), accepted: true });
+        }
         if let Some(task_id) = task_segment(&request.path, "/tool_result") {
             self.deliver_client_tool(owner_user_id, &task_id, request.body.as_ref().unwrap_or(&Value::Null))
                 .map_err(|failure| ExecutionError::NativeRefusal {
@@ -477,7 +490,54 @@ impl ExecutionPort for NativeExecution {
     }
 }
 
+impl NativeExecution {
+    fn send_swarm_control(
+        &self, owner: u64, swarm: &str, agent: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        if self.resident_control.is_none() {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
+                "Execution host unavailable", "The swarm execution owner is unavailable.",
+            ));
+        }
+        match agent {
+            None => {
+                if self.remote_control("swarm_abort", owner, swarm, json!({}), "aborted")?.is_none() {
+                    return Err(TaskExecutionFailure::new(
+                        StatusCode::NOT_FOUND, "not_found", "Swarm not found", "Swarm not found",
+                    ));
+                }
+                Ok(json!({"message": "Swarm abort requested"}))
+            }
+            Some(agent) => {
+                let result = self.remote_control(
+                    "swarm_agent_stop", owner, swarm, json!({"agent_id":agent}), "stopped",
+                )?.ok_or_else(|| TaskExecutionFailure::new(
+                    StatusCode::NOT_FOUND, "swarm_agent_not_found", "Swarm agent not found",
+                    "No live swarm agent with this run and agent ID",
+                ))?;
+                if result["stopped"] == false {
+                    return Err(TaskExecutionFailure::new(
+                        StatusCode::CONFLICT, "swarm_agent_not_running", "Swarm agent not running",
+                        format!("Agent {agent:?} has no live invocation to stop (status: {})",
+                            result["status"].as_str().unwrap_or("")),
+                    ));
+                }
+                Ok(json!({"stopped":true, "swarmId":swarm, "agentId":agent}))
+            }
+        }
+    }
+}
+
 impl TaskExecutionPort for NativeExecution {
+    fn control_swarm(
+        &self, owner: i64, swarm: &str, agent: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        self.send_swarm_control(owner, swarm, agent)
+    }
+
     fn start_headless_client_task(&self, owner: i64, request: &Value) -> Result<(), TaskExecutionFailure> {
         let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
@@ -601,6 +661,18 @@ impl TaskExecutionPort for NativeExecution {
             "alreadyCancelled": receipt.already_cancelled,
         }))
     }
+}
+
+fn swarm_control_target(path: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(id) = path.strip_prefix("/api/v4/swarm/abort/")
+        .or_else(|| path.strip_prefix("/api/v4/agents/swarm/abort/"))
+    {
+        return (!id.is_empty() && !id.contains('/')).then_some((id, None));
+    }
+    let tail = path.strip_prefix("/api/v4/swarm/runs/")?;
+    let (swarm, agent) = tail.strip_suffix("/stop")?.split_once("/agents/")?;
+    [swarm, agent].into_iter().all(|id| !id.is_empty() && !id.contains('/'))
+        .then_some((swarm, Some(agent)))
 }
 
 fn task_segment(path: &str, suffix: &str) -> Option<String> {
@@ -1097,6 +1169,11 @@ mod tests {
                 ("stdin_response", "uncertain", 7, json!({"input":null}), json!({"resolved":false})),
                 ("client_tool_result", "resident-task", 9, json!({"call_id":"ctool","content":"foreign","is_error":false}), Value::Null),
                 ("client_tool_result", "resident-task", 7, json!({"call_id":"ctool","content":"client reply","is_error":false}), json!({"resolved":true})),
+                ("swarm_agent_stop", "swarm-exact", 9, json!({"agent_id":"member"}), Value::Null),
+                ("swarm_agent_stop", "swarm-exact", 7, json!({"agent_id":"member"}), json!({"stopped":true,"status":"stopped"})),
+                ("swarm_agent_stop", "swarm-exact", 7, json!({"agent_id":"member"}), json!({"stopped":false,"reason":"not_running","status":"stopped"})),
+                ("swarm_abort", "parent-task", 7, json!({}), json!({"aborted":true})),
+                ("swarm_abort", "parent-task", 7, json!({}), json!({"aborted":false})),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut header = [0; 4];
@@ -1150,6 +1227,28 @@ mod tests {
             ).await.expect("native client tool result route");
             assert_eq!(response.status(), expected);
         }
+        let stop_path = "/api/v4/swarm/runs/swarm-exact/agents/member/stop";
+        let public_abort_path = "/api/v4/agents/swarm/abort/parent-task";
+        for (path, owner, scope, expected) in [
+            (stop_path, 7, "chat", StatusCode::FORBIDDEN),
+            (stop_path, 9, "agents:swarm", StatusCode::NOT_FOUND),
+            (stop_path, 7, "agents:swarm", StatusCode::OK),
+            (stop_path, 7, "agents:swarm", StatusCode::CONFLICT),
+            (public_abort_path, 7, "agents:swarm", StatusCode::OK),
+            ("/api/v4/swarm/abort/parent-task", 7, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let principal = tofu_front_host::auth::AuthContext {
+                key_id: format!("k-{owner}"), name: "swarm control".into(),
+                scopes: [scope].into_iter().map(str::to_owned).collect(),
+                rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
+                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: None,
+            }.validate().unwrap();
+            let response = routes.handle(
+                &Method::POST, path, None, &headers, Default::default(), Some(&principal), "swarm-test",
+            ).await.expect("native swarm control");
+            assert_eq!(response.status(), expected, "{path}");
+        }
+
         peer.join().unwrap();
 
         let mut stale = record;

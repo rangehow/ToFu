@@ -1886,6 +1886,7 @@ pub enum KnowledgeRequest {
     },
     DocumentPatch {
         document_id: String,
+        expected_scope_and_digest: Option<(String, String)>,
         scope: Option<String>,
         media_metadata_json: Option<String>,
         now_unix_ms: u64,
@@ -2016,6 +2017,7 @@ impl KnowledgeRequest {
             }
             Self::DocumentPatch {
                 document_id,
+                expected_scope_and_digest,
                 scope,
                 media_metadata_json,
                 now_unix_ms,
@@ -2029,6 +2031,9 @@ impl KnowledgeRequest {
                             .is_ok_and(|decoded| decoded.is_object())
                 });
                 if !valid_document_id(document_id)
+                    || expected_scope_and_digest.as_ref().is_some_and(|(expected, digest)| {
+                        !DOCUMENT_SCOPES.contains(&expected.as_str()) || sha256_digest(digest.clone()).is_err()
+                    })
                     || !scope_valid
                     || !metadata_valid
                     || (scope.is_none() && media_metadata_json.is_none())
@@ -2036,7 +2041,7 @@ impl KnowledgeRequest {
                 {
                     return Err(invalid_input("invalid knowledge document patch"));
                 }
-                document_id.len()
+                document_id.len() + expected_scope_and_digest.as_ref().map_or(0, |(scope, digest)| scope.len() + digest.len())
                     + scope.as_deref().map_or(0, str::len)
                     + media_metadata_json.as_deref().map_or(0, str::len)
             }
@@ -2365,12 +2370,21 @@ fn document_patch(
     transaction: &mut AuthorityTransaction,
     document_id: &str,
     scope: Option<&str>,
+    expected_scope_and_digest: Option<(&str, &str)>,
     media_metadata_json: Option<&str>,
     now_unix_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
     let Some(mut record) = read_document_record(database, transaction, document_id)? else {
         return Ok(None);
     };
+    if let Some((expected_scope, digest)) = expected_scope_and_digest {
+        if record.sha256 != digest || (record.scope != expected_scope && scope != Some(record.scope.as_str())) {
+            return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before sharing"));
+        }
+        if scope == Some(record.scope.as_str()) {
+            return document_metadata(database, transaction, document_id);
+        }
+    }
     let now = seconds(now_unix_ms);
     let mut assets = list_document_assets(database, transaction, document_id)?;
     let contribution_before = contribution(&record.scope, &assets);
@@ -2591,7 +2605,7 @@ pub(crate) fn retain_turn_documents(
         let projection = document_projection(id, &metadata_json(&record, &AssetCounts::default()))
             .ok_or_else(unavailable)?;
         if record.scope == "draft" {
-            document_patch(database, transaction, id, Some("attachment"), None, now_unix_ms)?
+            document_patch(database, transaction, id, Some("attachment"), None, None, now_unix_ms)?
                 .ok_or_else(unavailable)?;
         }
         Ok(projection)
@@ -3397,6 +3411,7 @@ pub(crate) fn execute(
         } => document_content(database, transaction, document_id, *offset, *limit),
         KnowledgeRequest::DocumentPatch {
             document_id,
+            expected_scope_and_digest,
             scope,
             media_metadata_json,
             now_unix_ms,
@@ -3405,6 +3420,7 @@ pub(crate) fn execute(
             transaction,
             document_id,
             scope.as_deref(),
+            expected_scope_and_digest.as_ref().map(|(scope, digest)| (scope.as_str(), digest.as_str())),
             media_metadata_json.as_deref(),
             *now_unix_ms,
         ),

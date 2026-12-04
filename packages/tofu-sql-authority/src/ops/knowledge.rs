@@ -809,6 +809,25 @@ fn knowledge_document_patch(session: &Session<'_>, payload: &Payload) -> OpResul
         return Err(protocol_error("Knowledge document update is empty"));
     }
     session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
+    if payload.contains_key("expected_scope") || payload.contains_key("expected_sha256") {
+        let expected_scope = required_text(payload, "expected_scope", 32)?;
+        let digest = required_text(payload, "expected_sha256", 64)?.to_ascii_lowercase();
+        if !DOCUMENT_SCOPES.contains(&expected_scope.as_str()) || !is_sha256(&digest)
+            || normalized.len() != 1 || normalized[0].0 != "scope"
+        {
+            return Err(protocol_error("Invalid knowledge sharing precondition"));
+        }
+        let Some(current) = document_metadata_by_id(session, user_id, &document_id)? else {
+            return Ok(Value::Null);
+        };
+        let target = &normalized[0].1;
+        if current["sha256"] != digest || (current["scope"] != expected_scope && current["scope"] != target.as_str()) {
+            return Err(StorageError::new("database_conflict", "Knowledge document changed before sharing").into());
+        }
+        if current["scope"] == target.as_str() {
+            return Ok(Value::Object(current));
+        }
+    }
     let assignments = normalized.iter().map(|(field, _)| format!("{field}=?")).collect::<Vec<_>>().join(",");
     let mut values: Vec<SqlValue> = normalized.iter().map(|(_, value)| SqlValue::from(value)).collect();
     values.extend([SqlValue::Real(now_seconds()), SqlValue::Integer(user_id), SqlValue::from(&document_id)]);

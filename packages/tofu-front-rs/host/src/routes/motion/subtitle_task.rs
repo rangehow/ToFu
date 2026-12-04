@@ -1,0 +1,114 @@
+//! HTTP seam for the native owner of subtitle revision attempts.
+
+use super::*;
+use http::StatusCode;
+use crate::routes::{
+    execution::TaskExecutionFailure,
+    tasks::{project_bounded_replay_payload, safe_replay_cursor, TASK_REPLAY_FORMAT},
+    v4_json_response, v4_problem_with_code,
+};
+
+pub const SUBTITLE_TASK_PREFIX: &str = "motion-subtitles-";
+
+pub struct SubtitleTaskReplay {
+    pub request_id: String,
+    pub events: Vec<Value>,
+    pub status: &'static str,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub result: Option<Value>,
+    pub error: Option<Value>,
+}
+
+pub trait SubtitleTaskPort: Send + Sync {
+    fn start(
+        &self,
+        owner: i64,
+        tenant: &str,
+        parent: &str,
+        style: &Value,
+        request_id: &str,
+    ) -> Result<Value, TaskExecutionFailure>;
+    fn poll(
+        &self,
+        owner: i64,
+        tenant: &str,
+        task: &str,
+    ) -> Result<SubtitleTaskReplay, TaskExecutionFailure>;
+    fn abort(&self, owner: i64, tenant: &str, task: &str) -> Result<Value, TaskExecutionFailure>;
+}
+
+pub(super) fn control(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let poll = *method != Method::POST;
+    let raw = path.strip_prefix(if poll {
+        "/api/v4/motion/videos/poll/"
+    } else {
+        "/api/v4/motion/videos/abort/"
+    })?;
+    let task = percent_decode_segment(raw)?;
+    if !valid_id(&task) || !task.starts_with(SUBTITLE_TASK_PREFIX) {
+        return None;
+    }
+    let runtime = routes.motion_subtitle_tasks.as_ref()?;
+    let tenant = tenant_id_str(principal);
+    let result = if poll {
+        runtime
+            .poll(owner, &tenant, &task)
+            .map(|replay| project(&task, safe_replay_cursor(query), replay))
+    } else {
+        runtime.abort(owner, &tenant, &task)
+    };
+    Some(respond(method, path, request_id, result))
+}
+
+fn project(task: &str, requested: i64, replay: SubtitleTaskReplay) -> Value {
+    let next = replay.events.len() as i64;
+    let effective = requested.min(next);
+    let done = replay.finished_at.is_some();
+    let data = json!({
+        "format": TASK_REPLAY_FORMAT,
+        "taskId": task,
+        "requestId": replay.request_id,
+        "events": replay.events[effective as usize..],
+        "next_cursor": next,
+        "cursor": {"requested": requested, "next": next, "reset": requested != effective},
+        "status": replay.status,
+        "done": done,
+        "workerActive": !done,
+        "createdAt": replay.created_at,
+        "updatedAt": replay.finished_at.unwrap_or(replay.created_at),
+        "finishedAt": replay.finished_at,
+        "result": replay.result,
+        "error": replay.error,
+    });
+    Value::Object(project_bounded_replay_payload(
+        data.as_object().expect("replay object"),
+    ))
+}
+
+pub(super) fn respond(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    result: Result<Value, TaskExecutionFailure>,
+) -> Response<BoxBody> {
+    match result {
+        Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+        Err(error) => v4_problem_with_code(
+            method,
+            error.status,
+            &error.code,
+            &error.detail,
+            path,
+            request_id,
+        ),
+    }
+}

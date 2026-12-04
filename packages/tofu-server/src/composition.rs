@@ -150,7 +150,10 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
             .with_task_execution(Arc::clone(&task_execution)),
     };
 
-    let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser);
+    let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
+        config.data_dir.clone(), Arc::clone(&push_hub),
+    ));
+    let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
     let front_config = FrontConfig {
         listen: config.listen,
         upstream: config.placeholder_upstream(),

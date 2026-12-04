@@ -240,6 +240,12 @@ pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         &params![&run_id, user_id, &tenant_id],
     )?;
     let Some(row) = row else { return Ok(json!({"changed": false})) };
+    if let Some(body) = payload.get("native_text_role_entry") {
+        return text_role::enter(session, &run_id, user_id, &tenant_id, &row.text("status"), &status, payload, body, now);
+    }
+    if let Some(body) = payload.get("native_text_role_finish") {
+        return text_role::finish(session, &run_id, user_id, &tenant_id, &row.text("status"), &status, payload, body, now);
+    }
     if text_role::has_resident_role(session, &run_id, user_id, &tenant_id, false)? {
         return protocol("Orchestration role lifecycle requires its durable authority");
     }
@@ -449,7 +455,7 @@ pub(super) fn run_retire_all(session: &Session<'_>, payload: &Payload) -> OpResu
 }
 
 /// `_orchestration_event_append`; returns whether the row was inserted.
-fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
+pub(super) fn append_event(session: &Session<'_>, payload: &Payload) -> OpResult<bool> {
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let sequence = integer(payload, "sequence", None, Some(0), None)?;

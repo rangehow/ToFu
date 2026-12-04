@@ -727,6 +727,22 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     )
 }
 
+/// Pin the current SQL worker epoch and job in the caller's write transaction.
+pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proof: &Value) -> OpResult<Value> {
+    let Some(proof) = proof.as_object().filter(|proof| proof.len() == 2) else {
+        return fail("database_protocol_error", "Invalid worker publication claim");
+    };
+    let worker_id = required_text(proof, "worker_id", 256)?;
+    let fence = integer(proof, "fencing_token", None, Some(1), None)?;
+    session.lock_key("worker_job", task_id);
+    let row = scoped_job_row(session, task_id, Some(owner), true)?;
+    let authority = lease_authority(session)?;
+    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+        return fail("database_conflict", "Worker claim cannot publish this job");
+    }
+    job_document(row.as_ref().expect("live claim has a row"))
+}
+
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;

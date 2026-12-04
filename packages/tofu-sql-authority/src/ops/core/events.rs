@@ -81,9 +81,9 @@ fn event_string_field(event: &Value, field: &str) -> String {
 }
 
 /// `_append_event_row`.
-fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool, role_birth: bool) -> OpResult<Value> {
+fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard: bool, role_fenced: bool) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
-    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_birth {
+    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_fenced {
         return protocol("Orchestration role events require their durable authority");
     }
     let sequence = match payload.get("sequence").and_then(json::as_strict_int) {
@@ -197,7 +197,7 @@ pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     append_event_row(session, payload, true, false)
 }
 
-pub(super) fn stage_orchestration_role_start(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(super) fn append_orchestration_role_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     append_event_row(session, payload, true, true)
 }
 

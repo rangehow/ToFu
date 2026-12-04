@@ -381,7 +381,8 @@ pub(crate) fn admit_streamed_request<'request>(
 mod tests {
     use super::*;
     use crate::generated_storage_operations::{
-        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATION_COUNT,
+        StorageOperationKind, STORAGE_OPERATIONS, STORAGE_OPERATIONS_SHA256,
+        STORAGE_OPERATION_COUNT,
     };
 
     fn request(operation: &str, command_id: Option<&str>) -> Request {
@@ -429,7 +430,12 @@ mod tests {
         let canonical: Vec<BTreeMap<&str, &serde_json::Value>> = operations
             .iter()
             .map(|operation| {
-                operation.as_object().unwrap().iter().map(|(key, value)| (key.as_str(), value)).collect()
+                operation
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect()
             })
             .collect();
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&canonical).unwrap()));

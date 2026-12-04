@@ -767,6 +767,69 @@ cat "$src" > "$out"
 
 #[cfg(unix)]
 #[test]
+fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
+    use sha2::{Digest, Sha256};
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
+    use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+
+    let root = scratch("conversation-stop");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(Arc::clone(&database)));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let conversation = "stop-before-first-send";
+    let route = format!("/api/v4/chat/abort-conv/{conversation}");
+    let response = request_with_body(server.address, "POST", &route, None, "");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let receipt: Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let stop = &receipt["data"];
+    assert_eq!(stop["aborted"], 0);
+    assert_eq!(stop["convId"], conversation);
+    let cutoff = stop["timestamp"].as_f64().unwrap() * 1000.0;
+    drop(server);
+
+    let call = |operation: &str, payload: Value, command: Option<&str>| -> Value {
+        let schema = STORAGE_SCHEMA_VERSION;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let request = Request {
+            correlation_id: [7; 16],
+            deadline_unix_ms: now + 300_000,
+            owner_id: 1,
+            tenant_id: Some(1),
+            command_id: command.map(str::to_owned),
+            schema_id: schema,
+            operation: operation.to_owned(),
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let protocol = NegotiatedProtocol { protocol_version: PROTOCOL_VERSION, schema_id: schema };
+        let scope = AuthenticatedScope { owner_id: 1, tenant_id: Some(1) };
+        let admitted = admit_request(&request, protocol, scope, now).unwrap();
+        let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let key = format!("1:{:x}", Sha256::digest(conversation.as_bytes()));
+    let fence = call("record.get", json!({"namespace":"conversation.pending_abort.v1","key":key}), None);
+    assert_eq!(fence["value"]["occurredAt"], stop["timestamp"]);
+    let birth = |command: &str, started: u64| json!({
+        "conversation_id":conversation, "user_id":1, "command_id":command,
+        "input_projection":{"content":command},
+        "config":{"model":"fixture", "_dispatchRequestStartedAtMs":started},
+        "conversation_defaults":{"allowCreate":true},
+        "now":cutoff.ceil() as u64 + 1,
+    });
+    let before = call("turn.create_pair", birth("older-send", cutoff.floor() as u64 - 1), Some("older-send"));
+    assert_eq!(before, json!({"aborted":true}));
+    assert!(call("conversation.get", json!({"conv_id":conversation,"user_id":1}), None).is_null());
+    let after = call("turn.create_pair", birth("newer-send", cutoff.ceil() as u64 + 1), Some("newer-send"));
+    assert_eq!(after["submittedTurn"]["projection"]["content"], "newer-send");
+}
+
+#[test]
 fn motion_creation_publishes_and_serves_an_owned_film() {
     use std::os::unix::fs::PermissionsExt;
     let authority = fake_authority();
@@ -1146,4 +1209,62 @@ esac
     std::fs::write(path, manifest.to_string()).unwrap();
     assert!(get(restarted.address, &poll(burned_id)).starts_with("HTTP/1.1 404 "));
     assert!(get(restarted.address, &file(burned_id)).starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
+fn compact_detects_empty_conversation_from_real_storage_metadata() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("empty-compaction");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let conversation = "empty-compact-conversation";
+    let create = json!({"conv_id":conversation, "title":"Empty compaction fixture"});
+    client
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some("empty-compaction"),
+            None,
+        )
+        .unwrap();
+
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let response = request_with_body(
+        server.address,
+        "POST",
+        &format!("/api/v4/conversations/{conversation}/compact"),
+        None,
+        "{}",
+    );
+    assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["code"], "nothing_to_compact");
+
+    let seen = authority.seen.lock().unwrap();
+    let (_, lookup) = seen
+        .iter()
+        .find(|(operation, payload)| {
+            operation == "conversation.get" && payload["conv_id"] == conversation
+        })
+        .expect("compaction must inspect the actual stored conversation");
+    assert_eq!(lookup["derive_messages"], false);
+    assert!(lookup.get("include_messages").is_none());
+    assert!(!seen
+        .iter()
+        .any(|(operation, _)| operation == "turn.compact"
+            || operation == "compaction_archive.create"));
 }

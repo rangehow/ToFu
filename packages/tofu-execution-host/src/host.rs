@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tofu_core_rs::engine::ports::EventSink;
@@ -33,6 +33,7 @@ pub const HOST_REASON: &str =
 struct ActiveTask {
     owner_user_id: u64,
     attempt_id: String,
+    registered_at: SystemTime,
     control: Arc<TaskControl>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -115,6 +116,26 @@ impl NativeExecutionHost {
         } else {
             TaskRemoval::Missing
         }
+    }
+
+    /// Accept cancellation only for this owner's tasks registered by the cutoff.
+    pub fn abort_conversation_before(
+        &self,
+        owner_user_id: u64,
+        conversation_id: &str,
+        stop_at: SystemTime,
+    ) -> usize {
+        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .filter(|entry| {
+                entry.owner_user_id == owner_user_id
+                    && entry.control.identity().conversation_id == conversation_id
+                    && entry.registered_at <= stop_at
+                    && !entry.control.status().is_terminal()
+                    && entry.control.cancel("user_abort")
+            })
+            .count()
     }
 
     pub fn with_event_sink(launcher: Arc<dyn SessionLauncher>, sink: Arc<dyn EventSink>) -> Self {
@@ -239,6 +260,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                 ActiveTask {
                     owner_user_id,
                     attempt_id: attempt_id.clone(),
+                    registered_at: SystemTime::now(),
                     control: Arc::clone(&control),
                     join: None,
                 },

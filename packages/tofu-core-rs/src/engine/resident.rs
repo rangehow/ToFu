@@ -20,13 +20,13 @@
 //! - Closing withdraws admission and joins every entered control callback
 //!   before returning; dropping a network client never abandons physical work.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1066,15 +1066,16 @@ impl SwarmSessionRegistry {
 // ── Owner-scoped Pending Human-Gate Registry ─────────────────────────────────
 
 struct HumanGateSlot {
-    owner_user_id: u64,
-    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+    cancel: CancelToken,
+    answer: Mutex<Option<String>>,
+    answered: Condvar,
 }
 
 /// Owner-scoped registry of pending human guidance gates that block a Turn
 /// until resolved via `command_control_v1` `guidance_answer`.
 #[derive(Default)]
 pub struct PendingHumanGateRegistry {
-    gates: Mutex<HashMap<String, HumanGateSlot>>,
+    gates: Mutex<HashMap<(u64, String), Arc<HumanGateSlot>>>,
 }
 
 impl PendingHumanGateRegistry {
@@ -1082,65 +1083,79 @@ impl PendingHumanGateRegistry {
         Arc::new(Self::default())
     }
 
-    /// Open a pending gate for `(owner_user_id, guidance_id)` and return a waiter handle.
-    pub fn open_gate(&self, owner_user_id: u64, guidance_id: impl Into<String>) -> HumanGateWaiter {
-        let guidance_id = guidance_id.into();
-        let answer = Arc::new((Mutex::new(None), Condvar::new()));
-        self.gates.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            guidance_id.clone(),
-            HumanGateSlot {
-                owner_user_id,
-                answer: Arc::clone(&answer),
-            },
-        );
-        HumanGateWaiter {
-            guidance_id,
-            answer,
-        }
+    /// Open one pending gate for an owner and guidance ID. An existing waiter
+    /// keeps its registration until an answer arrives or the waiter drops.
+    pub fn open_gate(
+        self: &Arc<Self>,
+        owner_user_id: u64,
+        guidance_id: impl Into<String>,
+        cancel: &CancelToken,
+    ) -> Option<HumanGateWaiter> {
+        let key = (owner_user_id, guidance_id.into());
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let Entry::Vacant(entry) = gates.entry(key.clone()) else {
+            return None;
+        };
+        let slot = Arc::new(HumanGateSlot {
+            cancel: cancel.clone(),
+            answer: Mutex::new(None),
+            answered: Condvar::new(),
+        });
+        entry.insert(Arc::clone(&slot));
+        Some(HumanGateWaiter {
+            registry: Arc::downgrade(self),
+            key,
+            slot,
+        })
     }
 
-    /// Resolve a pending gate belonging to `owner_user_id`.
-    /// Returns `Some({"resolved": true})` if found and woken, `None` if absent/foreign.
+    /// Deliver the first answer to the owner's still-pending waiter.
     pub fn resolve_owned(
         &self,
         owner_user_id: u64,
         guidance_id: &str,
         response: &str,
     ) -> Option<Value> {
-        let answer = {
-            let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-            let owned = gates
-                .get(guidance_id)
-                .is_some_and(|slot| slot.owner_user_id == owner_user_id);
-            if !owned {
-                return None;
-            }
-            gates.remove(guidance_id)?.answer
-        };
-        let (lock, cv) = &*answer;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(response.to_owned());
-        cv.notify_all();
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = gates.remove(&(owner_user_id, guidance_id.to_owned()))?;
+        if slot.cancel.is_cancelled() {
+            return None;
+        }
+        *slot.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.to_owned());
+        slot.answered.notify_all();
         Some(json!({"resolved": true}))
     }
 }
 
 pub struct HumanGateWaiter {
-    pub guidance_id: String,
-    answer: Arc<(Mutex<Option<String>>, Condvar)>,
+    registry: Weak<PendingHumanGateRegistry>,
+    key: (u64, String),
+    slot: Arc<HumanGateSlot>,
 }
 
 impl HumanGateWaiter {
     pub fn wait_timeout(&self, timeout: Duration) -> Option<String> {
-        let (lock, cv) = &*self.answer;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref ans) = *guard {
-            return Some(ans.clone());
-        }
-        let (guard, _) = cv
-            .wait_timeout(guard, timeout)
+        let guard = self.slot.answer.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .slot
+            .answered
+            .wait_timeout_while(guard, timeout, |answer| answer.is_none())
             .unwrap_or_else(|e| e.into_inner());
         guard.clone()
+    }
+}
+
+impl Drop for HumanGateWaiter {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut gates = registry.gates.lock().unwrap_or_else(|e| e.into_inner());
+            if gates
+                .get(&self.key)
+                .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
+            {
+                gates.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -2815,6 +2830,48 @@ mod tests {
     }
 
     #[test]
+    fn human_gate_rejects_duplicates_and_isolates_owners_with_the_same_id() {
+        let gates = PendingHumanGateRegistry::new();
+        let cancel = CancelToken::new();
+        let first = gates.open_gate(7, "shared-id", &cancel).unwrap();
+        assert!(gates.open_gate(7, "shared-id", &cancel).is_none());
+        let second = gates.open_gate(9, "shared-id", &cancel).unwrap();
+
+        assert!(gates.resolve_owned(8, "shared-id", "foreign").is_none());
+        assert!(gates.resolve_owned(7, "shared-id", "first").is_some());
+        assert!(gates.resolve_owned(7, "shared-id", "duplicate").is_none());
+        assert_eq!(first.wait_timeout(Duration::ZERO).as_deref(), Some("first"));
+        assert_eq!(second.wait_timeout(Duration::ZERO), None);
+        assert!(gates.resolve_owned(9, "shared-id", "second").is_some());
+        assert_eq!(
+            second.wait_timeout(Duration::ZERO).as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn cancelled_or_dropped_human_gate_cannot_accept_an_answer() {
+        let gates = PendingHumanGateRegistry::new();
+        let cancel = CancelToken::new();
+        let cancelled = gates.open_gate(7, "gate", &cancel).unwrap();
+        assert!(cancel.cancel("user_stop"));
+        assert!(gates.resolve_owned(7, "gate", "late").is_none());
+        assert_eq!(cancelled.wait_timeout(Duration::ZERO), None);
+
+        let next = CancelToken::new();
+        let replacement = gates.open_gate(7, "gate", &next).unwrap();
+        drop(cancelled);
+        assert!(gates.resolve_owned(7, "gate", "replacement").is_some());
+        assert_eq!(
+            replacement.wait_timeout(Duration::ZERO).as_deref(),
+            Some("replacement")
+        );
+
+        drop(gates.open_gate(7, "gate", &next).unwrap());
+        assert!(gates.resolve_owned(7, "gate", "no waiter").is_none());
+    }
+
+    #[test]
     fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolation() {
         let registry = ActiveTurnRegistry::new();
         let handler = ResidentControlHandler::with_source_fingerprint(
@@ -3054,7 +3111,10 @@ mod tests {
         assert!(agent_b_cancel.is_cancelled());
 
         // 3. `guidance_answer` waking a live blocking `PendingHumanGateRegistry` waiter.
-        let waiter = handler.human_gates.open_gate(7, "gate-42");
+        let waiter = handler
+            .human_gates
+            .open_gate(7, "gate-42", &CancelToken::new())
+            .unwrap();
         let waiter_thread = thread::spawn(move || waiter.wait_timeout(Duration::from_secs(3)));
         // Foreign owner cannot resolve gate-42.
         let foreign_gate = CommandControlClient::call(

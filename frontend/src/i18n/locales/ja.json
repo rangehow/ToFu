@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "準備状態を確認する URL",
   "devicesPage.change.serviceMoveId": "サービス切り替えの記録",
   "devicesPage.change.serviceMoveReview": "準備状態の確認に合格すると、指定されたエンドポイントが使われます。",
+  "devicesPage.change.registerWorkspace": "ワークスペースを登録",
   "devicesPage.change.moveWorkspace": "ワークスペースを移行",
   "devicesPage.change.rollbackWorkspace": "ワークスペースの移行を取り消す",
   "devicesPage.change.workspaceBinding": "ワークスペースの関連付け",

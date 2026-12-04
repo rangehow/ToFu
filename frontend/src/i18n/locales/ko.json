@@ -7133,6 +7133,7 @@
   "devicesPage.change.serviceReadiness": "준비 상태 확인 URL",
   "devicesPage.change.serviceMoveId": "서비스 전환 기록",
   "devicesPage.change.serviceMoveReview": "준비 상태 확인을 통과하면 서비스에서 요청한 엔드포인트를 사용합니다.",
+  "devicesPage.change.registerWorkspace": "작업 공간 등록",
   "devicesPage.change.moveWorkspace": "작업 공간 이전",
   "devicesPage.change.rollbackWorkspace": "작업 공간 이전 되돌리기",
   "devicesPage.change.workspaceBinding": "작업 공간 연결",

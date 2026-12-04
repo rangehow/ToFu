@@ -2,6 +2,7 @@
 
 use super::{cas_update_goal, get_goal_row, load_newest_dispatch_rows, GoalError};
 use crate::auth::AuthContext;
+use crate::routes::devices::DesktopCommands;
 use crate::routes::execution::SharedTaskExecutionPort;
 use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarget};
 use crate::routes::llm_live::auxiliary_chat_text;
@@ -81,11 +82,12 @@ pub(super) async fn handle(
                 let store = routes.route_store().clone();
                 let config = routes.config_dir();
                 let execution = routes.task_execution().cloned();
+                let desktop = routes.desktop_commands.clone();
                 tokio::spawn(async move {
                     // Join separately so a worker panic also releases this flight.
                     let worker_key = key.clone();
                     let outcome = tokio::spawn(async move {
-                        run(&store, &config, &worker_key, execution).await
+                        run(&store, &config, &worker_key, execution, desktop).await
                     })
                     .await
                     .unwrap_or(Err(Failure::Model(StatusCode::INTERNAL_SERVER_ERROR)));
@@ -132,6 +134,7 @@ async fn run(
     config: &std::path::Path,
     (owner, tenant, goal_id): &Key,
     execution: Option<SharedTaskExecutionPort>,
+    desktop: Arc<DesktopCommands>,
 ) -> Completion {
     let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
     let mut workers = Value::Null;
@@ -160,7 +163,9 @@ async fn run(
             auxiliary_chat_text(&target, &endpoint, messages, outputs).await
         }
         TextTarget::Codex(route) => {
-            route.complete(store, config, execution.as_ref(), messages).await
+            route
+                .complete(store, config, execution.as_ref(), messages, Some(desktop))
+                .await
         }
     }
     .map_err(Failure::Model)?;

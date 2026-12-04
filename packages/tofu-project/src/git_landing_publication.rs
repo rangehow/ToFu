@@ -136,7 +136,10 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
     )
 }
 
-fn checkout(start: &Path, env: &HashMap<String, String>) -> ProjectResult<(String, PathBuf)> {
+pub(super) fn checkout(
+    start: &Path,
+    env: &HashMap<String, String>,
+) -> ProjectResult<(String, PathBuf)> {
     let top = cl_git(
         start,
         &["rev-parse", "--show-toplevel"],
@@ -158,6 +161,10 @@ fn checkout(start: &Path, env: &HashMap<String, String>) -> ProjectResult<(Strin
     )?
     .stdout_str();
     Ok((top, PathBuf::from(index.trim_end_matches('\n'))))
+}
+
+pub(super) fn pending_path(index: &Path) -> PathBuf {
+    index.with_file_name(PENDING)
 }
 
 fn ok(value: &Value) -> bool {
@@ -439,12 +446,28 @@ struct ConflictInputs {
 
 enum PublicationMode<'a> {
     Publish,
+    Queued { target: &'a str, branch: &'a str },
     Prepare(&'a Path),
     Resolve(&'a Path),
 }
 
 pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> ProjectResult<Value> {
     publish(start, branch, PublicationMode::Publish, env)
+}
+
+pub(super) fn land_queued(
+    start: &Path,
+    target: &str,
+    branch: &str,
+    source: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    publish(
+        start,
+        source,
+        PublicationMode::Queued { target, branch },
+        env,
+    )
 }
 
 pub fn prepare_resolution(
@@ -577,7 +600,7 @@ fn publish(
         return Err(ProjectError::value("expected a branch name or commit"));
     }
     let (top, index) = checkout(start, env)?;
-    let record_path = index.with_file_name(PENDING);
+    let record_path = pending_path(&index);
     if record_path.exists() {
         return Ok(refused_json(
             "an interrupted landing is pending",
@@ -590,6 +613,14 @@ fn publish(
         return Ok(preflight);
     }
     let target = string(&preflight, "branch_ref")?;
+    if let PublicationMode::Queued {
+        target: expected, ..
+    } = mode
+    {
+        if expected != target {
+            return Err(landing_err("the integration checkout changed branches"));
+        }
+    }
     let validation =
         bl_land_now_validate_rust(&top, branch, target, string(&preflight, "source_ref")?, env)?;
     if !ok(&validation) {
@@ -640,18 +671,22 @@ fn publish(
     let families = gi_affected_families(&changed_paths);
     if families == ["i18n"] {
         if let Err(error) = verify_i18n_tree(Path::new(&top), tree, env) {
-            return Ok(refused_json(
+            let mut outcome = refused_json(
                 &error.to_string(),
                 families,
                 "Run npm run generate:i18n against the merged sources and retry.",
-            ));
+            );
+            outcome["repair_kind"] = json!("generated_outputs");
+            return Ok(outcome);
         }
     } else if !families.is_empty() {
-        return Ok(refused_json(
+        let mut outcome = refused_json(
             "landing requires generated-output reconciliation",
             families,
             "Reconcile generated outputs using their owning build.",
-        ));
+        );
+        outcome["repair_kind"] = json!("generated_outputs");
+        return Ok(outcome);
     }
     let mut plan = cl_plan_steps_rust(
         &top,
@@ -669,7 +704,17 @@ fn publish(
     let refusals = plan["refusals"]
         .as_array()
         .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
-    if let PublicationMode::Publish = mode {
+    if matches!(
+        mode,
+        PublicationMode::Publish | PublicationMode::Queued { .. }
+    ) {
+        if matches!(mode, PublicationMode::Queued { .. })
+            && steps.iter().any(|step| step["carried"] == true)
+        {
+            return Err(ProjectError::WorkspaceBusy(
+                "the integration checkout acquired local edits".into(),
+            ));
+        }
         if !refusals.is_empty() {
             return Ok(refused_json(
                 "local edits overlap the landing",
@@ -760,7 +805,7 @@ fn publish(
                     step["executable"] = json!(step["new"]["mode"] == "100755");
                 }
             }
-            PublicationMode::Publish => unreachable!(),
+            PublicationMode::Publish | PublicationMode::Queued { .. } => unreachable!(),
         }
     }
     let unsupported: Vec<String> = steps
@@ -782,12 +827,31 @@ fn publish(
         source,
         &format!(
             "Merge '{}' into '{}'",
-            string(&preflight, "label")?,
+            match mode {
+                PublicationMode::Queued { branch, .. } => branch,
+                _ => string(&preflight, "label")?,
+            },
             string(&preflight, "target")?
         ),
         env,
     )?;
 
+    if matches!(mode, PublicationMode::Queued { .. })
+        && !cl_git(
+            Path::new(&top),
+            &["status", "--porcelain", "-z"],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout
+        .is_empty()
+    {
+        return Err(ProjectError::WorkspaceBusy(
+            "the integration checkout has local edits".into(),
+        ));
+    }
     let _lock = IndexLock::acquire(&index)?;
     if record_path.exists() {
         return Ok(refused_json(
@@ -832,7 +896,7 @@ fn publish(
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
     let (top, index) = checkout(start, env)?;
-    let record_path = index.with_file_name(PENDING);
+    let record_path = pending_path(&index);
     if !record_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
@@ -965,8 +1029,14 @@ mod tests {
 
         let receipt = land(top, "topic", &std::env::vars().collect()).unwrap();
         assert_eq!(receipt["status"], "landed", "{receipt}");
-        assert_eq!(fs::read_to_string(top.join("created/nested/first")).unwrap(), "one");
-        assert_eq!(fs::read_to_string(top.join("created/nested/second")).unwrap(), "two");
+        assert_eq!(
+            fs::read_to_string(top.join("created/nested/first")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(top.join("created/nested/second")).unwrap(),
+            "two"
+        );
         assert!(!top.join(".git").join(PENDING).exists());
     }
 

@@ -7599,7 +7599,10 @@ The resident Turn runner interrupts queued Attempts carrying
 `_projectDispatchAdmission` before worker entry when the bounded project
 execution owner is unavailable. It records the interruption under the
 worker fence as `project_dispatch_runtime_unavailable`, preserving the
-original assignment and Attempt evidence.
+original assignment and Attempt evidence. If the runner reclaims a legacy
+project Attempt after worker loss, it retires that Attempt under the takeover
+fence and closes the job without creating a generic restart successor. The
+Turn keeps its original physical Attempt association.
 
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns

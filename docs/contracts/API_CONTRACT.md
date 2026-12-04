@@ -49,9 +49,9 @@ fields remain intact. This is client compatibility behavior, not a wire field.
 Non-success HTTP bodies are preserved for typed error handling.
 
 `contracts/api_v4.yaml` defines the v4 release bootstrap and wire envelopes.
-The front host embeds the bootstrap OpenAPI JSON in `routes/meta.rs`, and
-the TypeScript and Kotlin clients consume the release DTOs. The full HTTP
-operation table and its generator use `contracts/api_v1.yaml`.
+The front host derives the bootstrap JSON and `/api/v4/meta` version fields
+from that file. The TypeScript and Kotlin clients consume the release DTOs.
+The full HTTP operation table and its generator use `contracts/api_v1.yaml`.
 
 The declared generic product boundary envelopes every successful JSON value,
 including arrays, null, and logical failures. Only a top-level `ok: true`
@@ -125,9 +125,8 @@ and the Rust wire and authorization types in
 checks those generated artifacts. The front-host endpoint audit exercises
 native registration against the index.
 
-**No layer may be bypassed.** A raw `fetch('/api/...')` outside the typed
-transport, a hand-rolled `request.get_json()` dig, or a bare `return jsonify({...})` in a
-route is a contract violation — the ratchets in §5 exist to reject it.
+Frontend callers use the shared API transport. Rust handlers use the native
+route helpers for request validation and v4 envelopes.
 
 ### Conversation sidebar search
 
@@ -1571,23 +1570,25 @@ reporting whether that incarnation confirmed the read; error series carry the
 classified `code` label (see
 [storage operations](../STORAGE_OPERATIONS.md)).
 
-## 6. Adding a new endpoint — checklist
+## 6. Adding a new endpoint
 
 **Backend**
-1. Route lives in `routes/api_v1/<domain>.py` (the canonical surface; legacy
-   `routes/*.py` is maintained, not extended, except UI-only conveniences).
-2. `parse_body()` + `require_*`/`optional_*` for input; never `get_json` digs.
-3. Return via `api_ok` / `api_created` / `api_payload` / `api_error`
-   family; raise `BadRequest` for validation. No bare `jsonify`, no
-   hand-rolled 500.
-4. Arrays wrapped: `api_ok({'items': …})`, never a bare top-level array.
-5. `@api_meta(...)` so `GET /api/openapi.json` stays truthful, and the same
-   operation (with its `x-tofu-route` record) in `contracts/api_v1.yaml`;
-   `python3 scripts/gen_api_v1_contract.py` prints the exact fragment
-   the route implies, then `make contracts` rederives the index and Rust types.
-6. Streaming → `sse_response(gen, …)`; binary → document the carve-out (§4).
+
+1. Define the operation and its `x-tofu-route` authorization metadata in
+   `contracts/api_v1.yaml`. Run `make contracts` to derive the endpoint
+   index and Rust operation types.
+2. Register the method in the owning module under
+   `packages/tofu-front-rs/host/src/routes/`. Use the shared JSON parsing and
+   validation helpers and pass the authenticated owner to the domain port.
+3. Use `v4_json_response` and the v4 problem helpers for generic JSON routes.
+   Document domain envelopes, binary bodies, and streaming protocols in the
+   owning contract.
+4. Cover the successful HTTP path and relevant request or authorization
+   failure. Use `make contracts-check` to check derived artifacts and the
+   front-host Wave 8 audit to check registration.
 
 **Frontend**
+
 1. Add a method on the retained `Api.<domain>` registry in
    `frontend/src/runtime/sections/api.js`, or update the machine-readable
    contract and regenerate its typed client. Never `fetch('/api/…')` outside
@@ -1686,10 +1687,9 @@ push socket means read this again. `coverage` names, per source, `complete`,
 `unsupported` (this build does not derive it, so keep that source's own read).
 503 `office_facts_stopping` answers while the server shuts down.
 
-The bootstrap `contracts/api_v4.yaml` deliberately carries only the API-major
-negotiation operations (its generator rejects other paths); product routes such
-as these are projected from `routes/api_v1/` with `@api_meta` declarations and
-their own domain schema, like every other coordination endpoint.
+`contracts/api_v4.yaml` carries the API-major negotiation operations.
+`contracts/api_v1.yaml` declares the coordination routes and references their
+domain schemas.
 Restart approval GET includes diagnostic `preparation` per [`restart_preparation_v1.json`](../../contracts/restart_preparation_v1.json): actual phase, elapsed seconds, optional remaining budget and update time; only the executable restart POST grants acceptance.
 
 Native non-streaming Chat completion responses expose `provider_id` from the

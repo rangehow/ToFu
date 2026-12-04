@@ -66,24 +66,7 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
     // A command-only v3 poll exercises the real bridge credential without an inventory update.
-    let poll = || {
-        let mut stream =
-            TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let frame = json!({"agent":{"agent_id":"fixture-1","protocol_version":3,
-            "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
-        .to_string();
-        write!(
-            stream,
-            "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {BRIDGE_TOKEN}_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
-            frame.len()
-        ).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
-    };
+    let poll = || desktop_poll(server.address, &format!("{BRIDGE_TOKEN}_1"), "fixture-1");
     assert_eq!(json_response(&poll(), 200)["protocol_version"], 3);
     let status = list("/api/v4/desktop/status");
     assert_eq!(status["data"]["connected"], true);
@@ -179,4 +162,82 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let remaining = query("credential.list", json!({"owner_user_id":1,"tenant_id":""})).unwrap();
     assert_eq!(remaining.as_array().unwrap().len(), 1);
     assert_eq!(remaining[0]["id"], "regular-key");
+}
+
+#[test]
+fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
+    let root = scratch("desktop-revoke-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let pair_code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let node = "revoke-fixture";
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":pair_code["data"]["code"],"node_id":node,"name":"Revoke fixture"})
+                .to_string(),
+        ),
+        201,
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/desktop/nodes/{node}/confirm"),
+            None,
+            "{}",
+        ),
+        200,
+    );
+    let key = paired["data"]["id"].as_str().unwrap();
+    let token = paired["data"]["token"].as_str().unwrap();
+    assert_eq!(
+        json_response(&desktop_poll(server.address, token, node), 200)["protocol_version"],
+        3
+    );
+    assert_eq!(
+        json_response(
+            &request(
+                server.address,
+                "DELETE",
+                &format!("/api/v4/desktop/token/{key}")
+            ),
+            200,
+        )["data"],
+        json!({"revoked":key,"disconnected":[node]}),
+    );
+    json_response(&desktop_poll(server.address, token, node), 401);
+}
+
+fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let frame = json!({"agent":{"agent_id":node,"protocol_version":3,
+        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
+    .to_string();
+    write!(
+        stream,
+        "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
+        frame.len()
+    ).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }

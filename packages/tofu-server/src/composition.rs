@@ -192,6 +192,10 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
 }
 
 impl Composition {
+    pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {
+        self._storage.client.clone()
+    }
+
     /// Current boot report, including the observed lifecycle state.
     pub fn boot_report(&self) -> BootReport {
         BootReport {

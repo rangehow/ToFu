@@ -635,7 +635,7 @@ pub fn expand_subflows(
             .map(ToString::to_string)
             .collect();
 
-        let entries: Vec<String> = child_edges
+        let mut entries: Vec<String> = child_edges
             .iter()
             .filter(|e| {
                 e.get("from")
@@ -655,6 +655,18 @@ pub fn expand_subflows(
             .filter_map(|e| e.get("from").and_then(Value::as_str))
             .map(ToString::to_string)
             .collect();
+
+        // A start-to-stop child has no interior node. Retain its start as a
+        // barrier so the surrounding graph can splice through the child.
+        if child_nodes.len() == 2
+            && child_edges.len() == 1
+            && entries.first().is_some_and(|id| child_stops.contains(id))
+            && exits.first().is_some_and(|id| child_starts.contains(id))
+        {
+            let passthrough = &exits[0];
+            out_nodes.push(json!({"id": prefixed(passthrough), "type": "control", "kind": "barrier"}));
+            entries[0] = passthrough.clone();
+        }
 
         for child_node in &child_nodes {
             let cid = child_node.get("id").and_then(Value::as_str).unwrap_or("");

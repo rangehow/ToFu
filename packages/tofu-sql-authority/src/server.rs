@@ -448,6 +448,7 @@ impl Server {
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health["ownerScopedDesktopPairing"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaits"] = json!(1);
                         health["ownerScopedDesktopConfirmation"] = json!(1);
                         health["ownerScopedDesktopDefaults"] = json!(1);
                         health["ownerScopedDesktopReplacement"] = json!(1);
@@ -523,6 +524,10 @@ impl Server {
         {
             return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
         }
+        let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
+        if device_wait && self.backend.backend_name() != "sqlite" {
+            return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
+        }
         let spec = self.resolve(&operation, &kind)?;
         let receipt_required = spec.requires_receipt(payload) ||
             (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
@@ -537,7 +542,11 @@ impl Server {
             if operation == "record.device_policy_commit" && payload.contains_key("owner_user_id") {
                 crate::ops::desktop_pairing::authorize_device_policy(session, payload)?;
             }
-            let result = (spec.handler)(session, payload)?;
+            let result = if device_wait {
+                crate::ops::desktop_device_waits::execute(session, &operation, payload)?
+            } else {
+                (spec.handler)(session, payload)?
+            };
             match spec.after {
                 Some(after) => after(session, &operation, payload, result),
                 None => Ok(result),

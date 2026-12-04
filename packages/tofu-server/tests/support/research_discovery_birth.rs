@@ -38,6 +38,7 @@ enum SurveyFixture {
     MultiSynthesisMissingUsage,
     MultiSynthesisSettlementFault,
     DirectMultiSynthesis,
+    MapProbeFailure,
 }
 
 impl SurveyFixture {
@@ -52,7 +53,7 @@ impl SurveyFixture {
     }
 
     fn second_map(self) -> bool {
-        matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault | Self::DirectMultiSynthesis)
+        matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault | Self::DirectMultiSynthesis | Self::MapProbeFailure)
     }
 
     fn synthesis(self) -> bool {
@@ -231,6 +232,11 @@ fn sqlite_survey_synthesizes_fit_multi_map_without_reduction() {
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_synthesizes_fit_multi_map_without_reduction() {
     verify(false, Some(SurveyFixture::DirectMultiSynthesis));
+}
+
+#[test]
+fn sqlite_survey_reports_retryable_error_when_next_batch_probe_fails() {
+    verify(true, Some(SurveyFixture::MapProbeFailure));
 }
 
 fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
@@ -619,7 +625,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     );
     if let Some(survey) = survey {
         let route = format!("/api/v4/research/records/{task}/resume");
-        let response = request_with_body(server.address, "POST", &route, None, "{}");
+        let response = request_survey_dispatch(server.address, &route);
         assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
         let request = captured.recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
@@ -685,9 +691,40 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         } else {
             assert!(evidence["settlement"].is_null());
         }
+        if matches!(survey, SurveyFixture::MapProbeFailure) {
+            let connector = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = connector.local_addr().unwrap().port();
+            let original = std::fs::read(&state).unwrap();
+            let mut unavailable: Value = serde_json::from_slice(&original).unwrap();
+            unavailable["commandControl"]["port"] = json!(port);
+            std::fs::write(&state, unavailable.to_string()).unwrap();
+            let refused = thread::spawn(move || {
+                connector.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut stream = loop {
+                    match connector.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(error) => panic!("expected resident health probe: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                stream.read_exact(&mut [0]).unwrap();
+            });
+            let response = request_with_body(server.address, "POST", &route, None, "{}");
+            std::fs::write(&state, original).unwrap();
+            refused.join().unwrap();
+            assert!(response.starts_with("HTTP/1.1 503 ") && response.contains("research_survey_runtime_unavailable"), "{response}");
+            assert!(query("worker_job.get", json!({
+                "task_id":format!("research-survey-map-batch:1:{task}:2"),"user_id":1
+            })).is_null());
+            assert_eq!(journal_rows(), rows);
+        }
         let (settled, retained_rows) = if reduce {
             for ordinal in 2..=map_calls {
-                let response = request_with_body(server.address, "POST", &route, None, "{}");
+                let response = request_survey_dispatch(server.address, &route);
                 assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
                 let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
                 assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: map"));
@@ -701,7 +738,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let maps = journal_rows();
             assert_eq!(maps.as_array().unwrap().len(), 14);
             assert_eq!(maps[13]["value"]["account_observed_tokens"], 1_246);
-            let resumed = request_with_body(server.address, "POST", &route, None, "{}");
+            let resumed = request_survey_dispatch(server.address, &route);
             assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"), "{resumed}");
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
@@ -758,7 +795,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         }
             (settled, actual)
         } else if synthesize || second_map {
-            let resumed = request_with_body(server.address, "POST", &route, None, "{}");
+            let resumed = request_survey_dispatch(server.address, &route);
             let phase = if second_map {"survey_map"} else {"survey_synthesis"};
             assert!(
                 resumed.starts_with("HTTP/1.1 202 ") && resumed.contains(phase),
@@ -806,7 +843,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             }
             release_followup.send(()).unwrap();
 
-            let settled = matches!(survey, SurveyFixture::Synthesis | SurveyFixture::SecondMap | SurveyFixture::DirectMultiSynthesis);
+            let settled = matches!(survey, SurveyFixture::Synthesis | SurveyFixture::SecondMap | SurveyFixture::DirectMultiSynthesis | SurveyFixture::MapProbeFailure);
             let job_id = if second_map {format!("research-survey-map-batch:1:{task}:2")}
                 else {format!("research-survey-synthesis:1:{task}")};
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -863,7 +900,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let first_group = retained_rows;
             let first_rows = first_group.as_array().unwrap();
             assert_eq!(first_rows.len(), 16);
-            let resumed = request_with_body(server.address, "POST", &route, None, "{}");
+            let resumed = request_survey_dispatch(server.address, &route);
             assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"), "{resumed}");
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
@@ -930,7 +967,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let published_ordinal = expected_count / 2 + 1;
             let original_rows = prefix.as_array().unwrap();
             assert_eq!(original_rows.len(), expected_count);
-            let resumed = request_with_body(server.address, "POST", &route, None, "{}");
+            let resumed = request_survey_dispatch(server.address, &route);
             assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_synthesis"), "{resumed}");
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
@@ -1047,4 +1084,18 @@ fn assert_bound_evidence(result: &Value, quote: &str) {
     assert_eq!(span["snapshot_sha256"], format!("{:x}", Sha256::digest(quote)));
     assert_eq!(span["verification"], "snapshot_span_verified");
     assert_eq!(span["entailment"], "unverified");
+}
+
+fn request_survey_dispatch(address: SocketAddr, route: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let response = request_with_body(address, "POST", route, None, "{}");
+        if !response.starts_with("HTTP/1.1 503 ")
+            || !response.contains("research_survey_runtime_unavailable")
+            || Instant::now() >= deadline
+        {
+            return response;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -107,6 +107,22 @@ pub fn sqlite_kind(
                 }) && Registration::parse(registration).is_some())
                 .then_some("command");
             }
+            if let Some(delivery) = payload.get(DELIVER) {
+                let request: Delivery = serde_json::from_value(delivery.clone()).ok()?;
+                return (payload.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "namespace"
+                            | "user_id"
+                            | "owner_user_id"
+                            | "tenant_id"
+                            | NATIVE_SCOPE
+                            | DELIVER
+                    )
+                }) && request.tenant_label.is_empty()
+                    && request.valid(u64::MAX))
+                .then_some("command");
+            }
             let value = payload.get("value")?;
             let compared = payload.get("expected_version")?.as_i64()? > 0;
             (compared
@@ -371,5 +387,164 @@ impl Delivery {
              Continue the work that needed this device with the conversation’s existing tools and approvals.",
             self.agent_id, self.wait_id
         )
+    }
+}
+
+pub struct PendingWake {
+    pub key: String,
+    pub version: u64,
+    pub pointer_key: String,
+    pub pointer_version: u64,
+    pub conversation: String,
+    pub wait: Value,
+}
+
+pub enum WakeCandidate {
+    Pending(PendingWake),
+    Unchanged(Value),
+}
+
+impl Delivery {
+    pub fn permits_credential(&self, credential: &Value, now_ms: u64) -> bool {
+        credential["disabled"] == false
+            && credential["expires_at"]
+                .as_f64()
+                .is_none_or(|at| at > now_ms as f64 / 1000.0)
+            && credential["scopes"]
+                .as_array()
+                .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
+    }
+
+    pub fn read_pending<E>(
+        &self,
+        owner: u64,
+        mut get: impl FnMut(&str, &str) -> Result<Value, E>,
+        fail: impl Fn(RegistrationRejection) -> E,
+    ) -> Result<WakeCandidate, E> {
+        use RegistrationRejection::{Forbidden, Integrity};
+        let key = format!("{owner}:{}", self.wait_id);
+        let row = get(WAITS, &key)?;
+        if row.is_null() {
+            return Ok(WakeCandidate::Unchanged(json!({"outcome":"missing"})));
+        }
+        let wait = &row["value"];
+        let integrity = || {
+            fail(Integrity(
+                "Desktop wake record or pending index is inconsistent",
+            ))
+        };
+        if !record_matches(owner, WAITS, &key, wait) {
+            return Err(integrity());
+        }
+        if wait["device"]["agentId"] != self.agent_id {
+            return Err(fail(Forbidden(
+                "Desktop wake requires the active owner bridge binding",
+            )));
+        }
+        if wait["state"] != "pending" {
+            return Ok(WakeCandidate::Unchanged(
+                json!({"outcome":"closed","wait":wait}),
+            ));
+        }
+        if wait["createdAt"].as_u64().ok_or_else(integrity)? > self.observed_at {
+            return Ok(WakeCandidate::Unchanged(json!({"outcome":"stale"})));
+        }
+        let pointer_key = pending_key(owner, &wait["device"]["key"], &wait["conversationId"])
+            .ok_or_else(integrity)?;
+        let pointer = get(PENDING, &pointer_key)?;
+        if !record_matches(owner, PENDING, &pointer_key, &pointer["value"])
+            || pointer["value"]["waitId"] != self.wait_id
+        {
+            return Err(integrity());
+        }
+        let version = row["version"]
+            .as_u64()
+            .filter(|version| *version > 0)
+            .ok_or_else(integrity)?;
+        let pointer_version = pointer["version"]
+            .as_u64()
+            .filter(|version| *version > 0)
+            .ok_or_else(integrity)?;
+        let conversation = wait["conversationId"]
+            .as_str()
+            .ok_or_else(integrity)?
+            .to_owned();
+        Ok(WakeCandidate::Pending(PendingWake {
+            key,
+            version,
+            pointer_key,
+            pointer_version,
+            conversation,
+            wait: wait.clone(),
+        }))
+    }
+
+    pub fn continuation_config(
+        &self,
+        pending: &PendingWake,
+        settings: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, &'static str> {
+        if !permits_ordinary_desktop_conversation(&pending.conversation, settings) {
+            return Err("desktop_unavailable");
+        }
+        let wake = &pending.wait["wake"];
+        if !wake["overrides"]["project_remote"].is_null() {
+            return Err("unsupported_binding");
+        }
+        let mut config =
+            crate::continuation_policy::extract_continuation_tools_config(&wake["toolsConfig"])
+                .as_object()
+                .cloned()
+                .expect("continuation policy always returns a map");
+        if config
+            .get("model")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err("model_missing");
+        }
+        config.insert("desktopEnabled".into(), json!(true));
+        config.insert("convDesktopEnabled".into(), json!(true));
+        config.insert(
+            "_dispatchRequestStartedAtMs".into(),
+            json!(self.observed_at),
+        );
+        config.insert(
+            "schedulerEnabled".into(),
+            json!(wake["overrides"]["schedulerEnabled"] == true),
+        );
+        Ok(config)
+    }
+
+    pub fn input_projection(
+        &self,
+        pending: &PendingWake,
+        active_node: &Value,
+        now_ms: u64,
+    ) -> Map<String, Value> {
+        Map::from_iter([
+            (
+                "content".into(),
+                json!(self.notice(&pending.wait, active_node)),
+            ),
+            ("timestamp".into(), json!(now_ms as f64 / 1000.0)),
+            ("initiator".into(), json!("proactive")),
+            ("_initiator".into(), json!("proactive")),
+            ("_proactive".into(), json!(true)),
+            ("_deviceWaitId".into(), json!(self.wait_id)),
+        ])
+    }
+
+    pub fn close(&self, pending: &mut PendingWake, command: Option<&str>, now_ms: u64) {
+        pending.wait["closedAt"] = json!(now_ms);
+        if let Some(command) = command {
+            pending.wait["state"] = json!("delivered");
+            pending.wait["closeReason"] = Value::Null;
+            pending.wait["delivery"] = self.started(command, now_ms);
+        } else {
+            pending.wait["state"] = json!("cancelled");
+            pending.wait["closeReason"] = json!("conversation_missing");
+            pending.wait["delivery"] = Value::Null;
+        }
     }
 }

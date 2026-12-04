@@ -450,6 +450,7 @@ impl Server {
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
                         health["ownerScopedDesktopConfirmation"] = json!(1);
                         health["ownerScopedDesktopDefaults"] = json!(1);
                         health["ownerScopedDesktopReplacement"] = json!(1);
@@ -526,8 +527,9 @@ impl Server {
             return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
         }
         let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
-        if payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER) && !device_wait {
-            return Err(StorageError::new("database_forbidden", "Native desktop wait registration requires its owner scope"));
+        if (payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER)
+            || payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER)) && !device_wait {
+            return Err(StorageError::new("database_forbidden", "Native desktop wait mutation requires its owner scope"));
         }
         if device_wait && self.backend.backend_name() != "sqlite" {
             return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));

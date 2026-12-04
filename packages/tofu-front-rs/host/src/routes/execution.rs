@@ -89,6 +89,14 @@ pub type CodexTextFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>,
 >;
 
+/// The result of checking a resident owner's durable job capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurableJobAvailability {
+    Available,
+    Unsupported,
+    ProbeUnavailable,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
@@ -107,28 +115,8 @@ pub trait TaskExecutionPort: Send + Sync {
         false
     }
 
-    fn supports_durable_research_survey_map(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_research_survey_map_batch(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_research_survey_reduce(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_research_survey_reduce_group(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_research_survey_synthesis(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_research_survey_multi_synthesis(&self, _owner: i64) -> bool {
-        false
+    fn survey_worker_availability(&self, _owner: i64, _job_kind: &str) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
     }
 
     fn supports_durable_orchestration_role_chain(&self, _owner: i64) -> bool {

@@ -31,6 +31,7 @@ mod trace;
 mod visible;
 mod worker;
 pub(crate) use worker::require_owner_publication_claim;
+pub(crate) use write::lane_has_live_attempt;
 mod write;
 
 use self::core::turn_change_capture as capture;

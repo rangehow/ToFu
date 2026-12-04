@@ -25,7 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    CompactionBilling, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, DurableJobAvailability, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
@@ -593,40 +593,55 @@ impl NativeExecution {
 
 impl NativeExecution {
     fn supports_orchestration_jobs(&self, owner: i64, expected: &str, capability: Option<&str>) -> bool {
+        self.orchestration_job_availability(owner, expected, capability) == DurableJobAvailability::Available
+    }
+
+    fn orchestration_job_availability(
+        &self,
+        owner: i64,
+        expected: &str,
+        capability: Option<&str>,
+    ) -> DurableJobAvailability {
+        use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
+        use tofu_storage_client::StorageBackend;
         let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage, &self.resident_control, u64::try_from(owner),
         ) else {
-            return false;
+            return Unsupported;
         };
         if client.owner_id() != owner {
-            return false;
-        }
-        use tofu_storage_client::StorageBackend;
-        let authority_supports_roles = if let Some(capability) = capability {
-            matches!(client.backend(), StorageBackend::TofuDb | StorageBackend::Sqlite)
-                && client.health(None)[capability] == 1
-        } else { match client.backend() {
-            StorageBackend::TofuDb => true,
-            StorageBackend::Sqlite => client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1,
-            StorageBackend::Postgres => false,
-        } };
-        if !authority_supports_roles {
-            return false;
+            return Unsupported;
         }
         let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
-            return false;
+            return Unsupported;
         };
-        CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None)
-            .is_ok_and(|report| {
-                let (host, port) = client.endpoint();
-                let jobs = &report["durableJobs"];
-                report["state"] == "ready"
-                    && jobs["storageEndpoint"] == json!([host, port])
-                    && jobs["storageTenantId"] == json!(client.tenant_id())
-                    && jobs["kinds"].as_array().is_some_and(|kinds| {
-                        kinds.iter().any(|kind| kind == expected)
-                    })
-            })
+        let capability = match (client.backend(), capability) {
+            (StorageBackend::TofuDb, capability) => capability,
+            (StorageBackend::Sqlite, capability) => capability.or(Some("ownerScopedOrchestrationRoleExecution")),
+            (StorageBackend::Postgres, _) => return Unsupported,
+        };
+        if let Some(capability) = capability {
+            let health = client.health(None);
+            if health[capability] != 1 {
+                return if health["ready"] == true { Unsupported } else { ProbeUnavailable };
+            }
+        }
+        let Ok(report) = CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None) else {
+            return ProbeUnavailable;
+        };
+        if report["state"] != "ready" {
+            return ProbeUnavailable;
+        }
+        let (host, port) = client.endpoint();
+        let jobs = &report["durableJobs"];
+        if jobs["storageEndpoint"] == json!([host, port])
+            && jobs["storageTenantId"] == json!(client.tenant_id())
+            && jobs["kinds"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == expected))
+        {
+            Available
+        } else {
+            Unsupported
+        }
     }
 }
 
@@ -724,46 +739,11 @@ impl TaskExecutionPort for NativeExecution {
         self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_REVIEW_JOB_KIND, capability)
     }
 
-    fn supports_durable_research_survey_map(&self, owner: i64) -> bool {
+    fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_MAP_JOB_KIND, capability)
-    }
-
-    fn supports_durable_research_survey_map_batch(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_MAP_BATCH_JOB_KIND, capability)
-    }
-
-    fn supports_durable_research_survey_reduce(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_REDUCE_JOB_KIND, capability)
-    }
-
-    fn supports_durable_research_survey_reduce_group(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND, capability)
-    }
-
-    fn supports_durable_research_survey_synthesis(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_SYNTHESIS_JOB_KIND, capability)
-    }
-
-    fn supports_durable_research_survey_multi_synthesis(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND, capability)
+        self.orchestration_job_availability(owner, job_kind, capability)
     }
 
     fn supports_durable_orchestration_role_chain(&self, owner: i64) -> bool {

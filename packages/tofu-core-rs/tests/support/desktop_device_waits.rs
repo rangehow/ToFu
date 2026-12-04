@@ -236,40 +236,44 @@ fn public_sqlite_desktop_device_waits_list_and_cancel_by_owner() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
-    let (root, storage, sidecar, app) = fixture();
-    let fixture_command = |operation: &str, command: &str, payload: Value| {
-        let spec = &tofu_sql_authority::ops::registry()[operation];
-        let mut result = sidecar
-            .backend
-            .command(
-                operation,
-                &format!("{:x}", Sha256::digest(payload.to_string())),
-                Some(command),
-                &|session| {
-                    let payload = payload.as_object().unwrap();
-                    let result = (spec.handler)(session, payload)?;
-                    match spec.after {
-                        Some(after) => after(session, operation, payload, result),
-                        None => Ok(result),
-                    }
-                },
-                Instant::now() + WATCHDOG,
-                spec.receipt_required,
-                spec.transaction_timeout_s,
-            )
-            .unwrap();
-        if result["_storageCommitContract"].is_string() {
-            result["value"].take()
-        } else {
-            result
-        }
-    };
-    let node = "registered-wait-desktop";
+const REGISTERED_NODE: &str = "registered-wait-desktop";
+const WAIT_CONVERSATION: &str = "device-wait-registration";
+
+fn fixture_command(sidecar: &SqlSidecar, operation: &str, command: &str, payload: Value) -> Value {
+    let spec = &tofu_sql_authority::ops::registry()[operation];
+    let mut result = sidecar
+        .backend
+        .command(
+            operation,
+            &format!("{:x}", Sha256::digest(payload.to_string())),
+            Some(command),
+            &|session| {
+                let payload = payload.as_object().unwrap();
+                let result = (spec.handler)(session, payload)?;
+                match spec.after {
+                    Some(after) => after(session, operation, payload, result),
+                    None => Ok(result),
+                }
+            },
+            Instant::now() + WATCHDOG,
+            spec.receipt_required,
+            spec.transaction_timeout_s,
+        )
+        .unwrap();
+    if result["_storageCommitContract"].is_string() {
+        result["value"].take()
+    } else {
+        result
+    }
+}
+
+fn start_registration_attempt(sidecar: &SqlSidecar) -> Value {
+    let fixture_command =
+        |operation, command, body| fixture_command(sidecar, operation, command, body);
+    let node = REGISTERED_NODE;
     let device_hash = format!("{:x}", Sha256::digest(format!("id:{node}")));
     let device_key = &device_hash[..32];
-    let conversation = "device-wait-registration";
+    let conversation = WAIT_CONVERSATION;
     fixture_command(
         "record.put",
         "fixture-active-node",
@@ -316,13 +320,27 @@ fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
         }),
     );
     assert_eq!(started["status"], "running", "{started}");
-    let mut body = json!({
+    json!({
         "namespace":WAITS,
         "device_wait_registration":{
             "conversationId":conversation,"turnId":turn,"attemptId":attempt,"workerClaim":claim,
             "device":{"selector":node,"agentId":node,"name":null,"key":device_key},"reason":"Wait for fixture desktop",
         },
-    });
+    })
+}
+
+#[test]
+fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
+    let (root, storage, sidecar, app) = fixture();
+    let mut body = start_registration_attempt(&sidecar);
+    let turn = body["device_wait_registration"]["turnId"].clone();
+    let task = format!(
+        "conversation-attempt:{}",
+        body["device_wait_registration"]["attemptId"]
+            .as_str()
+            .unwrap()
+    );
+    let conversation = WAIT_CONVERSATION;
     let client = sidecar.client(&storage);
     let register =
         |id, payload: &Value| client.command("record.put", payload.as_object(), Some(id), None);
@@ -343,6 +361,7 @@ fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
     }
     let set_desktop_enabled = |enabled| {
         fixture_command(
+            &sidecar,
             "conversation.settings.update",
             if enabled {
                 "enable-device-wait"
@@ -446,5 +465,279 @@ fn sqlite_desktop_device_waits_registration_is_fenced_and_atomic() {
     assert_eq!(cancelled["data"]["state"], "cancelled");
     drop(app);
     drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sqlite_desktop_device_waits_wake_is_fenced_atomic_and_replayable() {
+    use tofu_db::desktop_device_waits::{DELIVER, REGISTER};
+    use tofu_sql_authority::params;
+
+    const BRIDGE: &str = "native-wait-bridge";
+    let (root, storage, sidecar, app) = fixture();
+    let registration = start_registration_attempt(&sidecar);
+    let client = sidecar.client(&storage);
+    let wait = client
+        .command(
+            "record.put",
+            registration.as_object(),
+            Some("register-before-wake"),
+            None,
+        )
+        .unwrap()["wait"]
+        .clone();
+    let wait_id = wait["waitId"].as_str().unwrap();
+    let wait_created = wait["createdAt"].as_u64().unwrap();
+    let setup = |operation, command, body| fixture_command(&sidecar, operation, command, body);
+    setup(
+        "credential.create",
+        "native-wait-bridge-credential",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":BRIDGE,"name":"Test wait bridge",
+            "prefix":"tofu_live_","secret_hash":"a".repeat(64),"scopes":["agents:bridge"],
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    setup(
+        "record.put",
+        "native-wait-node-binding",
+        json!({
+            "namespace":"desktop.node.v1","key":format!("{OWNER_ID}:{REGISTERED_NODE}"),"expected_version":1,
+            "value":{"version":1,"owner":OWNER_ID,"nodeId":REGISTERED_NODE,"state":"active","credentialId":BRIDGE},
+        }),
+    );
+    setup(
+        "record.put",
+        "native-wait-reverse-binding",
+        json!({
+            "namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{BRIDGE}"),"expected_version":0,
+            "value":{"version":1,"owner":OWNER_ID,"nodeId":REGISTERED_NODE,"credentialId":BRIDGE},
+        }),
+    );
+
+    let wake = |id, body: &Value| client.command("record.put", body.as_object(), Some(id), None);
+    let mut body = json!({
+        "namespace":WAITS,
+        DELIVER:{
+            "waitId":wait_id,"agentId":REGISTERED_NODE,"credentialId":BRIDGE,"connectionEpoch":1,
+            "observedAt":wait_created,"connectedAt":wait_created,
+        },
+    });
+    let mut wrong = body.clone();
+    wrong[DELIVER]["credentialId"] = json!("unrelated-bridge");
+    assert_eq!(
+        wake("wrong-bridge", &wrong).unwrap_err().code,
+        "database_forbidden"
+    );
+    wrong = body.clone();
+    wrong["tenant_id"] = json!("foreign");
+    assert_eq!(
+        wake("wrong-tenant", &wrong).unwrap_err().code,
+        "database_forbidden"
+    );
+    wrong = body.clone();
+    wrong[DELIVER]["observedAt"] = json!(wait_created - 1);
+    wrong[DELIVER]["connectedAt"] = json!(wait_created - 1);
+    assert_eq!(
+        wake("observation-before-wait", &wrong).unwrap()["outcome"],
+        "stale"
+    );
+    assert_eq!(wake("still-running", &body).unwrap()["outcome"], "busy");
+
+    let attempt = registration[REGISTER]["attemptId"].as_str().unwrap();
+    setup(
+        "turn.event.record",
+        "finish-registering-turn",
+        json!({
+            "user_id":OWNER_ID,"attempt_id":attempt,"task_id":format!("conversation-attempt:{attempt}"),
+            "worker_claim":registration[REGISTER]["workerClaim"],"terminal":true,"status":"completed",
+            "projection":{"content":"Waiting for the device."},
+            "settlement":{"outcome":"completed","cause":"completed","resumeOptions":[]},
+        }),
+    );
+    let set_plan = |enabled, id| {
+        setup(
+            "conversation.settings.update",
+            id,
+            json!({
+                "conv_id":WAIT_CONVERSATION,"user_id":OWNER_ID,"updates":{"planMode":enabled},
+            }),
+        )
+    };
+    set_plan(true, "set-planning");
+    assert_eq!(wake("planning", &body).unwrap()["outcome"], "busy");
+    set_plan(false, "finish-planning");
+    setup(
+        "queue.enqueue",
+        "enqueue-existing-goal",
+        json!({
+            "conv_id":WAIT_CONVERSATION,"user_id":OWNER_ID,"queue_id":"existing-goal",
+            "kind":"goal_continuation","priority":100,"message":{"text":"Continue goal"},"config":{},
+        }),
+    );
+    assert_eq!(wake("existing-goal", &body).unwrap()["outcome"], "busy");
+    let queued =
+        sidecar
+            .backend
+            .query(
+                |session| {
+                    Ok(json!(session.fetch_one(
+            "SELECT id FROM storage_queue_items WHERE user_id=? AND conv_id=? AND id=?",
+            &params![OWNER_ID as i64, WAIT_CONVERSATION, "existing-goal"],
+        )?.is_some()))
+                },
+                Instant::now() + WATCHDOG,
+            )
+            .unwrap();
+    assert_eq!(queued, true);
+    setup(
+        "queue.remove",
+        "remove-existing-goal",
+        json!({
+            "conv_id":WAIT_CONVERSATION,"user_id":OWNER_ID,"queue_id":"existing-goal",
+        }),
+    );
+
+    let stop = now_unix_ms();
+    let stop_key = format!("{OWNER_ID}:{:x}", Sha256::digest(WAIT_CONVERSATION));
+    setup(
+        "record.put",
+        "stop-before-device-observation-can-wake",
+        json!({
+            "namespace":"conversation.pending_abort.v1","key":stop_key,"expected_version":0,
+            "value":{"owner":OWNER_ID,"conversationId":WAIT_CONVERSATION,"occurredAt":stop as f64 / 1000.0},
+        }),
+    );
+    assert_eq!(
+        wake("observed-before-stop", &body).unwrap()["outcome"],
+        "busy"
+    );
+    // The real sidecar clock must observe a later millisecond than the Stop.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let fresh = now_unix_ms();
+    assert!(fresh > stop);
+    body[DELIVER]["connectionEpoch"] = json!(2);
+    body[DELIVER]["observedAt"] = json!(fresh);
+    body[DELIVER]["connectedAt"] = json!(fresh);
+
+    let count = |statement| {
+        sidecar
+            .backend
+            .query(
+                |session| {
+                    let row = session
+                        .fetch_one(statement, &params![OWNER_ID as i64])?
+                        .unwrap();
+                    Ok(json!(row.int("amount")?))
+                },
+                Instant::now() + WATCHDOG,
+            )
+            .unwrap()
+            .as_i64()
+            .unwrap()
+    };
+    let evidence = || {
+        [
+            count("SELECT COUNT(*) AS amount FROM storage_conversation_turns WHERE user_id=?"),
+            count("SELECT COUNT(*) AS amount FROM storage_worker_jobs WHERE user_id=?"),
+            count("SELECT COUNT(*) AS amount FROM storage_conversation_changes WHERE user_id=?"),
+        ]
+    };
+    let original = evidence();
+    let write_schema = |sql| {
+        sidecar
+            .backend
+            .command(
+                "test.desktop_wake_schema",
+                "",
+                None,
+                &|session| {
+                    session.execute(sql, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + WATCHDOG,
+                false,
+                None,
+            )
+            .unwrap()
+    };
+    write_schema(concat!(
+        "CREATE TRIGGER force_desktop_wake_failure BEFORE DELETE ON storage_records ",
+        "WHEN OLD.namespace='desktop.device_wait.pending.v1' BEGIN ",
+        "SELECT RAISE(ABORT, 'test-only wake index retirement failure'); END"
+    ));
+    assert!(wake("atomic-device-wake", &body).is_err());
+    assert_eq!(evidence(), original);
+    let still_pending = app.request("GET", LIST, OWNER_TOKEN, None, 200);
+    assert!(still_pending["data"]["waits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["waitId"] == wait_id));
+    write_schema("DROP TRIGGER force_desktop_wake_failure");
+    let admitted = wake("atomic-device-wake", &body).unwrap();
+    assert_eq!(admitted["outcome"], "started", "{admitted}");
+    assert_eq!(admitted["wait"]["state"], "delivered");
+    assert_eq!(admitted["wait"]["delivery"]["connectionEpoch"], 2);
+    let after = evidence();
+    assert_eq!(after[0], original[0] + 2);
+    assert_eq!(after[1], original[1] + 1);
+    assert!(after[2] > original[2]);
+    assert_eq!(wake("atomic-device-wake", &body).unwrap(), admitted);
+    assert_eq!(wake("separate-retry", &body).unwrap()["outcome"], "closed");
+    assert_eq!(evidence(), after);
+    drop(client);
+    drop(app);
+    drop(sidecar);
+
+    let reopened = SqlSidecar::start(&root, &storage);
+    let app = ComposedHttp::start(&root, &storage);
+    let client = reopened.client(&storage);
+    assert_eq!(
+        client
+            .command(
+                "record.put",
+                body.as_object(),
+                Some("atomic-device-wake"),
+                None
+            )
+            .unwrap(),
+        admitted
+    );
+    let history = app.request(
+        "GET",
+        &format!("{LIST}?includeClosed=true"),
+        OWNER_TOKEN,
+        None,
+        200,
+    );
+    let closed = history["data"]["waits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["waitId"] == wait_id)
+        .unwrap();
+    assert_eq!(closed["delivery"], admitted["wait"]["delivery"]);
+    let worker = client
+        .query(
+            "worker_job.get",
+            json!({
+                "user_id":OWNER_ID,"task_id":admitted["execution_task_id"],
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(worker["status"], "queued");
+    let attempt = client.query("turn.attempt.get", json!({
+        "user_id":OWNER_ID,"attempt_id":worker["payload"]["attemptId"],"include_execution_config":true,
+    }).as_object(), None, None).unwrap();
+    assert_eq!(attempt["config"]["model"], "wait-model");
+    assert_eq!(attempt["config"]["desktopEnabled"], true);
+    assert!(attempt["config"]["toolSchemas"].is_null());
+    drop(client);
+    drop(app);
+    drop(reopened);
     fs::remove_dir_all(root).unwrap();
 }

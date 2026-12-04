@@ -527,8 +527,9 @@ Replacing the registration was rejected because it would change resource
 identity and dependent references. Accepting operator-reported readiness
 alone was rejected in favor of a real request through the same outbound
 authority. The persisted record contains the approved source and destination
-and the cutover revision. The exact candidate config is retained while the
-cutover awaits settlement, and a replay recovers its receipt by command ID.
+and the cutover revision. The route fixture measured 677 JSON bytes for its
+settled cutover. The exact candidate config is retained while the cutover
+awaits settlement, and a replay recovers its receipt by command ID.
 
 ## Verification and limits
 

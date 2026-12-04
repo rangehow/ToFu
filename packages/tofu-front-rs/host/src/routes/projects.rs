@@ -644,7 +644,7 @@ fn python_ascii_json_string(s: &str) -> String {
 }
 
 /// Mirror `routes/api_v1/project_brain.py:_safe_route_error_response`.
-enum ProjectRouteError {
+pub(super) enum ProjectRouteError {
     BadRequest(String),
     Forbidden,
     Storage(RouteStorageError),
@@ -656,7 +656,7 @@ impl From<RouteStorageError> for ProjectRouteError {
     }
 }
 
-fn project_error_response(
+pub(super) fn project_error_response(
     method: &Method,
     path: &str,
     request_id: &str,
@@ -1125,10 +1125,10 @@ async fn handle_brain_checkers(
 
 // ── 9. GET /api/v4/project/coordination ──────────────────────────────
 
-struct CoordinationBinding {
+pub(super) struct CoordinationBinding {
     project_path: String,
-    conversation_id: String,
-    revision: i64,
+    pub(super) conversation_id: String,
+    pub(super) revision: i64,
     availability: &'static str,
 }
 
@@ -1195,7 +1195,7 @@ async fn conversation_settings(
     Ok(Some(settings))
 }
 
-async fn read_coordination_binding(
+pub(super) async fn read_coordination_binding(
     routes: &NativeRoutes,
     owner: i64,
     raw_path: &str,
@@ -1231,7 +1231,13 @@ async fn read_coordination_binding(
     let Some(conv_id) = val.get("conversationId").and_then(Value::as_str) else {
         return Err(integrity_err("Invalid coordination binding").into());
     };
-    let revision = json_i64(row.get("version"));
+    let Some(revision) = row
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|version| *version > 0)
+    else {
+        return Err(integrity_err("Invalid coordination binding revision").into());
+    };
     let availability = if conv_id.is_empty() {
         "unbound"
     } else {

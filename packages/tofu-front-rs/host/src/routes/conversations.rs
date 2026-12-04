@@ -8452,7 +8452,6 @@ async fn handle_chat_flow_trace(
 // ── Wave 6 Chat Control, Compaction & Turn Usage Recovery ─────────────
 
 use super::execution::{MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH};
-const PROJECT_COORDINATOR_BINDINGS_NAMESPACE: &str = "project.coordinator.bindings.v1";
 
 async fn handle_chat_stdin_response(
     routes: &NativeRoutes,
@@ -8918,30 +8917,20 @@ async fn handle_compact_conversation(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        let mut bind_payload = Map::new();
-        bind_payload.insert(
-            "namespace".to_owned(),
-            Value::String(PROJECT_COORDINATOR_BINDINGS_NAMESPACE.to_owned()),
-        );
-        bind_payload.insert(
-            "key".to_owned(),
-            Value::String(format!(
-                "{owner_id}:{}",
-                sha256_hex_bytes(project_path.as_bytes())
-            )),
-        );
-        if let Ok(Value::Object(row)) = routes.query("record.get", bind_payload).await {
-            let ver = row.get("version").and_then(Value::as_i64).unwrap_or(0);
-            let bound_conv = row
-                .get("value")
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("conversationId"))
-                .and_then(Value::as_str);
-            if bound_conv == Some(conv_id) {
-                protection = Some(("coordinator_context_compaction_unsupported", "coordinator"));
-            } else if ver > 0 {
-                protection = Some(("project_context_compaction_unsupported", "project"));
+        let binding = match super::projects::read_coordination_binding(routes, owner_id, project_path)
+            .await
+        {
+            Ok(binding) => binding,
+            Err(error) => {
+                return Some(super::projects::project_error_response(
+                    method, path, request_id, error,
+                ));
             }
+        };
+        if binding.conversation_id == conv_id {
+            protection = Some(("coordinator_context_compaction_unsupported", "coordinator"));
+        } else if binding.revision > 0 {
+            protection = Some(("project_context_compaction_unsupported", "project"));
         }
     }
 
@@ -8962,12 +8951,6 @@ async fn handle_compact_conversation(
     }
 
     if let Some((reason, prot_label)) = protection {
-        if is_split_execution()
-            || routes.has_execution_activity()
-            || conversation_has_active_worker_job(routes, owner_id, conv_id).await
-        {
-            return None;
-        }
         let key = format!("{owner_id}:{}", sha256_hex_bytes(conv_id.as_bytes()));
         let mut get_payload = Map::new();
         get_payload.insert(

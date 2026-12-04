@@ -268,18 +268,16 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
-        // Autonomous delegated work uses the project decision gate.
-        let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
-            task.context[*key].as_str().is_some_and(|value| !value.trim().is_empty())
-        });
-        let role = task.context.get("sessionRole").or_else(|| task.context.get("session_role"))
-            .and_then(Value::as_str).map(|role| role.trim().to_ascii_lowercase());
-        if !delegated && role.as_deref().is_none_or(|role| {
-            matches!(role, "" | "unspecified" | "global_router_l0" | "l0" | "global_router")
-        }) && self.config.storage_client.is_some() && !task.identity.conversation_id.is_empty() {
-            tools = tools.with_conversation_human_gates(
-                Arc::clone(&self.human_gates), task.identity.turn_id.clone(),
-            );
+        if ProductionToolPort::permits_conversation_input(&task.context)
+            && !task.identity.conversation_id.is_empty()
+        {
+            tools = tools.with_command_stdin();
+            if self.config.storage_client.is_some() {
+                tools = tools.with_conversation_human_gates(
+                    Arc::clone(&self.human_gates),
+                    task.identity.turn_id.clone(),
+                );
+            }
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

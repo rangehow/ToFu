@@ -13,6 +13,32 @@ use super::super::types::{ToolCall, ToolRun};
 use super::ProductionToolPort;
 
 impl ProductionToolPort {
+    /// Delegated actors use the project decision gate for human interaction.
+    pub fn permits_conversation_input(context: &Value) -> bool {
+        let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
+            context[*key]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+        let role = context
+            .get("sessionRole")
+            .or_else(|| context.get("session_role"))
+            .and_then(Value::as_str)
+            .map(|role| role.trim().to_ascii_lowercase());
+        !delegated
+            && role.as_deref().is_none_or(|role| {
+                matches!(
+                    role,
+                    "" | "unspecified" | "global_router_l0" | "l0" | "global_router"
+                )
+            })
+    }
+
+    pub fn with_command_stdin(mut self) -> Self {
+        self.command_stdin = true;
+        self
+    }
+
     pub fn with_conversation_human_gates(
         mut self,
         gates: Arc<PendingHumanGateRegistry>,

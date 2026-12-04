@@ -73,6 +73,7 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     guidance_turn_id: Option<String>,
+    command_stdin: bool,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
@@ -101,6 +102,7 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             guidance_turn_id: None,
+            command_stdin: false,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
@@ -312,7 +314,7 @@ impl ToolPort for ProductionToolPort {
         publish: super::ports::ToolEventPublisher, cancel: &CancelToken,
     ) -> ToolRun {
         let _events = self.registry.as_ref().and_then(|registry| {
-            (call.name == "run_command").then(|| {
+            (self.command_stdin && call.name == "run_command").then(|| {
                 registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
             }).flatten()
         });

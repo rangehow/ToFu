@@ -2311,7 +2311,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.data_root.clone());
 
-    let tools = ProductionToolPort::new(
+    let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
         task_id,
@@ -2321,8 +2321,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
-    .with_pyhost(ctx.pyhost.clone())
-    .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
+    .with_pyhost(ctx.pyhost.clone());
+    if ProductionToolPort::permits_conversation_input(&attempt_config) && !conversation_id.is_empty() {
+        tools = tools.with_command_stdin()
+            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
+    }
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),

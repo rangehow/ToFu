@@ -8267,6 +8267,9 @@ and frozen cutover snapshots retain their existing history cursors. History
 pages read storage-bounded content previews for the owned result. Exact
 assignment and command lookups return complete views and apply the same owner
 and tenant checks before reading any Turn.
+Batch command receipts resolve the original scoped command identity and verify
+every child against its immutable manifest before returning their views. A
+receipt lookup does not dispatch work or create another grant.
 
 Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.

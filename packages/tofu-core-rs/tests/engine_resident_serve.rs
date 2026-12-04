@@ -4235,7 +4235,7 @@ fn seed_sql_fixture_model_route(
 const SQL_PROJECT_TOKEN: &str = "tofu_live_sql_project_owned_test_credential";
 const SQL_FOREIGN_TOKEN: &str = "tofu_live_sql_project_foreign_test_credential";
 const SQL_TENANT_TOKEN: &str = "tofu_live_sql_project_tenant_test_credential";
-const SQL_PROJECT_BATCH: &str = "64d8102b-0f79-44e5-a911-69af6ad32f12";
+const SQL_PROJECT_BATCH_COMMAND: &str = "compare-approved-options";
 
 struct ComposedHttp {
     address: std::net::SocketAddr,
@@ -4737,6 +4737,8 @@ fn exercise_fenced_project_consultation(
     sql_backend: Option<&tofu_sql_authority::backend::Backend>,
     put_binding: impl FnOnce(Value),
 ) -> Value {
+    use tofu_project::dispatch_repo_core::repo_batch_identity;
+
     let project = "/project";
     let mut conversations = vec![
         "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
@@ -4756,6 +4758,7 @@ fn exercise_fenced_project_consultation(
         "turn_id":"source"
     }).as_object(), Some("human-source"), None).unwrap();
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
+    let batch_id = repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
     put_binding(json!({
         "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
         "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
@@ -4815,13 +4818,13 @@ fn exercise_fenced_project_consultation(
                 {"recipientId":"busy","brief":"Compare the second option","model":"gpt-4.1","budget":batch_worker_budget},
             ],
         });
-        let ids: Vec<_> = (0..2).map(|index| repo_batch_assignment_id(SQL_PROJECT_BATCH, index).unwrap()).collect();
+        let ids: Vec<_> = (0..2).map(|index| repo_batch_assignment_id(&batch_id, index).unwrap()).collect();
         let children = repo_batch_requests_derive(&batch).unwrap();
         let brief = children[0]["brief"].as_str().unwrap().to_owned();
         changes.extend(ids.iter().zip(children).map(|(id, request)| assignment(id, request)));
         changes.push(json!({
-            "collection":"batches","id":SQL_PROJECT_BATCH,"expected_version":0,
-            "value":{"id":SQL_PROJECT_BATCH,"request":batch,"assignmentIds":ids},
+            "collection":"batches","id":batch_id,"expected_version":0,
+            "value":{"id":batch_id,"request":batch,"assignmentIds":ids},
         }));
         (ids[0].clone(), ids[1].clone(), brief)
     } else {
@@ -4918,7 +4921,16 @@ fn exercise_fenced_project_consultation(
         "worker-bounded-project", root.join("engine.stderr"),
     );
     let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
+    let receipt_url = format!("/api/v4/project/coordination/batches?path=%2Fproject&commandId={SQL_PROJECT_BATCH_COMMAND}");
     if let Some(http) = &http {
+        let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
+        let receipt = &receipt["data"]["batch"];
+        assert_eq!(receipt["batchId"], batch_id);
+        assert_eq!(receipt["assignments"][0]["assignmentId"], rejected_assignment);
+        assert!(receipt["assignments"][0]["execution"].is_null());
+        assert!(receipt["assignments"][1]["execution"].is_null());
+        let hidden = http.request("GET", &receipt_url, SQL_TENANT_TOKEN, None, 200);
+        assert!(hidden["data"]["batch"].is_null());
         let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
         assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
         client.command("project.dispatch.commit", json!({
@@ -4948,11 +4960,11 @@ fn exercise_fenced_project_consultation(
         let task = undersized["data"]["execution"]["taskId"].as_str().unwrap();
         staged.insert("undersized", task.to_owned());
 
-        let batch = dispatch("batches", SQL_PROJECT_BATCH, 200);
+        let batch = dispatch("batches", &batch_id, 200);
         assert_eq!(batch["data"]["dispatches"][0]["status"], "accepted");
         assert_eq!(batch["data"]["dispatches"][1]["status"], "deferred");
         let task = batch["data"]["assignments"][0]["execution"]["taskId"].as_str().unwrap();
-        assert_eq!(dispatch("batches", SQL_PROJECT_BATCH, 200)["data"]["assignments"][0]["execution"]["taskId"], task);
+        assert_eq!(dispatch("batches", &batch_id, 200)["data"]["assignments"][0]["execution"]["taskId"], task);
         assert!(read_assignment(&client, &busy_assignment)["value"]["execution"].is_null());
         staged.insert("rejected", task.to_owned());
     }
@@ -4989,9 +5001,15 @@ fn exercise_fenced_project_consultation(
         assert_eq!(undersized["value"]["modelAttempts"][0]["reported_tokens"], 0);
         let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "consult", 200);
         assert_eq!(terminal["data"]["execution"]["taskId"], staged["consult"]);
-        let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "batches", SQL_PROJECT_BATCH, 200);
+        let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "batches", &batch_id, 200);
         assert_eq!(terminal["data"]["assignments"][0]["execution"]["taskId"], staged["rejected"]);
         assert_eq!(terminal["data"]["dispatches"][1]["status"], "deferred");
+        let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(
+            receipt["data"]["batch"]["assignments"][0]["execution"]["taskId"],
+            staged["rejected"]
+        );
+        assert_eq!(read_assignment(&client, &rejected_assignment)["value"]["modelAttempts"].as_array().unwrap().len(), 1);
     }
     assert_eq!(read_assignment(&client, "revoked")["value"]["modelAttempts"], json!([]));
     let stored_turn = client.query("turn.get", json!({

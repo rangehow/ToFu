@@ -2995,6 +2995,16 @@ pub(super) async fn online_adapter_agents(
     owner: i64,
     tenant: &str,
 ) -> Result<Vec<Value>, RouteStorageError> {
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    if !routes
+        .desktop_commands
+        .engine
+        .list_agents(now_seconds(), Some(&owner_scope))
+        .iter()
+        .any(|agent| agent["online"] == true)
+    {
+        return Ok(Vec::new());
+    }
     let (policy, _) = read_device_policy(routes, owner).await?;
     let mut presence = read_desktop_presence(routes, owner, tenant).await?;
     presence.agents.retain(|agent| {

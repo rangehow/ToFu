@@ -46,6 +46,17 @@ enum Action {
     RevokePending,
     RevokeActive,
     RemoveNode,
+    RejectReplacement,
+}
+
+#[test]
+fn public_tofudb_reject_desktop_replacement_preserves_active_binding() {
+    exercise_desktop_detachment(false, Action::RejectReplacement);
+}
+
+#[test]
+fn public_sqlite_reject_desktop_replacement_preserves_active_binding() {
+    exercise_desktop_detachment(true, Action::RejectReplacement);
 }
 
 fn pair(app: &ComposedHttp, name: &str) -> Value {
@@ -80,6 +91,24 @@ fn poll(app: &ComposedHttp, token: &str, status: u16) -> Value {
     )
 }
 
+fn write_schema(sidecar: &SqlSidecar, statement: &str) {
+    sidecar
+        .backend
+        .command(
+            "test.desktop_detachment_schema",
+            "",
+            None,
+            &|session| {
+                session.execute(statement, &[])?;
+                Ok(Value::Null)
+            },
+            Instant::now() + WATCHDOG,
+            false,
+            None,
+        )
+        .unwrap();
+}
+
 fn revoke_with_pending_replacement(sqlite: bool, revoke_active: bool) {
     let action = if revoke_active {
         Action::RevokeActive
@@ -90,7 +119,7 @@ fn revoke_with_pending_replacement(sqlite: bool, revoke_active: bool) {
 }
 
 fn exercise_desktop_detachment(sqlite: bool, action: Action) {
-    let revoke_active = action != Action::RevokePending;
+    let revoke_active = matches!(action, Action::RevokeActive | Action::RemoveNode);
     let root = unique_test_dir("desktop-revoke-replacement");
     let storage = root.join("storage.json");
     let mut native = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -152,7 +181,54 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         json!({"state":"pending_confirmation","fingerprint":pending["fingerprint"]}),
     );
 
-    if action == Action::RemoveNode {
+    if action == Action::RejectReplacement {
+        let reject = format!("/api/v4/desktop/nodes/{NODE}/reject");
+        let binding_key = format!("{OWNER_ID}:{pending_id}");
+        let set_binding = |target: &str, version, command| {
+            issue(
+                "record.put",
+                command,
+                json!({
+                    "namespace":"desktop.node.credential.v1", "key":binding_key,
+                    "expected_version":version,
+                    "value":{"version":1, "owner":OWNER_ID, "credentialId":pending_id, "nodeId":target},
+                }),
+            )
+        };
+        set_binding(OTHER_NODE, 1, "replacement-reject-inconsistent-binding");
+        app.request("POST", &reject, OWNER_TOKEN, Some(json!({})), 409);
+        assert!(poll(&app, active_token, 200).get("node").is_none());
+        assert_eq!(
+            poll(&app, pending_token, 200)["node"]["fingerprint"],
+            pending["fingerprint"]
+        );
+        set_binding(NODE, 2, "replacement-reject-restored-binding");
+        if let Some(sidecar) = &sql {
+            write_schema(
+                sidecar,
+                concat!(
+                "CREATE TRIGGER force_replacement_reject_failure BEFORE UPDATE ON storage_records ",
+                "WHEN OLD.namespace = 'desktop.node.v1' BEGIN ",
+                "SELECT RAISE(ABORT, 'test-only failure clearing the replacement slot'); END",
+            ),
+            );
+            app.request("POST", &reject, OWNER_TOKEN, Some(json!({})), 500);
+            assert!(poll(&app, active_token, 200).get("node").is_none());
+            assert_eq!(
+                poll(&app, pending_token, 200)["node"]["fingerprint"],
+                pending["fingerprint"]
+            );
+            write_schema(sidecar, "DROP TRIGGER force_replacement_reject_failure");
+        }
+        let rejection = app.request("POST", &reject, OWNER_TOKEN, Some(json!({})), 200);
+        assert_eq!(rejection["data"]["node_id"], NODE);
+        assert_eq!(rejection["data"]["state"], "active");
+        assert_eq!(
+            rejection["data"]["revoked_credentials"],
+            json!([pending_id])
+        );
+        assert_eq!(rejection["data"]["disconnected"], json!([]));
+    } else if action == Action::RemoveNode {
         let remove = format!("/api/v4/desktop/nodes/{NODE}");
         let client = if let Some(sidecar) = &sql {
             sidecar.client(&storage)
@@ -182,35 +258,21 @@ fn exercise_desktop_detachment(sqlite: bool, action: Action) {
         );
 
         if let Some(sidecar) = &sql {
-            let write_schema = |statement: &str| {
-                sidecar
-                    .backend
-                    .command(
-                        "test.desktop_removal_schema",
-                        "",
-                        None,
-                        &|session| {
-                            session.execute(statement, &[])?;
-                            Ok(Value::Null)
-                        },
-                        Instant::now() + WATCHDOG,
-                        false,
-                        None,
-                    )
-                    .unwrap();
-            };
-            write_schema(concat!(
-                "CREATE TRIGGER force_node_removal_failure BEFORE DELETE ON storage_records ",
-                "WHEN OLD.namespace = 'desktop.node.v1' BEGIN ",
-                "SELECT RAISE(ABORT, 'test-only failure retiring a desktop'); END",
-            ));
+            write_schema(
+                sidecar,
+                concat!(
+                    "CREATE TRIGGER force_node_removal_failure BEFORE DELETE ON storage_records ",
+                    "WHEN OLD.namespace = 'desktop.node.v1' BEGIN ",
+                    "SELECT RAISE(ABORT, 'test-only failure retiring a desktop'); END",
+                ),
+            );
             app.request("DELETE", &remove, OWNER_TOKEN, None, 500);
             assert!(poll(&app, active_token, 200).get("node").is_none());
             assert_eq!(
                 poll(&app, pending_token, 200)["node"]["fingerprint"],
                 pending["fingerprint"]
             );
-            write_schema("DROP TRIGGER force_node_removal_failure");
+            write_schema(sidecar, "DROP TRIGGER force_node_removal_failure");
         }
         let response = app.request("DELETE", &remove, OWNER_TOKEN, None, 200);
         assert_eq!(response["data"]["removed"], NODE);

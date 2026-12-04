@@ -52,6 +52,12 @@ fn run(
                 .filter(|ordinal| *ordinal >= 2)
                 .ok_or("research_survey_invalid_job")?,
         ),
+        Some(map::REDUCE_JOB) => Phase::Reduce(
+            job["payload"]["surveyReduceOrdinal"]
+                .as_u64()
+                .filter(|ordinal| *ordinal >= 3)
+                .ok_or("research_survey_invalid_job")?,
+        ),
         Some(map::SYNTHESIS_JOB) => Phase::Synthesis,
         _ => return Err("research_survey_invalid_job".into()),
     };
@@ -94,6 +100,7 @@ fn run(
     let plan = &run["checkpoint"][PLAN];
     let input = match phase {
         Phase::Map | Phase::MapBatch(_) => prepare_map(ctx, run, &request, phase, current_claim)?,
+        Phase::Reduce(ordinal) => prepare_reduce(task, run, &request, ordinal)?,
         Phase::Synthesis => prepare_synthesis(task, run, &request)?,
     };
     let identity = json!([
@@ -179,6 +186,10 @@ fn run(
             ordinal,
             intent: intent.clone(),
         },
+        Phase::Reduce(ordinal) => Transition::ReserveReduce {
+            ordinal,
+            intent: intent.clone(),
+        },
         Phase::Synthesis => Transition::ReserveSynthesis(intent.clone()),
     };
     let receipt = command(version, reserve, "reserve")?;
@@ -243,6 +254,10 @@ fn run(
             ordinal,
             settlement,
         },
+        Phase::Reduce(ordinal) => Transition::SettleReduce {
+            ordinal,
+            settlement,
+        },
         Phase::Synthesis => Transition::SettleSynthesis(settlement),
     };
     let receipt = command(expected_version, settle, "settle")?;
@@ -262,6 +277,9 @@ struct SurveyInput {
 }
 
 enum SurveyReply {
+    Reduce {
+        group: Vec<Value>,
+    },
     Map {
         papers: Vec<Value>,
     },
@@ -287,6 +305,14 @@ impl SurveyReply {
                     .then(|| survey::map_summary(papers, parsed).ok())
                     .flatten()
             }
+            Self::Reduce { group } => ["summary", "support", "counterevidence"]
+                .iter()
+                .all(|field| {
+                    parsed[*field]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+                .then(|| survey::reduce_summary(group, parsed)),
             Self::Synthesis { summaries, matrix } => {
                 let text = parsed["survey_md"].as_str()?;
                 if text.trim().is_empty() || !parsed["gap_map"]["open_gaps"].is_array() {
@@ -389,5 +415,42 @@ fn prepare_synthesis(
         evidence_sha256,
         payload,
         reply: SurveyReply::Synthesis { summaries, matrix },
+    })
+}
+
+fn prepare_reduce(
+    task: &str,
+    run: &Value,
+    request: &tofu_contracts::research_discovery_birth::BirthRequest,
+    ordinal: u64,
+) -> Result<SurveyInput, String> {
+    let summaries = map::reduction_summaries(task, run).ok_or("research_survey_unverified_map")?;
+    if ordinal != summaries.len() as u64 + 1 {
+        return Err("research_survey_invalid_job".into());
+    }
+    let group = survey::reduce_groups(&summaries)["groups"][0]
+        .as_array()
+        .ok_or("research_survey_reduce_not_needed")?
+        .clone();
+    let paper_ids = group
+        .iter()
+        .map(|summary| summary["paper_ids"].as_array())
+        .collect::<Option<Vec<_>>>()
+        .ok_or("research_survey_unverified_map")?
+        .into_iter()
+        .flatten()
+        .map(|id| id.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("research_survey_unverified_map")?;
+    let evidence_sha256 = format!("{:x}", Sha256::digest(sorted_bytes(json!(summaries))));
+    let payload = json!({
+        "direction":request.direction,"lang":request.lang,"summaries":group,
+        "instruction":"Combine this group into a JSON summary, support and counterevidence. Preserve competing findings and limitations from the input."
+    });
+    Ok(SurveyInput {
+        paper_ids,
+        evidence_sha256,
+        payload,
+        reply: SurveyReply::Reduce { group },
     })
 }

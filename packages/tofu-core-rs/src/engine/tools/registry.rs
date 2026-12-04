@@ -141,7 +141,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
-        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log" => {
+        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log"
+        | "integration_checkpoint" => {
             Some(ToolRoute::Native)
         }
 
@@ -401,6 +402,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
+    map.insert(
+        "integration_checkpoint".into(),
+        json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
+    );
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());
     }

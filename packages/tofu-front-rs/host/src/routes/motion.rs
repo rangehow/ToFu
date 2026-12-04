@@ -19,7 +19,7 @@
 mod finished_poll;
 mod subtitle_task;
 
-pub use subtitle_task::{SubtitleTaskPort, SubtitleTaskReplay, SUBTITLE_TASK_PREFIX};
+pub use subtitle_task::{SceneOperation, StartSceneRevision, SubtitleTaskPort, SubtitleTaskReplay, SCENE_TASK_PREFIX, SUBTITLE_TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -308,6 +308,18 @@ pub fn motion_codec_paths(data_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>)
     (ffmpeg, ffprobe)
 }
 
+pub fn motion_renderer_path(data_dir: &Path) -> Option<PathBuf> {
+    std::env::var_os("TOFU_HYPERFRAMES_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let managed = data_dir.join("motion_video/node/node_modules/.bin/hyperframes");
+            managed.is_file().then_some(managed)
+        })
+        .or_else(|| find_on_path("hyperframes"))
+}
+
 fn find_playwright_chromium(project_root: &Path) -> String {
     if let Ok(explicit) = std::env::var("HYPERFRAMES_BROWSER_PATH") {
         let t = explicit.trim();
@@ -399,20 +411,8 @@ fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {
         ));
     }
 
-    let hf = std::env::var("TOFU_HYPERFRAMES_BIN")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && Path::new(s).is_file())
-        .or_else(|| {
-            let m = data_dir
-                .join("motion_video")
-                .join("node")
-                .join("node_modules")
-                .join(".bin")
-                .join("hyperframes");
-            m.is_file().then(|| m.to_string_lossy().into_owned())
-        })
-        .or_else(|| find_on_path("hyperframes").map(|p| p.to_string_lossy().into_owned()))
+    let hf = motion_renderer_path(data_dir)
+        .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
     if hf.is_empty() {
         issues.push(
@@ -510,6 +510,24 @@ pub(crate) async fn handle(
     }
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
+    };
+
+    let scene_revision = |parent, scene, operation| {
+        let fallback_model = if matches!(operation, SceneOperation::Rewrite(_)) {
+            super::server_config::default_conversation_model(routes)
+        } else {
+            String::new()
+        };
+        let request = StartSceneRevision {
+            owner: owner_id,
+            tenant: tenant_id_str(principal),
+            parent,
+            scene,
+            operation,
+            fallback_model,
+            request_id: request_id.to_owned(),
+        };
+        subtitle_task::start_scene(routes, method, path, request)
     };
 
     if let Some(response) =
@@ -983,18 +1001,7 @@ pub(crate) async fn handle(
             if !valid_id(&scene_id) {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }
-            match check_disk_revision_parent(routes, &task_id, owner_id) {
-                RevisionParentCheck::NotFound => {
-                    Some(v4_not_found(method, "not_found", path, request_id))
-                }
-                RevisionParentCheck::NotDone => Some(v4_bad_request(
-                    method,
-                    "job must be done before revising a scene",
-                    path,
-                    request_id,
-                )),
-                RevisionParentCheck::ReadyFallthrough => None,
-            }
+            scene_revision(task_id, scene_id, SceneOperation::Regenerate).await
         }
         MotionRoute::SceneEdit { task_id, scene_id } => {
             if !valid_id(&scene_id) {
@@ -1041,6 +1048,9 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
+            if op == "rewrite" {
+                return scene_revision(task_id, scene_id, SceneOperation::Rewrite(instruction)).await;
+            }
             match check_disk_revision_parent(routes, &task_id, owner_id) {
                 RevisionParentCheck::NotFound => {
                     Some(v4_not_found(method, "not_found", path, request_id))
@@ -1079,18 +1089,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            match check_disk_revision_parent(routes, &task_id, owner_id) {
-                RevisionParentCheck::NotFound => {
-                    Some(v4_not_found(method, "not_found", path, request_id))
-                }
-                RevisionParentCheck::NotDone => Some(v4_bad_request(
-                    method,
-                    "job must be done before revising a scene",
-                    path,
-                    request_id,
-                )),
-                RevisionParentCheck::ReadyFallthrough => None,
-            }
+            scene_revision(task_id, scene_id, SceneOperation::Restore(version as u64)).await
         }
         MotionRoute::SubtitleStyle { task_id } => {
             let parsed = match parse_json_body(body, headers, false, false, Some(&["style"])) {

@@ -7611,9 +7611,14 @@ assignment version, live coordination binding, owned conversations, both Stop
 watermarks, the genuine human source revision, and the grant deadline. It derives
 the synthetic brief and frozen model and budget from the stored assignment.
 Ordinary Turn creation installs its replay state in the same transaction as the
-immutable assignment association and birth receipt. The staged Attempt carries
-no native worker dispatch. The production start routes still require an owner
-that applies the admitted model, token, request, tool, and deadline constraints.
+immutable assignment association and birth receipt. When an explicit caller
+queues a native TofuDB consultation with a one-request grant, resident worker
+entry revalidates the receipt and live authorization and commits one conserved
+model intent before opening the wire. The worker sends the frozen brief through
+the OpenAI chat dialect with a capped output budget, no tools, no fallback and
+one physical request. It settles reported tokens against the same occurrence
+and keeps unknown usage durable. The start routes and SQL worker entry still
+require their production dispatch bindings.
 
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns

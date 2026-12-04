@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tofu_db::authority::AuthorityDatabase;
 use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+use tofu_db::semantic::{admit_request, AuthenticatedScope};
+use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -26,26 +29,33 @@ struct FakeAuthority {
 }
 
 fn fake_authority() -> FakeAuthority {
+    fake_authority_for_project(None)
+}
+
+fn fake_authority_for_project(project: Option<PathBuf>) -> FakeAuthority {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake authority");
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::clone(&seen);
+    let database = project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let shared = Arc::clone(&shared);
-            thread::spawn(move || serve(stream, shared));
+            let database = database.clone();
+            thread::spawn(move || serve(stream, shared, database.as_deref()));
         }
     });
     FakeAuthority { port, seen }
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
         return;
     };
+    let protocol = hello.negotiate(&hello.schema_ids).unwrap();
     let ack = Message::Response(Response {
         correlation_id: hello.correlation_id,
         schema_id: hello.schema_ids[0],
@@ -66,6 +76,26 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>) {
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
+        if let Some(database) = database {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap().as_millis() as u64;
+            let scope = AuthenticatedScope { owner_id: 1, tenant_id: Some(1) };
+            let result = admit_request(&request, protocol, scope, now)
+                .map_err(|error| error.code())
+                .and_then(|admitted| execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
+                    .map_err(|error| error.code()));
+            let (status, payload, error_code) = match result {
+                Ok(payload) => (0, payload, None),
+                Err(code) => (1, Vec::new(), Some(code.to_owned())),
+            };
+            let response = Message::Response(Response {
+                correlation_id: request.correlation_id,
+                schema_id: request.schema_id,
+                payload, status, error_code, error_message: None, retryable: false,
+            });
+            if write_frame(&mut writer, &response).is_err() { return; }
+            continue;
+        }
         let answer = match request.operation.as_str() {
             "credential.exists" => json!({"exists": false}),
             "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
@@ -152,6 +182,7 @@ fn start_server_with(
     let mut command = Command::new(binary());
     command
         .arg("serve")
+        .env_remove("TOFU_INTEGRATION_CHECKOUT")
         .env_remove("TOFU_FRONT_UPSTREAM")
         .env_remove("TOFU_PUSH_SECRET")
         .env_remove("TOFU_TLS")
@@ -410,6 +441,90 @@ fn serves_a_storage_backed_native_route_without_python_or_server_py() {
     );
 }
 
+#[test]
+fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage() {
+    use tofu_project::git_landing_engine::queue::LandingQueue;
+
+    fn git(path: &Path, args: &[&str]) -> String {
+        let output = Command::new("git").current_dir(path).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let fixture = scratch("native-integration-repo");
+    let canonical = fixture.join("project");
+    let target = fixture.join("integration");
+    let writer = fixture.join("writer");
+    let ready = fixture.join("ready");
+    std::fs::create_dir(&canonical).unwrap();
+    git(&canonical, &["init", "-qb", "development"]);
+    git(&canonical, &["config", "user.name", "Integration Test"]);
+    git(&canonical, &["config", "user.email", "tests@example.invalid"]);
+    std::fs::write(canonical.join("file.txt"), "base\n").unwrap();
+    git(&canonical, &["add", "."]);
+    git(&canonical, &["commit", "-qm", "base"]);
+    for (branch, path) in [("main", &target), ("writer", &writer)] {
+        git(&canonical, &["worktree", "add", "-qb", branch, path.to_str().unwrap()]);
+    }
+    git(&canonical, &["worktree", "add", "--quiet", "--detach", ready.to_str().unwrap()]);
+    std::fs::write(target.join("file.txt"), "target edit\n").unwrap();
+    git(&target, &["commit", "-qam", "target edit"]);
+    std::fs::write(writer.join("file.txt"), "writer edit\n").unwrap();
+    git(&writer, &["commit", "-qam", "writer edit"]);
+    std::fs::write(ready.join("independent.txt"), "ready\n").unwrap();
+    git(&ready, &["add", "."]);
+    git(&ready, &["commit", "-qm", "independent"]);
+
+    let authority = fake_authority_for_project(Some(fixture.join("authority")));
+    let server = start_server_with("native-integration-driver", authority.port, |_, command| {
+        command.env("TOFU_INTEGRATION_CHECKOUT", &target);
+    });
+    assert!(get(server.address, "/api/health").starts_with("HTTP/1.1 200"));
+    let storage = tofu_front_host::storage_auth::open_storage_client(
+        &server.data_dir.parent().unwrap().join("storage-connection.json"), 1,
+    ).unwrap();
+    let create = json!({"conv_id":"conversation","user_id":1,"settings":{
+        "model":"gpt-4.1","projectPath":canonical,
+    }});
+    storage.command("conversation.create", create.as_object(), Some("integration-conversation"), None)
+        .unwrap();
+    let env = || std::env::vars().collect();
+    assert!(LandingQueue::checkpoint(&canonical, "conversation", 1, env()).is_err());
+    let submitted = LandingQueue::checkpoint(&writer, "conversation", 1, env()).unwrap();
+    assert_eq!(submitted["sourceTip"], git(&writer, &["rev-parse", "HEAD"]));
+    let independent = LandingQueue::checkpoint(&ready, "conversation", 1, env()).unwrap();
+    assert!(independent["branch"].as_str().unwrap().starts_with("tofu/checkpoints/"));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let queue = LandingQueue::open(&target, env()).unwrap();
+    let (request, task) = loop {
+        let dispatch = authority.seen.lock().unwrap().iter()
+            .find(|(operation, _)| operation == "turn.create_pair").map(|(_, body)| body.clone());
+        let state = queue.status().unwrap();
+        if let Some(request) = dispatch.filter(|_| target.join("independent.txt").exists()) {
+            if let Some(task) = state["records"]["writer"]["repair"]["taskId"].as_str() {
+                break (request, task.to_owned());
+            }
+        }
+        assert!(Instant::now() < deadline, "integration service did not dispatch and drain: {}", server.stderr.lock().unwrap());
+        thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(request["conversation_id"], "conversation");
+    assert_eq!(request["input_actor"], "virtual_user");
+    assert_eq!(request["config"]["workspace"], json!(writer));
+    assert_eq!(request["dispatch_worker"], true);
+    assert_eq!(request["require_lane_idle"], true);
+    let key = json!({"task_id":task,"user_id":1});
+    let job = storage.query("worker_job.get", key.as_object(), None, None).unwrap();
+    assert_eq!(job["status"], "queued", "{job}");
+    assert!(request["config"]["tools"].as_array().unwrap().iter()
+        .any(|tool| tool["function"]["name"] == "integration_checkpoint"));
+    assert_eq!(std::fs::read_to_string(target.join("file.txt")).unwrap(), "target edit\n");
+
+    drop(server);
+    std::fs::remove_dir_all(fixture).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn subtitle_revision_uses_native_http_replay_and_cancels_the_codec() {
@@ -552,4 +667,86 @@ esac
         !Path::new("/proc").join(pid.trim()).exists(),
         "codec child was not reaped"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    let authority = fake_authority();
+    let server = start_server_with("motion-scene", authority.port, |root, command| {
+        let job = root.join("data/motion_video/jobs/film");
+        let scene = job.join("scenes/s1");
+        std::fs::create_dir_all(scene.join(".versions")).unwrap();
+        for (path, contents) in [
+            ("job.json", r#"{"user_id":1,"state":"done","width":640,"height":360}"#),
+            ("scenes.json", r#"[{"id":"s1","start":0,"end":1.5}]"#),
+            ("scenes/s1/index.html", "current scene"),
+            ("scenes/s1/s1.mp4", "prior clip"),
+            ("scenes/s1/.versions/1.html", "archived scene"),
+            ("scenes/s1/.versions/versions.json", r#"[{"version":1}]"#),
+            ("final.mp4", "prior film"),
+        ] {
+            std::fs::write(job.join(path), contents).unwrap();
+        }
+        let install_fixture = |name: &str, contents: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let render = install_fixture("render-fixture", r#"#!/bin/sh
+for out do :; done
+cat index.html > "$out"
+"#);
+        let ffprobe = install_fixture("probe-fixture", r#"#!/bin/sh
+printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":640,"height":360,"duration":"1.5"}]}'
+"#);
+        let ffmpeg = install_fixture("codec-fixture", r#"#!/bin/sh
+while [ "$1" != -i ]; do shift; done
+src=$2
+for out do :; done
+cat "$src" > "$out"
+"#);
+        command.env("TOFU_FFMPEG", ffmpeg)
+            .env("TOFU_FFPROBE", ffprobe)
+            .env("TOFU_HYPERFRAMES_BIN", render);
+    });
+
+    let send = |parent, scene, op, body| request_with_body(
+        server.address, "POST", &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
+        None, body,
+    );
+    let parse = |response: &str| {
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let wait = |receipt: Value| {
+        let task = receipt["data"]["task_id"].as_str().unwrap();
+        let path = format!("/api/v4/motion/videos/poll/{task}?cursor=0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = parse(&get(server.address, &path));
+            if view["data"]["done"] == true {
+                assert_eq!(view["data"]["status"], "done", "{view}");
+                break view;
+            }
+            assert!(Instant::now() < deadline, "motion task did not settle: {view}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let missing = send("film", "missing", "regen", "{}");
+    assert!(missing.starts_with("HTTP/1.1 404 "), "{missing}");
+    let invalid = send("film", "s1", "revert", r#"{"version":0}"#);
+    assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+
+    let file = |name: &str| server.data_dir.join(Path::new("motion_video/jobs/film")).join(name);
+    let regen = wait(parse(&send("film", "s1", "regen", "{}")));
+    assert_eq!(regen["data"]["result"]["regen_of"], "film");
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "current scene");
+    let revert = wait(parse(&send("film", "s1", "revert", r#"{"version":1}"#)));
+    assert_eq!(revert["data"]["result"]["version"], 1);
+    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
+    assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
 }

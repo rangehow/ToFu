@@ -388,9 +388,7 @@ pub fn sqlite_ceiling(owner: u64, payload: &serde_json::Map<String, Value>) -> O
     let tiers = policy["ceilings"][id].as_object()?;
     let check_only = payload.get("check_only")?.as_bool()?;
     if payload.get("owner")?.as_u64() != Some(owner)
-        || payload
-            .get("user_id")
-            .is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
         || payload.get("tenant_id").is_some_and(|id| id != "")
         || payload.get("namespace")?.as_str() != Some(DEVICE_POLICY)
         || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
@@ -404,9 +402,7 @@ pub fn sqlite_ceiling(owner: u64, payload: &serde_json::Map<String, Value>) -> O
         || node.get("next").is_some()
         || (!check_only && policy["last_ceiling_write"] != id)
         || tiers.len() != CEILING_TIERS.len()
-        || !CEILING_TIERS
-            .iter()
-            .all(|tier| tiers.get(*tier).is_some_and(Value::is_boolean))
+        || !CEILING_TIERS.iter().all(|tier| tiers.get(*tier).is_some_and(Value::is_boolean))
     {
         return None;
     }

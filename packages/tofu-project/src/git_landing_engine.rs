@@ -36,6 +36,8 @@ use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_
 
 #[path = "git_landing_publication.rs"]
 pub mod publication;
+#[path = "git_landing_queue.rs"]
+pub mod queue;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2358,6 +2360,8 @@ pub fn bl_merge_tree_in_memory_rust(
             .to_owned();
         return Ok(json!({ "status": "ok", "tree": tree }));
     }
+    let unmerged = cl_git(top_p, &["ls-files", "-u", "-z"], env, &extra, None, true)?;
+    let conflict_stages = crate::radar_queue_core::mq_fingerprint("", &encode_b64(&unmerged.stdout), "");
     if gi_classify_conflicts(&remaining).is_some() {
         // Persist private index for Python generated_integration? No — pass partial_tree +
         // stage_records + remaining paths so Python rebuilds generated outputs in its own temp dir!
@@ -2366,15 +2370,18 @@ pub fn bl_merge_tree_in_memory_rust(
             "partial_tree": partial_tree,
             "stage_records": stage_records,
             "remaining": remaining,
+            "conflict_stages": conflict_stages,
         }));
     }
     let all_gen = bl_all_generated(top_p, &remaining, env)?;
     let advice = bl_conflict_advice(all_gen);
-    Ok(refused_json(
+    let mut refusal = refused_json(
         "the branch conflicts with the current branch",
         remaining,
         &advice,
-    ))
+    );
+    refusal["conflict_stages"] = json!(conflict_stages);
+    Ok(refusal)
 }
 
 pub fn bl_merge_recursive_bases_rust(

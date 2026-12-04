@@ -4,11 +4,9 @@ Phase 5 of `docs/RUST_REWRITE_EVIDENCE.md`: the channel protocol's stdio
 binding in Rust, and the sole core-side stdio host (`tofu-channel-stdio-link`).
 Method directions and error codes come from
 `contracts/channel_protocol_v1.schema.json` (`x-methods`, `x-errors`),
-embedded at build time. The retired production Python `StdioLink` class has
-been deleted from `lib/channels/protocol/stdio.py` (which keeps `_Peer` for
-`RustStdioLink` and `serve` for out-of-process Python adapters); a test-only
-`_OracleStdioLink` remains in `tests/differential/oracle.py` for the 26-step
-differential suite.
+embedded at build time. Rust integration tests exercise live child processes,
+the two protocol directions, nested calls and errors. `tests/json_wire.rs`
+pins the legacy JSON wire bytes with fixed inputs and expected results.
 
 - `peer.rs` keeps Python's wire bytes (`pyjson.rs`: `json.dumps(ensure_ascii=False)`
   separators and `float.__repr__`) and its answers: a response with a
@@ -30,7 +28,4 @@ differential suite.
 - Standalone manifest and lock; build with a `CARGO_TARGET_DIR` on local disk
   (`$TMPDIR`). Verify from this directory: `cargo test --locked --offline`,
   `cargo clippy --locked --offline --all-targets -- -D warnings`,
-  `cargo fmt --check`; then
-  `PYTHONPATH=<repo> <repo>/.venv/bin/python3 -m pytest -q tests/channels/conformance`
-  (builds the binary with Cargo into pytest's temporary root when
-  `TOFU_CHANNEL_STDIO_LINK_BIN` is unset and no release/PATH binary exists).
+  `cargo fmt --check`.

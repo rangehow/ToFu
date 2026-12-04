@@ -528,13 +528,15 @@ impl SessionTransport for SqlSession {
             ));
         }
         let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if (model_routing || role_admission || role_operation.is_some())
+        if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
                 "database_forbidden",
                 if model_routing {
                     "SQL Sidecar model routing escaped the owner-only session"
+                } else if discovery_review {
+                    "SQL Sidecar Research review escaped the owner-only session"
                 } else {
                     "SQL Sidecar orchestration request escaped the owner-only session"
                 },

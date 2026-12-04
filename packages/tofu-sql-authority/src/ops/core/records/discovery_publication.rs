@@ -126,7 +126,7 @@ pub(super) fn transition_review(
         record_put_owned(session, payload.as_object().expect("Research review record mutation"))
     };
     put(JOURNAL, &write.key(&prefix), write.value, 0)?;
-    run[STATE] = json!(state);
+    run["checkpoint"][STATE] = json!(state);
     put(RUNS, &run_key, run, version)?;
     Ok(json!({"version":version+1,"changed":true,"attempt_ordinal":write.ordinal}))
 }

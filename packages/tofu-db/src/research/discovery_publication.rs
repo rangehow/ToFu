@@ -178,7 +178,7 @@ pub(crate) fn transition_review(
         )
     };
     put(transaction, JOURNAL, &write.key(&prefix), &write.value, 0)?;
-    run[STATE] = serde_json::to_value(state).map_err(io::Error::other)?;
+    run["checkpoint"][STATE] = serde_json::to_value(state).map_err(io::Error::other)?;
     put(transaction, RUNS, &run_key, &run, version)?;
     serde_json::to_vec(&json!({"version":version+1,"changed":true,"attempt_ordinal":write.ordinal}))
         .map_err(io::Error::other)

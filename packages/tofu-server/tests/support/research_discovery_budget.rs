@@ -318,7 +318,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         );
         let pending = get("research.runs.v1", &run_key);
         assert_eq!(
-            pending["value"]["review_dispatch_v1"]["pending"]["attempt_ordinal"],
+            pending["value"]["checkpoint"]["review_dispatch_v1"]["pending"]["attempt_ordinal"],
             4
         );
         assert!(command(&run_key, "stale-cas", 1, reserve(1, 20)).is_err());
@@ -341,10 +341,13 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
             json!({"version":3,"changed":true,"attempt_ordinal":4})
         );
         let saved = get("research.runs.v1", &run_key);
-        assert_eq!(saved["value"]["review_dispatch_v1"]["consumed_tokens"], 45);
-        assert!(saved["value"]["review_dispatch_v1"]["pending"].is_null());
         assert_eq!(
-            saved["value"]["review_dispatch_v1"]["settled"][0]["receipt"]["response"],
+            saved["value"]["checkpoint"]["review_dispatch_v1"]["consumed_tokens"],
+            45
+        );
+        assert!(saved["value"]["checkpoint"]["review_dispatch_v1"]["pending"].is_null());
+        assert_eq!(
+            saved["value"]["checkpoint"]["review_dispatch_v1"]["settled"][0]["receipt"]["response"],
             "provider actually charged for a malformed rubric"
         );
         assert_eq!(

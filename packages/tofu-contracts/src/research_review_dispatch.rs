@@ -97,8 +97,8 @@ impl ReviewedRun {
         }
         let mut state = ReviewState::new(plan, producer_id.to_owned(), tokens).ok()?;
         let mut expected_native_rows = Vec::new();
-        if !run[STATE].is_null() {
-            let retained: ReviewState = serde_json::from_value(run[STATE].clone()).ok()?;
+        if !run["checkpoint"][STATE].is_null() {
+            let retained: ReviewState = serde_json::from_value(run["checkpoint"][STATE].clone()).ok()?;
             if retained.producer_id != producer_id || retained.policy != state.policy {
                 return None;
             }

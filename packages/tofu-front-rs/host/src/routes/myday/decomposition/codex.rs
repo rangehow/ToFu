@@ -16,6 +16,8 @@ use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_nativ
 use tofu_oauth::jwt::account_fingerprint;
 use tofu_oauth::token_store::{read_legacy_codex_login, LocalCodexFiles};
 
+mod refresh;
+
 #[derive(Clone)]
 enum Credential {
     Account {
@@ -25,6 +27,9 @@ enum Credential {
     },
     Legacy {
         bearer_digest: String,
+    },
+    RefreshLegacy {
+        source_binding: Value,
     },
 }
 
@@ -77,9 +82,13 @@ impl Route {
                 grants,
             }
         } else if account.is_empty() && private["codex_account_fingerprints"].is_null() {
-            let snapshot = legacy_snapshot(config, owner, &tenant).await?;
-            Credential::Legacy {
-                bearer_digest: bearer_digest(&snapshot)?,
+            if let Some(snapshot) = legacy_snapshot(config, owner, &tenant).await {
+                Credential::Legacy {
+                    bearer_digest: bearer_digest(&snapshot)?,
+                }
+            } else {
+                let source_binding = refresh::eligible(config, owner, &tenant).await?;
+                Credential::RefreshLegacy { source_binding }
             }
         } else {
             return None;
@@ -156,6 +165,7 @@ impl Route {
                 let fingerprint = account_fingerprint(token["account_id"].as_str()?);
                 (token, vec![fingerprint])
             }
+            Credential::RefreshLegacy { .. } => return None,
         };
         let mut codex_headers = build_codex_headers(
             &Map::new(),
@@ -241,13 +251,20 @@ impl Route {
     }
 
     pub(super) async fn complete(
-        self,
+        mut self,
         store: &RouteStore,
         config: &Path,
         execution: Option<&SharedTaskExecutionPort>,
         messages: &[Value],
     ) -> Result<String, StatusCode> {
         let execution = execution.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if let Credential::RefreshLegacy { source_binding } = &self.source {
+            let snapshot = refresh::refresh(&self, store, config, execution, source_binding)
+                .await
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let bearer_digest = bearer_digest(&snapshot).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            self.source = Credential::Legacy { bearer_digest };
+        }
         let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
             messages,
             &mut Map::new(),
@@ -310,11 +327,15 @@ fn bearer_digest(snapshot: &Value) -> Option<String> {
     Some(hex::encode(digest.finish()))
 }
 
-async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
-    let fallback = (owner == crate::auth::PERSONAL_USER_ID
+fn personal_owner(owner: i64) -> Option<i64> {
+    (owner == crate::auth::PERSONAL_USER_ID
         && crate::routes::is_personal_deployment()
         && std::env::var("TOFU_CODEX_SHARED_LOGIN").as_deref() != Ok("0"))
-    .then_some(owner);
+    .then_some(owner)
+}
+
+async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
+    let fallback = personal_owner(owner);
     let config = config.to_path_buf();
     let tenant = tenant.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -562,6 +583,58 @@ mod tests {
         }
     }
 
+    struct RefreshExecution {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        reply: Vec<u8>,
+        remove_during_refresh: Option<std::path::PathBuf>,
+        rejection: bool,
+    }
+
+    impl TaskExecutionPort for RefreshExecution {
+        fn refresh_codex_token(
+            &self,
+            owner: i64,
+            form: Vec<u8>,
+        ) -> crate::routes::execution::CodexRefreshFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(owner, 7);
+                let form: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(&form).collect();
+                assert_eq!(form["grant_type"], "refresh_token");
+                assert_eq!(form["client_id"], crate::routes::execution::CODEX_CLIENT_ID);
+                assert_eq!(form["refresh_token"], "old + token%");
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(path) = &self.remove_during_refresh {
+                    std::fs::remove_file(path).unwrap();
+                }
+                if self.rejection {
+                    return Ok((StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"})));
+                }
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "access_token": TOKEN, "refresh_token":"rotated", "expires_in":7200,
+                    }),
+                ))
+            })
+        }
+
+        fn send_codex_text(&self, request: CodexTextRequest) -> CodexTextFuture<'_> {
+            Box::pin(async move {
+                let transport = Execution(Ok(self.reply.clone()));
+                transport.send_codex_text(request).await
+            })
+        }
+
+        fn start_task(&self, _owner: i64, _body: &Value) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn abort_task(&self, _owner: i64, _task: &str) -> Result<Value, TaskExecutionFailure> {
+            unreachable!()
+        }
+    }
+
     #[tokio::test]
     async fn codex_uses_exact_generation_and_requires_completed_output() {
         let config = tempfile::tempdir().unwrap();
@@ -779,5 +852,65 @@ mod tests {
         assert!(read_legacy_codex_login(config.path(), 1, "", None, now, None).is_none());
         assert!(read_legacy_codex_login(config.path(), 1, "", Some(1), now, None).is_some());
         assert!(read_legacy_codex_login(config.path(), 7, "", Some(1), now, None).is_none());
+
+        let mut expired = token;
+        expired["expire"] = json!(now - 1.0);
+        expired["refresh_token"] = json!("old + token%");
+        let select = || async {
+            match super::super::authorized_text_target(&store, config.path(), 7, "team", true).await
+            {
+                Ok(super::super::TextTarget::Codex(route)) => route,
+                _ => panic!("an expired, owner-bound login should be eligible for refresh"),
+            }
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_refresh = |remove_during_refresh, rejection| -> SharedTaskExecutionPort {
+            Arc::new(RefreshExecution {
+                calls: calls.clone(),
+                reply: format!("data: {completed}\n\n").into_bytes(),
+                remove_during_refresh,
+                rejection,
+            })
+        };
+        write_private_file(&local_token, &expired);
+        let first = select().await;
+        let second = select().await;
+        let refreshed = make_refresh(None, false);
+        let (first, second) = tokio::join!(
+            first.complete(&store, config.path(), Some(&refreshed), &messages),
+            second.complete(&store, config.path(), Some(&refreshed), &messages),
+        );
+        assert_eq!(first, Ok("suggestion".into()));
+        assert_eq!(second, Ok("suggestion".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let updated: Value = serde_json::from_slice(&std::fs::read(&local_token).unwrap()).unwrap();
+        assert_eq!(updated["refresh_token"], "rotated");
+        assert!(updated["expire"].as_f64().unwrap() > now_seconds());
+
+        write_private_file(&local_token, &expired);
+        let rejected = make_refresh(None, true);
+        assert_eq!(
+            select()
+                .await
+                .complete(&store, config.path(), Some(&rejected), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let invalidated: Value =
+            serde_json::from_slice(&std::fs::read(&local_token).unwrap()).unwrap();
+        assert_eq!(invalidated["refresh_token"], "");
+        assert_eq!(invalidated["refresh_invalidated_reason"], "invalid_grant");
+
+        write_private_file(&local_token, &expired);
+        let logged_out = make_refresh(Some(local_token.clone()), false);
+        assert_eq!(
+            select()
+                .await
+                .complete(&store, config.path(), Some(&logged_out), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert!(!local_token.exists());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

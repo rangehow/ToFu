@@ -1066,6 +1066,8 @@ the same authority while a resident job is queued or running. The reference
 view defers eligible settled tool results behind owner- and revision-bound
 URLs, preserves live projection data for replay, and omits the provider-only
 fields also omitted by the browser event stream.
+The corresponding `/turns/history` cursor page applies the same selectors
+before returning the older Turns.
 
 ### 2.16 Content-addressed Paper report start
 

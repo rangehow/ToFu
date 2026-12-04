@@ -2416,11 +2416,6 @@ async fn handle_turn_history_page(
         }
     };
 
-    // Reference-segment rewriting (`segmentPayload=refs`) stays with Python.
-    if segment_payload == "refs" || tool_payload != "full" || provider_replay != "full" {
-        return None;
-    }
-
     let lane_id = match params.get("laneId").map(Vec::as_slice) {
         Some([single]) => {
             if single.is_empty() || single != single.trim() || single.chars().count() > 128 {
@@ -2811,7 +2806,7 @@ async fn handle_turn_history_page(
         .unwrap_or_default();
     for turn in &mut turns {
         adapt_turn_read(turn);
-        if !normalize_public_turn(turn) {
+        if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return None;
         }
     }
@@ -2846,26 +2841,31 @@ async fn handle_turn_history_page(
         .and_then(Value::as_i64)
         .unwrap_or(0);
 
-    let q = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
-    let next_before_json =
-        serde_json::to_string(&next_before_ordinal).unwrap_or_else(|_| "null".to_owned());
-    let turns_json = serde_json::to_string(&turns).unwrap_or_else(|_| "[]".to_owned());
-    let attempts_json = serde_json::to_string(&attempts).unwrap_or_else(|_| "[]".to_owned());
-    let body = format!(
-        "{{\"ok\":true,\"contract\":\"tofu.conversation-sync.turn-page/v1\",\"conversationId\":{},\"conversationRevision\":{},\"syncSeq\":{},\"cursor\":{},\"laneId\":{},\"beforeOrdinal\":{},\"nextBeforeOrdinal\":{},\"hasMore\":{},\"totalTurns\":{},\"turns\":{},\"attempts\":{}}}",
-        q(conv_id),
-        conversation_revision,
-        page_seq,
-        q(&cursor),
-        q(out_lane_id),
-        out_before_ordinal,
-        next_before_json,
-        has_more,
-        total_turns,
-        turns_json,
-        attempts_json,
-    )
-    .into_bytes();
+    let mut page = json!({
+        "ok": true,
+        "contract": "tofu.conversation-sync.turn-page/v1",
+        "conversationId": conv_id,
+        "conversationRevision": conversation_revision,
+        "syncSeq": page_seq,
+        "cursor": cursor,
+        "laneId": out_lane_id,
+        "beforeOrdinal": out_before_ordinal,
+        "nextBeforeOrdinal": next_before_ordinal,
+        "hasMore": has_more,
+        "totalTurns": total_turns,
+        "turns": turns,
+        "attempts": attempts,
+    });
+    if segment_payload == "refs" {
+        snapshot_projection::apply(
+            page.as_object_mut().expect("history page object"),
+            conv_id,
+            &turn_image_owner_scope(user_id, conv_id),
+            tool_payload == "lazy",
+            provider_replay == "none",
+        );
+    }
+    let body = serde_json::to_vec(&page).unwrap_or_else(|_| b"{}".to_vec());
     Some(json_bytes_response(method, StatusCode::OK, body, None, &[]))
 }
 

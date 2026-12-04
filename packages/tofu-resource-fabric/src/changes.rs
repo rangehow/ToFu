@@ -41,6 +41,12 @@ pub enum ChangeIntent {
         #[serde(default)]
         requirements: RuntimeRequirement,
     },
+    RegisterWorkspace {
+        name: String,
+        workspace_root: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_write: bool,
+    },
     MoveWorkspace {
         workspace_id: WorkspaceId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,7 +339,9 @@ impl ChangeIntent {
             Self::PrepareColab { .. } => {
                 Err("Colab allocations use the provider authority.".into())
             }
-            Self::MoveWorkspace { .. } | Self::RollbackWorkspace { .. } => {
+            Self::RegisterWorkspace { .. }
+            | Self::MoveWorkspace { .. }
+            | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
             }
             Self::DeployOciService { .. } => {
@@ -497,6 +505,23 @@ impl ChangeIntent {
             Self::RollbackWorkspace { change_id } if valid_change_id(change_id) => {
                 return Ok(json!({"intent": self}));
             }
+            Self::RegisterWorkspace {
+                name,
+                workspace_root,
+                workspace_write,
+            } => {
+                let registration = HomeWorkspaceRegistration::new(name, workspace_root)?;
+                let intent = Self::RegisterWorkspace {
+                    name: registration.name,
+                    workspace_root: registration.root,
+                    workspace_write: *workspace_write,
+                };
+                return Ok(json!({
+                    "resource_id": registration.resource,
+                    "workspace_id": registration.workspace,
+                    "intent": intent,
+                }));
+            }
             Self::RollbackWorkspace { .. } => {
                 return Err("Use the ID of an applied workspace move.".into())
             }
@@ -524,6 +549,7 @@ impl ChangeIntent {
                 review
             }
             Self::PrepareColab { .. }
+            | Self::RegisterWorkspace { .. }
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
@@ -544,6 +570,15 @@ impl ChangeIntent {
         mut config: Map<String, Value>,
         default_known_hosts: &str,
     ) -> Result<Map<String, Value>, String> {
+        if let Self::RegisterWorkspace {
+            name,
+            workspace_root,
+            workspace_write,
+        } = self
+        {
+            return HomeWorkspaceRegistration::new(name, workspace_root)?
+                .apply(config, *workspace_write);
+        }
         let registration = self.registration(default_known_hosts)?;
         let entries = config
             .entry(registration.field.to_owned())
@@ -598,6 +633,78 @@ impl ChangeIntent {
                 ..
             }
         )
+    }
+}
+
+struct HomeWorkspaceRegistration {
+    root: String,
+    name: String,
+    resource: String,
+    workspace: String,
+}
+
+impl HomeWorkspaceRegistration {
+    fn new(name: &str, path: &str) -> Result<Self, String> {
+        let name = validate_name(name)?.to_owned();
+        let root = RootPath::parse(path.trim()).map_err(|error| error.message)?;
+        if root.platform != crate::path::RootPlatform::Posix || root.path == "/" {
+            return Err("Choose an absolute Home project directory.".into());
+        }
+        let resource = id_for("storage", &root.path);
+        let workspace = id_for("workspace", &root.path);
+        Ok(Self {
+            root: root.path,
+            name,
+            resource,
+            workspace,
+        })
+    }
+
+    fn apply(
+        self,
+        mut config: Map<String, Value>,
+        write: bool,
+    ) -> Result<Map<String, Value>, String> {
+        let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
+        if roots
+            .iter()
+            .any(|root| root["path"] == self.root || root["resource_id"] == self.resource)
+        {
+            return Err("This Home directory already has a resource registration.".into());
+        }
+        roots.push(json!({
+            "resource_id": self.resource,
+            "name": self.name,
+            "path": self.root,
+            "read_only": !write,
+        }));
+        let mut grants: Vec<Value> = crate::registered::config_list(&config, "grants")?;
+        let mut capabilities = vec![WORKSPACE_READ, WORKSPACE_SEARCH];
+        if write {
+            capabilities.push(WORKSPACE_WRITE);
+        }
+        grants.push(json!({
+            "id": format!("{}-owner", self.resource),
+            "node_id": "home",
+            "resource_id": self.resource,
+            "capabilities": capabilities,
+        }));
+        let mut workspaces: Vec<Value> = crate::registered::config_list(&config, "workspaces")?;
+        workspaces.push(json!({
+            "id": self.workspace,
+            "name": self.name,
+            "bindings": [{
+                "alias": "files",
+                "node_id": "home",
+                "resource_id": self.resource,
+                "mode": if write { "read_write" } else { "read_only" },
+                "primary": true,
+            }],
+        }));
+        config.insert("home_roots".into(), json!(roots));
+        config.insert("workspaces".into(), json!(workspaces));
+        config.insert("grants".into(), json!(grants));
+        Ok(config)
     }
 }
 

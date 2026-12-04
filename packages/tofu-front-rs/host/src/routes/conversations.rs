@@ -8891,7 +8891,7 @@ async fn handle_compact_conversation(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -8943,6 +8943,22 @@ async fn handle_compact_conversation(
                 protection = Some(("project_context_compaction_unsupported", "project"));
             }
         }
+    }
+
+    // The owned metadata count is available even without the execution host.
+    let metadata_count = conv_obj
+        .get("metadata")
+        .and_then(|metadata| metadata.get("msg_count"))
+        .and_then(Value::as_i64);
+    if protection.is_none() && metadata_count == Some(0) {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "nothing_to_compact",
+            "nothing_to_compact",
+            path,
+            request_id,
+        ));
     }
 
     if let Some((reason, prot_label)) = protection {

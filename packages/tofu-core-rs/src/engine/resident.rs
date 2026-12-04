@@ -2550,6 +2550,18 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                             {
                                 (Value::Null, Some(code))
                             }
+                            Ok(Err(code))
+                                if req.method == "guidance_answer"
+                                    && req.params.get("liveCommand").is_some()
+                                    && matches!(
+                                        code.as_str(),
+                                        "database_not_found" | "database_invalid_payload"
+                                            | "database_forbidden" | "database_conflict"
+                                            | "turn_projection_stale"
+                                    ) =>
+                            {
+                                (Value::Null, Some(code))
+                            }
                             Ok(Err(_)) | Err(_) => (Value::Null, Some("control_failed".to_owned())),
                         }
                     }

@@ -1420,6 +1420,29 @@ async fn handle_abort_task(
             request_id,
         ));
     }
+    use super::orchestrations_ext::durable_role;
+    if tenant.is_empty() && durable_role::is_run_id(run_id) {
+        let receipt = match durable_role::request_cancel(routes, owner_id, run_id, request_id).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+            }
+        };
+        if receipt["accepted"] == true {
+            let mutation = orch_mutation_envelope(
+                "abort_run", true, "", run_id, "aborting", Some(false), Some(true), false, false,
+            );
+            return Some(v4_json_response(method, StatusCode::OK, &mutation, request_id));
+        }
+        if receipt["alreadyTerminal"] == true {
+            let mutation = orch_mutation_envelope(
+                "abort_run", false, "terminal", run_id, &status, Some(true), Some(true), false, true,
+            );
+            return Some(raw_mutation_error(
+                method, StatusCode::CONFLICT, "Run is already terminal", mutation, request_id,
+            ));
+        }
+    }
     None
 }
 

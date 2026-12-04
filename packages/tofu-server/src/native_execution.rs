@@ -537,6 +537,31 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
+        let (Some(client), Some(path), Ok(owner)) = (
+            &self.compaction_storage, &self.resident_control, u64::try_from(owner),
+        ) else {
+            return false;
+        };
+        if client.owner_id() != owner || client.backend() != tofu_storage_client::StorageBackend::TofuDb {
+            return false;
+        }
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
+            return false;
+        };
+        CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None)
+            .is_ok_and(|report| {
+                let (host, port) = client.endpoint();
+                let jobs = &report["durableJobs"];
+                report["state"] == "ready"
+                    && jobs["storageEndpoint"] == json!([host, port])
+                    && jobs["storageTenantId"] == json!(client.tenant_id())
+                    && jobs["kinds"].as_array().is_some_and(|kinds| {
+                        kinds.iter().any(|kind| kind == "orchestration-text-role")
+                    })
+            })
+    }
+
     fn compact_idle_conversation(
         &self, owner: i64, tenant: &str, conversation: &str, document: &Value,
     ) -> Result<Value, TaskExecutionFailure> {

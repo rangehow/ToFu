@@ -63,6 +63,10 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn supports_durable_orchestration_role(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
     ) -> Result<Value, TaskExecutionFailure> {

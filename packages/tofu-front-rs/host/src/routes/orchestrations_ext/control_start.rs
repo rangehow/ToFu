@@ -75,13 +75,19 @@ pub(super) async fn handle(
             return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
         }
         Err(ControlFlowRunError::RequiresResidentExecutor) => {
-            if !durable {
-                if let Ok(role) = plan_text_role_flow(&definition, &input) {
-                    if let Some(response) = super::text_role::start(
+            if let Ok(role) = plan_text_role_flow(&definition, &input) {
+                let response = if durable {
+                    super::durable_role::start(
+                        routes, method, path, owner_id, tenant, &source, &orch_id, &input,
+                        created_by, role, request_id,
+                    ).await
+                } else {
+                    super::text_role::start(
                         routes, method, path, owner_id, tenant, &source, role, request_id,
-                    ).await {
-                        return response;
-                    }
+                    ).await
+                };
+                if let Some(response) = response {
+                    return response;
                 }
             }
             return crate::routes::v4_problem(

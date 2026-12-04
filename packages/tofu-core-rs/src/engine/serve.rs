@@ -2884,6 +2884,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    handler.bind_durable_job_kinds(durable_job_kinds(&authority.client));
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {

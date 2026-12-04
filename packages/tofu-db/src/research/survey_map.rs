@@ -8,7 +8,7 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_contracts::research_discovery::{BUDGETS, JOURNAL, RUNS};
 use tofu_contracts::research_discovery_birth::{self as birth, INDEX, PLAN};
-use tofu_contracts::research_survey_map::{self as survey, Command, MapLedger, Transition, STATE};
+use tofu_contracts::research_survey_map::{self as survey, Command, MapLedger};
 
 pub(crate) fn transition(
     database: &AuthorityDatabase,
@@ -19,14 +19,15 @@ pub(crate) fn transition(
     updated_at: u64,
 ) -> io::Result<Vec<u8>> {
     let refused = || conflict("Research Survey stage or model evidence changed");
-    let settling = matches!(command.transition, Transition::Settle(_));
+    let settling = command.transition.is_settlement();
+    let phase = command.transition.phase();
     let owner = tx.owner_user_id();
     worker_job::require_research_claim(
         database,
         tx,
         task,
-        &survey::job_id(owner, task),
-        survey::JOB_KIND,
+        &phase.job_id(owner, task),
+        phase.kind(),
         claim,
         settling,
     )?;
@@ -77,8 +78,8 @@ pub(crate) fn transition(
     if index != birth::index(&run) {
         return Err(refused());
     }
-    survey::record_progress(&mut run, task, settling, updated_at);
-    run["checkpoint"][STATE] = json!(state);
+    survey::record_progress(&mut run, task, phase, settling, updated_at);
+    run["checkpoint"][phase.state_key()] = json!(state);
     discovery_birth::put(
         database,
         tx,
@@ -98,6 +99,6 @@ pub(crate) fn transition(
         index_version,
         updated_at,
     )?;
-    serde_json::to_vec(&json!({"version":version+1,"changed":true,"attempt_ordinal":1}))
+    serde_json::to_vec(&json!({"version":version+1,"changed":true,"attempt_ordinal":phase.ordinal()}))
         .map_err(io::Error::other)
 }

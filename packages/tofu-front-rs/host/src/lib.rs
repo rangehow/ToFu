@@ -1678,3 +1678,4 @@ mod tests {
 /// The Research review job kind advertised by the resident execution owner.
 pub use tofu_contracts::research_review_dispatch::JOB_KIND as RESEARCH_REVIEW_JOB_KIND;
 pub use tofu_contracts::research_survey_map::JOB_KIND as RESEARCH_SURVEY_MAP_JOB_KIND;
+pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;

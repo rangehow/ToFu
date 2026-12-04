@@ -25142,3 +25142,68 @@ fn research_published_resume_cas_updates_run_and_index_together() {
     assert_eq!(summary["value"]["status"], "degraded");
     assert!(summary["value"].get("checkpoint").is_none());
 }
+
+#[test]
+fn research_publication_pair_handles_conflicts_without_partial_artifacts() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut call = |operation, owner, payload, command_id| {
+        execute(
+            &mut database,
+            &request(operation, owner, payload, command_id),
+            1000,
+        )
+    };
+    let row = |hash, lang, kind, report| {
+        json!({"paper_hash":hash,"lang_key":lang,"report":report,"created_at":10,
+            "meta":{"kind":kind,"direction":"Test","accepted":[],"rejected":[]}})
+    };
+    let mut existing = row("collision", "ideate:en", "ideate", "current");
+    existing["user_id"] = json!(11);
+    call(
+        "research.artifact.upsert",
+        11,
+        existing,
+        Some("existing-ideas"),
+    )
+    .unwrap();
+    let pair = |hash| {
+        json!({"user_id":11,"publication_pair":[
+            row(hash,"survey:en","survey","survey"),
+            row(hash,"ideate:en","ideate","ideas")
+        ]})
+    };
+    let lookup = |owner, hash| json!({"user_id":owner,"paper_hash":hash,"lang":"en"});
+    assert!(call(
+        "research.artifact.upsert",
+        11,
+        pair("collision"),
+        Some("collision")
+    )
+    .is_err());
+    let original = call("research.artifacts.get", 11, lookup(11, "collision"), None).unwrap();
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    assert_eq!(original[0]["report"], "current");
+    assert!(call("research.artifact.upsert", 12, pair("new"), Some("foreign")).is_err());
+    let saved = json!([{"saved":true},{"saved":true}]);
+    assert_eq!(
+        call("research.artifact.upsert", 11, pair("new"), Some("publish")).unwrap(),
+        saved
+    );
+    assert_eq!(
+        call("research.artifact.upsert", 11, pair("new"), Some("retry")).unwrap(),
+        saved
+    );
+    assert_eq!(
+        call("research.artifacts.get", 11, lookup(11, "new"), None)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        call("research.artifacts.get", 12, lookup(12, "new"), None).unwrap(),
+        json!([])
+    );
+}

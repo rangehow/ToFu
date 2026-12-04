@@ -116,6 +116,14 @@ transaction. The record and action resume endpoints still require their
 execution owners, with the first integration limited to the published,
 unbudgeted discovery checkpoint.
 
+The Rust publication stage validates the harvest, survey, ideation and
+evaluation checkpoints before sending the survey and evaluated ideas to the
+existing artifact repository. Both storage authorities commit the two rows in
+one transaction. Rows with identical content can be acknowledged again, and a
+conflict with an existing row rolls back the pair. The stage emits its
+checkpoint after storage confirms both writes. The HTTP continuation still
+needs to mount the stage.
+
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
 
 **Paper search batches — Problem:** the research-only and full-catalog adapters share the `web_search` array schema, but a Paper-local slice discarded accepted occurrences. **Decision:** send every valid occurrence through the shared ordered runner. Preserve per-item freshness and vertical (including an explicitly forced vertical), input order for model feedback, and `_q` plus zero-based `_queryIndex` for repeated-query attribution. The executable contract rejects invalid calls before any provider entry; the legacy no-contract path reports invalid entries while running valid siblings.
@@ -396,9 +404,14 @@ Binary results are artifact references with MIME type, size, owner, lifecycle, a
 
 Motion-video quality gates operate on declared creative plans, timelines, asset briefs, subtitle geometry, and render verdicts. A render process is not successful merely because it exited zero; required output and quality contracts must pass.
 
-The Rust media owner stages subtitle restyles for owned, completed jobs. It uses
-the silent master and published soundtrack, verifies the candidate media, and
-leaves publication and HTTP settlement to the revision runtime.
+The Rust media owner stages subtitle restyles for owned, completed jobs from the
+silent master and published soundtrack. The publisher verifies the candidate and
+checks that its source artifacts are still current under a per-job lock. Cancellation
+before the durable receipt preserves the previous film and style. A publication
+replaces the film at its stable path and can recover the exact film and style after
+an interruption between file replacements. The lock uses one empty file per job.
+The HTTP restyle route still awaits a resident revision task that invokes this owner
+and recovers unfinished publications.
 
 **Media toolchain — Problem:** rendering and frame extraction need FFmpeg with libx264 and libass, but a mandatory dependency taxes every chat-only install and adds a failure surface unrelated to chat. **Decision:** development and isolated verification resolve the declared persistent `ffmpeg` project toolchain, which tracks the current conda-forge release; released builds bootstrap a pinned `imageio-ffmpeg` wheel (`PINNED_IMAGEIO_FFMPEG`, bundled FFmpeg recorded beside it) on first use, so a future FFmpeg release cannot change shipped behavior by removing an option the code still passes. **Alternatives considered:** a mandatory `install.sh` dependency (larger install, new failure surface) and an unpinned `pip install imageio-ffmpeg` (the wheel already drifted to an FFmpeg release that removed `-vsync`, breaking real extraction until the code used `-fps_mode`).
 

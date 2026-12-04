@@ -390,9 +390,11 @@ cause while unknown external effects prohibit automatic replay. Startup errors
 arrive through the same canonical Turn projection after HTTP acceptance.
 
 A Stop of a send whose attempt the browser never learned
-(`POST /api/v4/chat/abort-conv/<id>`) records a durable owner/conversation
-fence (`lib/conversation_sync/pending_abort.py`): the latest Stop time,
-honoured for five minutes. A command whose request started at or before it is
+(`POST /api/v4/chat/abort-conv/<id>`) records the latest Stop time in
+`conversation.pending_abort.v1` for the authenticated owner and conversation.
+The Rust front host compares the record version and acknowledges only after
+the selected storage authority confirms the write or a later Stop. The fence
+is honoured for five minutes. A command whose request started at or before it is
 dropped at admission, settled instead of dispatched when the Stop landed while
 its Turn persisted, or pre-aborted at task registration in the execution host.
 The route aborts only in-process tasks created before the Stop and never sweeps

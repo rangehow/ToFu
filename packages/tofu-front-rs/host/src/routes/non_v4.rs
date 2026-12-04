@@ -9,7 +9,7 @@
 //! - Artifacts (4):
 //!   `/api/artifacts/{id}/{view,raw,download,export}`
 //! - Browser Bridge (6):
-//!   `GET /api/browser/download` (pure-Rust ZIP builder), `POST /api/browser/poll`,
+//!   `GET /api/browser/download` (pure-Rust ZIP builder),
 //!   `POST /api/browser/file-transfers/{id}/start`,
 //!   `PUT /api/browser/file-transfers/{id}/chunks/{seq}`,
 //!   `POST /api/browser/file-transfers/{id}/complete`,
@@ -97,7 +97,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 path,
                 "/api/client-error"
                     | "/api/openapi.refresh"
-                    | "/api/browser/poll"
                     | "/api/desktop/pair"
                     | "/api/desktop/poll"
                     | "/api/images/upload"
@@ -699,36 +698,6 @@ pub(crate) async fn handle(
             HeaderValue::from_static("attachment; filename=\"tofu-browser-extension.zip\""),
         );
         return Some(resp);
-    }
-    if *method == Method::POST && path == "/api/browser/poll" {
-        if require_owner_id(principal).is_none() {
-            return Some(plain_json_error(
-                method,
-                StatusCode::UNAUTHORIZED,
-                "Authentication required",
-            ));
-        }
-        routes.note_browser_poll();
-        let obj = if body.is_empty() {
-            Map::new()
-        } else {
-            parse_json_body(body, headers, true, false, None).unwrap_or_default()
-        };
-        let client_id = obj
-            .get("client_id")
-            .and_then(Value::as_str)
-            .unwrap_or("browser")
-            .to_owned();
-        return Some(raw_json_response(
-            method,
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "client_id": client_id,
-                "commands": [],
-                "server_time_ms": now_millis(),
-            }),
-        ));
     }
     if let Some(rest) = path.strip_prefix("/api/browser/file-transfers/") {
         let Some(owner_id) = require_owner_id(principal) else {

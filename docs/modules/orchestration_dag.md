@@ -45,8 +45,15 @@ control graphs with an explicit start, optional barriers, and an explicit stop.
 It uses the existing graph walk, input/seed selection and lifecycle events.
 The caller can initialize the existing execution journal from the canonical
 definition and original input before publishing those events. Other topologies
-and effectful nodes require the resident graph executor. The HTTP starts still
-require resident scheduling, with an atomic publication boundary for durable runs.
+and effectful nodes require the resident graph executor.
+
+`POST /api/v4/orchestrations/tasks` runs this subset and returns the existing
+durable-start identity. The owner-scoped `orchestration.run.create` command
+commits the terminal header, execution journal and replay events together in
+both TofuDB and the SQL authority. The completed-control-flow payload nests its
+definition, so an older authority rejects it before creating a pending run.
+Unsupported graphs return `501` before storage mutation. The ephemeral
+`POST /api/v4/orchestrations/run` still requires its resident task and live replay owner.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

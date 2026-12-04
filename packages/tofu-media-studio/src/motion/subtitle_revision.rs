@@ -7,7 +7,10 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
-use super::{audio_cues::sha256_file, gates, srt, subtitle};
+use super::subtitle_publication::{
+    publish_subtitle_revision, recover_subtitle_publication, PublishedSubtitleRevision, SourceState,
+};
+use super::{audio_cues::sha256_file, concat, gates, srt, subtitle};
 
 const FILM_DURATION_TOLERANCE_S: f64 = 0.15;
 
@@ -16,6 +19,9 @@ pub struct SubtitleRevision {
     pub style: PathBuf,
     pub duration: f64,
     pub media_digest: String,
+    pub(super) source: SourceState,
+    pub(super) style_digest: String,
+    pub(super) owner: u64,
 }
 
 pub struct SubtitleRevisionRequest<'a> {
@@ -27,6 +33,37 @@ pub struct SubtitleRevisionRequest<'a> {
     pub font_name: &'a str,
     pub ffmpeg: &'a Path,
     pub ffprobe: &'a Path,
+}
+
+/// Run one admitted revision through recovery, codec verification, and publication.
+/// The resident caller supplies its owned subprocess port and cancellation token.
+pub fn revise_subtitles(
+    request: &SubtitleRevisionRequest<'_>,
+    run: &mut dyn FnMut(&mut Command) -> io::Result<Output>,
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<PublishedSubtitleRevision> {
+    recover_subtitle_publication(request.workdir, request.owner_user_id)?;
+    if is_cancelled() {
+        return Err(cancelled());
+    }
+    let revision = prepare_subtitle_revision(request, &mut |command| {
+        if is_cancelled() {
+            return Err(cancelled());
+        }
+        run(command)
+    })?;
+    let result = publish_subtitle_revision(&revision, is_cancelled);
+    // The durable receipt owns files once publication starts. The supplied
+    // staging path is unique to this attempt and may already have moved.
+    let _ = fs::remove_dir_all(request.candidate_dir);
+    result
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "subtitle revision was cancelled",
+    )
 }
 
 /// The caller supplies the media job's subprocess and cancellation port.
@@ -45,18 +82,8 @@ pub fn prepare_subtitle_revision(
             "subtitle candidates must stay in the owned job directory",
         ));
     }
-    let manifest: Value = serde_json::from_slice(&fs::read(owned_input(&job, "job.json")?)?)?;
-    let owner = manifest["user_id"].as_u64().or_else(|| {
-        manifest["user_id"]
-            .as_str()
-            .and_then(|value| value.trim().parse().ok())
-    });
-    if request.owner_user_id == 0 || owner != Some(request.owner_user_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "motion job not found",
-        ));
-    }
+    let manifest = owned_manifest(&job, request.owner_user_id)?;
+    let source = SourceState::capture(&job)?;
     if !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
         || manifest["burn_in"] != true
     {
@@ -112,19 +139,15 @@ pub fn prepare_subtitle_revision(
             .ok_or_else(|| invalid("ASS compilation failed"))?;
         fs::write(stage.join("subtitles.ass"), ass)?;
         let media = stage.join("final.mp4");
+        let subtitle_filter = stage_subtitle_filter(&stage, &manifest)?;
         let output = run(Command::new(request.ffmpeg)
             .current_dir(&stage)
-            .args(["-nostdin", "-loglevel", "error", "-n", "-i"])
+            .args(["-nostdin", "-loglevel", "warning", "-n", "-i"])
             .arg(&master)
             .arg("-i")
             .arg(&published)
+            .args(["-map", "0:v:0", "-map", "1:a?", "-vf", subtitle_filter])
             .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a?",
-                "-vf",
-                "ass=subtitles.ass",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -141,6 +164,9 @@ pub fn prepare_subtitle_revision(
             .arg(&media))?;
         if !output.status.success() {
             return Err(io::Error::other("subtitle codec failed"));
+        }
+        if concat::font_burn_failed(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(invalid("subtitle renderer could not find a fallback font"));
         }
         let media_digest = sha256_file(&owned_input(&stage, "final.mp4")?)?;
         let verified = probe(request.ffprobe, &media, run)?;
@@ -163,6 +189,9 @@ pub fn prepare_subtitle_revision(
             media,
             style,
             media_digest,
+            source,
+            style_digest: sha256_file(&stage.join("subtitle_style.json"))?,
+            owner: request.owner_user_id,
             duration: verified["duration"].as_f64().unwrap_or(duration),
         })
     })();
@@ -170,6 +199,49 @@ pub fn prepare_subtitle_revision(
         let _ = fs::remove_dir_all(request.candidate_dir);
     }
     result
+}
+
+fn stage_subtitle_filter(stage: &Path, manifest: &Value) -> io::Result<&'static str> {
+    let fontsdir = match manifest.get("burn_in_fontsdir") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(path)) => path.trim(),
+        Some(_) => return Err(invalid("invalid subtitle font directory")),
+    };
+    if fontsdir.is_empty() {
+        return Ok("ass=subtitles.ass");
+    }
+    let source = Path::new(fontsdir).canonicalize()?;
+    if !source.is_dir() {
+        return Err(invalid("subtitle font path is not a directory"));
+    }
+    // Pass a fixed local name instead of embedding a path in FFmpeg's filter grammar.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, stage.join("fonts"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(source, stage.join("fonts"))?;
+    #[cfg(any(unix, windows))]
+    return Ok("ass=subtitles.ass:fontsdir=fonts");
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "subtitle font directory requires symbolic links",
+    ))
+}
+
+pub(super) fn owned_manifest(job: &Path, owner_id: u64) -> io::Result<Value> {
+    let manifest: Value = serde_json::from_slice(&fs::read(owned_input(job, "job.json")?)?)?;
+    let owner = manifest["user_id"].as_u64().or_else(|| {
+        manifest["user_id"]
+            .as_str()
+            .and_then(|value| value.trim().parse().ok())
+    });
+    if owner_id == 0 || owner != Some(owner_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion job not found",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn owned_input(job: &Path, name: &str) -> io::Result<PathBuf> {

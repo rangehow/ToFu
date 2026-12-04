@@ -430,6 +430,13 @@ A cancelled Turn rejects a late reply, and dropping a waiter removes its own
 registration even when its ID has since been reused. The resident command
 control and native interactive tools share this registry.
 
+Conversational `ask_human` registers its waiter before the engine publishes
+the request and its awaiting-human Turn projection. The authenticated
+`POST /api/v4/chat/human-response` route forwards the original reply to that
+owner's waiter. The selected storage authority commits the live Turn answer
+before the waiting tool receives it, so a failed write leaves the owner free
+to retry and a committed answer remains on the Turn after settlement.
+
 ## Side effects and settlement
 Each call settles once. Side-effect retries require idempotency, call IDs remain correlation-only, workspace expansion requires explicit confirmation, and result overflow follows one bounded recovery contract. **Problem:** comparing rendered/canonical text mistook MCP duplicates and JSON formatting for withheld evidence. **Decision:** runtime-only `CapturedToolResult.source_omitted` defaults false; host preview producers opt in and posthooks/wrappers preserve it. Real omitted sources expose a concrete MODEL recovery ref even below the budget; failed retention never advertises recovery. Canonical formatting/media retention remains independent (`projection_normalized` records lossless producer formatting), application fields cannot grant provenance, and private program children stay private. **Alternative rejected:** full-source string comparisons add hot-path work and infer omission from representation. Pins: `tests/tools/test_hidden_source_provenance.py`. The detailed invariants live in [`../TOOL_EXECUTION_POLICY.md`](../contracts/TOOL_EXECUTION_POLICY.md).
 

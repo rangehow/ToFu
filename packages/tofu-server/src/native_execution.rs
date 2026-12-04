@@ -766,6 +766,52 @@ mod tests {
         assert!(!refusal.detail.contains("execution_host_unavailable"));
     }
 
+    #[tokio::test]
+    async fn human_response_route_delivers_only_the_authenticated_owners_reply() {
+        use std::time::Duration;
+        use http::{header::CONTENT_TYPE, HeaderMap};
+        use tofu_front_host::auth::AuthContext;
+        use tofu_front_host::routes::NativeRoutes;
+
+        fn principal(owner: i64) -> AuthContext {
+            AuthContext {
+                key_id: format!("k-{owner}"),
+                name: format!("owner-{owner}"),
+                scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(owner),
+                account_user_id: String::new(),
+                tenant_id: None,
+            }.validate().unwrap()
+        }
+
+        let gates = PendingHumanGateRegistry::new();
+        let waiter = gates.open_gate(7, "question-1", &CancelToken::new()).unwrap();
+        let execution = Arc::new(execution().with_human_gates(gates));
+        let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
+            .with_task_execution(execution);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        let request = br#"{"guidanceId":"question-1","response":" Keep the spaces. "}"#;
+        let owner = principal(7);
+        let foreign = principal(8);
+        for (principal, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(&foreign), StatusCode::NOT_FOUND),
+            (Some(&owner), StatusCode::OK),
+            (Some(&owner), StatusCode::NOT_FOUND),
+        ] {
+            let response = routes.handle(
+                &Method::POST, "/api/v4/chat/human-response", None, &headers,
+                request.as_slice().into(), principal, "guidance-test",
+            ).await.expect("native guidance route");
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(waiter.wait_timeout(Duration::ZERO).as_deref(), Some(" Keep the spaces. "));
+    }
+
     #[test]
     fn a_python_task_kind_is_a_typed_unsupported_start() {
         let execution = execution();

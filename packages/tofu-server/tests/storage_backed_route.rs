@@ -1178,7 +1178,7 @@ fn compact_detects_empty_conversation_from_real_storage_metadata() {
         .unwrap();
 
     let server = start_server_in(directory, authority.port, |_, command| {
-        command.env_remove("TOFU_PROCESS_ROLE");
+        command.env("TOFU_PROCESS_ROLE", "api");
     });
     let response = request_with_body(
         server.address,

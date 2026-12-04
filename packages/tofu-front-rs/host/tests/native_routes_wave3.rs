@@ -29,10 +29,17 @@ use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[derive(Clone, Copy)]
+enum BotAccountWriteFault {
+    Conflict,
+    MissingReceipt,
+}
+
 /// Deterministic in-memory storage backing all Wave 3 & CRUD mutation tests.
 #[derive(Default)]
 struct Wave3MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    bot_account_write_fault: Mutex<Option<BotAccountWriteFault>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     deleted_conversations: Mutex<HashMap<(i64, String), Value>>,
     compactions: Mutex<HashMap<(i64, String), Vec<Value>>>,
@@ -593,6 +600,15 @@ impl ApiStoragePort for Wave3MockStore {
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                if ns == "channels.v1" && key == "u1/account/qq" {
+                    match *self.bot_account_write_fault.lock().unwrap() {
+                        Some(BotAccountWriteFault::Conflict) => return Err(RouteStorageError::new(
+                            "database_conflict", "version mismatch", false, None, None,
+                        )),
+                        Some(BotAccountWriteFault::MissingReceipt) => return Ok(Value::Null),
+                        None => {}
+                    }
+                }
                 let mut guard = self.records.lock().unwrap();
                 let current_ver = guard
                     .get(&(ns.clone(), key.clone()))
@@ -2003,6 +2019,29 @@ async fn channels_accounts_threads_outbox_audit_and_wechat_qr_fallthrough() {
         wechat.headers.get("x-proxied-by").map(String::as_str),
         Some("upstream")
     );
+}
+
+#[tokio::test]
+async fn bot_disable_requires_a_committed_account() {
+    let store = Wave3MockStore::new();
+    let account = json!({"enabled":true,"appId":"existing","status":{"state":"connected"}});
+    store.seed_record("channels.v1", "u1/account/qq", account.clone(), 1);
+    let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_channel_admin"),
+        ("Content-Type", "application/json"),
+    ];
+    for (fault, status) in [
+        (BotAccountWriteFault::Conflict, 409),
+        (BotAccountWriteFault::MissingReceipt, 500),
+    ] {
+        *store.bot_account_write_fault.lock().unwrap() = Some(fault);
+        let response = send_req(
+            server.addr, "PUT", "/api/v4/channels/qq", auth, br#"{"enabled":false}"#,
+        ).await;
+        assert_eq!(response.status, status, "{}", response.json());
+        assert_eq!(store.get_record("channels.v1", "u1/account/qq"), Some((account.clone(), 1)));
+    }
 }
 
 // ── Test 5: Automations (All 9 Read Endpoints + Scope Enforcement)

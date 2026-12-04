@@ -26,7 +26,7 @@ use super::compaction::{
     SummaryFailure,
 };
 use super::ports::{DurableStore, ProviderPort, ProviderRequest};
-use super::types::{Message, Role};
+use super::types::{Message, ProviderOutcome, Role};
 
 /// Default inline character limit before a tool result is offloaded to an artifact.
 pub const DEFAULT_MAX_INLINE_TOOL_CHARS: usize = 24_000;
@@ -292,7 +292,8 @@ pub enum ContextEnforcement {
 
 /// Enforce context admission budget on `messages` before dispatching round `round_num`.
 /// Performs automatic L2 summary compaction when over ceiling and archives the
-/// original history durably before adopting the compacted view.
+/// original history durably before adopting the compacted view. Reports the
+/// provider's usage even when the summary cannot be adopted.
 #[allow(clippy::too_many_arguments)]
 pub fn enforce_context_before_round(
     cfg: &ContextBudgetConfig,
@@ -302,6 +303,7 @@ pub fn enforce_context_before_round(
     provider: &dyn ProviderPort,
     store: &dyn DurableStore,
     cancel: &CancelToken,
+    summary_usage: &mut Option<Value>,
 ) -> ContextEnforcement {
     restore_checklist(messages, cfg.checklist.as_ref());
     let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
@@ -375,6 +377,11 @@ pub fn enforce_context_before_round(
                 round: round_num,
             };
             let outcome = provider.stream(&summary_req, &mut |_| {}, cancel);
+            if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                if usage.as_object().is_some_and(|fields| !fields.is_empty()) {
+                    *summary_usage = Some(usage.clone());
+                }
+            }
             if cancel.is_cancelled() {
                 return ContextEnforcement::Cancelled;
             }

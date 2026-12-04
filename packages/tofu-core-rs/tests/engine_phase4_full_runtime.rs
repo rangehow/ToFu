@@ -1281,9 +1281,9 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
         .iter()
         .any(|e| e["type"] == "compaction_done"));
     assert!(outcome.events.iter().any(|e| e["type"] == "round_usage"));
-    assert_eq!(outcome.usage_totals.rounds, 2);
-    assert_eq!(outcome.usage_totals.input_tokens, 680);
-    assert_eq!(outcome.usage_totals.output_tokens, 70);
+    assert_eq!(outcome.usage_totals.rounds, 3);
+    assert_eq!(outcome.usage_totals.input_tokens, 880);
+    assert_eq!(outcome.usage_totals.output_tokens, 100);
     assert!(outcome.usage_totals.estimated_cost_usd > 0.0);
 
     let archives = list_compaction_archives(&client, OWNER_ID, conv_id).unwrap();

@@ -202,6 +202,10 @@ impl RouteStorageError {
 /// [`StorageV2ApiPort`] over the host's shared `StorageV2Client`; tests inject
 /// deterministic in-memory stores.
 pub trait ApiStoragePort: Send + Sync {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        None
+    }
+
     fn query(
         &self,
         operation: &str,
@@ -221,6 +225,10 @@ struct StorageV2ApiPort {
 }
 
 impl ApiStoragePort for StorageV2ApiPort {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        self.client.tenant_id()
+    }
+
     fn query(
         &self,
         operation: &str,
@@ -1007,6 +1015,26 @@ impl NativeRoutes {
         principal: Option<&AuthContext>,
         request_id: &str,
     ) -> Option<Response<BoxBody>> {
+        self.handle_with_peer_at(
+            method, path, query, headers, body, peer_ip, principal, request_id, now_millis(),
+        )
+        .await
+    }
+
+    /// Dispatch with the timestamp captured before HTTP authentication and body reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_with_peer_at(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        body: Bytes,
+        peer_ip: Option<std::net::IpAddr>,
+        principal: Option<&AuthContext>,
+        request_id: &str,
+        request_started_at_ms: i64,
+    ) -> Option<Response<BoxBody>> {
         // A model-role checkpoint is owner-only, including when reached by
         // the ordinary task inspection and control paths.
         if principal.is_some_and(|auth| auth.tenant_id.is_some())
@@ -1071,7 +1099,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) = conversations_ext::handle(
-            self, method, path, query, headers, &body, principal, request_id,
+            self, method, path, query, headers, &body, principal, request_id, request_started_at_ms,
         )
         .await
         {

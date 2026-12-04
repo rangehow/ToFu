@@ -11,6 +11,8 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
     let deadline = || Instant::now() + Duration::from_secs(10);
     let create = registry().get("turn.create_pair").unwrap();
+    let principal = json!({"kind":"user","subject_id":"account:browser","owner_user_id":11,
+        "tenant_id":"7","scopes":[]});
     let payload: Payload = json!({
         "conversation_id": "scheduled-conversation",
         "command_id": "timer:stable",
@@ -19,12 +21,15 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
         "conversation_defaults": {"allowCreate": true},
         "dispatch_mode": "conversation_executor",
         "dispatch_worker": true,
+        "require_new_conversation": true,
+        "dispatch_principal": principal,
+        "config":{"_conversationExecutionIdentity":{"version":1,"principal":principal,"attended":true}},
         "kind": "timer_reply"
     })
     .as_object()
     .unwrap()
     .clone();
-    let admit = || {
+    let admit_payload = |payload: &Payload| {
         backend
             .command(
                 "turn.create_pair",
@@ -40,6 +45,7 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
             )
             .map(|result| if result["_storageCommitContract"].is_string() { result["value"].clone() } else { result })
     };
+    let admit = || admit_payload(&payload);
     let execute = |sql| {
         backend
             .command(
@@ -87,20 +93,28 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
     assert_eq!(replay["turn"]["turnId"], accepted["turn"]["turnId"]);
     assert_eq!(replay["attempt"]["taskId"], task);
     assert_eq!(replay["_needsStart"], false);
+    let mut raced = payload.clone();
+    raced.insert("command_id".into(), json!("competing-browser-send"));
+    let rejection = admit_payload(&raced).unwrap_err();
+    assert!(rejection.to_string().contains("turn_lane_advanced"), "{rejection}");
     let jobs = backend
         .query(
             |session| {
                 let jobs = session.fetch_all(
-                    "SELECT task_id, status FROM storage_worker_jobs WHERE user_id=?",
+                    "SELECT task_id, status, tenant_id FROM storage_worker_jobs WHERE user_id=?",
                     &tofu_sql_authority::params![11i64],
                 )?;
                 assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].text("tenant_id"), "7");
                 Ok(json!([jobs[0].text("task_id"), jobs[0].text("status")]))
             },
             deadline(),
         )
         .unwrap();
     assert_eq!(jobs, json!([task, "queued"]));
+    let query = json!({"task_id":task,"user_id":11});
+    let job = backend.query(|session| (registry()["worker_job.get"].handler)(session, query.as_object().unwrap()), deadline()).unwrap();
+    assert_eq!(job["payload"]["principal"], principal);
     backend.close();
 }
 

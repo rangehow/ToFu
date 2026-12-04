@@ -4,7 +4,7 @@
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `routes/conversations.py:get_conv`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/preview`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/export` (`format=markdown` native; `format=text` falls through)
-//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/sync` (settled/idle snapshot native; active/refs/autoTranslate falls through)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/sync` (owned settled and active snapshots, including the browser reference view)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/messages/by-id/{msgId}/activity`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/compactions/{archiveId}`
@@ -44,6 +44,7 @@
 
 use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
+mod snapshot_projection;
 use crate::routes::{
     http_idempotency_command_id, if_none_match_matches, is_split_execution, is_strict_int,
     json_bytes_response, native_error_response, native_storage_error_response, now_millis,
@@ -5117,7 +5118,7 @@ fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
     }
 }
 
-fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {
+pub(super) fn normalize_model_ref(raw: Option<&Value>) -> Option<Map<String, Value>> {
     let obj = raw?.as_object()?;
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -7918,14 +7919,6 @@ async fn handle_sync_snapshot(
         }
     };
 
-    // Reference-segment rewriting & active worker sessions stay with Python.
-    if segment_payload == "refs" || tool_payload != "full" || provider_replay != "full" {
-        return None;
-    }
-    if conversation_has_active_worker_job(routes, user_id, conv_id).await {
-        return None;
-    }
-
     let read_start = std::time::Instant::now();
     let mut cur_limit = turn_limit;
     let stored = loop {
@@ -7996,16 +7989,6 @@ async fn handle_sync_snapshot(
             request_id,
         ));
     };
-    // If autoTranslate is enabled on this conversation, fall through so Python admits recovery.
-    if obj
-        .get("settings")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("autoTranslate"))
-        == Some(&Value::Bool(true))
-    {
-        return None;
-    }
-
     let sequence = obj.get("syncSequence").and_then(Value::as_i64).unwrap_or(0);
     let epoch = obj
         .get("authorityEpoch")
@@ -8087,7 +8070,7 @@ async fn handle_sync_snapshot(
             }
         }
         adapt_turn_read(turn);
-        if !normalize_public_turn(turn) {
+        if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return None;
         }
     }
@@ -8131,6 +8114,15 @@ async fn handle_sync_snapshot(
     );
     env.insert("settings".to_owned(), settings);
     env.insert("turns".to_owned(), Value::Array(turns));
+    if segment_payload == "refs" {
+        snapshot_projection::apply(
+            &mut env,
+            conv_id,
+            &turn_image_owner_scope(user_id, conv_id),
+            tool_payload == "lazy",
+            provider_replay == "none",
+        );
+    }
     env.insert(
         "attempts".to_owned(),
         Value::Array(

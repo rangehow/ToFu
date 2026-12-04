@@ -830,6 +830,131 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
 }
 
 #[test]
+fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
+    let root = scratch("conversation-stop-inflight-body");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let conversation = "stop-during-body";
+    let route = format!("/api/v4/conversations/{conversation}/turns");
+    let body = |id| {
+        json!({"commandId":id,"message":{"text":"Plain input"},
+            "config":{"model":"fixture"},"conversation":{"allowCreate":true}}).to_string()
+    };
+    let older = body("received-before-stop");
+    let mut pending = BufReader::new(TcpStream::connect_timeout(
+        &server.address,
+        Duration::from_secs(5),
+    ).unwrap());
+    pending.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        pending.get_mut(),
+        "POST {route} HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        older.len(),
+    ).unwrap();
+    let mut interim = String::new();
+    pending.read_line(&mut interim).unwrap();
+    assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
+    pending.read_line(&mut interim).unwrap();
+    assert!(interim.ends_with("\r\n\r\n"), "{interim}");
+    let stop = request_with_body(
+        server.address, "POST", &format!("/api/v4/chat/abort-conv/{conversation}"), None, "",
+    );
+    assert!(stop.starts_with("HTTP/1.1 200 "), "{stop}");
+    // Separate the two observations even when the server rounds its timestamps
+    // to milliseconds. The interim response establishes the earlier ordering.
+    thread::sleep(Duration::from_millis(2));
+    pending.get_mut().write_all(older.as_bytes()).unwrap();
+    let mut rejected = String::new();
+    pending.read_to_string(&mut rejected).unwrap();
+    assert!(rejected.starts_with("HTTP/1.1 200 "), "{rejected}");
+    let rejected: Value = serde_json::from_str(rejected.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(rejected["data"]["aborted"], true, "{rejected}");
+    assert!(rejected["data"].get("attempt").is_none());
+
+    let fresh = request_with_body(server.address, "POST", &route, None, &body("received-after-stop"));
+    assert!(fresh.starts_with("HTTP/1.1 200 "), "{fresh}");
+    let fresh: Value = serde_json::from_str(fresh.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(fresh["data"]["submittedTurn"]["projection"]["content"], "Plain input", "{fresh}");
+    assert!(fresh["data"]["attempt"]["taskId"].is_string(), "{fresh}");
+}
+
+#[test]
+fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let root = scratch("native-browser-send");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1", authority.port, TOKEN.as_bytes(), 1, Some(1),
+    )).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let server = start_server_in(root, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let conversation = "native-browser-conversation";
+    let route = format!("/api/v4/conversations/{conversation}/turns");
+    let submit = |command_id: &str, status: u16| -> Value {
+        let response = request_with_body(
+            server.address, "POST", &route, None,
+            &json!({
+                "commandId":command_id,"inputTurn":null,"actor":"assistant","kind":"reply","laneId":"main",
+                "message":{"text":"Run this native Turn","images":[],"_msgId":command_id,"ctx":{"roots":[]}},
+                "config":{"model":"fixture","modelRef":null,"projectPaths":[],"projectPath":"","autopilot":false},
+                "conversation":{"allowCreate":true,"title":"Native browser fixture","settings":{}}
+            }).to_string(),
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let accepted = submit("stable-send", 200)["data"].clone();
+    assert_eq!(accepted["conversationId"], conversation);
+    assert_eq!(accepted["submittedTurn"]["projection"]["content"], "Run this native Turn");
+    let task = accepted["attempt"]["taskId"].as_str().unwrap();
+    let attempt = accepted["attempt"]["attemptId"].as_str().unwrap();
+    assert_eq!(task, format!("conversation-attempt:{attempt}"));
+    assert!(!accepted["turn"]["turnId"].as_str().unwrap().is_empty());
+    let replay = submit("stable-send", 200)["data"].clone();
+    assert_eq!(replay["idempotentReplay"], true);
+    assert_eq!(replay["attempt"]["attemptId"], attempt);
+    assert_eq!(replay["attempt"]["taskId"], task);
+    assert_eq!(submit("competing-send", 409)["code"], "turn_in_progress");
+    let query = json!({"user_id":1,"task_id":task});
+    let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["payload"]["attemptId"], attempt);
+    assert_eq!(job["payload"]["principal"]["owner_user_id"], 1);
+    assert_eq!(job["payload"]["principal"]["tenant_id"], "1");
+
+    // This is the generated browser's actual default snapshot query when the
+    // page reloads while an admitted Attempt is still waiting for the resident worker.
+    let snapshot = get(
+        server.address,
+        &format!("/api/v4/conversations/{conversation}/sync?segmentPayload=refs&toolPayload=lazy&turnWindow=tail-96&artifactHint=has-any&providerReplayPayload=none"),
+    );
+    assert!(snapshot.starts_with("HTTP/1.1 200 "), "{snapshot}");
+    let snapshot: Value =
+        serde_json::from_str(snapshot.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(snapshot["contract"], "tofu.conversation-sync.snapshot/v1");
+    assert_eq!(snapshot["conversationId"], conversation);
+    assert_eq!(snapshot["scope"]["ownerId"], 1);
+    assert_eq!(snapshot["attempts"][0]["attemptId"], attempt);
+    assert_eq!(snapshot["attempts"][0]["taskId"], task);
+    assert!(
+        snapshot["cursor"].as_str().unwrap().starts_with("c2."),
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["turns"][0]["projection"]["content"], "Run this native Turn");
+}
+
+#[test]
 fn motion_creation_publishes_and_serves_an_owned_film() {
     use std::os::unix::fs::PermissionsExt;
     let authority = fake_authority();
@@ -1209,6 +1334,82 @@ esac
     std::fs::write(path, manifest.to_string()).unwrap();
     assert!(get(restarted.address, &poll(burned_id)).starts_with("HTTP/1.1 404 "));
     assert!(get(restarted.address, &file(burned_id)).starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
+fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let directory = scratch("bot-account-stop");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let credential = json!({"name":"channel.u1.qq.secret","managed":true});
+    let seeds = [
+        ("qq", json!({
+            "enabled":true,"appId":"existing-qq-app","credential":credential,
+            "status":{"state":"connected","connectedAtMs":42},
+        })),
+        ("wechat", json!({
+            "enabled":true,"login":{"state":"waiting","content":"fixture"},
+            "status":{"state":"authorizing"},
+        })),
+        ("wecom", json!({
+            "enabled":true,"pairing":{"code":"TEST-PAIR"},
+            "status":{"state":"connected","connectedAtMs":43},
+        })),
+    ];
+    let lookup = |channel: &str| json!({"namespace":"channels.v1","key":format!("u1/account/{channel}")});
+    for (channel, seed) in seeds {
+        let mut payload = lookup(channel);
+        payload["value"] = seed;
+        payload["expected_version"] = json!(0);
+        client.command("record.put", payload.as_object(), Some(channel), None).unwrap();
+    }
+    let server = start_server_in(directory, authority.port, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let put = |channel: &str, payload: &str, status| {
+        let response = request_with_body(
+            server.address, "PUT", &format!("/api/v4/channels/{channel}"), None, payload,
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{channel} {payload}: {response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let qq = put("qq", r#"{"enabled":false}"#, 200);
+    assert_eq!(qq["data"]["enabled"], false);
+    assert_eq!(qq["data"]["status"]["state"], "disabled");
+    assert!(qq["data"]["status"]["connectedAtMs"].is_null());
+    let wechat = put("wechat", r#"{"login":false}"#, 200);
+    assert_eq!(wechat["data"]["enabled"], false);
+    assert!(wechat["data"]["login"].is_null());
+    let wecom = put("wecom", r#"{"pair":false}"#, 200);
+    assert_eq!(wecom["data"]["enabled"], true);
+    assert_eq!(wecom["data"]["status"]["connectedAtMs"], 43);
+    assert!(wecom["data"]["pairingCode"].is_null());
+    let enable = put("qq", r#"{"enabled":true}"#, 503);
+    assert_eq!(enable["code"], "qq_unavailable");
+
+    let saved = |channel| client.query("record.get", lookup(channel).as_object(), None, None).unwrap();
+    let qq = saved("qq");
+    assert_eq!(qq["version"], 2);
+    assert_eq!(qq["value"]["enabled"], false);
+    assert_eq!(qq["value"]["credential"], credential);
+    assert_eq!(qq["value"]["appId"], "existing-qq-app");
+    assert_eq!(saved("wechat")["value"]["enabled"], false);
+    assert!(saved("wechat")["value"]["login"].is_null());
+    assert_eq!(saved("wecom")["value"]["enabled"], true);
+    assert!(saved("wecom")["value"]["pairing"].is_null());
 }
 
 #[test]

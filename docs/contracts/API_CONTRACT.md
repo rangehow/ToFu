@@ -1038,6 +1038,24 @@ composer state pair this conversation's model name with that conversation's
 reference. Contract: `ResolveConvSettingsTest` in
 `tests/conversation/test_conv_config.py`.
 
+**Ordinary text submission.** `POST /api/v4/conversations/{id}/turns`
+admits an authenticated human text message on an idle lane with a stable
+`commandId`. The selected storage authority creates the human Turn, assistant
+Turn, Attempt, and resident worker job in one transaction. Replays return the
+original Attempt. Admission checks the observed conversation revision or
+absence, the lane, and the conversation Stop timestamp before committing new
+work. The server records the send timestamp at HTTP ingress, before reading
+the request body or resolving authentication. The worker job carries the
+admitted owner and tenant. Project and Worker
+bindings, external runtimes, media inputs, and active-lane injection have
+separate admission rules.
+
+The generated browser's default `GET /api/v4/conversations/{id}/sync` reads
+the same authority while a resident job is queued or running. The reference
+view defers eligible settled tool results behind owner- and revision-bound
+URLs, preserves live projection data for replay, and omits the provider-only
+fields also omitted by the browser event stream.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

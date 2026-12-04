@@ -23,6 +23,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tofu-swarm = { path = "../tofu-swarm", default-features = false }
+tofu-tasks-core = { path = "../tofu-tasks-core" }
 
 [lints.rust]
 unsafe_code = "forbid"

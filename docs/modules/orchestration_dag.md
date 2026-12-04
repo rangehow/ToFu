@@ -57,12 +57,19 @@ The ephemeral `POST /api/v4/orchestrations/run` runs the same linear subset
 and returns an ephemeral start identity. Its owner-scoped cursor replay and
 terminal outcome stay in the API process for the original one-hour replay
 window. The existing orchestration push channel carries completion events.
-Graphs requiring the resident executor return `501` before either admission.
+The ephemeral route also runs one fresh-context assistant role in a linear
+graph on TofuDB when the role selects a model explicitly and declares an
+empty tool list. The ordinary headless execution owner uses the authenticated
+owner's model route and existing prompt, cancellation, task checkpoint,
+event and usage machinery. The orchestration cursor projects role progress,
+the bounded trace and the settled usage from that journal. The API keeps its
+existing one-hour, process-local replay lifetime. This path accepts the
+owner's unlabeled scope and applies the same boundary to the task inspection
+and control APIs.
 
-The Rust graph owner can also prepare a linear, fresh-context assistant role
-with an explicitly selected model and an empty tool list. Its execution plan
-keeps the canonical definition, rendered role objective, effective graph
-input, and flow-start event together for the shared invocation owner.
+Effectful durable starts and other unsupported graphs return HTTP 501 before
+admission. Durable role starts need an atomic link between the run journal
+and resident queue so a restart can recover the same invocation.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

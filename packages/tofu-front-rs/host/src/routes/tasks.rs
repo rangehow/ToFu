@@ -843,7 +843,7 @@ async fn has_active_worker_for_task(routes: &NativeRoutes, owner: i64, task_id: 
         .any(|row| row.get("taskId").and_then(Value::as_str) == Some(task_id))
 }
 
-async fn owned_task_replay_record(
+pub(super) async fn owned_task_replay_record(
     routes: &NativeRoutes,
     task_id: &str,
     owner: i64,
@@ -1685,7 +1685,9 @@ pub(super) fn safe_replay_cursor(query: Option<&str>) -> i64 {
         .max(0)
 }
 
-async fn read_durable_events(
+pub(super) const MAX_DURABLE_EVENT_READ: i64 = 100_000;
+
+pub(super) async fn read_durable_events(
     routes: &NativeRoutes,
     task_id: &str,
     since_event_id: i64,
@@ -1693,7 +1695,7 @@ async fn read_durable_events(
 ) -> Result<Vec<(i64, Value)>, RouteStorageError> {
     let mut out = Vec::new();
     let mut after = since_event_id;
-    let requested = limit.clamp(1, 100_000) as usize;
+    let requested = limit.clamp(1, MAX_DURABLE_EVENT_READ) as usize;
     while out.len() < requested {
         let page_limit = (requested - out.len()).min(1000) as i64;
         let mut payload = Map::new();

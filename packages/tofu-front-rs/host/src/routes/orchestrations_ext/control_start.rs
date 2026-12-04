@@ -3,7 +3,7 @@
 use super::*;
 use crate::routes::optional_str;
 use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
-use tofu_orchestration::engine_runtime::{execute_control_flow, ControlFlowRunError};
+use tofu_orchestration::engine_runtime::{execute_control_flow, plan_text_role_flow, ControlFlowRunError};
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
 use tofu_orchestration::specs::MAX_RUN_INPUT_LENGTH;
@@ -75,6 +75,15 @@ pub(super) async fn handle(
             return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
         }
         Err(ControlFlowRunError::RequiresResidentExecutor) => {
+            if !durable {
+                if let Ok(role) = plan_text_role_flow(&definition, &input) {
+                    if let Some(response) = super::text_role::start(
+                        routes, method, path, owner_id, tenant, &source, role, request_id,
+                    ).await {
+                        return response;
+                    }
+                }
+            }
             return crate::routes::v4_problem(
                 method,
                 StatusCode::NOT_IMPLEMENTED,
@@ -133,7 +142,7 @@ pub(super) async fn handle(
     start_response(method, &run_id, &source, &run.inspection, true, request_id)
 }
 
-fn start_response(
+pub(super) fn start_response(
     method: &Method,
     run_id: &str,
     source: &str,

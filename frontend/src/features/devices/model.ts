@@ -484,15 +484,22 @@ export type ResourceChangeIntent =
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
-  | { operation: 'rollback_service'; change_id: string; health_endpoint?: string };
+  | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
+  | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
+  | { operation: 'rollback_model_endpoint'; change_id: string };
 
 export interface ResourceChange {
   id: string;
-  state: 'awaiting_confirmation' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
+  state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
   preview: { resource_id?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
+  model_endpoint?: {
+    deployment: string; offering: string; wire_model: string;
+    before: { id: string; target: { endpoint: string; readiness: string } };
+    after: { id: string; target: { endpoint: string; readiness: string } };
+  };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
   workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
     version: { sha256: string; files: number; bytes: number }; reason?: string | null };

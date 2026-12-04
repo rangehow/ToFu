@@ -6,6 +6,7 @@ use crate::{
     capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     migration::{TreeVersion, WorkspaceMove},
+    model_cutover::ModelCutover,
     path::RootPath,
     service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
     ResourceId, ServiceId, WorkspaceId,
@@ -44,6 +45,15 @@ pub enum ChangeIntent {
         target_resource_id: ResourceId,
     },
     RollbackWorkspace {
+        change_id: String,
+    },
+    MoveModelEndpoint {
+        deployment_id: String,
+        target_connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_endpoint: Option<String>,
+    },
+    RollbackModelEndpoint {
         change_id: String,
     },
     MoveService {
@@ -106,6 +116,49 @@ pub enum Settlement {
     ServiceEndpoint {
         change: ServiceEndpointChange,
     },
+    ModelEndpoint {
+        change: ModelEndpointChange,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum ModelEndpointChange {
+    Reviewed {
+        tenant: String,
+        cutover: ModelCutover,
+        routing_revision: i64,
+    },
+    Switching {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+        routing_revision: i64,
+        document: Value,
+        updated_at: f64,
+    },
+    Applied {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+        revision: i64,
+    },
+    Conflict {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+    },
+}
+
+impl ModelEndpointChange {
+    pub fn tenant(&self) -> &str {
+        match self {
+            Self::Reviewed { tenant, .. }
+            | Self::Switching { tenant, .. }
+            | Self::Applied { tenant, .. }
+            | Self::Conflict { tenant, .. } => tenant,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,6 +282,13 @@ struct Registration {
 }
 
 impl ChangeIntent {
+    pub fn uses_model_routing(&self) -> bool {
+        matches!(
+            self,
+            Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. }
+        )
+    }
+
     fn registration(&self, default_known_hosts: &str) -> Result<Registration, String> {
         match self {
             Self::PrepareColab { .. } => {
@@ -236,6 +296,9 @@ impl ChangeIntent {
             }
             Self::MoveWorkspace { .. } | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
+            }
+            Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. } => {
+                Err("A model endpoint cutover uses the model routing authority.".into())
             }
             Self::MoveService { .. } | Self::RollbackService { .. } => {
                 Err("A service cutover uses the readiness and config authority.".into())
@@ -319,6 +382,29 @@ impl ChangeIntent {
             return Ok(json!({"intent": self}));
         }
         match self {
+            Self::MoveModelEndpoint {
+                deployment_id,
+                target_connection_id,
+                catalog_endpoint,
+            } => {
+                for id in [deployment_id, target_connection_id] {
+                    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+                        return Err(
+                            "Use the registered model deployment and connection IDs.".into()
+                        );
+                    }
+                }
+                if let Some(url) = catalog_endpoint {
+                    service_endpoint(url)?;
+                }
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackModelEndpoint { change_id } if valid_change_id(change_id) => {
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackModelEndpoint { .. } => {
+                return Err("Use the ID of an applied model endpoint cutover.".into())
+            }
             Self::MoveService {
                 service_id,
                 endpoint,
@@ -385,7 +471,9 @@ impl ChangeIntent {
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
-            | Self::RollbackService { .. } => unreachable!("handled before registration"),
+            | Self::RollbackService { .. }
+            | Self::MoveModelEndpoint { .. }
+            | Self::RollbackModelEndpoint { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -465,6 +553,12 @@ impl ChangeRecord {
                 WorkspaceMigration::Applied { revision, .. } => ("applied", Some(revision)),
                 WorkspaceMigration::Conflict { .. } => ("needs_reconciliation", None),
             },
+            Settlement::ModelEndpoint { change } => match change {
+                ModelEndpointChange::Reviewed { .. } => ("model_endpoint_reviewed", None),
+                ModelEndpointChange::Switching { .. } => ("applying", None),
+                ModelEndpointChange::Applied { revision, .. } => ("applied", Some(revision)),
+                ModelEndpointChange::Conflict { .. } => ("needs_reconciliation", None),
+            },
             Settlement::ServiceEndpoint { change } => match change {
                 ServiceEndpointChange::Switching { .. } => ("applying", None),
                 ServiceEndpointChange::Applied { revision, .. } => ("applied", Some(revision)),
@@ -539,6 +633,15 @@ impl ChangeRecord {
                 "service_id":cutover.service, "source":cutover.before.endpoint,
                 "target":cutover.after.endpoint, "readiness_endpoint":cutover.after.readiness,
             });
+        }
+        if let Settlement::ModelEndpoint { change } = &self.settlement {
+            let cutover = match change {
+                ModelEndpointChange::Reviewed { cutover, .. }
+                | ModelEndpointChange::Switching { cutover, .. }
+                | ModelEndpointChange::Applied { cutover, .. }
+                | ModelEndpointChange::Conflict { cutover, .. } => cutover,
+            };
+            response["model_endpoint"] = json!(cutover);
         }
         Ok(response)
     }

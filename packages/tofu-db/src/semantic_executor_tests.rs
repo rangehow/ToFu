@@ -25013,3 +25013,38 @@ fn scheduled_agent_manual_delivery_commits_the_turn_and_receipt_together() {
     assert_eq!(settlement["ok"], true, "{settlement}");
     assert_eq!(call("scheduler.task.get", 11, read, None).unwrap()["last_execution_status"], "ok");
 }
+
+#[test]
+fn research_published_resume_cas_updates_run_and_index_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let mut call = |operation: &str, owner: u64, payload: Value, id: Option<&str>| {
+        execute(&mut database, &request(operation, owner, payload, id), 1000)
+    };
+    let run = json!({"namespace":"research.runs.v1","key":"11:research_task"});
+    let index = json!({"namespace":"research.run_index.v1","key":"11:9999999999989:research_task"});
+    let mut initial = run.clone();
+    initial["value"] = json!({"task_id":"research_task","status":"aborted","created_at":10});
+    call("record.put", 11, initial, Some("setup-research-run")).unwrap();
+    let recovery = json!({
+        "namespace":"research.runs.v1", "key":"11:research_task", "user_id":11,
+        "expected_version":"research-published-resume/v1",
+        "research_resume_record_version":1, "research_resume_index_version":0,
+        "value":{"schema_version":1,"task_id":"research_task","created_at":10,"updated_at":12,
+            "status":"degraded","direction":"Test","lang":"en","published_resume_v1":true,
+            "checkpoint":{"private":true},"result":{"degraded":true}},
+    });
+    let mut stale = recovery.clone();
+    stale["research_resume_index_version"] = json!(4);
+    assert!(call("record.put", 11, stale, Some("research-stale-index")).is_err());
+    assert_eq!(call("record.get", 11, run.clone(), None).unwrap()["value"]["status"], "aborted");
+    assert_eq!(call("record.get", 11, index.clone(), None).unwrap(), Value::Null);
+    let result = call("record.put", 11, recovery.clone(), Some("research-resume")).unwrap();
+    assert_eq!(result[0]["version"], 2);
+    assert_eq!(result[1]["version"], 1);
+    assert_eq!(call("record.put", 11, recovery, Some("research-resume")).unwrap(), result);
+    assert_eq!(call("record.get", 11, run, None).unwrap()["value"]["status"], "degraded");
+    let summary = call("record.get", 11, index, None).unwrap();
+    assert_eq!(summary["value"]["status"], "degraded");
+    assert!(summary["value"].get("checkpoint").is_none());
+}

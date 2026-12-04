@@ -17,6 +17,12 @@ pub enum SceneOperation {
     Regenerate,
     Rewrite(String),
     Restore(u64),
+    SetNarration(String),
+    SwapAsset {
+        query: String,
+        kind: String,
+        target: Option<String>,
+    },
 }
 
 pub struct StartSceneRevision {

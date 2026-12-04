@@ -214,17 +214,18 @@ pub(super) fn speak_owned(
     let (Some(routes), Some(runtime)) = (routes, runtime) else {
         return Ok(None);
     };
-    let (signal, stopped) = tokio::sync::oneshot::channel();
-    let _stop_guard = task.cancel.on_cancel(move || {
-        let _ = signal.send(());
-    });
-    runtime.block_on(async {
-        tokio::select! {
-            biased;
-            _ = stopped => Err(io::Error::new(io::ErrorKind::Interrupted, "speech synthesis cancelled")),
-            result = tofu_front_host::routes::motion::synthesize_motion_speech(routes, task.owner, &task.tenant, text, voice, speed) => Ok(result),
-        }
-    })
+    block_on_provider(
+        runtime,
+        task,
+        tofu_front_host::routes::motion::synthesize_motion_speech(
+            routes,
+            task.owner,
+            &task.tenant,
+            text,
+            voice,
+            speed,
+        ),
+    )
 }
 
 fn read_source(path: &Path) -> io::Result<String> {

@@ -186,24 +186,45 @@ pub(super) async fn project_goal(
         return goal_view(&goal, None, decomposing);
     }
     let mut request = json!({"available":false,"settled":false,"workers":[],"reason":"Worker evidence is unavailable"});
-    if let (Some(project), Some(source), Some(coordinator), Some(busy)) = (
-        link["projectPath"].as_str(),
-        link["sourceAttemptId"].as_str(),
-        link["coordinatorId"].as_str(),
-        busy,
-    ) {
-        if let Ok(mut cohort) = cohort(store, owner, project, source).await {
-            cohort
-                .rows
-                .retain(|row| row["request"]["coordinatorId"].as_str() == Some(coordinator));
-            if let Ok(workers) = dispatch(
-                &mut MyDayState,
-                "myday_evidence_worker_evidence",
-                &json!({"rows":cohort.rows,"busy":busy}),
-            ) {
-                request = json!({"available":true,"settled":cohort.settled,"workers":workers,"reason":null});
-            }
+    if let Some(busy) = busy {
+        if let Ok((workers, settled)) = linked_workers(store, owner, link, busy).await {
+            request = json!({"available":true,"settled":settled,"workers":workers,"reason":null});
         }
     }
     goal_view(&goal, Some(&request), decomposing)
+}
+
+pub(super) async fn linked_workers(
+    store: &RouteStore,
+    owner: i64,
+    link: &Value,
+    busy: &[Value],
+) -> Result<(Vec<Value>, bool), RouteStorageError> {
+    let field = |key| {
+        link[key]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(integrity)
+    };
+    let mut cohort = cohort(
+        store,
+        owner,
+        field("projectPath")?,
+        field("sourceAttemptId")?,
+    )
+    .await?;
+    let coordinator = field("coordinatorId")?;
+    cohort
+        .rows
+        .retain(|row| row["request"]["coordinatorId"].as_str() == Some(coordinator));
+    let workers = dispatch(
+        &mut MyDayState,
+        "myday_evidence_worker_evidence",
+        &json!({"rows":cohort.rows,"busy":busy}),
+    )
+    .map_err(|_| integrity())?;
+    let Value::Array(workers) = workers else {
+        return Err(integrity());
+    };
+    Ok((workers, cohort.settled))
 }

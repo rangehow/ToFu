@@ -2,6 +2,7 @@
 
 pub mod detail;
 pub mod portable;
+pub mod reference;
 
 use std::collections::{HashMap, HashSet};
 

@@ -149,6 +149,21 @@ pub trait TaskExecutionPort: Send + Sync {
     /// returns the v4 `data` payload.
     fn start_task(&self, owner_user_id: i64, body: &Value) -> Result<Value, TaskExecutionFailure>;
 
+    /// Verify an owner's proposed GitHub credential through the resident outbound authority.
+    fn prepare_github_account(
+        &self,
+        _owner: i64,
+        _token: &str,
+        _plan: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "github_unavailable",
+            "GitHub unavailable",
+            "The resident GitHub account probe is unavailable.",
+        ))
+    }
+
     /// Wake the owner's registered outbox executors. The durable queue owns delivery.
     fn wake_channel_outbox(&self, _owner: i64) -> bool {
         false

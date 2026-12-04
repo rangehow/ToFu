@@ -84,8 +84,7 @@ impl GitHubVault {
         if account.credential != account.credential.to_ascii_lowercase() {
             return Ok(None);
         }
-        let managed_name = format!("channel.u{}.github.token", request.owner_id);
-        if account.credential != managed_name
+        if !github::is_managed_credential(request.owner_id, &account.credential)
             && (account.credential.starts_with("channel.")
                 || account.credential.starts_with("skill."))
         {
@@ -99,6 +98,12 @@ impl GitHubVault {
             })?;
         Ok(value
             .filter(|token| !token.is_empty() && !token.contains(char::is_whitespace))
+            .filter(|token| {
+                account
+                    .fingerprint
+                    .as_ref()
+                    .is_none_or(|expected| &github::token_fingerprint(token) == expected)
+            })
             .map(GitHubToken))
     }
 }
@@ -141,6 +146,7 @@ impl GitHubResponse {
 struct GitHubAccount {
     base: Url,
     credential: String,
+    fingerprint: Option<String>,
     uid: String,
 }
 
@@ -159,6 +165,9 @@ impl GitHubAccount {
         Some(Self {
             base,
             credential: credential.into(),
+            fingerprint: record["credential"]["verifiedFingerprint"]
+                .as_str()
+                .map(str::to_owned),
             uid: uid.into(),
         })
     }
@@ -608,9 +617,7 @@ impl GitHubOutbox {
                 github_user_id: &account.uid,
                 api_base_url: &account.base,
                 url: &url,
-                api_version: channels_contract()["x-github"]["apiVersion"]
-                    .as_str()
-                    .expect("GitHub API version"),
+                api_version: github::api_version(),
                 body,
             })?;
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {

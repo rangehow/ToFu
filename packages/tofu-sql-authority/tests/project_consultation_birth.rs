@@ -6,7 +6,7 @@ use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::ops::registry;
 
 #[test]
-fn project_consultation_birth_rolls_back_turn_if_the_receipt_cannot_commit() {
+fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     let directory = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
     let deadline = || Instant::now() + Duration::from_secs(10);
@@ -141,6 +141,108 @@ fn project_consultation_birth_rolls_back_turn_if_the_receipt_cannot_commit() {
     assert_eq!(count_turns(), 2);
     let replay = run("turn.create_pair", "atomic-birth", birth).unwrap();
     assert_eq!(replay["projectExecution"], created["projectExecution"]);
+    assert_eq!(count_turns(), 2);
+
+    let query = |operation: &str, payload: Value| {
+        backend
+            .query(|session| (registry()[operation].handler)(session, payload.as_object().unwrap()), deadline())
+            .unwrap()
+    };
+    let attempt_id = created["projectExecution"]["attemptId"].as_str().unwrap();
+    let task = format!("conversation-attempt:{attempt_id}");
+    let read_attempt = || {
+        query(
+            "turn.attempt.get",
+            json!({
+                "user_id":11,"attempt_id":attempt_id,"include_execution_config":true,
+            }),
+        )
+    };
+    let read_job = || query("worker_job.get", json!({"user_id":11,"task_id":task}));
+    assert!(read_attempt()["config"]["_projectConsultationV1"].is_string());
+    let mut queue = json!({
+        "user_id":11,"attempt_id":attempt_id,"project_assignment":"different",
+        "principal":{"kind":"user","subject_id":"11","owner_user_id":11,"tenant_id":null,"scopes":[]},
+    });
+    assert!(run("turn.attempt.dispatch_worker", "foreign-queue", queue.clone()).is_err());
+    assert!(read_job().is_null());
+    queue["project_assignment"] = json!("assignment");
+    let queued = run("turn.attempt.dispatch_worker", "queue", queue.clone()).unwrap();
+    assert_eq!(queued["attempt"]["taskId"], task);
+    assert_eq!(run("turn.attempt.dispatch_worker", "queue-retry", queue).unwrap()["job"]["taskId"], task);
+    let wall_now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let job = run(
+        "worker_job.claim_next",
+        "claim",
+        json!({
+            "worker_id":"consultation-worker","task_kinds":["conversation-attempt"],
+            "now_ms":wall_now_ms,"lease_ms":60_000,
+        }),
+    )
+    .unwrap();
+    assert_eq!(job["taskId"], task);
+    let mut start = json!({"user_id":11,"task_id":task,"attempt_id":attempt_id});
+    assert!(run("turn.attempt.start", "unfenced-entry", start.clone()).is_err());
+    start["worker_claim"] = json!({"worker_id":"consultation-worker","fencing_token":job["fencingToken"]});
+    let stop_key = format!("11:{:x}", Sha256::digest(b"lead"));
+    run(
+        "record.put",
+        "stop-coordinator",
+        json!({
+            "namespace":"project.dispatch.stop.v1","key":stop_key,"expected_version":0,
+            "value":{"owner":11,"conversationId":"lead","occurredAt":wall_now_ms as f64 / 1000.0},
+        }),
+    )
+    .unwrap();
+    assert!(run("turn.attempt.start", "stopped-entry", start.clone()).is_err());
+    assert_eq!(read_attempt()["status"], "pending");
+    assert!(read_grant()["value"]["modelAttempts"].is_null());
+    run(
+        "record.delete",
+        "remove-stop-fixture",
+        json!({
+            "namespace":"project.dispatch.stop.v1","key":stop_key,"expected_version":1,
+        }),
+    )
+    .unwrap();
+    // Storage must roll back the money intent when the subsequent Attempt
+    // transition fails in the same transaction.
+    sql("CREATE TRIGGER fail_paid_entry BEFORE UPDATE ON storage_generation_attempts WHEN NEW.status='running' BEGIN SELECT RAISE(ABORT, 'injected paid entry failure'); END");
+    assert!(run("turn.attempt.start", "atomic-entry", start.clone()).is_err());
+    assert_eq!(read_attempt()["status"], "pending");
+    assert!(read_grant()["value"]["modelAttempts"].is_null());
+    sql("DROP TRIGGER fail_paid_entry");
+
+    let entered = run("turn.attempt.start", "atomic-entry", start.clone()).unwrap();
+    let occurrence = &entered["projectModelReservation"]["event"];
+    assert_eq!(entered["status"], "running");
+    assert_eq!(entered["projectModelReservation"]["brief"], "Compare both choices");
+    assert_eq!(occurrence["phase"], "dispatch_intent");
+    assert_eq!(occurrence["reserved_tokens"], 800);
+    assert_eq!(occurrence["attempt_ordinal"], 1);
+    let stored = read_grant();
+    assert_eq!(stored["value"]["modelAttempts"], json!([occurrence]));
+    let second_start = run("turn.attempt.start", "duplicate-entry", start).unwrap();
+    assert!(second_start["projectModelReservation"].is_null());
+    assert_eq!(read_grant()["value"]["modelAttempts"], json!([occurrence]));
+
+    let mut settled = stored["value"].clone();
+    settled["modelAttempts"][0]["phase"] = json!("settled");
+    settled["modelAttempts"][0]["usage_complete"] = json!(true);
+    settled["modelAttempts"][0]["reported_tokens"] = json!(16);
+    settled["modelAttempts"][0]["account_observed_tokens"] = json!(16);
+    let patch = json!({
+        "user_id":11,"project_path":project,
+        "changes":[{"collection":"assignments","id":"assignment",
+            "expected_version":stored["version"],"value":settled}],
+    });
+    sql("CREATE TRIGGER fail_paid_settlement BEFORE UPDATE ON storage_records WHEN NEW.record_key LIKE '%:assignments:%' BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END");
+    assert!(run("project.dispatch.commit", "settle-usage", patch.clone()).is_err());
+    assert_eq!(read_grant()["value"]["modelAttempts"], json!([occurrence]));
+    sql("DROP TRIGGER fail_paid_settlement");
+    let result = run("project.dispatch.commit", "settle-usage", patch.clone()).unwrap();
+    assert_eq!(run("project.dispatch.commit", "settle-usage", patch).unwrap(), result);
+    assert_eq!(read_grant()["value"]["modelAttempts"], settled["modelAttempts"]);
     assert_eq!(count_turns(), 2);
     backend.close();
 }

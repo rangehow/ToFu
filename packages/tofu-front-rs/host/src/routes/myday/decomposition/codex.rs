@@ -641,6 +641,12 @@ mod tests {
             "expire":now_seconds() + 1800.0,"access_token":TOKEN,
         });
         std::fs::write(&local_token, token.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local_token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(read_owned_codex_login(config.path(), 7, "team", None, now_seconds()).is_some());
         let legacy = match super::super::authorized_text_target(
             &store,
             config.path(),

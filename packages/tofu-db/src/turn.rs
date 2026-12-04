@@ -224,7 +224,9 @@ pub struct CreatePairQueueBinding {
 
 #[derive(Clone, Debug)]
 pub struct CreatePairRequest {
+    pub(crate) require_new_conversation: bool,
     pub dispatch_worker: bool,
+    pub dispatch_principal: Option<(Value, String)>,
     pub(crate) project_birth: Option<project_birth::Request>,
     pub conversation_id: String,
     pub command_id: String,
@@ -5405,6 +5407,11 @@ pub(crate) fn create_pair(
     )? {
         return encode_response(&json!({"aborted": true}));
     }
+    if request.require_new_conversation
+        && crate::conversation_header::active_exists(database, transaction, &request.conversation_id)?
+    {
+        return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+    }
     crate::conversation_header::ensure_for_turn(
         database,
         transaction,
@@ -5802,6 +5809,11 @@ pub(crate) fn create_pair(
     )?;
     let (public_output_attempt, output_raw, revision) = if request.dispatch_worker {
         let owner = transaction.owner_user_id();
+        let (principal, tenant_label) = request.dispatch_principal.clone().unwrap_or_else(|| (
+            json!({"kind": "user", "subject_id": format!("user:{owner}"),
+                "owner_user_id": owner, "tenant_id": null, "scopes": []}),
+            String::new(),
+        ));
         let dispatched = attempt_dispatch_worker(
             database,
             transaction,
@@ -5809,11 +5821,8 @@ pub(crate) fn create_pair(
                 attempt_id: request.output_attempt_id.clone(),
                 user_id: owner,
                 project_assignment: None,
-                principal: json!({
-                    "kind": "user", "subject_id": format!("user:{owner}"),
-                    "owner_user_id": owner, "tenant_id": null, "scopes": [],
-                }),
-                tenant_label: String::new(),
+                principal,
+                tenant_label,
                 priority: 100,
                 now_ms: request.committed_at_ms,
             },

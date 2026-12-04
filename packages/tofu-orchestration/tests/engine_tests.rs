@@ -129,6 +129,65 @@ fn native_control_flow_executes_inline_subflows_and_preserves_the_definition() {
 }
 
 #[test]
+fn tool_free_role_plan_resolves_the_authored_model_and_preserves_seed_and_objective() {
+    let role = json!({
+        "id":"summarize","type":"role","role":"general",
+        "params":{"objective":"Summarize the draft","model_override":"gpt-4.1","tools":[]}
+    });
+    let definition = json!({
+        "name":"Summarize a draft",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Seed draft"}},
+            role,
+            {"id":"checkpoint","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"summarize"},{"from":"summarize","to":"checkpoint"},
+            {"from":"checkpoint","to":"stop"}]
+    });
+    let plan = engine_runtime::plan_text_role_flow(&definition, "Owner's draft").unwrap();
+    assert_eq!(plan.inspection["ok"], true);
+    assert_eq!(plan.definition["nodes"][1]["id"], "summarize");
+    assert_eq!(plan.node["id"], "summarize");
+    assert_eq!(plan.model_route["resolved_model"], "gpt-4.1");
+    assert_eq!(plan.model_route["kind"], "selected");
+    assert_eq!(plan.objective, "Summarize the draft");
+    assert_eq!(plan.input_context, "Owner's draft");
+    assert_eq!(plan.start_event["type"], "flow_start");
+    assert_eq!(
+        engine_runtime::plan_text_role_flow(&definition, "").unwrap().input_context,
+        "Seed draft"
+    );
+    assert!(matches!(
+        engine_runtime::execute_control_flow(&definition, "Owner's draft"),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
+
+    let refusal = |flow| assert!(matches!(
+        engine_runtime::plan_text_role_flow(&flow, "Owner's draft"),
+        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+    ));
+    for (field, value) in [
+        ("tools", json!(null)),
+        ("tools", json!(["write_file"])),
+        ("model_override", json!(null)),
+        ("isolation", json!("shared-context")),
+        ("emits", json!("user")),
+    ] {
+        let mut unsupported = definition.clone();
+        unsupported["nodes"][1]["params"][field] = value;
+        refusal(unsupported);
+    }
+    let mut verifier = definition.clone();
+    verifier["nodes"][1]["role"] = json!("reviewer");
+    refusal(verifier);
+    let mut two_roles = definition;
+    two_roles["nodes"][2] = role;
+    two_roles["nodes"][2]["id"] = json!("checkpoint");
+    refusal(two_roles);
+}
+
+#[test]
 fn builtin_definitions_validate_layout_and_compile_plan() {
     let auto = specs::build_autopilot_definition("Autopilot", 40, "worker", "standard", "standard");
     assert!(graph::has_definition_layout(&auto));

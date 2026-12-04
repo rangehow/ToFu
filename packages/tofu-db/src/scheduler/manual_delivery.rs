@@ -83,8 +83,10 @@ pub(super) fn deliver(
     let command = &delivery.command;
     let id = || uuid::Uuid::new_v4().to_string();
     let pair = crate::turn::CreatePairRequest {
+        require_new_conversation: false,
         project_birth: None,
         dispatch_worker: true,
+        dispatch_principal: None,
         conversation_id: conversation.clone(),
         command_id: command.clone(),
         dispatch_mode: "conversation_executor".into(),

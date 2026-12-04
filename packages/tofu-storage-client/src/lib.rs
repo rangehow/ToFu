@@ -39,14 +39,15 @@ mod python;
 pub mod redaction;
 pub mod semantics;
 mod session;
+mod sql_session;
 mod timed_lock;
 
 pub use cancel::Cancellation;
 pub use client::{
-    ClientConfig, RetryNotice, RuntimeRecovery, StorageObserver, StorageV2Client, WriteRedactor,
+    ClientConfig, RetryNotice, RuntimeRecovery, StorageBackend, StorageObserver, StorageV2Client, WriteRedactor,
     SLOW_RPC_WARN,
 };
-pub use connection_file::read_connection_file;
+pub use connection_file::{read_connection_file, read_connection_file_for_owner};
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::ModelRoutingKnownSecrets;
 pub use policy::{

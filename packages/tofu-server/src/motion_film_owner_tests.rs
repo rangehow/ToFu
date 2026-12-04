@@ -29,7 +29,7 @@ fn exact_inline_resubmissions_reuse_only_a_live_attempt_in_the_same_scope() {
         phase: Mutex::new(Phase::Rendering),
         initial_phase: "render",
     });
-    let (finish, waiting) = std::sync::mpsc::channel();
+    let (finish, waiting) = std::sync::mpsc::channel::<()>();
     runtime
         .spawn(task, move |_| {
             let _ = waiting.recv();

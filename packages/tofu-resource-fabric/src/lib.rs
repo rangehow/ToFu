@@ -40,6 +40,7 @@ pub mod network;
 pub mod oci_service;
 pub mod path;
 pub mod placement;
+pub mod placement_advice;
 pub mod policy;
 pub mod receipt;
 pub mod registered;

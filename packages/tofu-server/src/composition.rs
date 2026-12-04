@@ -75,7 +75,7 @@ fn native_execution(
         .unwrap_or_else(|| PathBuf::from("."));
     let engine_config = NativeEngineConfig {
         data_root,
-        storage_client,
+        storage_client: storage_client.clone(),
         default_provider_base_url: std::env::var("TOFU_NATIVE_PROVIDER_BASE_URL")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -99,7 +99,8 @@ fn native_execution(
         launcher,
         Arc::new(NullEventSink),
     ));
-    let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates);
+    let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates)
+        .with_compaction_storage(storage_client);
     let execution = Arc::new(match resident_control {
         Some(path) => execution.with_resident_control(path),
         None => execution,

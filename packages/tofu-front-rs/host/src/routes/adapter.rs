@@ -423,7 +423,13 @@ async fn retire_adapter_catalog(
     }
 
     let mut candidate = document.clone();
-    tofu_model_routing::providers::remove_provider_accesses(&mut candidate, provider_id, &selected);
+    let retired_secrets: BTreeSet<_> = tofu_model_routing::providers::remove_provider_accesses(
+        &mut candidate,
+        provider_id,
+        &selected,
+    )
+    .into_iter()
+    .collect();
     let next = revision.checked_add(1).ok_or_else(invalid)?;
     candidate.insert("revision".into(), next.into());
     let nonce = super::random_hex(16)
@@ -441,6 +447,17 @@ async fn retire_adapter_catalog(
         .await?;
     if reply["revision"] != next {
         return Err(invalid());
+    }
+    for (index, secret_reference) in retired_secrets.into_iter().enumerate() {
+        let payload =
+            json!({"owner_user_id":owner, "tenant_id":tenant, "secret_reference":secret_reference});
+        let _ = routes
+            .command(
+                "model_routing.secret.delete",
+                payload.as_object().unwrap().clone(),
+                Some(format!("adapter-stop-secret:{owner}:{nonce}:{index}")),
+            )
+            .await;
     }
     routes.notify_model_routing_changed(owner);
     Ok(())

@@ -621,6 +621,149 @@ fn desktop_sqlite_mints_an_owned_bridge_token_once() {
     json_response(&desktop_poll(server.address, token, "mint-fixture"), 401);
 }
 
+#[test]
+fn adapter_stop_leaves_neighbor_routing_and_clears_its_catalog_in_sqlite() {
+    let root = scratch("adapter-stop-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        |_, _| {},
+    );
+    let node = "adapter-node";
+    let code = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            None,
+            "{}",
+        ),
+        201,
+    );
+    let paired = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/desktop/pair",
+            None,
+            &json!({"code":code["data"]["code"], "node_id":node}).to_string(),
+        ),
+        201,
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/desktop/nodes/{node}/confirm"),
+            None,
+            "{}",
+        ),
+        200,
+    );
+    let policy = sidecar.query_fixture(
+        "record.get",
+        json!({
+            "namespace":"desktop.device_policy.v1", "key":"1",
+        }),
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "PUT",
+            &format!("/api/v4/devices/{node}/ceiling"),
+            None,
+            &json!({"tiers":{"egress":true}, "expected_revision":policy["version"]}).to_string(),
+        ),
+        200,
+    );
+    let revision = sidecar.seed("model_routing.commit", json!({
+        "owner_user_id":1,"tenant_id":"","expected_revision":0,"updated_at":1.0,
+        "document":{
+            "contract_version":"tofu.model-routing/v2","revision":1,
+            "creators":[],"models":[],"offerings":[],"deployments":[],"credentials":[],
+            "providers":[{"provider_id":"adapter_adapter-","name":"Adapter","scope":"owner","brand":"adapter"}],
+            "provider_accesses":[
+                {"provider_id":"adapter_adapter-","provider_access_id":"adapter-a","enabled":true},
+                {"provider_id":"adapter_adapter-","provider_access_id":"adapter-b","enabled":true}
+            ],
+            "connections":[
+                {"provider_access_id":"adapter-a","connection_id":"a","adapter":{"agent_id":node}},
+                {"provider_access_id":"adapter-b","connection_id":"b","adapter":{"agent_id":"adapter-neighbor"}}
+            ]
+        }
+    }), "adapter-stop-catalog-fixture");
+    assert_eq!(revision["revision"], 1);
+
+    let token = paired["data"]["token"].as_str().unwrap();
+    let poll = |results| {
+        let frame = json!({
+            "agent":{"agent_id":node,"protocol_version":3,"execution_slots":1,
+                "capabilities":{"egress":true},"active_command_ids":[]},
+            "results":results,"streams":[],
+        });
+        json_response(&desktop_frame(server.address, token, frame), 200)
+    };
+    assert_eq!(poll(json!([]))["commands"], json!([]));
+    let address = server.address;
+    let stop = thread::spawn(move || {
+        request_with_body(
+            address,
+            "POST",
+            "/api/v4/adapter/stop",
+            None,
+            r#"{"agent_id":"adapter-node"}"#,
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let command = loop {
+        let response = poll(json!([]));
+        if let Some(command) = response["commands"]
+            .as_array()
+            .and_then(|commands| commands.first())
+        {
+            break command.clone();
+        }
+        assert!(
+            !stop.is_finished(),
+            "adapter stop finished before reaching the node"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "adapter stop did not reach the node"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(command["type"], "adapter_stop");
+    poll(json!([{"id":command["id"],"error":null,"result":{
+        "installed":true,"running":false,"active":false,
+    }}]));
+    let stopped = json_response(&stop.join().unwrap(), 200);
+    assert_eq!(stopped["data"]["running"], false);
+
+    let after = sidecar.query_fixture(
+        "model_routing.get",
+        json!({"owner_user_id":1,"tenant_id":""}),
+    );
+    assert_eq!(after["revision"], 2);
+    assert_eq!(
+        after["document"]["provider_accesses"][0]["provider_access_id"],
+        "adapter-b"
+    );
+    assert_eq!(
+        after["document"]["provider_accesses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        after["document"]["connections"][0]["adapter"]["agent_id"],
+        "adapter-neighbor"
+    );
+}
+
 fn verify_paired_revocation(
     server: &RunningServer,
     before_revoke: impl Fn(&str, &str, &str),
@@ -698,13 +841,16 @@ fn verify_paired_revocation(
 }
 
 fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {
+    desktop_frame(address, token, json!({"agent":{"agent_id":node,"protocol_version":3,
+        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]}))
+}
+
+fn desktop_frame(address: SocketAddr, token: &str, frame: Value) -> String {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let frame = json!({"agent":{"agent_id":node,"protocol_version":3,
-        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]})
-    .to_string();
+    let frame = frame.to_string();
     write!(
         stream,
         "POST /api/desktop/poll HTTP/1.1\r\nHost: test\r\nX-Bridge-Secret: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",

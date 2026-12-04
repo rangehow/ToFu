@@ -1692,7 +1692,7 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
 // ── 4. Knowledge domain (4 endpoints) ────────────────────────────────
 
 #[tokio::test]
-async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthrough() {
+async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     let tmp = TempDir::new("knowledge");
     let data_dir = tmp.path().join("data");
     let asset_dir = data_dir.join("knowledge-files").join("1").join("assets");
@@ -1869,7 +1869,7 @@ async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthro
 
     assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // ?thumbnail=1 falls through cleanly to upstream Python Pillow resizer
+    // The native preview URL serves the same original bytes.
     let thumb = send_http(
         host.addr,
         "GET",
@@ -1879,8 +1879,11 @@ async fn knowledge_routes_cover_catalog_activity_content_raw_assets_and_fallthro
     )
     .await;
     assert_eq!(thumb.status, 200);
-    assert_eq!(thumb.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(thumb.body, raw_png);
+    assert_eq!(thumb.header("content-type"), Some("image/png"));
+    assert_eq!(thumb.header("cache-control"), Some("private, no-store"));
+    assert_eq!(thumb.header("x-proxied-by"), None);
+    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 5. Billing domain (4 endpoints) ──────────────────────────────────

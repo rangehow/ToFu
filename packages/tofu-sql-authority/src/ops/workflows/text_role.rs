@@ -304,3 +304,109 @@ fn append_graph_events(session: &Session<'_>, run_id: &str, owner: i64, events: 
     }
     Ok(())
 }
+
+pub(crate) fn owned_checkpoint(session: &Session<'_>, task_id: &str, owner: i64) -> OpResult<Value> {
+    let query = json!({"key":task_id,"user_id":owner,"include_metadata":true,"include_terminal_payload":false});
+    records::task_results_replay_get(session, query.as_object().expect("role result scope"))
+}
+
+pub(super) fn progress(session: &Session<'_>, run_id: &str, owner: i64, tenant: &str, body: &Value) -> OpResult<Value> {
+    use crate::ops::core::events;
+    use crate::payload::integer;
+
+    if !body.as_object().is_some_and(|body| body.len() == 3) {
+        return protocol("Invalid orchestration role progress");
+    }
+    let row = session.fetch_one_for_update(
+        "SELECT status FROM orchestration_runs WHERE id=? AND user_id=? AND tenant_id=?",
+        &crate::params![run_id, owner, tenant],
+    )?;
+    if !row.is_some_and(|row| row.text("status") == "running") {
+        return fail("database_conflict", "Orchestration role is no longer running");
+    }
+    let (task_id, checkpoint) = publication(session, run_id, owner, tenant, body, true)?;
+    if checkpoint["status"] != "running" {
+        return fail("database_conflict", "Orchestration role no longer accepts progress");
+    }
+    let node_id = &checkpoint["metadata"]["orchestrationTextRole"]["nodeId"];
+    let Some(rows) = body["events"].as_array().filter(|rows| !rows.is_empty()) else {
+        return protocol("Orchestration role progress requires task events");
+    };
+    let read_scope = json!({"task_id":task_id,"user_id":owner});
+    let bounds = events::event_bounds(session, read_scope.as_object().expect("role stream scope"))?;
+    let mut frontier = bounds["next_cursor"]
+        .as_i64()
+        .filter(|cursor| *cursor >= 2)
+        .ok_or_else(|| crate::error::StorageError::protocol("Orchestration task start is missing"))?;
+    let mut frames = Vec::with_capacity(rows.len());
+    let mut graph = Vec::new();
+    for row in rows {
+        let Some(fields) = row.as_object().filter(|fields| fields.len() == 3) else {
+            return protocol("Invalid orchestration role progress frame");
+        };
+        let sequence = integer(fields, "sequence", None, Some(2), None)?;
+        let event = &row["event"];
+        let Some(kind) = event["type"]
+            .as_str()
+            .filter(|kind| !kind.is_empty() && !matches!(*kind, "start" | "done" | "error" | "aborted"))
+        else {
+            return protocol("Invalid orchestration role progress event");
+        };
+        let Some(projected) = row["projected"].as_array() else {
+            return protocol("Missing orchestration role progress projection");
+        };
+        if event["taskId"] != task_id
+            || event["seq"] != sequence
+            || sequence > frontier
+            || !valid_projection(event, kind, node_id, projected)
+        {
+            return protocol("Orchestration role progress differs from its task event");
+        }
+        let append = json!({"task_id":task_id,"user_id":owner,"sequence":sequence,"event":event});
+        let written =
+            events::append_orchestration_role_event(session, append.as_object().expect("role progress event"))?;
+        if written["inserted"] == true {
+            if sequence != frontier {
+                return fail("database_conflict", "Orchestration role task cursor changed");
+            }
+            frontier = frontier
+                .checked_add(1)
+                .ok_or_else(|| crate::error::StorageError::protocol("Orchestration task cursor overflow"))?;
+            graph.extend(projected.iter().cloned());
+        }
+        frames.push(written);
+    }
+    if !graph.is_empty() {
+        append_graph_events(session, run_id, owner, &graph)?;
+        session.execute(
+            "UPDATE orchestration_runs SET updated_at=? WHERE id=? AND user_id=? AND tenant_id=''",
+            &crate::params![super::now_ms(), run_id, owner],
+        )?;
+    }
+    Ok(json!({"results":frames}))
+}
+
+fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value]) -> bool {
+    if projected.iter().any(|projection| projection["node_id"] != *node_id) {
+        return false;
+    }
+    match kind {
+        "round_start" | "round_end" | "delta_reset" | "retry_reset" => {
+            matches!(projected, [row] if row["type"] == "step_event" && row["event"] == *event)
+        }
+        "phase" => matches!(projected, [row] if row["type"] == "step_phase"
+            && row["phase"].as_str() == Some(event["phase"].as_str().filter(|phase| !phase.is_empty()).unwrap_or("working"))
+            && row["detail"] == event["detail"].as_str().unwrap_or_default()),
+        "delta" => {
+            let fields = ["thinking", "content"]
+                .into_iter()
+                .filter(|field| event[*field].as_str().is_some_and(|text| !text.is_empty()));
+            let mirrored = projected.iter().map(|row| {
+                let field = row["kind"].as_str()?;
+                (row["type"] == "step_delta" && row["chunk"] == event[field]).then_some(field)
+            });
+            fields.map(Some).eq(mirrored)
+        }
+        _ => projected.is_empty(),
+    }
+}

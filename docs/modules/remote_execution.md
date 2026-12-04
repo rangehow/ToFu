@@ -1028,7 +1028,7 @@ transaction, preserving a pointer that already names another wait. The Settings
 → Devices list left the UI with computer control on 2026-11-17. Deleting
 a conversation cancels its pending waits; restoring it does not revive them.
 Nothing is polled and nothing expires; closed records stay as owner history.
-The native SQLite owner operation, `record.put` with
+On SQLite and TofuDB, the native owner operation `record.put` with
 `device_wait_registration`, verifies the current conversation attempt and
 its live resident worker claim in the same transaction that writes the wait
 and its pending pointer. It handles active registered device IDs in ordinary

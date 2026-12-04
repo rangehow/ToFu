@@ -1,6 +1,6 @@
 //! Owner-scoped storage records behind the public desktop wait endpoints.
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 pub const WAITS: &str = "desktop.device_wait.v1";
 pub const PENDING: &str = "desktop.device_wait.pending.v1";
@@ -125,7 +125,7 @@ pub fn sqlite_kind(
 /// a wait. The owner and the continuation configuration come from storage.
 pub const REGISTER: &str = "device_wait_registration";
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Registration {
     pub conversation_id: String,
@@ -162,5 +162,146 @@ impl Registration {
             && (1..=2000).contains(&request.reason.chars().count())
             && !request.reason.trim().is_empty())
         .then_some(request)
+    }
+}
+
+/// Record reads and version comparisons belong to the selected storage
+/// authority. Execute the entire transition in that authority's transaction.
+pub enum RegistrationRecord<'a> {
+    Get(&'static str, &'a str),
+    Put(&'static str, &'a str, &'a Value, u64),
+}
+
+pub enum RegistrationRejection {
+    Forbidden(&'static str),
+    Invalid(&'static str),
+    Integrity(&'static str),
+}
+
+impl Registration {
+    pub fn permits_conversation(&self, settings: &Map<String, Value>, config: &Value) -> bool {
+        settings
+            .get("desktopEnabled")
+            .is_some_and(|value| value == true)
+            && !self.conversation_id.starts_with("worker-")
+            && !self.conversation_id.starts_with("coordinator-")
+            && [
+                "projectRole",
+                "conversationRole",
+                "workerBinding",
+                "workerId",
+                "coordinatorId",
+                "project_remote",
+            ]
+            .iter()
+            .all(|key| settings.get(*key).is_none_or(Value::is_null))
+            && config["_projectDispatchAdmission"].is_null()
+            && config["project_remote"].is_null()
+    }
+
+    pub fn known_agent(&self) -> Result<&str, RegistrationRejection> {
+        self.device["agentId"]
+            .as_str()
+            .ok_or(RegistrationRejection::Forbidden(
+                "Native desktop wait requires a registered desktop device",
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply<E>(
+        &self,
+        owner: u64,
+        config: &Value,
+        known_device_key: &str,
+        created_at: u64,
+        new_wait_id: impl FnOnce() -> String,
+        mut record: impl FnMut(RegistrationRecord<'_>) -> Result<Value, E>,
+        fail: impl Fn(RegistrationRejection) -> E,
+    ) -> Result<Value, E> {
+        use RegistrationRecord::{Get, Put};
+        use RegistrationRejection::{Forbidden, Integrity, Invalid};
+
+        let agent_id = self.known_agent().map_err(&fail)?;
+        if self.device["key"] != known_device_key {
+            return Err(fail(Invalid(
+                "Desktop wait key does not match the device ID",
+            )));
+        }
+        let node = record(Get(
+            crate::desktop_pairing::NODES,
+            &format!("{owner}:{agent_id}"),
+        ))?;
+        if node["value"]["owner"] != owner
+            || node["value"]["nodeId"] != agent_id
+            || node["value"]["state"] != "active"
+        {
+            return Err(fail(Forbidden(
+                "Native desktop wait requires an owned active desktop registration",
+            )));
+        }
+        let conversation_id = json!(self.conversation_id);
+        let pointer_key = pending_key(owner, &self.device["key"], &conversation_id)
+            .ok_or_else(|| fail(Invalid("Invalid desktop wait pending key")))?;
+        let pointer = record(Get(PENDING, &pointer_key))?;
+        let pointer_version = if pointer.is_null() {
+            0
+        } else {
+            if !record_matches(owner, PENDING, &pointer_key, &pointer["value"]) {
+                return Err(fail(Integrity(
+                    "Desktop wait pointer does not match its registration",
+                )));
+            }
+            pointer["version"]
+                .as_u64()
+                .filter(|version| *version > 0)
+                .ok_or_else(|| fail(Integrity("Desktop wait pointer version is missing")))?
+        };
+        let mut legacy_wait_id = None;
+        if let Some(wait_id) = pointer["value"]["waitId"].as_str() {
+            let key = format!("{owner}:{wait_id}");
+            let row = record(Get(WAITS, &key))?;
+            let value = &row["value"];
+            if row.is_null() {
+                // A pre-native writer could have committed the pointer first.
+                legacy_wait_id = Some(wait_id.to_owned());
+            } else {
+                if !record_matches(owner, WAITS, &key, value)
+                    || value["conversationId"] != conversation_id
+                    || value["device"]["key"] != self.device["key"]
+                    || value["device"]["agentId"] != agent_id
+                {
+                    return Err(fail(Integrity(
+                        "Desktop wait pointer points to a different registration",
+                    )));
+                }
+                if value["state"] == "pending" {
+                    return Ok(json!({"wait":value,"created":false}));
+                }
+            }
+        }
+        let wait_id = legacy_wait_id.unwrap_or_else(new_wait_id);
+        let wait = json!({
+            "version":1,"owner":owner,"waitId":wait_id,"state":"pending","conversationId":conversation_id,
+            "device":self.device,"reason":self.reason,"createdAt":created_at,
+            "source":{"taskId":format!("conversation-attempt:{}", self.attempt_id),"turnId":self.turn_id},
+            "wake":{
+                "toolsConfig":crate::continuation_policy::extract_continuation_tools_config(config),
+                "overrides":{"desktopEnabled":true,"schedulerEnabled":config["schedulerEnabled"] == true},
+            },
+            "delivery":null,"closedAt":null,"closeReason":null,
+        });
+        record(Put(WAITS, &format!("{owner}:{wait_id}"), &wait, 0))?;
+        if pointer["value"]["waitId"] != wait_id {
+            record(Put(
+                PENDING,
+                &pointer_key,
+                &json!({
+                    "version":1,"owner":owner,"waitId":wait_id,"conversationId":conversation_id,
+                    "deviceKey":wait["device"]["key"],
+                }),
+                pointer_version,
+            ))?;
+        }
+        Ok(json!({"wait":wait,"created":true}))
     }
 }

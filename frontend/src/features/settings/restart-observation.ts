@@ -69,6 +69,7 @@ export function projectRestartHealth(payload: unknown, previousBootId: string | 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { kind: 'unavailable' };
   const info = payload as Record<string, unknown>;
   if (!info.ok) return { kind: 'unavailable' };
+  if (previousBootId && (typeof info.bootId !== 'string' || !info.bootId)) return { kind: 'unavailable' };
   if (previousBootId && info.bootId === previousBootId) return { kind: 'old' };
   const boot = info.boot as RestartBoot | undefined;
   if (boot && typeof boot.status === 'string' && boot.status !== 'ready') {

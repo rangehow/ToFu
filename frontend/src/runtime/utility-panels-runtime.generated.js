@@ -1149,12 +1149,8 @@ var _restartVisibilityHandler = null;
 // declares success when health returns a DIFFERENT bootId — so the OLD process
 // still answering during the drain window is never mistaken for a done restart.
 var _restartPreBootId = null;
-// The server's codeFingerprint.digest captured BEFORE the restart. After the
-// re-exec, the fresh process recomputes it from the source it actually loaded
-// (HEAD + uncommitted tracked edits). Comparing pre vs post lets us tell the
-// operator not just "a new process answered" (bootId) but whether that process
-// loaded DIFFERENT source — i.e. whether their edits are actually live. null
-// when the server can't produce one (non-git deploy) → degrade to bootId only.
+// Compare the runtime identity before and after replacement. A changed bootId
+// alone only proves that a new process is answering.
 var _restartPreFingerprint = null;
 // True from the moment a restart is kicked off until readiness or a latched
 // failure. Single source of truth that the dialog-render paths consult so they
@@ -1181,6 +1177,7 @@ function _restartSetControlsBusy(busy) {
 
 var _restartPreparationStop = null;
 var _restartPreparationSnapshot = null;
+var _restartOutcomeApprovalId = null;
 
 function _restartObservePreparation(approvalId) {
   if (_restartPreparationStop) _restartPreparationStop();
@@ -1543,10 +1540,11 @@ function _restartSucceed(version, info) {
   // checkout, or the diff was reverted). 'changed' confirms edits are live.
   const verdict = _restartCodeVerdict(info);
   if (verdict === 'unchanged') {
-    showToast('⚠️', t('update.codeUnchangedTitle'), t('update.codeUnchangedHint'), 8000);
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new process but source unchanged (edits not applied?)', 'warning');
+    const hint = info.codeFingerprint.kind === 'executable' ? '' : t('update.codeUnchangedHint');
+    showToast('⚠️', t('update.codeUnchangedTitle'), hint, 8000);
+    if (typeof debugLog === 'function') debugLog('[Update] restart: new process with the same runtime fingerprint', 'warning');
   } else if (verdict === 'changed') {
-    if (typeof debugLog === 'function') debugLog('[Update] restart: new source loaded (edits are live)', 'success');
+    if (typeof debugLog === 'function') debugLog('[Update] restart: runtime fingerprint changed', 'success');
   }
   // A user may have drafted or attached content during recovery. Applying
   // the new browser bundle is explicit so readiness never destroys that work.
@@ -1587,6 +1585,7 @@ async function restartServer(opts) {
   // poll loop or reset the progress timeline.
   if (_restartActive) return;
   _restartBeginExperience();
+  _restartOutcomeApprovalId = null;
 
   // Human-approval gate (): a restart POST without an
   // approvalId only REGISTERS a pending request (202). The human's click on
@@ -1606,6 +1605,7 @@ async function restartServer(opts) {
     if (_approvalId) payload.approvalId = _approvalId;
     if (_approvalId) {
       _sentExecutableRequest = true;
+      _restartOutcomeApprovalId = _approvalId;
       _restartObservePreparation(_approvalId);
     }
     const r = await Api.update.restart(payload, { timeout: _RESTART_PREPARE_TIMEOUT_MS });
@@ -1613,6 +1613,12 @@ async function restartServer(opts) {
       _approvalId = r.pendingApproval.id;
       await Api.update.decideLifecycleApproval(_approvalId, true);
       return _requestRestart(forceFlag);
+    }
+    if (r && typeof r.previousBootId === 'string' && r.previousBootId) {
+      _restartPreBootId = r.previousBootId;
+    }
+    if (!r || (r.restartAccepted !== true && r.restarting !== true && r.acknowledgementUnknown !== true)) {
+      throw { status: 502, message: t('update.errUnknown') };
     }
     return r;
   }
@@ -1628,24 +1634,25 @@ async function restartServer(opts) {
   try {
     const pre = await Api.health.info({ timeout: 4000 });
     if (pre && pre.bootProfile) _restartPreBootProfile = pre.bootProfile;
-    if (pre && pre.boot && pre.boot.status !== 'ready') {
+    const current = projectRestartHealth(pre, null);
+    if (current.kind === 'booting' || current.kind === 'failed') {
       _restartPreBootId = null;
-      if (pre.boot.status === 'failed') {
+      if (current.kind === 'failed') {
         try {
           await Api.health.retryBoot({ timeout: 4000 });
         } catch (error) {
-          _restartFailBoot({ ...pre.boot, error: _restartErrorMessage(error).detail });
+          _restartFailBoot({ ...current.boot, error: _restartErrorMessage(error).detail });
           return;
         }
       }
-      _restartObservedBoot = pre.boot;
+      _restartObservedBoot = current.boot;
       _restartMarkAccepted('observing-current-boot');
       await _restartCheckHealth();
       return;
     }
     if (pre && pre.bootId) _restartPreBootId = pre.bootId;
     if (pre && pre.codeFingerprint && pre.codeFingerprint.digest) {
-      _restartPreFingerprint = pre.codeFingerprint.digest;
+      _restartPreFingerprint = pre.codeFingerprint;
     }
   } catch (e) {
     _restartPreBootId = null;
@@ -1660,8 +1667,8 @@ async function restartServer(opts) {
   // retry WITH force. This replaces the old blind generic pre-flight confirm
   // (so there is no double-confirm) and never silently kills sibling tasks.
   try {
-    await _requestRestart(false);
-    _restartMarkAccepted('acknowledged');
+    const receipt = await _requestRestart(false);
+    _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'acknowledged');
     return;
   } catch (e) {
     if (e && e.status === 409 && e.body && e.body.needsForce) {
@@ -1678,8 +1685,9 @@ async function restartServer(opts) {
         _restartCancelPreparation();
         return;
       }
+      let receipt;
       try {
-        await _requestRestart(true);
+        receipt = await _requestRestart(true);
       } catch (e2) {
         if (e2 && Number(e2.status) > 0) {
           if (typeof debugLog === 'function') debugLog('[Update] forced restart refused: HTTP ' + e2.status + ' ' + (e2 && e2.message), 'warning');
@@ -1694,7 +1702,7 @@ async function restartServer(opts) {
         _restartMarkAccepted('acknowledgement-lost');
         return;
       }
-      _restartMarkAccepted('forced-acknowledged');
+      _restartMarkAccepted(receipt.acknowledgementUnknown ? 'acknowledgement-lost' : 'forced-acknowledged');
       return;
     }
     if (e && e.status === 503 && e.body
@@ -1855,6 +1863,21 @@ async function _restartCheckHealth() {
   let info = null;
   try {
     info = await Api.health.info({ timeout: 4000 });
+    if (_restartOutcomeApprovalId && info && (!_restartPreBootId || info.bootId === _restartPreBootId)) {
+      let status;
+      try {
+        status = await Api.update.getLifecycleApproval(_restartOutcomeApprovalId, { timeout: 4000 });
+      } catch (_e) { /* The worker can disappear while the restart is in flight. */ }
+      if (attemptGeneration === _restartAttemptGeneration && !_restartDone && status && status.record) {
+        if (status.record.restartFailure) {
+          _restartFailBeforeStart({ message: status.record.restartFailure }, true);
+          return;
+        }
+        if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
+          _restartPreBootId = status.record.previousBootId;
+        }
+      }
+    }
   } catch (e) {
     // A boot-gated 503 still carries the live phase projection in its body;
     // keep it so the card advances instead of freezing at the bind band.
@@ -1869,7 +1892,7 @@ async function _restartCheckHealth() {
   }
   if (_restartDone || attemptGeneration !== _restartAttemptGeneration) return;
   const verdict = projectRestartHealth(info, _restartPreBootId);
-  if (verdict.kind === 'ready') {
+  if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
     _restartSucceed(info.version || '', info);
     return;
   }
@@ -1894,17 +1917,11 @@ async function _restartCheckHealth() {
     _RESTART_SLOW_AFTER_S));
 }
 
-/** Classify whether the restarted process loaded DIFFERENT source than the
- *  pre-restart one, using the code fingerprint. Returns:
- *    'changed'   — post digest differs from pre → the operator's edits are live
- *    'unchanged' — identical digest → a new process, but same source as before
- *    null        — indeterminate (no pre/post digest; non-git deploy or old build)
- *  Only a confident 'changed'/'unchanged' is surfaced; null stays silent so we
- *  never make a claim the fingerprint can't support. */
+/** Compare fingerprints produced by the same runtime identity scheme. */
 function _restartCodeVerdict(info) {
-  const post = info && info.codeFingerprint && info.codeFingerprint.digest;
-  if (!_restartPreFingerprint || !post) return null;
-  return (post === _restartPreFingerprint) ? 'unchanged' : 'changed';
+  const post = info && info.codeFingerprint;
+  if (!_restartPreFingerprint || !post || !post.digest || post.kind !== _restartPreFingerprint.kind) return null;
+  return (post.digest === _restartPreFingerprint.digest) ? 'unchanged' : 'changed';
 }
 
 function closeUpdateModal() {

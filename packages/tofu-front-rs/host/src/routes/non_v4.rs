@@ -49,6 +49,7 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -57,9 +58,32 @@ const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-sec
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 static PROCESS_BOOT_ID: OnceLock<String> = OnceLock::new();
 
-fn boot_id() -> &'static str {
+pub(super) fn boot_id() -> &'static str {
     PROCESS_BOOT_ID
         .get_or_init(|| random_hex(16).unwrap_or_else(|_| format!("boot-{}", std::process::id())))
+}
+
+async fn executable_digest() -> Option<&'static str> {
+    static DIGEST: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    DIGEST
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                // On Linux this opens the running inode even after the deployment
+                // path has been atomically replaced by a newer executable.
+                #[cfg(target_os = "linux")]
+                let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+                #[cfg(not(target_os = "linux"))]
+                let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+                let mut digest = Sha256::new();
+                std::io::copy(&mut file, &mut digest).ok()?;
+                Some(hex::encode(digest.finalize()))
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+        .as_deref()
 }
 
 #[derive(Clone, Debug)]
@@ -504,9 +528,10 @@ pub(crate) async fn handle(
                     "version": routes.server_build(),
                     "pid": std::process::id(),
                     "bootId": boot_id(),
+                    "codeFingerprint": executable_digest().await.map(|digest| json!({"kind": "executable", "digest": digest})),
                     "service": "tofu-front-host",
                     "storage": { "ready": storage_ok, "state": "ready" },
-                    "boot": { "ready": true, "phase": "ready" },
+                    "boot": { "ready": true, "phase": "ready", "status": "ready" },
                 }),
             ));
         }

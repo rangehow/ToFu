@@ -1,5 +1,20 @@
 # Infrastructure and process runtime
 
+## Rust browser restart
+
+The browser registers and decides a lifecycle approval before requesting a
+restart. The Rust HTTP host consumes the approval once and submits the restart
+to the configured loopback `tofu-manager`. The manager owns preparation,
+replacement and refusal. The browser can retrieve a preparation refusal via
+the approval record. Preparation leaves the current server available.
+
+The browser finishes a requested restart when a ready server reports a new
+boot ID. A repeat boot ID means the previous process is still serving. The
+health response identifies the running Rust executable by digest so the
+browser can report a process replacement that reused the same binary. A Rust
+source change reaches this path after a new server binary has been built and
+installed for the manager to launch.
+
 ## Entry points and owners
 
 | Concern | Sole owner | Public entry point |

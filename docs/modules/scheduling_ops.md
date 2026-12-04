@@ -652,10 +652,14 @@ he checks items off himself.
   replaces only untouched pending proposals. One run per goal per process: a
   reload joins it, and its caller can disconnect while the independent flight
   continues. The native route compiles owner-authorized OpenAI Chat, OpenAI
-  Responses, Anthropic Messages or local text routes, checks the selected credential against strict
-  billing-stop admission, and
-  returns a rate-limit error if the provider declines the single optional call.
-  Failed calls and incomplete Responses preserve the goal record. A concurrent item edit is retained by
+  Responses, Anthropic Messages or local text routes and checks the selected
+  credential against strict billing-stop admission. A scoped Codex subscription
+  uses the shared subscription network route and its selected first-party
+  destination. Before sending it verifies the owner routing revision, exact
+  account generation and bearer account grant. Expired or rotated account
+  credentials refuse delivery. The route returns a rate-limit error if the
+  provider declines the optional call. Failed calls and incomplete Responses
+  preserve the goal record. A concurrent item edit is retained by
   reapplying the suggestion merge to the latest goal version. A changed goal
   title or request link prevents publishing suggestions from the earlier input.
 - Progress is an estimate with one explainable formula:

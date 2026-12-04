@@ -157,6 +157,37 @@ fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) 
     );
     assert_activity(get(server.address, ACTIVITY), 1, 0);
 
+    let set_enabled = |address, token, enabled| {
+        let response = request_with_body(
+            address,
+            "POST",
+            "/api/v4/knowledge/settings",
+            token,
+            &json!({"enabled":enabled}).to_string(),
+        );
+        let state = json_response(&response, 200);
+        assert_eq!(state["data"]["enabled"], enabled);
+        assert_eq!(state["data"]["available"], enabled);
+        assert_eq!(state["data"]["visual_enrichment"], false);
+        assert!(!state["data"]["documents"].as_array().unwrap().is_empty());
+    };
+    let assert_state = |address, token, enabled| {
+        let response = request_with_token(address, "GET", "/api/v4/knowledge", token);
+        let state = json_response(&response, 200);
+        assert_eq!(state["data"]["enabled"], enabled);
+        assert_eq!(state["data"]["available"], enabled);
+    };
+
+    set_enabled(server.address, None, false);
+    assert_state(server.address, None, false);
+    assert_state(other.address, Some(OTHER_KEY), true);
+    assert_activity(get(server.address, ACTIVITY), 1, 0);
+    set_enabled(other.address, Some(OTHER_KEY), false);
+    set_enabled(server.address, None, true);
+    assert_state(server.address, None, true);
+    assert_state(other.address, Some(OTHER_KEY), false);
+    assert_activity(foreign_activity(), 1, 2);
+
     let outside = root.join("outside-assets");
     std::fs::create_dir(&outside).unwrap();
     std::fs::rename(&asset, outside.join(NAME)).unwrap();

@@ -36,6 +36,7 @@ tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-llm = { path = "../../tofu-llm" }
+tofu-oauth = { path = "../../tofu-oauth" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"

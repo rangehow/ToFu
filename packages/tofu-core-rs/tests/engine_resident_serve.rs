@@ -4544,6 +4544,192 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 }
 
 #[test]
+fn public_tofudb_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false);
+}
+
+#[test]
+fn public_sqlite_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true);
+}
+
+fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bool) {
+    let root = unique_test_dir("public-orchestration-checklist");
+    let storage = root.join("storage.json");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let state = root.join("resident.json");
+    let control = root.join("control.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let mut client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let token = "tofu_live_orchestration_checklist_test_owner";
+    let key = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"checklist-owner","name":"checklist-owner",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "checklist-owner", key);
+    } else {
+        client.command("credential.create", key.as_object(), Some("checklist-owner"), None).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (entered_second, wait_second) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let checklist = json!({"items":[{"content":"Verify the task-scoped effect","status":"pending"}]});
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let body = read_http_post_json(&mut socket);
+        assert_eq!(body["model"], "gpt-4.1-wire-routed");
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|message| message["role"] == "user").unwrap();
+        let scenario = user["content"].as_str().unwrap();
+        let ungranted = scenario.ends_with("ungranted");
+        let names = body["tools"].as_array().unwrap().iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(names, ["todo_write"]);
+        let finish_round = |reason| {
+            sse_finish(reason)
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
+                + "data: [DONE]\n\n"
+        };
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
+            assert_eq!(tool["tool_call_id"], "checklist-call");
+            let content = tool["content"].as_str().unwrap();
+            if ungranted {
+                assert!(content.contains("outside the accepted role checklist scope"), "{content}");
+            } else {
+                let actual: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(actual, json!({"ok":true,"count":1,"items":checklist["items"]}));
+            }
+            entered_second.send(scenario.to_owned()).unwrap();
+            if !scenario.ends_with("normal") && !ungranted {
+                let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+                return;
+            }
+            sse_chunk(&mut socket, &sse_text("Checklist applied by the worker")).unwrap();
+            sse_chunk(&mut socket, &finish_round("stop")).unwrap();
+        } else {
+            let sse = if ungranted {
+                sse_tool_call("checklist-call", "todo_list", "{}")
+            } else {
+                sse_tool_call("checklist-call", "todo_write", &checklist.to_string())
+            };
+            sse_chunk(&mut socket, &(sse + &finish_round("tool_calls"))).unwrap();
+        }
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    } else {
+        seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    }
+    let spawn = |name: &str| ResidentChild::spawn_with_state(
+        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
+    );
+    let child = spawn("role-checklist-original");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let path = "/api/v4/orchestrations/tasks";
+    let definition = |tools: Value| json!({
+        "name":"Apply role-local checklist",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"checklist","type":"role","role":"general","params":{
+                "objective":"Update the task checklist.","model_override":"gpt-4.1","tools":tools
+            }},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"checklist"},{"from":"checklist","to":"stop"}],
+    });
+    app.request("POST", path, token, Some(json!({"definition":definition(json!(["run_command"]))})), 501);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let start = |app: &ComposedHttp, scenario: &str| {
+        let launch = app.request("POST", path, token, Some(json!({
+            "definition":definition(json!(["todo_write"])),"input":scenario,
+        })), 201);
+        let id = launch["data"]["start"]["id"].as_str().unwrap().to_owned();
+        assert!(wait_second.recv_timeout(WATCHDOG).unwrap().ends_with(scenario));
+        id
+    };
+    let settle = |app: &ComposedHttp, id: &str, status: &str| {
+        wait_until(&format!("checklist role {id} reaches {status}"), || {
+            let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
+            (response["data"]["status"] == status).then(|| response["data"].clone())
+        })
+    };
+    let assert_effect = |client: &StorageV2Client, id: &str, graph: &Value| {
+        let task = tofu_contracts::orchestration_role_chain::task_id(id, 0);
+        let raw = client.query("event.list", json!({"task_id":task,"after_sequence":0,"limit":64}).as_object(),
+            None, None).unwrap();
+        let rows = raw.as_array().unwrap();
+        let effects = rows.iter().filter_map(|row| {
+            let event = &row["event"];
+            (event["type"] == "tool_effect").then_some(event)
+        }).collect::<Vec<_>>();
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert_eq!(effects[0]["executionEffect"]["state"], "entered");
+        assert_eq!(effects[1]["executionEffect"]["state"], "returned");
+        assert_eq!(effects[0]["executionEffect"]["operationId"], effects[1]["executionEffect"]["operationId"]);
+        assert_eq!(effects[1]["toolCallId"], "checklist-call");
+        let events = graph["events"].as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| {
+            event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+        }).count(), 1);
+    };
+    let done = start(&app, "normal");
+    let graph = settle(&app, &done, "done");
+    let completion = graph["events"].as_array().unwrap().iter().find(|event| event["type"] == "step_complete").unwrap();
+    assert_eq!(completion["output"], "Checklist applied by the worker");
+    assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 32);
+    assert_effect(&client, &done, &graph);
+    let ungranted = start(&app, "ungranted");
+    let graph = settle(&app, &ungranted, "done");
+    assert!(graph["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+            && event["event"]["isError"] == true
+    }));
+    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, 0);
+    let denied_replay = client.query("event.list", json!({
+        "task_id":denied_task,"after_sequence":0,"limit":64,
+    }).as_object(), None, None).unwrap();
+    assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
+    let stopped = start(&app, "stop");
+    app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
+    release.send(()).unwrap();
+    assert_effect(&client, &stopped, &settle(&app, &stopped, "aborted"));
+    let interrupted = start(&app, "restart");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    if sqlite {
+        client.close();
+        drop(sidecar.take());
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+        client = sidecar.as_ref().unwrap().client(&storage);
+    }
+    let replacement = spawn("role-checklist-replacement");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    assert_effect(&client, &interrupted, &settle(&app, &interrupted, "error"));
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    drop(app);
+    replacement.terminate_and_expect_clean_exit();
+    drop(provider);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_tofudb_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
     public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false, false);
 }

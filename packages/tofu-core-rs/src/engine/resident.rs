@@ -1551,7 +1551,7 @@ pub struct ResidentControlHandler {
     mcp_reconcile_hook: Mutex<Option<McpReconcileCallback>>,
     manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
     storage_client: OnceLock<Arc<StorageV2Client>>,
-    durable_job_kinds: OnceLock<&'static [&'static str]>,
+    durable_job_kinds: OnceLock<Vec<&'static str>>,
     wake_hook: OnceLock<WakeCallback>,
     shutdown_hook: OnceLock<ShutdownCallback>,
     endpoint: OnceLock<ControlEndpoint>,
@@ -1637,8 +1637,8 @@ impl ResidentControlHandler {
         let _ = self.storage_client.set(client);
     }
 
-    pub(super) fn bind_durable_job_kinds(&self, kinds: &'static [&'static str]) {
-        let _ = self.durable_job_kinds.set(kinds);
+    pub(super) fn bind_durable_job_kinds(&self, kinds: &[&'static str]) {
+        let _ = self.durable_job_kinds.set(kinds.to_vec());
     }
 
     /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.

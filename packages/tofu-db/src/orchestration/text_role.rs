@@ -30,7 +30,7 @@ pub(crate) fn matches_job(task_id: &str, job_kind: &str, payload: &Value) -> boo
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => matches!(job_kind, chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND)
+        Some((_, index)) => matches!(job_kind, chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND | chain::CHECKLIST_JOB_KIND)
             && payload["contract"] == chain::JOB_CONTRACT
             && payload["stepIndex"] == index,
         None => job_kind == TASK_KIND && payload["contract"] == CONTRACT,
@@ -83,7 +83,7 @@ struct Invocation<'a> {
 
 pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
     let Some(fields) = value.as_object().filter(|fields| {
-        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1 | 2 | 3))
+        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1 | 2 | 3 | 4))
     }) else {
         return Err(invalid_input("invalid orchestration text role plan"));
     };
@@ -113,6 +113,7 @@ pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
     let cursor = match fields["version"].as_u64() {
         Some(2) => Some(Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?),
         Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| invalid_input("invalid first-edge role chain"))?),
+        Some(4) => Some(Cursor::with_checklist(definition).ok_or_else(|| invalid_input("invalid checklist role chain"))?),
         _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");
@@ -120,7 +121,7 @@ pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
         let role = roles.next()?;
         roles.next().is_none().then(|| role["id"].as_str()).flatten()
     });
-    let invocation = require_invocation(fields, nodes, expected)?;
+    let invocation = require_invocation(fields, nodes, expected, cursor.as_ref().is_some_and(Cursor::uses_checklist))?;
     Ok(Plan {
         definition,
         events,
@@ -133,6 +134,7 @@ fn require_invocation<'a>(
     fields: &'a Map<String, Value>,
     nodes: &[Value],
     expected_node: Option<&str>,
+    checklist: bool,
 ) -> io::Result<Invocation<'a>> {
     let node_id = text(fields, "node_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let model = text(fields, "model", 256)?;
@@ -144,7 +146,7 @@ fn require_invocation<'a>(
             })
     }).ok_or_else(|| invalid_input("orchestration text role requires a plain-text child invocation"))?;
     if expected_node != Some(node_id)
-        || !nodes.iter().any(|node| node["id"] == node_id && chain::role_model(node) == Some(model))
+        || !nodes.iter().any(|node| node["id"] == node_id && chain::authorized_role_model(node, checklist) == Some(model))
     {
         return Err(invalid_input("orchestration text role differs from the saved definition"));
     }
@@ -432,7 +434,7 @@ pub(super) fn progress(
         if event["taskId"] != task_id
             || event["seq"] != sequence
             || sequence < 2
-            || !valid_projection(event, kind, node_id, projections)
+            || !valid_projection(event, kind, node_id, projections, state.role_chain.as_ref().is_some_and(Cursor::uses_checklist))
         {
             return Err(invalid_input(
                 "orchestration role progress differs from its task event",
@@ -494,7 +496,7 @@ pub(super) fn progress(
     bounded_response(&json!({"results":results}))
 }
 
-fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value]) -> bool {
+fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value], checklist: bool) -> bool {
     if projected
         .iter()
         .any(|projection| projection["node_id"] != *node_id)
@@ -517,6 +519,9 @@ fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Val
                 (row["type"] == "step_delta" && row["chunk"] == event[field]).then_some(field)
             });
             fields.map(Some).eq(projected_fields)
+        }
+        kind if checklist && chain::is_role_tool_projection(kind) => {
+            matches!(projected, [row] if row["type"] == "step_tool_event" && row["event"] == *event)
         }
         _ => projected.is_empty(),
     }
@@ -673,7 +678,7 @@ fn finish_chain(
             .ok_or_else(|| invalid_input("orchestration successor invocation is missing"))?;
         let nodes = run.definition["nodes"].as_array()
             .ok_or_else(|| invalid_input("orchestration successor definition is missing"))?;
-        Some(require_invocation(fields, nodes, cursor.next_node_id())?)
+        Some(require_invocation(fields, nodes, cursor.next_node_id(), cursor.uses_checklist())?)
     } else {
         if finish.contains_key("next") {
             return Err(invalid_input("terminal orchestration cannot stage a successor"));
@@ -872,6 +877,31 @@ mod tests {
         candidate.as_object_mut().unwrap().remove("definition");
         candidate["misnamed"] = json!({});
         assert!(plan(&candidate, "").is_err());
+    }
+
+    #[test]
+    fn checklist_admission_checks_the_frozen_tool_grant() {
+        let mut body = payload();
+        body[FIELD]["version"] = json!(4);
+        body[FIELD]["definition"]["edges"] = json!([
+            {"from":"start","to":"read"},{"from":"read","to":"stop"},
+        ]);
+        body[FIELD]["definition"]["nodes"][1]["params"]["tools"] = json!(["todo_write"]);
+        let accepted = plan(&body[FIELD], "").unwrap();
+        assert_eq!(accepted.cursor.unwrap().job_kind(), chain::CHECKLIST_JOB_KIND);
+        let mut legacy = body[FIELD].clone();
+        legacy["version"] = json!(1);
+        assert!(plan(&legacy, "").is_err());
+        for tools in [
+            json!([]),
+            json!(["run_command"]),
+            json!(["todo_write","write_file"]),
+            json!(["todo_write","todo_write"]),
+        ] {
+            let mut candidate = body[FIELD].clone();
+            candidate["definition"]["nodes"][1]["params"]["tools"] = tools;
+            assert!(plan(&candidate, "").is_err());
+        }
     }
 
     #[test]

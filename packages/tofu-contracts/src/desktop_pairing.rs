@@ -368,6 +368,38 @@ pub fn sqlite_rename(owner: u64, payload: &serde_json::Map<String, Value>) -> Op
     Some(node)
 }
 
+/// Scope a Home ceiling write or replay to one active desktop incarnation.
+pub fn sqlite_ceiling(owner: u64, payload: &serde_json::Map<String, Value>) -> Option<&str> {
+    let [node] = payload.get("nodes")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let id = node["id"].as_str()?;
+    let credential = node["credential"].as_str()?;
+    let policy = payload.get("value")?;
+    let tiers = policy["ceilings"][id].as_object()?;
+    let check_only = payload.get("check_only")?.as_bool()?;
+    if payload.get("owner")?.as_u64() != Some(owner)
+        || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+        || payload.get("namespace")?.as_str() != Some(DEVICE_POLICY)
+        || payload.get("key")?.as_str() != Some(owner.to_string().as_str())
+        || policy["owner"] != owner
+        || policy["version"] != 1
+        || payload.get("expected_version")?.as_u64().is_none()
+        || !node_id(id)
+        || !valid_bridge_id(credential)
+        || node["version"].as_u64().is_none_or(|version| version == 0)
+        || node["active"] != true
+        || node.get("next").is_some()
+        || (!check_only && policy["last_ceiling_write"] != id)
+        || tiers.len() != CEILING_TIERS.len()
+        || !CEILING_TIERS.iter().all(|tier| tiers.get(*tier).is_some_and(Value::is_boolean))
+    {
+        return None;
+    }
+    Some(id)
+}
+
 pub fn renames_current_node(row: &Value, witness: &Value) -> bool {
     if row["version"] != witness["version"] {
         return false;
@@ -415,6 +447,7 @@ pub fn confirms_current_node(row: &Value, witness: &Value) -> bool {
 pub const REPLACE: &str = "native_desktop_replacement";
 pub const DEVICE_POLICY: &str = "desktop.device_policy.v1";
 pub const DEVICE_KINDS: [&str; 3] = ["computer", "server", "browser"];
+pub const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -847,6 +847,9 @@ Decision:
 - Renaming a pending or active node uses its current registry version and
   preserves the policy revision. SQLite verifies that the proposed registry
   record changes only the name before applying the witnessed commit.
+- A SQLite Home ceiling write checks the active incarnation and the current
+  policy revision in one transaction. The write can update its node's ceiling
+  and replay marker. Replaying the same write does not advance the revision.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

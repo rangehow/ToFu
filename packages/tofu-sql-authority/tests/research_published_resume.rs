@@ -13,11 +13,11 @@ fn research_terminal_record_and_its_summary_commit_in_one_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Backend::start(Config::for_data_dir(dir.path().to_owned())).unwrap();
     let end = || Instant::now() + Duration::from_secs(10);
-    let put = |id, payload: Value| {
-        let op = &registry()["record.put"];
+    let command = |operation, id, payload: Value| {
+        let op = &registry()[operation];
         let payload = payload.as_object().unwrap();
         backend.command(
-            "record.put",
+            operation,
             &hex::encode(Sha256::digest(serde_json::to_vec(payload).unwrap())),
             Some(id),
             &|session| (op.handler)(session, payload),
@@ -26,6 +26,7 @@ fn research_terminal_record_and_its_summary_commit_in_one_transaction() {
             op.transaction_timeout_s,
         )
     };
+    let put = |id, payload| command("record.put", id, payload);
     let get = |payload: Value| {
         let op = &registry()["record.get"];
         backend.query(|session| (op.handler)(session, payload.as_object().unwrap()), end()).unwrap()
@@ -48,6 +49,15 @@ fn research_terminal_record_and_its_summary_commit_in_one_transaction() {
     assert!(put("stale-index", stale).is_err());
     assert_eq!(get(run.clone())["value"]["status"], "aborted");
     assert_eq!(get(index.clone()), Value::Null);
+    let budget_key = format!("11:{:x}", Sha256::digest(b"research_task"));
+    let budget = json!({"namespace":"research.model_budget_bindings.v1","key":budget_key});
+    let mut binding = budget.clone();
+    binding["value"] = json!({"schema_version":1});
+    put("reserve-research-budget", binding).unwrap();
+    assert!(put("budgeted-recovery", recovery.clone()).is_err());
+    assert_eq!(get(run.clone())["version"], 1);
+    assert_eq!(get(index.clone()), Value::Null);
+    command("record.delete", "clear-research-test-binding", budget).unwrap();
     let receipt = put("resume", recovery.clone()).unwrap();
     assert_eq!(receipt[0]["version"], 2);
     assert_eq!(receipt[1]["version"], 1);

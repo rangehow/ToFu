@@ -1067,6 +1067,9 @@ pub enum TransactionIrStep {
         key: EntityKey,
         slot: usize,
     },
+    EntityRequireAbsent {
+        key: EntityKey,
+    },
     EntityPut {
         key: EntityKey,
         value: Vec<u8>,
@@ -1886,6 +1889,7 @@ impl TransactionIr {
             }
             let explicit_entity_keys: &[&EntityKey] = match step {
                 TransactionIrStep::EntityRead { key, .. }
+                | TransactionIrStep::EntityRequireAbsent { key }
                 | TransactionIrStep::EntityPut { key, .. }
                 | TransactionIrStep::EntityDelete { key, .. }
                 | TransactionIrStep::DeviceNodeWitness { key, .. }
@@ -3255,6 +3259,7 @@ impl TransactionIr {
                         }
                     }
                 }
+                TransactionIrStep::EntityRequireAbsent { .. } => {}
                 TransactionIrStep::EntityDelete { condition, .. } => {
                     if let Some(slot) = referenced_slot(*condition) {
                         if !initialized_slots.get(slot).copied().unwrap_or(false) {
@@ -5463,6 +5468,7 @@ impl TransactionIr {
                 }
             }
             let identity_bytes = match step {
+                TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
                         || request.artifact_id.chars().count() > 256
@@ -8486,6 +8492,14 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::EntityRead { key, slot } => {
                 slots[*slot] = Some(database.entity_get(&mut transaction, key)?);
+            }
+            TransactionIrStep::EntityRequireAbsent { key } => {
+                if database.entity_get(&mut transaction, key)?.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Expected entity to be absent",
+                    ));
+                }
             }
             TransactionIrStep::EntityPut {
                 key,

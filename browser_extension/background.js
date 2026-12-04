@@ -883,24 +883,17 @@ async function cmdReadTab(params) {
   const results = await chrome.scripting.executeScript({
     target,
     func: _extractContent,
-    args: [selector, maxChars],
+    args: [selector, maxChars, 'read'],
   });
 
   if (results && results[0] && results[0].result) {
     const r = results[0].result;
-    if (params.frameId != null && (!r.url || results[0].documentId !== params.expectedDocumentId)) {
+    if (params.frameId != null && (!r.url || results.length !== 1 ||
+        results[0].frameId !== Number(params.frameId) || results[0].documentId !== params.expectedDocumentId)) {
       throw new Error('Cannot verify target frame content document');
     }
     if (typeof r.title !== 'string') r.title = tab.title || '';
     if (!r.url) r.url = tab.url || '';
-    const snapshotTarget = results[0].documentId
-      ? {tabId, documentIds: [results[0].documentId]} : target;
-    try {
-      const snapshots = await chrome.scripting.executeScript({
-        target: snapshotTarget, func: _captureContentSnapshot, args: [maxChars, selector],
-      });
-      if (snapshots[0] && snapshots[0].result) r.contentSnapshot = snapshots[0].result;
-    } catch (_) { /* Optional enrichment must not break baseline HTML reads. */ }
     const network = _recentNetworkByTab.get(Number(tabId));
     if (network && (params.frameId == null || Number(params.frameId) === 0)
         && network.pageUrl === r.url) {
@@ -948,61 +941,167 @@ function waitForTabLoad(tabId, maxWait = 10000) {
   });
 }
 
-function _extractContent(selector, maxChars) {
-  const source = {url: location.href, title: document.title || ''};
-  if (selector) {
-    const elements = document.querySelectorAll(selector);
-    const results = [];
-    elements.forEach((el, i) => {
-      if (i >= 100) return;
-      results.push({
-        tag: el.tagName.toLowerCase(),
-        text: el.innerText || el.textContent || '',
-        html: el.innerHTML.substring(0, 500),
-        attrs: Object.fromEntries(
-          Array.from(el.attributes).slice(0, 10).map(a => [a.name, a.value.substring(0, 200)])
-        ),
+// Serialized as one function by Chrome. Keep both document projections in this realm.
+function _extractContent(selector, maxChars, mode, expectedOrigin) {
+  if (expectedOrigin && location.origin !== expectedOrigin) return {originMismatch: location.href};
+  if (mode === 'rendered') return captureRenderedContent();
+
+  const extracted = captureHtml();
+  if (mode === 'read') {
+    try {
+      extracted.contentSnapshot = captureRenderedContent();
+    } catch (_) { /* Optional enrichment must not break baseline HTML reads. */ }
+  }
+  return extracted;
+
+  function captureHtml() {
+    const source = {url: location.href, title: document.title || ''};
+    if (selector) {
+      const elements = document.querySelectorAll(selector);
+      const results = [];
+      elements.forEach((el, i) => {
+        if (i >= 100) return;
+        results.push({
+          tag: el.tagName.toLowerCase(),
+          text: el.innerText || el.textContent || '',
+          html: el.innerHTML.substring(0, 500),
+          attrs: Object.fromEntries(
+            Array.from(el.attributes).slice(0, 10).map(a => [a.name, a.value.substring(0, 200)])
+          ),
+        });
       });
-    });
-    return { ...source, elements: results, count: elements.length };
-  }
-
-  // Page HTML is the PRIMARY payload: the server runs trafilatura/BS4
-  // extraction on it (same pipeline as fetch_page_content) and discards
-  // innerText whenever extraction succeeds. Cap at 2MB to avoid message bloat.
-  const MAX_HTML = 2 * 1024 * 1024;
-  let html = document.documentElement ? document.documentElement.outerHTML : '';
-  let htmlTruncated = false;
-  if (html.length > MAX_HTML) {
-    html = html.substring(0, MAX_HTML);
-    htmlTruncated = true;
-  }
-
-  const meta = {};
-  document.querySelectorAll('meta').forEach(m => {
-    const name = m.getAttribute('name') || m.getAttribute('property');
-    if (name) meta[name] = (m.getAttribute('content') || '').substring(0, 200);
-  });
-
-  // innerText is only a FALLBACK for when HTML is too small for the server to
-  // extract from (server gates extraction on html.length > 200). read_tab waits
-  // for load, so outerHTML reflects the live post-render DOM — a real content
-  // page (incl. a rendered SPA) always has substantial HTML. Below this
-  // threshold the page is an empty/error/redirect shell, so we ship innerText
-  // and skip its (reflow-inducing) computation entirely on the common path.
-  const MIN_HTML_FOR_EXTRACT = 2048;
-  const out = { ...source, html, htmlTruncated, meta };
-  if (html.length < MIN_HTML_FOR_EXTRACT) {
-    let text = document.body ? (document.body.innerText || document.body.textContent || '') : '';
-    out.textLength = text.length;
-    out.truncated = false;
-    if (text.length > maxChars) {
-      text = text.substring(0, maxChars);
-      out.truncated = true;
+      return { ...source, elements: results, count: elements.length };
     }
-    out.text = text;
+
+    // Page HTML is the PRIMARY payload: the server runs trafilatura/BS4
+    // extraction on it (same pipeline as fetch_page_content) and discards
+    // innerText whenever extraction succeeds. Cap at 2MB to avoid message bloat.
+    const MAX_HTML = 2 * 1024 * 1024;
+    let html = document.documentElement ? document.documentElement.outerHTML : '';
+    let htmlTruncated = false;
+    if (html.length > MAX_HTML) {
+      html = html.substring(0, MAX_HTML);
+      htmlTruncated = true;
+    }
+
+    const meta = {};
+    document.querySelectorAll('meta').forEach(m => {
+      const name = m.getAttribute('name') || m.getAttribute('property');
+      if (name) meta[name] = (m.getAttribute('content') || '').substring(0, 200);
+    });
+
+    // innerText is only a FALLBACK for when HTML is too small for the server to
+    // extract from (server gates extraction on html.length > 200). read_tab waits
+    // for load, so outerHTML reflects the live post-render DOM — a real content
+    // page (incl. a rendered SPA) always has substantial HTML. Below this
+    // threshold the page is an empty/error/redirect shell, so we ship innerText
+    // and skip its (reflow-inducing) computation entirely on the common path.
+    const MIN_HTML_FOR_EXTRACT = 2048;
+    const out = { ...source, html, htmlTruncated, meta };
+    if (html.length < MIN_HTML_FOR_EXTRACT) {
+      let text = document.body ? (document.body.innerText || document.body.textContent || '') : '';
+      out.textLength = text.length;
+      out.truncated = false;
+      if (text.length > maxChars) {
+        text = text.substring(0, maxChars);
+        out.truncated = true;
+      }
+      out.text = text;
+    }
+    return out;
   }
-  return out;
+
+  // Self-contained for executeScript: never serialize subtree textContent (shadow CSS).
+  function captureRenderedContent() {
+    const cap = Math.max(1000, Math.min(80000, Number(maxChars) || 50000));
+    const deadline = Date.now() + 80;
+    const entries = [];
+    let visited = 0;
+    let shadows = 0;
+    let scannedChars = 0;
+    const start = selector ? document.querySelector(selector) : document.body;
+    let truncated = false;
+    const walk = (root, scope = 0, card = null, depth = 0, siblings = true) => {
+      if (depth >= 80) { truncated = true; return; }
+      for (let node = root; node && visited < 5000 && Date.now() < deadline; node = siblings ? node.nextSibling : null) {
+        visited++;
+        if (node.nodeType === 3) {
+          const text = String(node.nodeValue || '').slice(0, Math.max(0, cap * 2 - scannedChars)).replace(/[\t ]+/g, ' ').trim();
+          scannedChars += text.length;
+          if (text) entries.push({text, scope, card});
+          continue;
+        }
+        if (node.nodeType !== 1 && node.nodeType !== 11) continue;
+        const tag = String(node.tagName || '').toLowerCase();
+        const attr = name => node.getAttribute ? node.getAttribute(name) || '' : '';
+        const role = attr('role');
+        if (/^(script|style|noscript|template|svg|nav|aside|header|footer)$/.test(tag) ||
+            /^(navigation|complementary|banner|contentinfo)$/.test(role) ||
+            node.hidden || attr('aria-hidden') === 'true') continue;
+        if (node.nodeType === 1) {
+          const style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden') continue;
+        }
+        let region = scope;
+        if (tag === 'main' || role === 'main') region = Math.max(region, 2);
+        if (tag === 'article') region = Math.max(region, 1);
+        if ((tag === 'dialog' && node.open) || (role === 'dialog' && attr('aria-modal') === 'true')) region = 3;
+        let group = card;
+        if (/^(article|li|tr)$/.test(tag) || /^(listitem|row)$/.test(role) ||
+            /(?:^|[-_\s])card(?:[-_\s]|$)/i.test(attr('class'))) group = {url: '', title: ''};
+        if (tag === 'a') {
+          if (!group) group = {url: '', title: ''};
+          // The DOM-resolved href preserves signed query strings; never rebuild it.
+          const href = String(node.href || '');
+          if (!group.url && /^https?:\/\//i.test(href) && href.length <= 8192) group.url = href;
+          if (!group.title) group.title = attr('title').slice(0, 512);
+        }
+        if (/^(img|video|audio|picture)$/.test(tag)) entries.push({media: true, scope: region, card: group});
+        if (node.firstChild) walk(node.firstChild, region, group, depth + 1);
+        if (node.shadowRoot && shadows++ < 40) walk(node.shadowRoot.firstChild, region, group, depth + 1);
+      }
+    };
+    if (start) walk(start, 0, null, 0, false);
+    truncated = truncated || visited >= 5000 || Date.now() >= deadline || scannedChars >= cap * 2;
+    const preferred = entries.reduce((n, e) => Math.max(n, e.scope), 0);
+    const parts = [];
+    const groups = new Map();
+    let chars = 0;
+    let media_count = 0;
+    for (const entry of entries) {
+      if (entry.scope < preferred) continue;
+      if (entry.media) { media_count = Math.min(1000, media_count + 1); continue; }
+      if (chars < cap) {
+        const piece = entry.text.slice(0, cap - chars);
+        parts.push(piece); chars += piece.length + 1;
+      }
+      if (entry.card && (groups.has(entry.card) || groups.size < 100)) {
+        const old = groups.get(entry.card) || '';
+        groups.set(entry.card, (old + (old ? '\n' : '') + entry.text).slice(0, 2000));
+      }
+    }
+    const records = [];
+    const seen = new Set();
+    let recordChars = 0;
+    for (const [card, snippet] of groups) {
+      if (!card.url || !snippet || seen.has(card.url) || records.length >= 40) continue;
+      const title = (card.title || snippet.split('\n')[0]).slice(0, 512);
+      const size = card.url.length + title.length + snippet.length;
+      if (recordChars + size > cap) break;
+      seen.add(card.url); recordChars += size;
+      records.push({title, url: card.url, snippet});
+    }
+    // Text and records share the existing character budget, not two full captures.
+    const capturedText = parts.join('\n');
+    const text = capturedText.slice(0, Math.max(0, cap - recordChars));
+    const signalText = capturedText.slice(0, 4000);
+    const blocked = signalText.length < 2000 && records.length === 0 &&
+      /(?:please (?:log in|sign in) to (?:continue|view|access)|verify (?:that )?you are human|complete the captcha|登录后(?:查看|继续)|请先登录)/i.test(signalText);
+    const empty = !blocked && media_count === 0 && records.length === 0 &&
+      /^(?:no (?:results|items|matches)(?: found)?[.!]?|暂无(?:结果|内容)|未找到相关结果)$/i.test(signalText.trim());
+    truncated = truncated || records.length < groups.size || text.length < capturedText.length;
+    return {text, records, media_count, empty, blocked, truncated};
+  }
 }
 
 // ══════════════════════════════════════════
@@ -3957,98 +4056,6 @@ async function cmdFetchFileToServer(params, connection = bridgeConnection()) {
   }
 }
 
-// Self-contained for executeScript: never serialize subtree textContent (shadow CSS).
-function _captureContentSnapshot(maxChars, selector, expectedOrigin) {
-  if (expectedOrigin && location.origin !== expectedOrigin) return {originMismatch: location.href};
-  const cap = Math.max(1000, Math.min(80000, Number(maxChars) || 50000));
-  const deadline = Date.now() + 80;
-  const entries = [];
-  let visited = 0;
-  let shadows = 0;
-  let scannedChars = 0;
-  const start = selector ? document.querySelector(selector) : document.body;
-  let truncated = false;
-  const walk = (root, scope = 0, card = null, depth = 0, siblings = true) => {
-    if (depth >= 80) { truncated = true; return; }
-    for (let node = root; node && visited < 5000 && Date.now() < deadline; node = siblings ? node.nextSibling : null) {
-      visited++;
-      if (node.nodeType === 3) {
-        const text = String(node.nodeValue || '').slice(0, Math.max(0, cap * 2 - scannedChars)).replace(/[\t ]+/g, ' ').trim();
-        scannedChars += text.length;
-        if (text) entries.push({text, scope, card});
-        continue;
-      }
-      if (node.nodeType !== 1 && node.nodeType !== 11) continue;
-      const tag = String(node.tagName || '').toLowerCase();
-      const attr = name => node.getAttribute ? node.getAttribute(name) || '' : '';
-      const role = attr('role');
-      if (/^(script|style|noscript|template|svg|nav|aside|header|footer)$/.test(tag) ||
-          /^(navigation|complementary|banner|contentinfo)$/.test(role) ||
-          node.hidden || attr('aria-hidden') === 'true') continue;
-      if (node.nodeType === 1) {
-        const style = getComputedStyle(node);
-        if (style.display === 'none' || style.visibility === 'hidden') continue;
-      }
-      let region = scope;
-      if (tag === 'main' || role === 'main') region = Math.max(region, 2);
-      if (tag === 'article') region = Math.max(region, 1);
-      if ((tag === 'dialog' && node.open) || (role === 'dialog' && attr('aria-modal') === 'true')) region = 3;
-      let group = card;
-      if (/^(article|li|tr)$/.test(tag) || /^(listitem|row)$/.test(role) ||
-          /(?:^|[-_\s])card(?:[-_\s]|$)/i.test(attr('class'))) group = {url: '', title: ''};
-      if (tag === 'a') {
-        if (!group) group = {url: '', title: ''};
-        // The DOM-resolved href preserves signed query strings; never rebuild it.
-        const href = String(node.href || '');
-        if (!group.url && /^https?:\/\//i.test(href) && href.length <= 8192) group.url = href;
-        if (!group.title) group.title = attr('title').slice(0, 512);
-      }
-      if (/^(img|video|audio|picture)$/.test(tag)) entries.push({media: true, scope: region, card: group});
-      if (node.firstChild) walk(node.firstChild, region, group, depth + 1);
-      if (node.shadowRoot && shadows++ < 40) walk(node.shadowRoot.firstChild, region, group, depth + 1);
-    }
-  };
-  if (start) walk(start, 0, null, 0, false);
-  truncated = truncated || visited >= 5000 || Date.now() >= deadline || scannedChars >= cap * 2;
-  const preferred = entries.reduce((n, e) => Math.max(n, e.scope), 0);
-  const parts = [];
-  const groups = new Map();
-  let chars = 0;
-  let media_count = 0;
-  for (const entry of entries) {
-    if (entry.scope < preferred) continue;
-    if (entry.media) { media_count = Math.min(1000, media_count + 1); continue; }
-    if (chars < cap) {
-      const piece = entry.text.slice(0, cap - chars);
-      parts.push(piece); chars += piece.length + 1;
-    }
-    if (entry.card && (groups.has(entry.card) || groups.size < 100)) {
-      const old = groups.get(entry.card) || '';
-      groups.set(entry.card, (old + (old ? '\n' : '') + entry.text).slice(0, 2000));
-    }
-  }
-  const records = [];
-  const seen = new Set();
-  let recordChars = 0;
-  for (const [card, snippet] of groups) {
-    if (!card.url || !snippet || seen.has(card.url) || records.length >= 40) continue;
-    const title = (card.title || snippet.split('\n')[0]).slice(0, 512);
-    const size = card.url.length + title.length + snippet.length;
-    if (recordChars + size > cap) break;
-    seen.add(card.url); recordChars += size;
-    records.push({title, url: card.url, snippet});
-  }
-  // Text and records share the existing character budget, not two full captures.
-  const text = parts.join('\n').slice(0, Math.max(0, cap - recordChars));
-  const signalText = parts.join('\n').slice(0, 4000);
-  const blocked = signalText.length < 2000 && records.length === 0 &&
-    /(?:please (?:log in|sign in) to (?:continue|view|access)|verify (?:that )?you are human|complete the captcha|登录后(?:查看|继续)|请先登录)/i.test(signalText);
-  const empty = !blocked && media_count === 0 && records.length === 0 &&
-    /^(?:no (?:results|items|matches)(?: found)?[.!]?|暂无(?:结果|内容)|未找到相关结果)$/i.test(signalText.trim());
-  truncated = truncated || records.length < groups.size || text.length < parts.join('\n').length;
-  return {text, records, media_count, empty, blocked, truncated};
-}
-
 function _mergeResearchSnapshot(accumulator, snapshot, maxChars) {
   if (!snapshot) return 0;
   if (!accumulator.snapshot) accumulator.snapshot = {text: '', records: [], media_count: 0, empty: true, blocked: false};
@@ -4343,8 +4350,8 @@ async function _readResearchSignals(tabId, maxChars, expectedOrigin) {
     _checkResearchOriginResult(signals);
     if (!signals) return null;
     const snapshots = await chrome.scripting.executeScript({
-      target: {tabId: Number(tabId)}, func: _captureContentSnapshot,
-      args: [maxChars, '', expectedOrigin],
+      target: {tabId: Number(tabId)}, func: _extractContent,
+      args: ['', maxChars, 'rendered', expectedOrigin],
     });
     const snapshot = snapshots && snapshots[0] && snapshots[0].result;
     _checkResearchOriginResult(snapshot);
@@ -4629,46 +4636,140 @@ async function cmdPageState(params) {
   return state;
 }
 
-function _snapshotPage(maxElements) {
-  let next = 1;
+function _snapshotPage(maxElements, format, scope, expectedOrigin) {
+  if (expectedOrigin && location.origin !== expectedOrigin) return {originMismatch: true};
+  const source = {url: location.href, title: document.title || ''};
+  const compact = format === 'compact';
   const selector = [
     'a[href]', 'button', 'input', 'textarea', 'select',
     '[role="button"]', '[role="link"]', '[contenteditable="true"]',
     '[tabindex]:not([tabindex="-1"])',
-  ].join(',');
-  const elements = [];
-  for (const el of document.querySelectorAll(selector)) {
-    if (elements.length >= maxElements) break;
-    const rect = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
-    if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none') continue;
-    let ref = el.getAttribute('data-tofu-ref');
-    if (!ref) {
-      ref = `t${Date.now().toString(36)}-${next++}`;
-      el.setAttribute('data-tofu-ref', ref);
-    }
-    elements.push({
-      ref, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '',
-      text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 300),
-      type: el.getAttribute('type') || '', href: el.href || '',
-      name: el.getAttribute('name') || '', disabled: !!el.disabled,
-      rect: {x: Math.round(rect.x), y: Math.round(rect.y),
-             width: Math.round(rect.width), height: Math.round(rect.height)},
-    });
+  ];
+  const semanticRoles = new Set([
+    'heading', 'button', 'link', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+    'option', 'checkbox', 'radio', 'switch', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton',
+  ]);
+  if (compact) {
+    selector.push('h1,h2,h3,h4,h5,h6,summary', ...Array.from(semanticRoles, role => '[role~="' + role + '"]'));
   }
-  return {url: location.href, title: document.title || '', elements, count: elements.length};
+
+  const nativeRoles = {a: 'link', button: 'button', summary: 'button', textarea: 'textbox'};
+  const inputRoles = {
+    button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'button',
+    checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox',
+  };
+  const elements = [];
+  const lines = [];
+  const viewport = scope === 'viewport';
+  let prefix;
+  let next = 1;
+  let truncated = false;
+
+  function label(el, tag, role) {
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || [];
+    const references = labelledBy.map(id => document.getElementById(id))
+      .filter(Boolean).map(node => node.innerText || node.textContent || '').join(' ').trim();
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+    const nativeLabel = Array.from(el.labels || [], node => node.innerText || '').join(' ').trim();
+    // The current value belongs to the user's form. Snapshot the field's name.
+    let visible = '';
+    if (tag === 'input') {
+      if (/^(button|submit|reset)$/.test(el.type)) visible = el.value;
+      if (el.type === 'image') visible = el.alt;
+    } else if (tag !== 'textarea' && tag !== 'select' && !el.isContentEditable &&
+        role !== 'textbox' && role !== 'searchbox') {
+      visible = el.innerText || '';
+    }
+    return (references || ariaLabel || nativeLabel || visible.trim() ||
+      el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
+
+  for (const el of document.querySelectorAll(selector.join(','))) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (viewport && (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight)) continue;
+    const style = getComputedStyle(el);
+    if (style.visibility === 'hidden' || style.visibility === 'collapse' ||
+        style.display === 'none' || style.opacity === '0') continue;
+    if (lines.length + elements.length >= maxElements) {
+      truncated = true;
+      break;
+    }
+
+    const tag = el.tagName.toLowerCase();
+    const explicitRole = el.getAttribute('role') || '';
+    const declaredRole = explicitRole.trim().split(/\s+/).find(role => semanticRoles.has(role));
+    const role = declaredRole || (
+      /^h[1-6]$/.test(tag) ? 'heading' :
+      tag === 'input' ? inputRoles[el.type] || 'textbox' :
+      tag === 'select' ? (el.multiple || el.size > 1 ? 'listbox' : 'combobox') :
+      el.isContentEditable ? 'textbox' : Object.hasOwn(nativeRoles, tag) ? nativeRoles[tag] : 'control'
+    );
+    const name = label(el, tag, role);
+    const disabled = el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
+    let ref = '';
+    if (!compact || role !== 'heading') {
+      ref = el.getAttribute('data-tofu-ref');
+      if (!ref) {
+        prefix ??= 't' + Date.now().toString(36) + '-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
+        ref = prefix + '-' + next++;
+        el.setAttribute('data-tofu-ref', ref);
+      }
+    }
+    if (compact) {
+      const control = ref ? ref + ' [' + role + ']' : '[' + role + ']';
+      const nativeCheck = tag === 'input' && /^(checkbox|radio)$/.test(el.type);
+      const checked = nativeCheck ? String(el.checked) : el.getAttribute('aria-checked');
+      const expanded = el.getAttribute('aria-expanded');
+      lines.push(control + (name ? ' ' + JSON.stringify(name) : '') +
+        (disabled ? ' disabled' : '') +
+        (['true', 'false', 'mixed'].includes(checked) ? ' checked=' + checked : '') +
+        (['true', 'false'].includes(expanded) ? ' expanded=' + expanded : ''));
+    } else {
+      elements.push({
+        ref, tag, role: explicitRole, text: name, type: el.getAttribute('type') || '',
+        href: el.href || '', name: el.getAttribute('name') || '', disabled,
+        rect: {x: Math.round(rect.x), y: Math.round(rect.y),
+               width: Math.round(rect.width), height: Math.round(rect.height)},
+      });
+    }
+  }
+
+  if (compact) return {...source, format, scope, text: lines.join('\n'), count: lines.length, truncated};
+  return {...source, elements, count: elements.length, ...(viewport ? {scope} : {}), truncated};
 }
 
 async function cmdPageSnapshot(params) {
-  const tab = await chrome.tabs.get(Number(params.tabId));
-  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot snapshot protected page: ${tab.url}`);
+  const format = params.format ?? 'detailed';
+  const scope = params.scope ?? (format === 'compact' ? 'viewport' : 'document');
+  if (!['compact', 'detailed'].includes(format)) throw new Error('Invalid snapshot format');
+  if (!['viewport', 'document'].includes(scope)) throw new Error('Invalid snapshot scope');
+
+  const tabId = Number(params.tabId);
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) throw new Error('Cannot snapshot protected page');
   await _assertExpectedDomain(params, tab);
+  const frameId = Number(params.frameId ?? 0);
+  const expectedOrigin = params.frameId == null && tab.url ? new URL(tab.url).origin : null;
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params), func: _snapshotPage,
-    args: [Math.max(1, Math.min(1000, Number(params.maxElements) || 250))],
+    args: [Math.max(1, Math.min(1000, Number(params.maxElements) || 250)), format, scope, expectedOrigin],
   });
-  const value = results && results[0] ? results[0].result : {elements: [], count: 0};
-  return {value, page: await cmdPageState(params)};
+  const injection = results && results.length === 1 && results[0];
+  const value = injection && injection.result;
+  if (!value || value.originMismatch || !value.url || typeof value.title !== 'string' ||
+      injection.frameId !== frameId || typeof injection.documentId !== 'string' || !injection.documentId ||
+      (params.frameId != null && injection.documentId !== params.expectedDocumentId)) {
+    throw new Error('Cannot verify snapshot document identity');
+  }
+  value.documentIdentity = {tabId, frameId, documentId: injection.documentId};
+  const page = {
+    tabId, url: tab.url || '', title: tab.title || '', status: tab.status || '',
+    active: !!tab.active, windowId: tab.windowId,
+  };
+  if (params.frameId != null) page.frame = {frameId, url: value.url, documentId: injection.documentId};
+  if (frameId === 0) Object.assign(page, {url: value.url, title: value.title});
+  return {value, page};
 }
 
 async function cmdPageClick(params) {

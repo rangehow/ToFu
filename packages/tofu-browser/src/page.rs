@@ -134,6 +134,23 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
                 .unwrap_or(250)
                 .clamp(1, 1000);
             params.insert("maxElements".into(), json!(max_el));
+            for (key, choices) in [
+                ("format", ["compact", "detailed"]),
+                ("scope", ["viewport", "document"]),
+            ] {
+                if let Some(value) = args.get(key).filter(|value| !value.is_null()) {
+                    match value.as_str() {
+                        Some(option) if choices.contains(&option) => {
+                            params.insert(key.into(), value.clone());
+                        }
+                        _ => {
+                            return Err(BrowserError::value_error(format!(
+                                "Invalid snapshot {key}"
+                            )));
+                        }
+                    }
+                }
+            }
             maybe_add_frame_id(&mut params, args);
             ("page_snapshot", Some("snapshot"), Some("read"), 25, true)
         }
@@ -449,6 +466,31 @@ mod tests {
             3,
         )
         .is_err());
+    }
+
+    #[test]
+    fn snapshot_observation_options_preserve_the_read_contract() {
+        let default = build_page_command("snapshot", &json!({})).unwrap();
+        assert_eq!(default["params"], json!({"maxElements": 250}));
+        let compact = build_page_command(
+            "snapshot",
+            &json!({"format": "compact", "scope": "viewport", "frame_id": 3}),
+        )
+        .unwrap();
+        assert_eq!(compact["command"], "page_snapshot");
+        assert_eq!(compact["capability"], "snapshot");
+        assert_eq!(compact["access"], "read");
+        assert_eq!(
+            compact["params"],
+            json!({"maxElements": 250, "format": "compact", "scope": "viewport", "frameId": 3})
+        );
+        for malformed in [
+            json!({"format": "html"}),
+            json!({"scope": "all_frames"}),
+            json!({"format": false}),
+        ] {
+            assert!(build_page_command("snapshot", &malformed).is_err());
+        }
     }
 
     #[test]

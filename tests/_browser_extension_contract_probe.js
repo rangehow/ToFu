@@ -754,13 +754,13 @@ async function researchOriginProbe() {
     const name = details.func && details.func.name;
     operations.push(`origin-probe:${name}:${currentUrl}`);
     if ((phase === 'signals' && name === '_researchPageSignals') ||
-        (phase === 'snapshot' && name === '_captureContentSnapshot')) {
+        (phase === 'snapshot' && name === '_extractContent' && details.args[2] === 'rendered')) {
       return [{result: {originMismatch: foreign}}];
     }
     if (currentUrl === foreign) {
       const result = {text: 'FOREIGN_PRIVATE_CONTENT', records: [],
         fingerprint: 'foreign', initialState: {}, initialStatePayloads: {}};
-      if (name === '_captureContentSnapshot') currentUrl = 'https://example.test/list';
+      if (name === '_extractContent' && details.args[2] === 'rendered') currentUrl = 'https://example.test/list';
       return [{result}];
     }
     const result = await execute(details);
@@ -779,7 +779,7 @@ async function researchOriginRealmProbe() {
   const origin = 'https://example.test';
   for (const [name, args] of [
     ['_researchPageSignals', [60000, origin]],
-    ['_captureContentSnapshot', [60000, '', origin]],
+    ['_extractContent', ['', 60000, 'rendered', origin]],
     ['_researchScrollStep', [origin]],
     ['_researchAdvancePagination', ['auto', origin]],
   ]) {
@@ -1944,6 +1944,7 @@ const probes = {
   'preseedAddress:configured': preseedAddressProbe,
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
+  pageObservation: () => require('./support/browser_observation_probe.cjs')({context, chrome, vm}),
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),
   ...Object.fromEntries(['loading', 'retry', 'after', 'normal', 'subframe',
     'requestedSubframe', 'requestedDocument', 'noDocumentId', 'noFrameId',

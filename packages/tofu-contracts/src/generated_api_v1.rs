@@ -10954,6 +10954,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "confirm",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/resources/changes/{change_id}/prepare"),
+        rule: "/api/v4/resources/changes/<change_id>/prepare",
+        operation_id: Some("resources_prepare_change"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+        handler: "prepare",
+    },
+    Operation {
         method: "DELETE",
         path: Some("/api/v4/resources/colab"),
         rule: "/api/v4/resources/colab",
@@ -14059,6 +14075,90 @@ pub struct ApiMeta {
     pub min_desktop_build: String,
     #[serde(rename = "minAndroidBuild")]
     pub min_android_build: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceChangeData {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "state")]
+    pub state: ResourceChangeDataState,
+    #[serde(rename = "base_revision")]
+    pub base_revision: i64,
+    #[serde(
+        rename = "revision",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision: Option<Option<i64>>,
+    #[serde(rename = "preview")]
+    pub preview: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "can_confirm")]
+    pub can_confirm: bool,
+    #[serde(rename = "colab", default, skip_serializing_if = "Option::is_none")]
+    pub colab: Option<ResourceChangeDataColab>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceChangeDataState {
+    #[serde(rename = "awaiting_confirmation")]
+    AwaitingConfirmation,
+    #[serde(rename = "applying")]
+    Applying,
+    #[serde(rename = "applied")]
+    Applied,
+    #[serde(rename = "revision_changed")]
+    RevisionChanged,
+    #[serde(rename = "needs_reconciliation")]
+    NeedsReconciliation,
+    #[serde(rename = "colab_offered")]
+    ColabOffered,
+    #[serde(rename = "colab_failed")]
+    ColabFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceChangeDataColab {
+    #[serde(rename = "spec")]
+    pub spec: ResourceChangeDataColabSpec,
+    #[serde(rename = "runtime", default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    #[serde(rename = "outcome", default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ResourceChangeDataColabOutcome>,
+    #[serde(
+        rename = "provider_code",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_code: Option<i64>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceChangeDataColabSpec {
+    #[serde(rename = "variant")]
+    pub variant: String,
+    #[serde(rename = "accelerator")]
+    pub accelerator: String,
+    #[serde(rename = "shape")]
+    pub shape: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceChangeDataColabOutcome {
+    #[serde(rename = "reused")]
+    Reused,
+    #[serde(rename = "created")]
+    Created,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42005,50 +42105,12 @@ pub type ResourcesCreateChangeRequest = serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcesCreateChangeResponseN201 {
     #[serde(rename = "data")]
-    pub data: ResourcesCreateChangeResponseN201Data,
+    pub data: ResourceChangeData,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResourcesCreateChangeResponseN201Data {
-    #[serde(rename = "id")]
-    pub id: String,
-    #[serde(rename = "state")]
-    pub state: ResourcesCreateChangeResponseN201DataState,
-    #[serde(rename = "base_revision")]
-    pub base_revision: i64,
-    #[serde(
-        rename = "revision",
-        default,
-        deserialize_with = "crate::wire::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub revision: Option<Option<i64>>,
-    #[serde(rename = "preview")]
-    pub preview: serde_json::Map<String, serde_json::Value>,
-    #[serde(rename = "can_confirm")]
-    pub can_confirm: bool,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ResourcesCreateChangeResponseN201DataState {
-    #[serde(rename = "awaiting_confirmation")]
-    AwaitingConfirmation,
-    #[serde(rename = "applying")]
-    Applying,
-    #[serde(rename = "applied")]
-    Applied,
-    #[serde(rename = "revision_changed")]
-    RevisionChanged,
-    #[serde(rename = "needs_reconciliation")]
-    NeedsReconciliation,
 }
 
 /// `400` JSON response of `POST /api/v4/resources/changes`.
@@ -42072,50 +42134,12 @@ pub struct ResourcesReadChangeParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcesReadChangeResponseN200 {
     #[serde(rename = "data")]
-    pub data: ResourcesReadChangeResponseN200Data,
+    pub data: ResourceChangeData,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResourcesReadChangeResponseN200Data {
-    #[serde(rename = "id")]
-    pub id: String,
-    #[serde(rename = "state")]
-    pub state: ResourcesReadChangeResponseN200DataState,
-    #[serde(rename = "base_revision")]
-    pub base_revision: i64,
-    #[serde(
-        rename = "revision",
-        default,
-        deserialize_with = "crate::wire::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub revision: Option<Option<i64>>,
-    #[serde(rename = "preview")]
-    pub preview: serde_json::Map<String, serde_json::Value>,
-    #[serde(rename = "can_confirm")]
-    pub can_confirm: bool,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ResourcesReadChangeResponseN200DataState {
-    #[serde(rename = "awaiting_confirmation")]
-    AwaitingConfirmation,
-    #[serde(rename = "applying")]
-    Applying,
-    #[serde(rename = "applied")]
-    Applied,
-    #[serde(rename = "revision_changed")]
-    RevisionChanged,
-    #[serde(rename = "needs_reconciliation")]
-    NeedsReconciliation,
 }
 
 /// `400` JSON response of `GET /api/v4/resources/changes/{change_id}`.
@@ -42126,6 +42150,41 @@ pub type ResourcesReadChangeResponseN403 = Problem;
 
 /// `404` JSON response of `GET /api/v4/resources/changes/{change_id}`.
 pub type ResourcesReadChangeResponseN404 = Problem;
+
+/// Path and query parameters of `POST /api/v4/resources/changes/{change_id}/prepare`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesPrepareChangeParams {
+    #[serde(rename = "change_id")]
+    pub change_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesPrepareChangeResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceChangeData,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+pub type ResourcesPrepareChangeResponseN400 = Problem;
+
+/// `403` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+pub type ResourcesPrepareChangeResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+pub type ResourcesPrepareChangeResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+pub type ResourcesPrepareChangeResponseN409 = Problem;
+
+/// `502` JSON response of `POST /api/v4/resources/changes/{change_id}/prepare`.
+pub type ResourcesPrepareChangeResponseN502 = Problem;
 
 /// Path and query parameters of `POST /api/v4/resources/changes/{change_id}/confirm`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42139,50 +42198,12 @@ pub struct ResourcesConfirmChangeParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcesConfirmChangeResponseN200 {
     #[serde(rename = "data")]
-    pub data: ResourcesConfirmChangeResponseN200Data,
+    pub data: ResourceChangeData,
     #[serde(rename = "meta")]
     pub meta: ResponseMeta,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResourcesConfirmChangeResponseN200Data {
-    #[serde(rename = "id")]
-    pub id: String,
-    #[serde(rename = "state")]
-    pub state: ResourcesConfirmChangeResponseN200DataState,
-    #[serde(rename = "base_revision")]
-    pub base_revision: i64,
-    #[serde(
-        rename = "revision",
-        default,
-        deserialize_with = "crate::wire::present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub revision: Option<Option<i64>>,
-    #[serde(rename = "preview")]
-    pub preview: serde_json::Map<String, serde_json::Value>,
-    #[serde(rename = "can_confirm")]
-    pub can_confirm: bool,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ResourcesConfirmChangeResponseN200DataState {
-    #[serde(rename = "awaiting_confirmation")]
-    AwaitingConfirmation,
-    #[serde(rename = "applying")]
-    Applying,
-    #[serde(rename = "applied")]
-    Applied,
-    #[serde(rename = "revision_changed")]
-    RevisionChanged,
-    #[serde(rename = "needs_reconciliation")]
-    NeedsReconciliation,
 }
 
 /// `400` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
@@ -42193,6 +42214,12 @@ pub type ResourcesConfirmChangeResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
 pub type ResourcesConfirmChangeResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+pub type ResourcesConfirmChangeResponseN409 = Problem;
+
+/// `502` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
+pub type ResourcesConfirmChangeResponseN502 = Problem;
 
 /// `200` JSON response of `GET /api/v4/devices/fabric`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

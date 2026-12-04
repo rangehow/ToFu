@@ -39445,6 +39445,18 @@ paths:
                   operation: {const: register_service}
                   name: {type: string}
                   endpoint: {type: string}
+              - type: object
+                required: [operation]
+                additionalProperties: false
+                properties:
+                  operation: {const: prepare_colab}
+                  requirements:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      variant: {type: string}
+                      accelerator: {type: string}
+                      shape: {type: string}
       responses:
         '201':
           description: Resource change with its approval and settlement state
@@ -39455,16 +39467,7 @@ paths:
                 required: [data, meta]
                 properties:
                   data:
-                    type: object
-                    required: [id, state, base_revision, preview, can_confirm]
-                    properties:
-                      id: {type: string}
-                      state:
-                        enum: [awaiting_confirmation, applying, applied, revision_changed, needs_reconciliation]
-                      base_revision: {type: integer}
-                      revision: {type: [integer, 'null']}
-                      preview: {type: object}
-                      can_confirm: {type: boolean}
+                    $ref: '#/components/schemas/ResourceChangeData'
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
         '400':
@@ -39522,16 +39525,7 @@ paths:
                 required: [data, meta]
                 properties:
                   data:
-                    type: object
-                    required: [id, state, base_revision, preview, can_confirm]
-                    properties:
-                      id: {type: string}
-                      state:
-                        enum: [awaiting_confirmation, applying, applied, revision_changed, needs_reconciliation]
-                      base_revision: {type: integer}
-                      revision: {type: [integer, 'null']}
-                      preview: {type: object}
-                      can_confirm: {type: boolean}
+                    $ref: '#/components/schemas/ResourceChangeData'
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
         '400':
@@ -39567,11 +39561,11 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs
         handler: view
-  /api/v4/resources/changes/{change_id}/confirm:
+  /api/v4/resources/changes/{change_id}/prepare:
     post:
-      operationId: resources_confirm_change
+      operationId: resources_prepare_change
       tags: [capabilities]
-      summary: Confirm or reconcile a resource registration
+      summary: Find reusable Colab compute or prepare a creation offer
       parameters:
       - name: change_id
         in: path
@@ -39589,16 +39583,7 @@ paths:
                 required: [data, meta]
                 properties:
                   data:
-                    type: object
-                    required: [id, state, base_revision, preview, can_confirm]
-                    properties:
-                      id: {type: string}
-                      state:
-                        enum: [awaiting_confirmation, applying, applied, revision_changed, needs_reconciliation]
-                      base_revision: {type: integer}
-                      revision: {type: [integer, 'null']}
-                      preview: {type: object}
-                      can_confirm: {type: boolean}
+                    $ref: '#/components/schemas/ResourceChangeData'
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
         '400':
@@ -39619,6 +39604,88 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: The Google grant or resource review does not allow this operation
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Google Colab could not confirm the result
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/changes/<change_id>/prepare
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Find reusable Colab compute or prepare a creation offer
+        tags: [capabilities]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs
+        handler: prepare
+  /api/v4/resources/changes/{change_id}/confirm:
+    post:
+      operationId: resources_confirm_change
+      tags: [capabilities]
+      summary: Confirm or reconcile a resource change
+      parameters:
+      - name: change_id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^rch-[a-f0-9]{32}$
+      responses:
+        '200':
+          description: Resource change with its approval and settlement state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ResourceChangeData'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid resource change
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Resource change unavailable to this owner
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The Google grant or resource review does not allow this operation
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Google Colab could not confirm the result
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
@@ -39626,7 +39693,7 @@ paths:
         rule: /api/v4/resources/changes/<change_id>/confirm
         transport: http
         responseContract: tofu.api/v4
-        summary: Confirm or reconcile a resource registration
+        summary: Confirm or reconcile a resource change
         tags: [capabilities]
         scope: admin
         requiredScopes: [admin]
@@ -95344,6 +95411,31 @@ components:
         minAndroidBuild:
           type: integer
           minimum: 1
+    ResourceChangeData:
+      type: object
+      required: [id, state, base_revision, preview, can_confirm]
+      properties:
+        id: {type: string}
+        state:
+          enum: [awaiting_confirmation, applying, applied, revision_changed, needs_reconciliation, colab_offered, colab_failed]
+        base_revision: {type: integer}
+        revision: {type: [integer, 'null']}
+        preview: {type: object}
+        can_confirm: {type: boolean}
+        colab:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [variant, accelerator, shape]
+              properties:
+                variant: {type: string}
+                accelerator: {type: string}
+                shape: {type: string}
+            runtime: {type: string}
+            outcome: {enum: [reused, created]}
+            provider_code: {type: integer}
     ResponseMeta:
       type: object
       additionalProperties: false

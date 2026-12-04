@@ -432,6 +432,11 @@ impl SessionTransport for SqlSession {
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
         {
             Some("command")
+        } else if operation == "knowledge.settings.patch"
+            && payload.get("enabled").is_some_and(Value::is_boolean)
+            && !payload.contains_key("visual_enrichment")
+        {
+            Some("command")
         } else if operation == "knowledge.document.replace"
             && payload.get("expected_updated_at").is_some_and(Value::is_number)
         {

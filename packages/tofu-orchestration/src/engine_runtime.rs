@@ -508,12 +508,14 @@ struct LinearFlow {
     context: String,
     start_event: Value,
     role_nodes: Vec<Value>,
+    has_branches: bool,
 }
 
 fn prepare_linear_flow(
     definition: &Value,
     input: &str,
     admit_role: bool,
+    admit_branch: bool,
 ) -> Result<LinearFlow, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
@@ -533,7 +535,7 @@ fn prepare_linear_flow(
     let edges = expanded["edges"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    if edges.len() != nodes.len().saturating_sub(1) {
+    if !admit_branch && edges.len() != nodes.len().saturating_sub(1) {
         return Err(RequiresResidentExecutor);
     }
     let graph = GraphNavigator::from_edges(nodes, edges);
@@ -543,6 +545,7 @@ fn prepare_linear_flow(
     let mut node_id = start_id.as_str();
     let mut visited = 0;
     let mut role_nodes = Vec::new();
+    let mut has_branches = false;
     loop {
         let step = walk_step(
             &graph.nodes,
@@ -555,10 +558,16 @@ fn prepare_linear_flow(
         .map_err(|_| RequiresResidentExecutor)?;
         visited += 1;
         let successors = graph.fwd[node_id].as_array().map_or(0, Vec::len);
+        let classifier = &graph.nodes[node_id]["params"]["classifier"];
         match (step["type"].as_str(), step["kind"].as_str(), successors) {
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
-            (Some("control"), Some("stop"), 0) if visited == graph.nodes.len() => break,
+            (Some("control"), Some("stop"), 0) if has_branches || visited == graph.nodes.len() => break,
+            (Some("control"), Some("branch"), count) if admit_branch && count > 0
+                && (count == 1 || classifier.is_null() || classifier == "") =>
+            {
+                has_branches = true;
+            }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
             }
@@ -578,6 +587,7 @@ fn prepare_linear_flow(
         context: start["context"].as_str().unwrap_or_default().to_owned(),
         start_event: start["flow_start_event"].clone(),
         role_nodes,
+        has_branches,
     })
 }
 
@@ -635,6 +645,7 @@ pub struct TextRoleChain {
     pub start_event: Value,
     context: String,
     roles: Vec<PreparedTextRole>,
+    has_branches: bool,
 }
 
 /// One model invocation prepared from the committed predecessor outputs.
@@ -653,6 +664,10 @@ impl TextRoleStep<'_> {
 }
 
 impl TextRoleChain {
+    pub fn has_branches(&self) -> bool {
+        self.has_branches
+    }
+
     pub fn node_ids(&self) -> impl ExactSizeIterator<Item = &str> {
         self.roles
             .iter()
@@ -724,7 +739,7 @@ pub fn plan_text_role_flow(
 ) -> Result<TextRoleFlow, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true)?;
+    let plan = prepare_linear_flow(definition, input, true, false)?;
     let [node] = plan.role_nodes.as_slice() else {
         return Err(RequiresResidentExecutor);
     };
@@ -762,7 +777,7 @@ pub fn plan_text_role_chain(
     use crate::io_plane::{node_output_names, parse_io_ref, IO_START_REF};
     use ControlFlowRunError::RequiresResidentExecutor;
 
-    let plan = prepare_linear_flow(definition, input, true)?;
+    let plan = prepare_linear_flow(definition, input, true, true)?;
     if plan.role_nodes.is_empty() || contains_subflow(&plan.definition) {
         return Err(RequiresResidentExecutor);
     }
@@ -798,6 +813,7 @@ pub fn plan_text_role_chain(
         start_event: plan.start_event,
         context: plan.context,
         roles,
+        has_branches: plan.has_branches,
     })
 }
 
@@ -845,7 +861,7 @@ pub fn execute_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    let plan = prepare_linear_flow(definition, input, false)?;
+    let plan = prepare_linear_flow(definition, input, false, false)?;
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),

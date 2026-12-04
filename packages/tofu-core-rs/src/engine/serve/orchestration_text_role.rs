@@ -17,6 +17,7 @@ use tofu_orchestration::usage_accounting::{accumulate_usage_into, project_child_
 
 pub(super) const KIND: &str = "orchestration-text-role";
 pub(super) const CHAIN_KIND: &str = chain::JOB_KIND;
+pub(super) const FIRST_EDGE_KIND: &str = chain::FIRST_EDGE_JOB_KIND;
 const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) {
@@ -29,7 +30,9 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     let payload = &job["payload"];
     let chain_identity = chain::task_identity(task_id);
     let (run_id, index, contract) = if let Some((run_id, index)) = chain_identity {
-        if payload["stepIndex"] != index || job["taskKind"] != CHAIN_KIND {
+        if payload["stepIndex"] != index
+            || !matches!(job["taskKind"].as_str(), Some(CHAIN_KIND | FIRST_EDGE_KIND))
+        {
             return Err("The worker job does not match its accepted orchestration step".into());
         }
         (run_id, index, chain::JOB_CONTRACT)
@@ -62,6 +65,9 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     let (role_chain, prior) = if chain_identity.is_some() {
         let planned = plan_text_role_chain(&run["definition"], input)
             .map_err(|error| format!("Could not recover the accepted role chain: {error:?}"))?;
+        if planned.has_branches() != (job["taskKind"] == FIRST_EDGE_KIND) {
+            return Err("The accepted role chain topology changed".into());
+        }
         let prior = settled_role_outputs(&query, run_id, user, index)?;
         (Some(planned), prior)
     } else {

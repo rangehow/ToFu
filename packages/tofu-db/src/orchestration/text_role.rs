@@ -30,7 +30,7 @@ pub(crate) fn matches_job(task_id: &str, job_kind: &str, payload: &Value) -> boo
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => job_kind == chain::JOB_KIND
+        Some((_, index)) => matches!(job_kind, chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND)
             && payload["contract"] == chain::JOB_CONTRACT
             && payload["stepIndex"] == index,
         None => job_kind == TASK_KIND && payload["contract"] == CONTRACT,
@@ -56,6 +56,7 @@ pub(super) fn has_resident_role(
     };
     let job: Value = serde_json::from_slice(&job)?;
     if !matches_job(&task_id, job["taskKind"].as_str().unwrap_or_default(), &job["payload"])
+        || state.role_chain.as_ref().is_some_and(|cursor| job["taskKind"] != cursor.job_kind())
         || (require_open_job && !matches!(job["status"].as_str(), Some("queued" | "running")))
     {
         return Ok(false);
@@ -82,7 +83,7 @@ struct Invocation<'a> {
 
 pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
     let Some(fields) = value.as_object().filter(|fields| {
-        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1 | 2))
+        fields.len() == 6 && matches!(fields.get("version").and_then(Value::as_u64), Some(1 | 2 | 3))
     }) else {
         return Err(invalid_input("invalid orchestration text role plan"));
     };
@@ -109,10 +110,10 @@ pub(super) fn plan<'a>(value: &'a Value, tenant: &str) -> io::Result<Plan<'a>> {
         .get("nodes")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_input("orchestration text role nodes are missing"))?;
-    let cursor = if fields["version"] == 2 {
-        Some(Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?)
-    } else {
-        None
+    let cursor = match fields["version"].as_u64() {
+        Some(2) => Some(Cursor::new(definition).ok_or_else(|| invalid_input("invalid linear role chain"))?),
+        Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| invalid_input("invalid first-edge role chain"))?),
+        _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");
     let expected = cursor.as_ref().and_then(Cursor::node_id).or_else(|| {
@@ -171,7 +172,7 @@ fn stage_invocation(
     let owner = tx.owner_user_id();
     let (task_id, kind, contract) = cursor.map_or_else(
         || (format!("{TASK_PREFIX}{run_id}"), TASK_KIND, CONTRACT),
-        |cursor| (chain::task_id(run_id, cursor.index), chain::JOB_KIND, chain::JOB_CONTRACT),
+        |cursor| (chain::task_id(run_id, cursor.index), cursor.job_kind(), chain::JOB_CONTRACT),
     );
     let checkpoint = json!({
         "task_id":task_id,"user_id":owner,"conv_id":"",
@@ -303,7 +304,10 @@ pub(super) fn enter(
             "entered":false,"runId":run.id,"taskId":task_id,"status":state.status,
         }));
     }
-    for event in events {
+    let prefix = state.role_chain.as_ref().filter(|cursor| cursor.index == 0)
+        .into_iter().flat_map(|cursor| cursor.branch_events(0)).collect::<Vec<_>>();
+    let (step_event, opening) = events.split_last().expect("entry requires a step");
+    for event in opening.iter().cloned().chain(prefix).chain([step_event.clone()]) {
         let sequence = state.next_event_sequence;
         append_event(
             database,
@@ -311,7 +315,7 @@ pub(super) fn enter(
             run,
             &mut state,
             sequence,
-            event.clone(),
+            event,
             now_ms,
         )?;
     }
@@ -457,7 +461,8 @@ pub(super) fn progress(
                 .ok_or_else(|| invalid_input("orchestration role progress cursor overflow"))?;
 
             let remaining_steps = state.role_chain.as_ref().map_or(0, Cursor::remaining_steps);
-            let reserved = TERMINAL_EVENTS.len() + 2 * remaining_steps;
+            let remaining_picks = state.role_chain.as_ref().map_or(0, Cursor::remaining_branch_count);
+            let reserved = TERMINAL_EVENTS.len() + 2 * remaining_steps + remaining_picks;
             let final_sequence = state
                 .next_event_sequence
                 .checked_add((projections.len() + reserved) as u64);
@@ -686,6 +691,11 @@ fn finish_chain(
     {
         return Err(invalid_input("orchestration role chain graph settlement differs from its checkpoint"));
     }
+    let branch_events = if status == "done" {
+        cursor.branch_events(cursor.index + 1).collect()
+    } else {
+        Vec::new()
+    };
     let next_receipt = if let Some(next) = next {
         cursor.advance().ok_or_else(|| invalid_input("orchestration successor cursor is missing"))?;
         Some(stage_invocation(database, tx, &run.id, now, &next, Some(cursor))?)
@@ -701,9 +711,10 @@ fn finish_chain(
         state.finished_at = now;
         None
     };
-    for event in events {
+    let (step_event, tail) = events.split_first().expect("settlement requires a step");
+    for event in [step_event.clone()].into_iter().chain(branch_events).chain(tail.iter().cloned()) {
         let sequence = state.next_event_sequence;
-        append_event(database, tx, run, &mut state, sequence, event.clone(), now)?;
+        append_event(database, tx, run, &mut state, sequence, event, now)?;
     }
     let old = state.status.clone();
     if next_receipt.is_none() {

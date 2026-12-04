@@ -216,8 +216,8 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if insert_after.is_empty() && insert_before.is_empty() {
         return fail("database_protocol_error", "Summary insertion anchor is required");
     }
-    let Some(conversation) = session.fetch_one(
-        "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
+    let Some(conversation) = session.fetch_one_for_update(
+        "SELECT rev, settings_json FROM storage_conversations WHERE id=? AND user_id=?",
         &params![conv_id.clone(), user_id],
     )?
     else {
@@ -226,6 +226,34 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let actual_revision = conversation.opt_int("rev").unwrap_or(0);
     if actual_revision != expected_revision {
         return Ok(json!({"applied": false, "conversationRevision": actual_revision}));
+    }
+    if conv_id.starts_with("coordinator-") {
+        return fail("database_conflict", "Coordinator conversations cannot be compacted.");
+    }
+    let settings = crate::codec::load(conversation.require("settings_json")?)?;
+    let Some(settings) = settings.as_object() else {
+        return fail("database_integrity", "Conversation settings are malformed.");
+    };
+    let project = match settings.get("projectPath") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(path)) => path.trim().trim_end_matches(['/', '\\']),
+        Some(_) => return fail("database_integrity", "Conversation project path is malformed."),
+    };
+    if !project.is_empty() {
+        let namespace = "project.coordination.binding.v1";
+        let key = format!("{user_id}:{:x}", Sha256::digest(project.as_bytes()));
+        // Match record.put's PostgreSQL advisory lock so an absent binding
+        // cannot be inserted between the check and the transcript commit.
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        if session
+            .fetch_one(
+                "SELECT 1 AS present FROM storage_records WHERE namespace=? AND record_key=?",
+                &params![namespace, key],
+            )?
+            .is_some()
+        {
+            return fail("database_conflict", "Coordinated project conversations cannot be compacted.");
+        }
     }
     if session
         .fetch_one("SELECT turn_id FROM storage_conversation_turns WHERE turn_id=?", &params![summary_turn_id.clone()])?

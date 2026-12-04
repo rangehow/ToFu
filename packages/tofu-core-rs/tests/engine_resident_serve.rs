@@ -4718,7 +4718,9 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     }
     let replacement = spawn("role-checklist-replacement");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
-    assert_effect(&client, &interrupted, &settle(&app, &interrupted, "error"));
+    let recovered = settle(&app, &interrupted, "error");
+    assert_eq!(recovered["run"]["error"], "The worker stopped after entering the model invocation.");
+    assert_effect(&client, &interrupted, &recovered);
     assert_eq!(calls.load(Ordering::SeqCst), 8);
     drop(app);
     replacement.terminate_and_expect_clean_exit();

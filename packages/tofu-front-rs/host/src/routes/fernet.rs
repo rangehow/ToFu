@@ -722,39 +722,12 @@ pub(crate) fn vault_create_entry_unique(
 
 pub(crate) fn vault_get_entry(config_dir: &Path, name: &str) -> Result<Option<String>, VaultError> {
     let norm = vault_normalize_name(name).map_err(|e| VaultError::BadInput(e, "name"))?;
-    let store_path = config_dir.join("credentials_vault.json");
-    let text = match std::fs::read_to_string(&store_path) {
-        Ok(t) => t,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(VaultError::Internal(err.to_string())),
-    };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
-        return Ok(None);
-    };
-    let Some(ct) = root
-        .get("entries")
-        .and_then(Value::as_object)
-        .and_then(|e| e.get(&norm))
-        .and_then(Value::as_object)
-        .and_then(|row| row.get("ct"))
-        .and_then(Value::as_str)
-    else {
-        return Ok(None);
-    };
-    let key_path = config_dir.join(".credentials_vault.key");
-    if !key_path.exists() {
-        return Ok(None);
-    }
-    let key = match load_or_create_key_file(&key_path) {
-        Ok(k) => k,
-        Err(_) => return Ok(None),
-    };
-    match key.decrypt(ct) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => Ok(Some(s)),
-            Err(_) => Ok(None),
-        },
-        Err(_) => Ok(None),
+    use tofu_storage_client::{CredentialFiles, VaultReadError};
+
+    match CredentialFiles::in_config_dir(config_dir).read_vault_entry(&norm) {
+        Ok(secret) => Ok(secret),
+        Err(VaultReadError::Key(_)) => Ok(None),
+        Err(VaultReadError::Store(error)) => Err(VaultError::Internal(error.to_string())),
     }
 }
 

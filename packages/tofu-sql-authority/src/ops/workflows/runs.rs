@@ -3,6 +3,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision};
 
 use super::goal::goal_event_append;
 use super::text_role;
@@ -234,6 +235,12 @@ pub(super) fn run_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return protocol("Invalid deterministic orchestration recovery scope");
         }
         return recover_control_run(session, &run_id, user_id, proof);
+    }
+    if let Some(proof) = payload.get(human_gate::FIELD) {
+        if payload.contains_key("status") || !tenant_id.is_empty() || session.backend != "sqlite" {
+            return protocol("Invalid durable human decision scope");
+        }
+        return settle_human_gate(session, &run_id, user_id, proof);
     }
     let status = run_status(payload, false)?;
     let now = now_ms();
@@ -472,6 +479,69 @@ pub(super) fn run_retire_all(session: &Session<'_>, payload: &Payload) -> OpResu
 }
 
 /// `_orchestration_event_append`; returns whether the row was inserted.
+fn settle_human_gate(
+    session: &Session<'_>,
+    id: &str,
+    owner: i64,
+    proof: &Value,
+) -> OpResult<Value> {
+    let Ok(proof) = serde_json::from_value::<HumanGateDecision>(proof.clone()) else {
+        return protocol("Invalid durable human decision");
+    };
+    let mut scoped = Payload::from_iter([
+        ("run_id".into(), json!(id)),
+        ("user_id".into(), json!(owner)),
+    ]);
+    // The outer SQLite writer transaction already fences all other mutations.
+    let source = run_get(session, &scoped)?;
+    if source["status"] != "paused"
+        || source["created_at"].as_u64() != Some(proof.source_created_at)
+        || matches!(
+            source["created_by"].as_str(),
+            Some("chat_goal_mode" | "goal_run")
+        )
+        || text_role::has_resident_role(session, id, owner, "", false)?
+    {
+        return fail("database_conflict", "Durable human decision source changed");
+    }
+    let page = event_page(session, &scoped)?;
+    let Some(status) = proof.terminal_status(&page, now_ms() as f64 / 1000.0) else {
+        return fail(
+            "database_conflict",
+            "Durable human decision no longer matches the pause",
+        );
+    };
+    scoped.insert("status".into(), json!(status));
+    scoped.insert(
+        "final".into(),
+        json!(proof.final_text().unwrap_or_default()),
+    );
+    let mut event_payload = Payload::from_iter([
+        ("run_id".into(), json!(id)),
+        ("user_id".into(), json!(owner)),
+    ]);
+    for (offset, event) in proof.events.into_iter().enumerate() {
+        event_payload.insert(
+            "sequence".into(),
+            json!(proof.source_cursor + offset as u64),
+        );
+        event_payload.insert("event".into(), event);
+        if !append_event(session, &event_payload)? {
+            return fail(
+                "database_conflict",
+                "Durable human decision event already exists",
+            );
+        }
+    }
+    if run_update(session, &scoped)?["changed"] != true {
+        return fail(
+            "database_conflict",
+            "Durable human decision did not settle the run",
+        );
+    }
+    Ok(json!({"status":status}))
+}
+
 fn recover_control_run(
     session: &Session<'_>,
     id: &str,

@@ -4549,6 +4549,249 @@ fn public_tofudb_resume_recovers_one_interrupted_control_run() {
 }
 
 #[test]
+fn public_tofudb_resolves_one_durable_human_gate() {
+    public_resolves_one_durable_human_gate(false);
+}
+
+#[test]
+fn public_sqlite_resolves_one_durable_human_gate() {
+    public_resolves_one_durable_human_gate(true);
+}
+
+fn public_resolves_one_durable_human_gate(sqlite: bool) {
+    use tofu_orchestration::journal::{fingerprint, format_identity};
+    use tofu_orchestration::recovery_runtime::{build_begin_events, build_human_request};
+
+    let root = unique_test_dir("public-durable-human-gate");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, payload: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, payload);
+        } else {
+            client
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap();
+        }
+    };
+    let token = "tofu_live_durable_human_fixture_owner";
+    issue(
+        "credential.create",
+        "durable-human-fixture",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"durable-human-fixture",
+            "name":"durable human","prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let seed_gate = |id: &str, mode: &str, extra_effect: bool, resident: bool, expired: bool| {
+        let gate = json!({"id":"review","type":"control","kind":"human","name":"Reviewer",
+            "params":{"mode":mode,"prompt":"Review this note","timeout_sec":300},"pos":{"x":1,"y":0}});
+        let mut definition = json!({
+            "name":"Review graph","nodes":[
+                {"id":"start","type":"control","kind":"start","pos":{"x":0,"y":0}},
+                gate,
+                {"id":"stop","type":"control","kind":"stop","pos":{"x":2,"y":0}}
+            ],"edges":[{"from":"start","to":"review"},{"from":"review","to":"stop"}]
+        });
+        if resident {
+            definition["nodes"].as_array_mut().unwrap().push(json!({
+                "id":"role","type":"role","role":"general","pos":{"x":3,"y":0}
+            }));
+            definition["edges"][1] = json!({"from":"review","to":"role"});
+            definition["edges"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"from":"role","to":"stop"}));
+        }
+        let original = "Draft note";
+        let key = format_identity("root", "human", "review", 0, 1);
+        let digest = fingerprint(&json!([gate, original]));
+        let deadline_base = if expired {
+            1.0
+        } else {
+            now_unix_ms() as f64 / 1000.0
+        };
+        let request = build_human_request(id, &key, &gate, original, &digest, deadline_base);
+        issue(
+            "orchestration.run.create",
+            &format!("create:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"name":"Review graph","definition":definition,"input":original,"created_by":"tasks"
+            }),
+        );
+        let opening = build_begin_events(
+            &definition,
+            original,
+            &serde_json::Map::new(),
+            "",
+            false,
+            None,
+        );
+        let mut events = opening.as_array().unwrap().clone();
+        events.push(json!({"type":"flow_start","name":"Review graph","nodes":definition["nodes"].as_array().unwrap().len()}));
+        if extra_effect {
+            events.push(json!({"type":"execution_effect_started","kind":"agent","key":"unknown","input_hash":"unsettled"}));
+        }
+        events.push(
+            json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest}),
+        );
+        let next = events.len() + 1;
+        for (index, event) in events.into_iter().enumerate() {
+            issue(
+                "orchestration.event.append",
+                &format!("event:{id}:{index}"),
+                json!({
+                    "run_id":id,"user_id":OWNER_ID,"sequence":index+1,"event":event
+                }),
+            );
+        }
+        issue(
+            "orchestration.event.project",
+            &format!("pause:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"sequence":next,"status":"paused","event":request
+            }),
+        );
+        request["request_id"].as_str().unwrap().to_owned()
+    };
+    let approve = seed_gate("approve-run", "approve", false, false, false);
+    let input = seed_gate("input-run", "input", false, false, false);
+    let reject = seed_gate("reject-run", "approve", false, false, false);
+    let expired = seed_gate("expired-run", "approve", false, false, true);
+    let unresolved = seed_gate("foreign-effect-run", "approve", true, false, false);
+    let model = seed_gate("model-after-gate", "approve", false, true, false);
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let approval_path = "/api/v4/orchestrations/run/human-approve";
+    let input_path = "/api/v4/orchestrations/run/human-input";
+    let resolve = |path, id, field: &str, value, status| {
+        let mut body = json!({"requestId":id});
+        body[field] = value;
+        app.request("POST", path, token, Some(body), status)
+    };
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'human_resolved' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure closing a human gate'); END",
+        ));
+        resolve(approval_path, &approve, "approved", json!(true), 500);
+        let scope = json!({"run_id":"approve-run","user_id":OWNER_ID,"tenant_id":""});
+        let run = client
+            .query("orchestration.run.get", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(run["status"], "paused");
+        let page = client
+            .query("orchestration.event.page", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(
+            page["events"].as_array().unwrap().last().unwrap()["type"],
+            "human_request"
+        );
+        write_schema("DROP TRIGGER force_human_gate_failure");
+    }
+    thread::scope(|scope| {
+        let second = scope.spawn(|| resolve(approval_path, &approve, "approved", json!(true), 200));
+        assert_eq!(
+            resolve(approval_path, &approve, "approved", json!(true), 200)["data"]["mutation"]
+                ["ok"],
+            true
+        );
+        assert_eq!(second.join().unwrap()["data"]["mutation"]["ok"], true);
+    });
+    resolve(approval_path, &approve, "approved", json!(false), 409);
+    resolve(input_path, &input, "response", json!("Accepted note"), 200);
+    resolve(approval_path, &reject, "approved", json!(false), 200);
+    resolve(approval_path, &expired, "approved", json!(true), 200);
+    resolve(approval_path, &unresolved, "approved", json!(true), 409);
+    resolve(approval_path, &model, "approved", json!(true), 409);
+    for id in ["foreign-effect-run", "model-after-gate"] {
+        let scope = json!({"run_id":id,"user_id":OWNER_ID,"tenant_id":""});
+        let run = client
+            .query("orchestration.run.get", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(run["status"], "paused");
+    }
+    for (id, status, final_text, resolution) in [
+        ("approve-run", "done", "Draft note", "approved"),
+        (
+            "input-run",
+            "done",
+            "Draft note\n\n[Human input — Reviewer]\nAccepted note",
+            "answered",
+        ),
+        ("reject-run", "aborted", "Draft note", "rejected"),
+        ("expired-run", "aborted", "Draft note", "cancelled"),
+    ] {
+        let path = format!("/api/v4/orchestrations/tasks/{id}");
+        let result = app.request("GET", &path, token, None, 200);
+        assert_eq!(result["data"]["run"]["status"], status);
+        assert_eq!(result["data"]["run"]["final"], final_text);
+        let log = app.request("GET", &format!("{path}/events"), token, None, 200);
+        let events = log["data"]["events"].as_array().unwrap();
+        let resolutions: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "human_resolved")
+            .collect();
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(resolutions[0]["resolution"], resolution);
+        assert_eq!(events.last().unwrap()["type"], "flow_complete");
+    }
+    drop(app);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let reopened = ComposedHttp::start_with_resident(&root, &storage, None);
+    let replay = reopened.request(
+        "POST",
+        approval_path,
+        token,
+        Some(json!({
+            "requestId":approve,"approved":true
+        })),
+        200,
+    );
+    assert_eq!(replay["data"]["mutation"]["resource_status"], "done");
+    drop(reopened);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_sqlite_resume_recovers_one_interrupted_control_run() {
     public_resume_recovers_one_interrupted_control_run(true);
 }

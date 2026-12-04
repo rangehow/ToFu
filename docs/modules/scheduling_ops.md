@@ -660,6 +660,13 @@ he checks items off himself.
   credentials refuse delivery. An upstream 401 expires only the rejected
   generation through the owner-scoped model-routing revision check, without
   resending the provider request. A concurrent replacement remains eligible.
+  An unscoped Codex route can use the current service-owned legacy file login
+  when its owner, tenant, account claim and expiry are valid. The outgoing
+  request is bound to the bearer admitted for that flight. An enabled local
+  shared reference in a personal deployment can use the file-backed CLI
+  login from the service's Codex home. The reference, its owner and tenant,
+  and the CLI account must agree before sending. Desktop references, file
+  token refresh and file mutation on 401 require separate lifecycle integration.
   The route returns a rate-limit error if the
   provider declines the optional call. Failed calls and incomplete Responses
   preserve the goal record. A concurrent item edit is retained by

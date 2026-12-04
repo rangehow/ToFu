@@ -24,47 +24,6 @@ fn native_budgeted_discovery_resumes_at_the_pending_publication_stage() {
     verify_budgeted_publication(false, Scenario::Publish);
 }
 
-fn start_native_authority(root: &Path) -> RunningServer {
-    let binary = PathBuf::from(
-        std::env::var_os("TOFUDB_CERTIFICATION_BIN")
-            .expect("absolute path to a standalone tofu-db built with its default features"),
-    );
-    assert!(binary.is_absolute() && binary.is_file());
-    let data = root.join("authority");
-    drop(AuthorityDatabase::initialize(&data).unwrap());
-    let mut child = Command::new(binary)
-        .args(["serve", "--data-dir"])
-        .arg(data)
-        .args(["--owner-id", "1", "--tenant-id", "1"])
-        .env("TOFU_STORAGE_TOKEN", TOKEN)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (send, received) = mpsc::channel();
-    thread::spawn(move || {
-        let mut readiness = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut readiness);
-        let _ = send.send(serde_json::from_str::<Value>(&readiness));
-    });
-    let mut authority = RunningServer {
-        child,
-        address: "127.0.0.1:0".parse().unwrap(),
-        data_dir: root.to_path_buf(),
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
-    let readiness = received
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap()
-        .unwrap();
-    assert_eq!(readiness["type"], "storage.ready", "{readiness}");
-    authority
-        .address
-        .set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
-    authority
-}
-
 #[test]
 fn legacy_paid_evaluation_without_a_durable_review_receipt_is_not_replayed() {
     verify_budgeted_publication(true, Scenario::OldPaidEvaluation);
@@ -132,7 +91,7 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         "research-discovery-budget-native"
     });
     let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
-    let native = (!sqlite).then(|| start_native_authority(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
     let connection = if let Some(sidecar) = &sidecar {
         json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1})

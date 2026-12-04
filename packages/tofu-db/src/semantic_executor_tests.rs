@@ -442,6 +442,366 @@
         );
     }
 
+    fn prepare_desktop_wait_wake(
+        database: &mut AuthorityDatabase,
+    ) -> (Request, Request, String, String) {
+        use tofu_contracts::desktop_device_waits::{DELIVER, WAITS};
+        let (register, start, pointer) = seed_desktop_wait_registration(database);
+        let wait = execute(database, &start, 2_000).unwrap();
+        assert_eq!(wait["status"], "running");
+        let registered = execute(database, &register, 2_010).unwrap();
+        let wait_id = registered["wait"]["waitId"].as_str().unwrap().to_owned();
+        let mut call = |operation, payload, name| {
+            execute(
+                database,
+                &request(operation, 11, payload, Some(name)),
+                2_020,
+            )
+            .unwrap()
+        };
+        call(
+            "credential.create",
+            json!({
+                "credential_id":"native-wait-bridge","owner_user_id":11,
+                "tenant_id":"","name":"Native desktop","prefix":"tofu_live_",
+                "secret_hash":"a".repeat(64),"scopes":["agents:bridge"],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":2.0,
+            }),
+            "native-wait-credential",
+        );
+        call(
+            "record.put",
+            json!({
+                "namespace":"desktop.node.v1","key":"11:native-wait-desktop","expected_version":1,
+                "value":{"version":1,"owner":11,"nodeId":"native-wait-desktop","state":"active",
+                         "name":"Fixture desktop","credentialId":"native-wait-bridge"},
+            }),
+            "native-wait-node-binding",
+        );
+        call(
+            "record.put",
+            json!({
+                "namespace":"desktop.node.credential.v1","key":"11:native-wait-bridge","expected_version":0,
+                "value":{"version":1,"owner":11,"nodeId":"native-wait-desktop","credentialId":"native-wait-bridge"},
+            }),
+            "native-wait-reverse-binding",
+        );
+        let start: Value = serde_json::from_slice(&start.payload).unwrap();
+        let settle = request(
+            "turn.event.record",
+            11,
+            json!({
+                "user_id":11, "attempt_id":start["attempt_id"], "task_id":start["task_id"],
+                "worker_claim":start["worker_claim"], "terminal":true,"status":"completed",
+                "projection":{"content":"I’ll continue when the device comes online."},
+                "settlement":{"outcome":"completed","cause":"completed","resumeOptions":[]},
+            }),
+            Some("finish-registering-attempt"),
+        );
+        let wake = request(
+            "record.put",
+            11,
+            json!({
+                "namespace":WAITS,DELIVER:{
+                    "waitId":wait_id,"agentId":"native-wait-desktop", "credentialId":"native-wait-bridge",
+                    "connectedAt":2_100,"observedAt":2_100,"connectionEpoch":2,
+                },
+            }),
+            Some("wake-native-wait"),
+        );
+        (wake, settle, pointer, wait_id)
+    }
+
+    #[test]
+    fn desktop_wait_wake_leaves_a_busy_or_planning_lane_parked_and_delivers_once() {
+        use tofu_contracts::desktop_device_waits::{DELIVER, PENDING, WAITS};
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let (mut wake, settle, pointer, wait_id) = prepare_desktop_wait_wake(&mut database);
+        let mut attempt = wake.clone();
+        let payload: Value = serde_json::from_slice(&wake.payload).unwrap();
+        let mut unrelated = payload.clone();
+        unrelated[DELIVER]["credentialId"] = json!("some-other-token");
+        attempt.payload = serde_json::to_vec(&unrelated).unwrap();
+        attempt.command_id = Some("wake-with-wrong-credential".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_100).unwrap_err().code(),
+            "authority_scope_mismatch"
+        );
+        let mut stale = payload.clone();
+        stale[DELIVER]["observedAt"] = json!(2_005);
+        stale[DELIVER]["connectedAt"] = json!(2_005);
+        attempt.payload = serde_json::to_vec(&stale).unwrap();
+        attempt.command_id = Some("wake-observation-before-registration".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_100).unwrap()["outcome"],
+            "stale"
+        );
+        attempt.payload = wake.payload.clone();
+        attempt.command_id = Some("wake-with-busy-conversation".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_100).unwrap()["outcome"],
+            "busy"
+        );
+        assert_eq!(desktop_wait_registration_rows(&mut database, &pointer).0, 1);
+        execute(&mut database, &settle, 2_120).unwrap();
+        let plan_mode = |enabled, id| {
+            request(
+                "conversation.settings.update",
+                11,
+                json!({
+                    "conv_id":"native-wait-conversation","user_id":11,"updates":{"planMode":enabled},
+                }),
+                Some(id),
+            )
+        };
+        execute(&mut database, &plan_mode(true, "enter-wake-plan"), 2_130).unwrap();
+        attempt.command_id = Some("wake-with-planning-conversation".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_140).unwrap()["outcome"],
+            "busy"
+        );
+        execute(&mut database, &plan_mode(false, "leave-wake-plan"), 2_150).unwrap();
+
+        let nonhuman_pause = request(
+            "queue.enqueue",
+            11,
+            json!({
+                "conv_id":"native-wait-conversation","user_id":11,"queue_id":"queued-goal","kind":"goal_continuation",
+                "message":{"content":"Goal continuation"},"config":{},"created_at_ms":2_152,
+            }),
+            Some("enqueue-goal-before-device-wake"),
+        );
+        execute(&mut database, &nonhuman_pause, 2_152).unwrap();
+        attempt.command_id = Some("wake-with-queued-goal".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_153).unwrap()["outcome"],
+            "busy"
+        );
+        let queued = execute(
+            &mut database,
+            &request(
+                "queue.list",
+                11,
+                json!({"conv_id":"native-wait-conversation","user_id":11}),
+                None,
+            ),
+            2_153,
+        )
+        .unwrap();
+        assert_eq!(queued[0]["queueId"], "queued-goal");
+        execute(
+            &mut database,
+            &request(
+                "queue.remove",
+                11,
+                json!({"conv_id":"native-wait-conversation","queue_id":"queued-goal","user_id":11}),
+                Some("remove-queued-goal"),
+            ),
+            2_154,
+        )
+        .unwrap();
+
+        let stop_key = format!("11:{:x}", Sha256::digest("native-wait-conversation"));
+        execute(&mut database, &request("record.put", 11, json!({
+            "namespace":"conversation.pending_abort.v1","key":stop_key,"expected_version":0,
+            "value":{"owner":11,"conversationId":"native-wait-conversation","occurredAt":2.155},
+        }), Some("stop-before-device-wake")), 2_155).unwrap();
+        attempt.command_id = Some("wake-observed-before-stop".into());
+        assert_eq!(
+            execute(&mut database, &attempt, 2_156).unwrap()["outcome"],
+            "busy"
+        );
+        let mut fresh_observation = payload.clone();
+        fresh_observation[DELIVER]["connectionEpoch"] = json!(3);
+        fresh_observation[DELIVER]["connectedAt"] = json!(2_190);
+        fresh_observation[DELIVER]["observedAt"] = json!(2_190);
+        wake.payload = serde_json::to_vec(&fresh_observation).unwrap();
+        let delivery = execute(&mut database, &wake, 2_200).unwrap();
+
+        assert_eq!(delivery["outcome"], "started", "{delivery}");
+        assert_eq!(delivery["wait"]["state"], "delivered");
+        assert_eq!(delivery["wait"]["delivery"]["disposition"], "started");
+        assert_eq!(
+            delivery["wait"]["delivery"]["agentId"],
+            "native-wait-desktop"
+        );
+        assert_eq!(execute(&mut database, &wake, 2_201).unwrap(), delivery);
+        attempt.command_id = Some("wake-after-delivery-with-new-receipt".into());
+        let already_closed = execute(&mut database, &attempt, 2_202).unwrap();
+        assert_eq!(
+            already_closed,
+            json!({"outcome":"closed","wait":delivery["wait"]})
+        );
+        let read = |namespace, key: &str| {
+            request(
+                "record.get",
+                11,
+                json!({"namespace":namespace,"key":key}),
+                None,
+            )
+        };
+        assert_eq!(
+            execute(&mut database, &read(PENDING, &pointer), 2_202).unwrap(),
+            Value::Null
+        );
+
+        drop(database);
+        let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
+        let row = execute(&mut reopened, &read(WAITS, &format!("11:{wait_id}")), 2_210).unwrap();
+        assert_eq!(row["value"], delivery["wait"]);
+        let worker = execute(
+            &mut reopened,
+            &request(
+                "worker_job.get",
+                11,
+                json!({
+                    "task_id":delivery["execution_task_id"],"user_id":11,
+                }),
+                None,
+            ),
+            2_210,
+        )
+        .unwrap();
+        assert_eq!(worker["status"], "queued");
+        let attempt_id = worker["payload"]["attemptId"].as_str().unwrap();
+        let attempt = execute(
+            &mut reopened,
+            &request(
+                "turn.attempt.get",
+                11,
+                json!({
+                    "attempt_id":attempt_id, "user_id":11,"include_execution_config":true,
+                }),
+                None,
+            ),
+            2_210,
+        )
+        .unwrap();
+        assert_eq!(attempt["config"]["model"], "wait-model");
+        assert_eq!(attempt["config"]["desktopEnabled"], true);
+        assert!(attempt["config"]["toolSchemas"].is_null());
+        assert_eq!(
+            attempt["commandId"],
+            delivery["wait"]["delivery"]["commandId"]
+        );
+        let turns = execute(
+            &mut reopened,
+            &request(
+                "turn.sync.snapshot",
+                11,
+                json!({
+                    "conversation_id":"native-wait-conversation","user_id":11,
+                }),
+                None,
+            ),
+            2_210,
+        )
+        .unwrap();
+        let inputs = turns["turns"].as_array().expect("conversation turns");
+        let notices: Vec<_> = inputs
+            .iter()
+            .filter(|turn| turn["projection"]["_deviceWaitId"] == wait_id)
+            .collect();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["projection"]["initiator"], "proactive");
+    }
+
+    #[test]
+    fn desktop_wait_wake_wal_fault_never_splits_dispatch_and_pointer_retirement() {
+        use tofu_contracts::desktop_device_waits::{PENDING, WAITS};
+        let baseline_vfs = prepared_vfs();
+        let mut baseline = simulated_database(baseline_vfs.clone());
+        let (wake, settle, _, _) = prepare_desktop_wait_wake(&mut baseline);
+        execute(&mut baseline, &settle, 2_120).unwrap();
+        baseline_vfs.arm_fault(None).unwrap();
+        assert_eq!(
+            execute(&mut baseline, &wake, 2_200).unwrap()["outcome"],
+            "started"
+        );
+        let trace = baseline_vfs.trace().unwrap();
+        drop(baseline);
+
+        let mut rolled_back = false;
+        for (index, operation) in trace.iter().enumerate() {
+            if !matches!(
+                operation,
+                Operation::Write | Operation::SyncData | Operation::SyncAll
+            ) {
+                continue;
+            }
+            let vfs = prepared_vfs();
+            let mut database = simulated_database(vfs.clone());
+            let (wake, settle, pointer, wait_id) = prepare_desktop_wait_wake(&mut database);
+            execute(&mut database, &settle, 2_120).unwrap();
+            vfs.arm_fault(Some(FaultRule {
+                operation_number: index as u64 + 1,
+                action: FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
+            }))
+            .unwrap();
+            let result = execute(&mut database, &wake, 2_200);
+            drop(database);
+            vfs.crash().unwrap();
+            vfs.arm_fault(None).unwrap();
+            let mut recovered =
+                AuthorityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
+            let wait = execute(
+                &mut recovered,
+                &request(
+                    "record.get",
+                    11,
+                    json!({
+                        "namespace":WAITS,"key":format!("11:{wait_id}"),
+                    }),
+                    None,
+                ),
+                2_210,
+            )
+            .unwrap();
+            let index = execute(
+                &mut recovered,
+                &request(
+                    "record.get",
+                    11,
+                    json!({
+                        "namespace":PENDING,"key":pointer,
+                    }),
+                    None,
+                ),
+                2_210,
+            )
+            .unwrap();
+            let snapshot = execute(
+                &mut recovered,
+                &request(
+                    "turn.sync.snapshot",
+                    11,
+                    json!({
+                        "conversation_id":"native-wait-conversation","user_id":11,
+                    }),
+                    None,
+                ),
+                2_210,
+            )
+            .unwrap();
+            let turn_count = snapshot["turns"].as_array().unwrap().len();
+            if wait["value"]["state"] == "delivered" {
+                assert!(index.is_null());
+                assert_eq!(turn_count, 4);
+            } else {
+                assert_eq!(wait["value"]["state"], "pending");
+                assert_eq!(index["value"]["waitId"], wait_id);
+                assert_eq!(turn_count, 2);
+                assert!(result.is_err());
+                rolled_back = true;
+            }
+        }
+        assert!(
+            rolled_back,
+            "fault campaign must exercise rollback of wake delivery"
+        );
+    }
+
     #[test]
     fn turn_cleanup_is_bounded_owner_scoped_receipted_and_reference_safe() {
         let directory = tempfile::tempdir().unwrap();

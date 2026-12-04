@@ -1138,6 +1138,11 @@ pub enum TransactionIrStep {
         key: EntityKey,
         condition: EntityWriteCondition,
     },
+    DesktopWaitDelivery {
+        request: Box<tofu_contracts::desktop_device_waits::Delivery>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
     DesktopWaitRegistration {
         request: Box<tofu_contracts::desktop_device_waits::Registration>,
         now_unix_ms: u64,
@@ -1855,6 +1860,9 @@ impl TransactionIr {
                 {
                     return Err(invalid_input("invalid desktop pairing replacement step"));
                 }
+                TransactionIrStep::DesktopWaitDelivery { request, now_unix_ms, .. } if !request.valid(*now_unix_ms) => {
+                    return Err(invalid_input("invalid desktop wait delivery observation"));
+                }
                 TransactionIrStep::DesktopWaitRegistration { now_unix_ms, .. } if *now_unix_ms == 0 => {
                     return Err(invalid_input("invalid desktop wait registration time"));
                 }
@@ -2040,6 +2048,7 @@ impl TransactionIr {
                 | TransactionIrStep::CompactionArchivePrune { slot, .. }
                 | TransactionIrStep::EntityRead { slot, .. }
                 | TransactionIrStep::DesktopPairingReplacement { slot, .. }
+                | TransactionIrStep::DesktopWaitDelivery { slot, .. }
                 | TransactionIrStep::DesktopWaitRegistration { slot, .. }
                 | TransactionIrStep::DesktopTokenDetach { slot, .. }
                 | TransactionIrStep::DesktopPairingRedemption { slot, .. }
@@ -6006,6 +6015,7 @@ impl TransactionIr {
                             | TransactionIrStep::TenantUserSetRole { .. }
                             | TransactionIrStep::TenantUserRecordLogin { .. }
                             | TransactionIrStep::DesktopPairingReplacement { .. }
+                            | TransactionIrStep::DesktopWaitDelivery { .. }
                             | TransactionIrStep::DesktopWaitRegistration { .. }
                             | TransactionIrStep::DesktopTokenDetach { .. }
                             | TransactionIrStep::DesktopPairingRedemption { .. }
@@ -6607,6 +6617,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TenantUserAuthentication { .. }
                 | TransactionIrStep::TenantUserRecordLogin { .. }
                 | TransactionIrStep::DesktopPairingReplacement { .. }
+                | TransactionIrStep::DesktopWaitDelivery { .. }
                 | TransactionIrStep::DesktopWaitRegistration { .. }
                 | TransactionIrStep::DesktopTokenDetach { .. }
                 | TransactionIrStep::DesktopPairingRedemption { .. }
@@ -8707,6 +8718,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, slot } => {
                 slots[*slot] = Some(Some(crate::desktop_pairing::replace(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopWaitDelivery { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_wait_registration::deliver(
                     database, &mut transaction, request, *now_unix_ms,
                 )?));
             }

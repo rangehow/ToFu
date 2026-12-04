@@ -190,6 +190,26 @@ pub(super) async fn submit(
     let Some(text) = plain_text(&parsed) else {
         return unsupported("Only ordinary text Turns are available here");
     };
+    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+    if authority_tenant
+        .as_deref()
+        .zip(principal.tenant_id.as_deref())
+        .is_some_and(|(authority, authenticated)| authority != authenticated)
+    {
+        return v4_forbidden(
+            method,
+            "Conversation tenant differs from the storage scope",
+            path,
+            request_id,
+        );
+    }
+    let Some(tenant) = principal
+        .tenant_id
+        .as_deref()
+        .or(authority_tenant.as_deref())
+    else {
+        return unavailable();
+    };
     let requested_defaults = parsed.get("conversation").and_then(Value::as_object);
     if parsed
         .get("conversation")
@@ -249,26 +269,6 @@ pub(super) async fn submit(
     if document.is_some() && expected_revision.is_none() {
         return unavailable();
     }
-    let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
-    if authority_tenant
-        .as_deref()
-        .zip(principal.tenant_id.as_deref())
-        .is_some_and(|(authority, authenticated)| authority != authenticated)
-    {
-        return v4_forbidden(
-            method,
-            "Conversation tenant differs from the storage scope",
-            path,
-            request_id,
-        );
-    }
-    let Some(tenant) = principal
-        .tenant_id
-        .as_deref()
-        .or(authority_tenant.as_deref())
-    else {
-        return unavailable();
-    };
     let subject_id = if principal.account_user_id.is_empty() {
         format!("user:{owner}")
     } else {
@@ -464,6 +464,27 @@ pub(super) async fn submit(
             v4_json_response(method, StatusCode::OK, &Value::Object(result), request_id)
         }
         Ok(_) => unavailable(),
+        Err(error) if error.code == "database_not_found" => {
+            v4_not_found(method, "Conversation not found", path, request_id)
+        }
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "turn_in_progress"
+                    | "turn_parent_invalid"
+                    | "turn_lane_advanced"
+                    | "turn_superseded_by_human"
+            ) =>
+        {
+            v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                &error.code,
+                "Conversation lane changed before admission",
+                path,
+                request_id,
+            )
+        }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }

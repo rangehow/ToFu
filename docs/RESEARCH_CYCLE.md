@@ -1060,6 +1060,15 @@ transaction that finalizes an unbudgeted discovery record, its list summary,
 and any new publication artifacts. A binding committed after the HTTP
 eligibility read causes the finalization transaction to refuse all changes.
 
+The native record resume endpoint can also finish a budgeted run whose first
+producer exited after harvest, survey, ideation and evaluation were
+checkpointed. The selected authority verifies the original owner and budget,
+proves the producer exited, and matches every settled physical attempt to the
+checkpointed cumulative token count before committing both artifacts, the run
+and its list entry. It preserves the original budget and model journal.
+Interrupted model stages and transferred producers still require the discovery
+runner.
+
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later
 sends while allowing cleanup of the original unsent lease. Unknown usage, gaps

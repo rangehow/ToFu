@@ -43,6 +43,9 @@ mod manual_compaction_sql;
 mod document_attachments;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
+#[cfg(target_os = "linux")]
+#[path = "support/research_discovery_budget.rs"]
+mod research_discovery_budget;
 #[path = "support/knowledge_batch_upload.rs"]
 mod knowledge_batch_upload;
 #[path = "support/knowledge_library_delete.rs"]

@@ -191,7 +191,7 @@ async fn authorized_text_target(
     owner: i64,
     tenant: &str,
 ) -> Result<(ResolvedProviderTarget, String, u64), Failure> {
-    use tofu_model_routing::domain::parse_native_model_selection;
+    use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
     use tofu_model_routing::native_route::{
         capability_routes_for_authority, native_route_finalize, native_route_prepare,
     };
@@ -227,23 +227,28 @@ async fn authorized_text_target(
     let mut stopped = false;
     let snapshot = read_key_health(routes).await?;
     for choice in supported {
-        let selection =
-            parse_native_model_selection(&choice["selection"]).map_err(|_| unavailable.clone())?;
+        let Some(provider_id) = choice["provider_id"].as_str() else {
+            continue;
+        };
+        let Some(offering_id) = choice["offering_id"].as_str() else {
+            continue;
+        };
+        let selection = NativeModelSelection {
+            model: None,
+            provider_offering: Some(ProviderOfferingRef {
+                provider_id: provider_id.into(),
+                offering_id: offering_id.into(),
+            }),
+            preferred_provider_id: provider_id.into(),
+        };
         let compiled = compile_candidates(&authority, &selection, &options, None)
             .map_err(|_| unavailable.clone())?;
-        for candidate in compiled
-            .candidates
-            .into_iter()
-            .filter(|candidate| candidate.offering["offering_id"] == choice["offering_id"])
-        {
+        for candidate in compiled.candidates {
             let candidate = candidate.to_json();
             let Some(credential) = candidate["credential"]["credential_id"].as_str() else {
                 continue;
             };
-            let key = format!(
-                "owner:{owner}:{}::{credential}",
-                choice["provider_id"].as_str().unwrap_or_default()
-            );
+            let key = format!("owner:{owner}:{provider_id}::{credential}");
             if !key_is_enabled(
                 &snapshot,
                 &key,

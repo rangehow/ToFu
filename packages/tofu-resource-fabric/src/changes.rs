@@ -1,0 +1,297 @@
+//! Type-checked resource change requests and the immutable approval record.
+//! Storage, authorization and effect settlement belong to the calling ports.
+
+use crate::{
+    access::{default_connect_timeout_s, SshAccess},
+    capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
+    path::RootPath,
+};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+pub const NAMESPACE: &str = "resource_fabric.change.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "operation", deny_unknown_fields)]
+pub enum ChangeIntent {
+    RegisterSsh {
+        host: String,
+        user: String,
+        host_key_sha256: String,
+        #[serde(default = "ssh_port")]
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_hosts: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
+    },
+    RegisterService {
+        name: String,
+        endpoint: String,
+    },
+}
+
+const fn ssh_port() -> u16 {
+    22
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeRecord {
+    pub owner: u64,
+    pub id: String,
+    pub base_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub intent: ChangeIntent,
+    pub settlement: Settlement,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state", deny_unknown_fields)]
+pub enum Settlement {
+    AwaitingConfirmation,
+    Applying {
+        approver: String,
+        config: Map<String, Value>,
+    },
+    Applied {
+        approver: String,
+        revision: i64,
+    },
+    RevisionChanged {
+        revision: i64,
+    },
+    NeedsReconciliation {
+        approver: String,
+    },
+}
+
+pub fn change_key(owner: u64, id: &str) -> String {
+    format!("{owner}:{id}")
+}
+
+pub fn valid_change_id(id: &str) -> bool {
+    id.strip_prefix("rch-").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
+fn id_for(prefix: &str, identity: &str) -> String {
+    let bytes = Sha256::digest(identity.as_bytes());
+    let suffix: String = bytes[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{prefix}-{suffix}")
+}
+
+fn validate_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(
+            "Resource name must contain 1 to 128 UTF-8 bytes without control characters.".into(),
+        );
+    }
+    Ok(name)
+}
+
+struct Registration {
+    field: &'static str,
+    value: Value,
+    id: String,
+}
+
+impl ChangeIntent {
+    fn registration(&self, default_known_hosts: &str) -> Result<Registration, String> {
+        match self {
+            Self::RegisterSsh {
+                host,
+                user,
+                host_key_sha256,
+                port,
+                name,
+                known_hosts,
+                workspace_root,
+            } => {
+                let host = host.trim().to_ascii_lowercase();
+                let user = user.trim();
+                let name = validate_name(name.as_deref().unwrap_or(&host))?;
+                let known_hosts = known_hosts.as_deref().unwrap_or(default_known_hosts);
+                let access = SshAccess {
+                    host: host.clone(),
+                    port: *port,
+                    user: user.to_owned(),
+                    known_hosts: known_hosts.to_owned(),
+                    identity: None,
+                    host_key_sha256: host_key_sha256.trim().to_owned(),
+                    connect_timeout_s: default_connect_timeout_s(),
+                };
+                access.validate().map_err(|error| error.message)?;
+                let fingerprint = access
+                    .host_key_sha256
+                    .strip_prefix("SHA256:")
+                    .and_then(|digest| STANDARD_NO_PAD.decode(digest).ok());
+                if fingerprint.as_ref().map(Vec::len) != Some(32) {
+                    return Err("A pinned SSH SHA-256 fingerprint is required.".into());
+                }
+                let id = id_for("ssh", &format!("{user}\0{host}\0{port}"));
+                let roots = match workspace_root {
+                    Some(path) => {
+                        let root = RootPath::parse(path.trim()).map_err(|error| error.message)?;
+                        if root.platform != crate::path::RootPlatform::Posix {
+                            return Err(
+                                "An SSH workspace root must be an absolute POSIX path.".into()
+                            );
+                        }
+                        vec![json!({
+                            "resource_id": format!("{id}.workspace"), "name": "workspace",
+                            "path": root.path, "read_only": true
+                        })]
+                    }
+                    None => Vec::new(),
+                };
+                Ok(Registration {
+                    field: "ssh_hosts",
+                    value: json!({"node_id": id, "name": name, "online": false, "ssh": access, "roots": roots, "read_write": false}),
+                    id,
+                })
+            }
+            Self::RegisterService { name, endpoint } => {
+                let name = validate_name(name)?;
+                let url = url::Url::parse(endpoint.trim())
+                    .map_err(|_| "Provide an absolute HTTP(S) service URL.")?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || url.as_str().len() > 2048
+                {
+                    return Err("Provide an HTTP(S) endpoint without credentials, query parameters or a fragment.".into());
+                }
+                let id = id_for("service", url.as_str());
+                Ok(Registration {
+                    field: "service_nodes",
+                    value: json!({
+                        "node_id": id, "name": name, "health": "unknown",
+                        "services": [{"service_id": id, "resource_id": id, "name": name,
+                            "endpoint_ref": url.as_str(), "protocol": url.scheme(), "health": "unknown"}]
+                    }),
+                    id,
+                })
+            }
+        }
+    }
+
+    /// The eventual commit is reconstructed from the preview's original revision.
+    /// The browser displays the returned intent so approval can cover the exact request.
+    pub fn preview(&self) -> Result<Value, String> {
+        // Only represent the default trust file here. The Home resolves its
+        // actual path when preparing the authorized commit.
+        let registration = self.registration("/.ssh/known_hosts")?;
+        let intent = match self {
+            Self::RegisterSsh { known_hosts, .. } => {
+                let ssh = &registration.value["ssh"];
+                let mut review = json!({
+                    "operation": "register_ssh",
+                    "name": registration.value["name"],
+                    "host": ssh["host"], "user": ssh["user"],
+                    "port": ssh["port"], "host_key_sha256": ssh["host_key_sha256"],
+                });
+                if known_hosts.is_some() {
+                    review["known_hosts"] = ssh["known_hosts"].clone();
+                }
+                if let Some(root) = registration.value["roots"].get(0) {
+                    review["workspace_root"] = root["path"].clone();
+                }
+                review
+            }
+            Self::RegisterService { .. } => json!({
+                "operation": "register_service", "name": registration.value["name"],
+                "endpoint": registration.value["services"][0]["endpoint_ref"],
+            }),
+        };
+        Ok(json!({"resource_id": registration.id, "intent": intent}))
+    }
+
+    pub fn next_config(
+        &self,
+        mut config: Map<String, Value>,
+        default_known_hosts: &str,
+    ) -> Result<Map<String, Value>, String> {
+        let registration = self.registration(default_known_hosts)?;
+        let entries = config
+            .entry(registration.field.to_owned())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("The registered resource list is invalid.")?;
+        if entries.iter().any(|entry| {
+            entry["node_id"] == registration.id
+                || (registration.field == "ssh_hosts"
+                    && entry["ssh"]["host"]
+                        .as_str()
+                        .zip(registration.value["ssh"]["host"].as_str())
+                        .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new))
+                    && entry["ssh"]["user"] == registration.value["ssh"]["user"]
+                    && entry["ssh"]["port"].as_u64().unwrap_or(22)
+                        == registration.value["ssh"]["port"].as_u64().unwrap_or(22))
+        }) {
+            return Err("This resource already has a registration.".into());
+        }
+        let read_only_root = registration.value["roots"]
+            .get(0)
+            .and_then(|root| root["resource_id"].as_str())
+            .map(str::to_owned);
+        entries.push(registration.value);
+        if let Some(resource_id) = read_only_root {
+            let grants = config
+                .entry("grants")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or("The resource grant list is invalid.")?;
+            grants.push(json!({
+                "id": format!("{}-read", registration.id),
+                "node_id": registration.id,
+                "resource_id": resource_id,
+                "capabilities": [WORKSPACE_READ, WORKSPACE_SEARCH],
+            }));
+        }
+        Ok(config)
+    }
+
+    pub fn needs_default_known_hosts(&self) -> bool {
+        matches!(
+            self,
+            Self::RegisterSsh {
+                known_hosts: None,
+                ..
+            }
+        )
+    }
+}
+
+impl ChangeRecord {
+    pub fn view(&self, can_confirm: bool) -> Result<Value, String> {
+        let (state, revision) = match self.settlement {
+            Settlement::AwaitingConfirmation => ("awaiting_confirmation", None),
+            Settlement::Applying { .. } => ("applying", None),
+            Settlement::Applied { revision, .. } => ("applied", Some(revision)),
+            Settlement::RevisionChanged { revision } => ("revision_changed", Some(revision)),
+            Settlement::NeedsReconciliation { .. } => ("needs_reconciliation", None),
+        };
+        Ok(json!({
+            "id": self.id, "state": state, "base_revision": self.base_revision,
+            "revision": revision, "conversation_id": self.conversation_id,
+            "preview": self.intent.preview()?, "can_confirm": can_confirm,
+        }))
+    }
+}

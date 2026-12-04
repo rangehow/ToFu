@@ -10992,6 +10992,60 @@
       "handler": "get"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/resources/changes",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Prepare an owner-scoped resource registration",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "create"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/changes/<change_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Review a resource change and its settlement status",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "view"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/changes/<change_id>/confirm",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Confirm or reconcile a resource registration",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "confirm"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/router",
       "transport": "http",

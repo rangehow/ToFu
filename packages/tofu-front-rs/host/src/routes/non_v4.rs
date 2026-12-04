@@ -127,13 +127,14 @@ fn text_body_response(
     status: StatusCode,
     content_type: &'static str,
     cache_control: &'static str,
-    body_bytes: Vec<u8>,
+    body_bytes: impl Into<Bytes>,
 ) -> Response<BoxBody> {
+    let body_bytes = body_bytes.into();
     let len = body_bytes.len();
     let body = if *method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from(body_bytes))
+        full_body(body_bytes)
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
@@ -330,47 +331,49 @@ fn sniff_safe_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn build_openapi_document(routes: &NativeRoutes) -> Value {
-    let root = routes.project_root();
-    let idx_path = root.join("contracts").join("api_endpoint_index_v1.json");
-    let mut paths = Map::new();
-    if let Ok(text) = std::fs::read_to_string(&idx_path) {
-        if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) {
-            if let Some(arr) = doc.get("endpoints").and_then(Value::as_array) {
-                for ep in arr.iter().filter_map(Value::as_object) {
-                    let p = ep.get("path").and_then(Value::as_str).unwrap_or("");
-                    let m = ep
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("GET")
-                        .to_ascii_lowercase();
-                    if p.is_empty() {
-                        continue;
-                    }
-                    let entry = paths
-                        .entry(p.to_owned())
-                        .or_insert_with(|| Value::Object(Map::new()));
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert(
-                            m,
-                            json!({
-                                "summary": ep.get("summary").and_then(Value::as_str).unwrap_or(p),
-                                "responses": { "200": { "description": "OK" } }
-                            }),
-                        );
-                    }
-                }
-            }
+struct OpenApiDocuments {
+    json: Bytes,
+    yaml: Bytes,
+    path_count: usize,
+}
+
+fn build_openapi_documents() -> Result<OpenApiDocuments, String> {
+    const CONTRACT: &str = include_str!("../../../../../contracts/api_v1.yaml");
+    let mut published: Map<String, Value> =
+        serde_yaml::from_str(CONTRACT).map_err(|error| error.to_string())?;
+    published.remove("x-tofu-unpublished-routes");
+    let paths = published
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+        .filter(|paths| !paths.is_empty())
+        .ok_or("The OpenAPI contract has no published routes")?;
+    let path_count = paths.len();
+    for item in paths.values_mut().filter_map(Value::as_object_mut) {
+        for operation in item.values_mut().filter_map(Value::as_object_mut) {
+            operation.remove("x-tofu-route");
         }
     }
-    json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "ToFu API",
-            "version": routes.server_build(),
-        },
-        "paths": Value::Object(paths),
+    let json = serde_json::to_vec(&published).map_err(|error| error.to_string())?;
+    let yaml = serde_yaml::to_string(&published).map_err(|error| error.to_string())?;
+    Ok(OpenApiDocuments {
+        json: json.into(),
+        yaml: yaml.into(),
+        path_count,
     })
+}
+
+async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
+    static DOCUMENTS: tokio::sync::OnceCell<Result<OpenApiDocuments, String>> =
+        tokio::sync::OnceCell::const_new();
+    DOCUMENTS
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(build_openapi_documents)
+                .await
+                .map_err(|error| error.to_string())?
+        })
+        .await
+        .as_ref()
+        .map_err(|_| ())
 }
 
 async fn handle_artifact_non_v4(
@@ -586,34 +589,39 @@ pub(crate) async fn handle(
 
     // ── OpenAPI & Docs ────────────────────────────────────────────────
     match (method, path) {
-        (&Method::GET | &Method::HEAD, "/api/openapi.json") => {
-            let doc = build_openapi_document(routes);
-            return Some(raw_json_response(method, StatusCode::OK, &doc));
-        }
-        (&Method::GET | &Method::HEAD, "/api/openapi.yaml") => {
-            let yaml_path = routes.project_root().join("contracts").join("api_v4.yaml");
-            let content = std::fs::read(&yaml_path).unwrap_or_else(|_| {
-                let doc = build_openapi_document(routes);
-                serde_json::to_vec_pretty(&doc).unwrap_or_else(|_| b"openapi: 3.1.0\n".to_vec())
-            });
+        (&Method::GET | &Method::HEAD, "/api/openapi.json" | "/api/openapi.yaml") => {
+            let Ok(doc) = openapi_documents().await else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "OpenAPI contract unavailable",
+                ));
+            };
+            let (content_type, body) = if path.ends_with(".json") {
+                ("application/json", doc.json.clone())
+            } else {
+                ("application/yaml; charset=utf-8", doc.yaml.clone())
+            };
             return Some(text_body_response(
                 method,
                 StatusCode::OK,
-                "application/yaml; charset=utf-8",
+                content_type,
                 "no-cache",
-                content,
+                body,
             ));
         }
         (&Method::POST, "/api/openapi.refresh") => {
-            let doc = build_openapi_document(routes);
-            let count = doc
-                .get("paths")
-                .and_then(Value::as_object)
-                .map_or(0, Map::len);
+            let Ok(doc) = openapi_documents().await else {
+                return Some(plain_json_error(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "OpenAPI contract unavailable",
+                ));
+            };
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
-                &json!({ "ok": true, "refreshed": true, "paths": count }),
+                &json!({ "ok": true, "refreshed": true, "paths": doc.path_count }),
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/docs") => {

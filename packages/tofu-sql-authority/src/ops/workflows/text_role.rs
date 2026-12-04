@@ -31,7 +31,7 @@ fn matches_job(task_id: &str, job: &Value) -> bool {
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => job["taskKind"] == chain::JOB_KIND
+        Some((_, index)) => (job["taskKind"] == chain::JOB_KIND || job["taskKind"] == chain::FIRST_EDGE_JOB_KIND)
             && payload["contract"] == chain::JOB_CONTRACT && payload["stepIndex"] == index,
         None => job["taskKind"] == TASK_KIND && payload["contract"] == CONTRACT,
     }
@@ -55,7 +55,7 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
         .as_object()
         .filter(|fields| fields.len() == 6 && match fields.get("version").and_then(Value::as_u64) {
             Some(1) => true,
-            Some(2) => sqlite,
+            Some(2 | 3) => sqlite,
             _ => false,
         })
     else {
@@ -78,10 +78,10 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
     let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
         return protocol("Orchestration text role nodes are missing");
     };
-    let cursor = if fields["version"] == 2 {
-        Some(Cursor::new(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid linear role chain"))?)
-    } else {
-        None
+    let cursor = match fields["version"].as_u64() {
+        Some(2) => Some(Cursor::new(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid linear role chain"))?),
+        Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid first-edge role chain"))?),
+        _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");
     let expected = cursor.as_ref().and_then(Cursor::node_id).or_else(|| {
@@ -135,7 +135,7 @@ fn stage_invocation(
 ) -> OpResult<Value> {
     let (task_id, kind, contract) = cursor.map_or_else(
         || (format!("{TASK_PREFIX}{run_id}"), TASK_KIND, CONTRACT),
-        |cursor| (chain::task_id(run_id, cursor.index), chain::JOB_KIND, chain::JOB_CONTRACT),
+        |cursor| (chain::task_id(run_id, cursor.index), cursor.job_kind(), chain::JOB_CONTRACT),
     );
     let checkpoint = json!({
         "key":task_id,"user_id":user_id,"expected_version":0,
@@ -208,12 +208,14 @@ pub(super) fn has_resident_role(
     if !tenant.is_empty() {
         return Ok(false);
     }
-    let task_id = read_cursor(session, run_id, user_id)?.map_or_else(
+    let cursor = read_cursor(session, run_id, user_id)?;
+    let task_id = cursor.as_ref().map_or_else(
         || format!("{TASK_PREFIX}{run_id}"), |cursor| chain::task_id(run_id, cursor.index),
     );
     let query = Payload::from_iter([("task_id".into(), json!(task_id)), ("user_id".into(), json!(user_id))]);
     let job = worker_job_get(session, &query)?;
     if !matches_job(&task_id, &job)
+        || cursor.as_ref().is_some_and(|cursor| job["taskKind"] != cursor.job_kind())
         || job["tenantId"] != ""
         || (require_open_job && !matches!(job["status"].as_str(), Some("queued" | "running")))
     {
@@ -314,7 +316,11 @@ pub(super) fn enter(
     let expected_status = if later { "running" } else { "pending" };
     let entered = current == expected_status && !cursor.as_ref().is_some_and(|cursor| cursor.entered);
     if entered {
-        append_graph_events(session, run_id, owner, events)?;
+        let prefix = cursor.as_ref().filter(|cursor| cursor.index == 0)
+            .into_iter().flat_map(|cursor| cursor.branch_events(0));
+        let (step_event, opening) = events.split_last().expect("entry requires a step");
+        let ordered: Vec<_> = opening.iter().cloned().chain(prefix).chain([step_event.clone()]).collect();
+        append_graph_events(session, run_id, owner, &ordered)?;
         let count = session.execute(
             "UPDATE orchestration_runs SET status='running', updated_at=? WHERE id=? AND user_id=? AND tenant_id='' AND status=?",
             &crate::params![now, run_id, owner, expected_status],
@@ -459,6 +465,8 @@ fn finish_chain(
     {
         return protocol("Orchestration role chain settlement differs from its checkpoint");
     }
+    let branches = (requested == "done").then(|| cursor.branch_events(cursor.index + 1).collect::<Vec<_>>())
+        .unwrap_or_default();
     let mut next = Value::Null;
     if handoff {
         let Some(fields) = body["next"].as_object().filter(|fields| fields.len() == 3) else {
@@ -479,7 +487,9 @@ fn finish_chain(
     } else if body.get("next").is_some() {
         return protocol("Terminal orchestration cannot stage a successor");
     }
-    append_graph_events(session, run_id, owner, events)?;
+    let (step_event, tail) = events.split_first().expect("settlement requires a step");
+    let ordered: Vec<_> = [step_event.clone()].into_iter().chain(branches).chain(tail.iter().cloned()).collect();
+    append_graph_events(session, run_id, owner, &ordered)?;
     let status = if handoff { current } else { requested };
     let changed = if handoff {
         session.execute(

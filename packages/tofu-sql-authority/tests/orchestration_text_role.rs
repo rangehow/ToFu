@@ -272,6 +272,15 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
 
 #[test]
 fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
+    assert_role_chain_handoff_rolls_back_after_successor_birth(false);
+}
+
+#[test]
+fn first_edge_handoff_rolls_back_if_the_branch_pick_cannot_commit() {
+    assert_role_chain_handoff_rolls_back_after_successor_birth(true);
+}
+
+fn assert_role_chain_handoff_rolls_back_after_successor_birth(branch: bool) {
     let directory = tempfile::tempdir().unwrap();
     let config = || Config::for_data_dir(directory.path().to_path_buf());
     let deadline = || Instant::now() + Duration::from_secs(10);
@@ -309,7 +318,7 @@ fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
     let first = chain::task_id(run_id, 0);
     let next = chain::task_id(run_id, 1);
     let messages = json!([{"role":"system","content":"Role policy"},{"role":"user","content":"Owner draft"}]);
-    issue("orchestration.run.create", "chain-admit", json!({
+    let mut admission = json!({
         "run_id":run_id,"user_id":11,"input":"Owner draft",
         "native_text_role":{
             "version":2,"node_id":"draft","model":"gpt-4.1","messages":messages,
@@ -321,9 +330,23 @@ fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
             ],"edges":[{"from":"start","to":"draft"},{"from":"draft","to":"polish"},{"from":"polish","to":"stop"}]},
             "events":[{"type":"execution_journal_start"},{"type":"execution_journal_ready"}],
         },
-    })).unwrap();
+    });
+    if branch {
+        let prepared = &mut admission["native_text_role"];
+        prepared["version"] = json!(3);
+        let nodes = prepared["definition"]["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"id":"choose","type":"control","kind":"branch"}));
+        nodes.push(json!({"id":"skip","type":"role","role":"general","params":{"tools":[],"model_override":"gpt-4.1"}}));
+        prepared["definition"]["edges"] = json!([
+            {"from":"start","to":"draft"},{"from":"draft","to":"choose"},
+            {"from":"choose","to":"polish"},{"from":"choose","to":"skip"},
+            {"from":"polish","to":"stop"},{"from":"skip","to":"stop"},
+        ]);
+    }
+    issue("orchestration.run.create", "chain-admit", admission).unwrap();
+    let kind = if branch { chain::FIRST_EDGE_JOB_KIND } else { chain::JOB_KIND };
     let claim_job = issue("worker_job.claim_next", "chain-claim", json!({
-        "user_id":11,"worker_id":"chain-worker","task_kinds":[chain::JOB_KIND],
+        "user_id":11,"worker_id":"chain-worker","task_kinds":[kind],
         "now_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,"lease_ms":60_000,
     })).unwrap();
     let proof = json!({"worker_id":"chain-worker","fencing_token":claim_job["fencingToken"]});
@@ -349,12 +372,16 @@ fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
                 {"role":"system","content":"Role policy"},{"role":"user","content":"Committed draft"},
             ]}},
     });
-    alter("CREATE TRIGGER fail_role_handoff BEFORE INSERT ON orchestration_run_events WHEN NEW.type='step_complete' BEGIN SELECT RAISE(ABORT,'injected chain handoff failure'); END");
+    let event_type = if branch { "branch_pick" } else { "step_complete" };
+    alter(&format!("CREATE TRIGGER fail_role_handoff BEFORE INSERT ON orchestration_run_events WHEN NEW.type='{event_type}' BEGIN SELECT RAISE(ABORT,'injected chain handoff failure'); END"));
     assert!(issue("orchestration.run.update_status", "chain-handoff", handoff.clone()).is_err());
     assert!(view("worker_job.get", json!({"user_id":11,"task_id":next})).is_null());
     assert!(view("record.get", json!({"namespace":"task_results","key":next,"user_id":11})).is_null());
     assert_eq!(view("event.list", json!({"task_id":next,"user_id":11,"after_sequence":0,"limit":5})), json!([]));
     assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":first}))["status"], "running");
+    let page = || view("orchestration.event.page", json!({"user_id":11,"run_id":run_id,"cursor":0}));
+    assert!(page()["events"].as_array().unwrap().iter()
+        .all(|event| event["type"] != "step_complete" && event["type"] != "branch_pick"));
     alter("DROP TRIGGER fail_role_handoff");
     let receipt = issue("orchestration.run.update_status", "chain-handoff", handoff.clone()).unwrap();
     assert_eq!(receipt["nextTask"]["taskId"], next);
@@ -362,7 +389,12 @@ fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
     assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":first}))["status"], "succeeded");
     assert_eq!(view("worker_job.get", json!({"user_id":11,"task_id":next}))["status"], "queued");
     assert_eq!(view("orchestration.run.get", json!({"user_id":11,"run_id":run_id}))["status"], "running");
-    let page = view("orchestration.event.page", json!({"user_id":11,"run_id":run_id,"cursor":0}));
-    assert_eq!(page["events"].as_array().unwrap().iter().filter(|event| event["type"] == "step_complete").count(), 1);
+    let page = page();
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.iter().filter(|event| event["type"] == "step_complete").count(), 1);
+    if branch {
+        assert_eq!(events.last().unwrap()["type"], "branch_pick");
+        assert_eq!(events.last().unwrap()["chosen"], "polish");
+    }
     backend.close();
 }

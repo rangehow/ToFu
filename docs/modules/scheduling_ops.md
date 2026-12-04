@@ -648,11 +648,11 @@ he checks items off himself.
   state, keeps every adopted, owner, evidence and dismissed item as stored, and
   replaces only untouched pending proposals. One run per goal per process: a
   reload joins it, and its caller can disconnect while the independent flight
-  continues. The native route compiles owner-authorized OpenAI Chat, Anthropic
-  Messages or local text routes, checks the selected credential against strict
+  continues. The native route compiles owner-authorized OpenAI Chat, OpenAI
+  Responses, Anthropic Messages or local text routes, checks the selected credential against strict
   billing-stop admission, and
   returns a rate-limit error if the provider declines the single optional call.
-  Failed calls preserve the goal record. A concurrent item edit is retained by
+  Failed calls and incomplete Responses preserve the goal record. A concurrent item edit is retained by
   reapplying the suggestion merge to the latest goal version. A changed goal
   title or request link prevents publishing suggestions from the earlier input.
 - Progress is an estimate with one explainable formula:

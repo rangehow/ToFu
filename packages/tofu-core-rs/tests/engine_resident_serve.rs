@@ -4545,15 +4545,25 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 
 #[test]
 fn public_tofudb_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
-    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false);
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false, false);
 }
 
 #[test]
 fn public_sqlite_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
-    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true);
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true, false);
 }
 
-fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: bool) {
+#[test]
+fn public_tofudb_first_edge_branch_uses_the_selected_path_once() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false, true);
+}
+
+#[test]
+fn public_sqlite_first_edge_branch_uses_the_selected_path_once() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true, true);
+}
+
+fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: bool, branch: bool) {
     let root = unique_test_dir("public-durable-role-chain");
     let storage = root.join("storage.json");
     let data = root.join("data");
@@ -4620,7 +4630,7 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
     );
     let path = "/api/v4/orchestrations/tasks";
-    let definition = json!({
+    let mut definition = json!({
         "name":"Draft and polish",
         "nodes":[
             {"id":"start","type":"control","kind":"start"},
@@ -4635,11 +4645,31 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         ],
         "edges":[{"from":"start","to":"draft"},{"from":"draft","to":"polish"},{"from":"polish","to":"stop"}],
     });
+    if branch {
+        let nodes = definition["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"id":"preflight","type":"control","kind":"branch"}));
+        nodes.push(json!({"id":"finalize","type":"control","kind":"branch","params":{"classifier":"router"}}));
+        nodes.insert(1, json!({"id":"gate","type":"control","kind":"branch","params":{"classifier":null}}));
+        nodes.insert(1, json!({"id":"discard","type":"role","role":"general",
+            "params":{"objective":"Do not run this branch","model_override":"gpt-4.1","tools":[]}
+        }));
+        definition["edges"] = json!([
+            {"from":"start","to":"preflight"},{"from":"preflight","to":"draft"},{"from":"draft","to":"gate"},
+            {"from":"gate","to":"polish"},{"from":"gate","to":"discard"},
+            {"from":"polish","to":"finalize"},{"from":"finalize","to":"stop"},{"from":"discard","to":"stop"}
+        ]);
+    }
     let app = ComposedHttp::start_with_resident(&root, &storage, None);
     app.request("POST", path, token, Some(json!({"definition":definition,"input":"no resident"})), 501);
     drop(app);
     let child = spawn("multi-role-original");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    if branch {
+        let mut classifier = definition.clone();
+        classifier["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"] == "gate")
+            .unwrap()["params"]["classifier"] = json!("router");
+        app.request("POST", path, token, Some(json!({"definition":classifier,"input":"classifier"})), 501);
+    }
     let start = |app: &ComposedHttp, scenario: &str| {
         let result = app.request(
             "POST", path, token, Some(json!({"definition":definition,"input":scenario})), 201,
@@ -4670,6 +4700,33 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         assert_eq!(steps[0]["outputProjection"]["apiRounds"][0]["cost"]["pricingSource"], "estimated");
         assert_eq!(steps[1]["node_id"], "polish");
         assert_eq!(steps[1]["status"], second_status);
+        if branch {
+            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+                .collect::<Vec<_>>();
+            assert_eq!(picks.len(), if second_status == "completed" { 3 } else { 2 });
+            let (opening, first_pick) = picks[0];
+            assert_eq!(first_pick["node_id"], "preflight");
+            assert_eq!(first_pick["chosen"], "draft");
+            assert_eq!(events[opening - 1]["type"], "flow_start");
+            assert_eq!(events[opening + 1]["type"], "step_start");
+            let (index, pick) = picks[1];
+            assert_eq!(pick["node_id"], "gate");
+            assert_eq!(pick["chosen"], "polish");
+            assert_eq!(pick["options"], 2);
+            assert_eq!(pick["how"], "first-edge");
+            assert_eq!(events[index - 1]["type"], "step_complete");
+            assert_eq!(events[index - 1]["node_id"], "draft");
+            assert_eq!(events[index + 1]["type"], "step_start");
+            assert_eq!(events[index + 1]["node_id"], "polish");
+            if second_status == "completed" {
+                let (closing, last_pick) = picks[2];
+                assert_eq!(last_pick["node_id"], "finalize");
+                assert_eq!(last_pick["chosen"], "stop");
+                assert_eq!(events[closing - 1]["type"], "step_complete");
+                assert_eq!(events[closing + 1]["type"], "flow_complete");
+            }
+            assert!(events.iter().all(|event| event["node_id"] != "discard"));
+        }
         if second_status == "completed" {
             assert_eq!(steps[1]["output"], "published response");
             assert_eq!(steps[1]["outputProjection"]["usage"]["total_tokens"], 16);

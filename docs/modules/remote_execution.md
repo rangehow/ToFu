@@ -168,7 +168,9 @@ keeps a durable node registry in its selected storage authority
   credential binding together. Concurrent code and link requests share the
   same record, so only one receives a credential. A failed write leaves the
   pairing open. `pending` in the mint response counts open pairings without
-  exposing their secrets. `command` is the headless join command
+  exposing their secrets. A new pairing for an already pending slot retires
+  its previous credential and reverse binding in the redemption transaction.
+  `command` is the headless join command
   (`tofu node --join '<link>'`).
 - **Confirm on join.** Redemption (which requires the node's ID and `kind`:
   `server` from `--join`, `computer` from the app) mints a credential tagged
@@ -463,6 +465,10 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
+- The standalone `POST /api/v4/desktop/token` endpoint mints a bridge token
+  for the authenticated owner. SQLite checks the owner and bridge-only scope
+  before creating the credential. The response contains the secret once,
+  and later device listings expose the credential's public metadata.
 - `DELETE /api/v4/desktop/token/<id>` revokes the bridge credential within
   the caller's owner and tenant. SQLite and TofuDB use one storage transaction
   to remove its binding and settle the node registration. Revoking the current
@@ -852,6 +858,9 @@ Decision:
 - A SQLite Home ceiling write checks the active incarnation and the current
   policy revision in one transaction. The write can update its node's ceiling
   and replay marker. Replaying the same write does not advance the revision.
+- SQLite commits default selections at the current policy revision. A new
+  computer or server target must have a matching active node witness.
+  Clearing a default preserves the remaining defaults and ceilings.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling

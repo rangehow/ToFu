@@ -91,6 +91,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             desktop_pairing: false,
             desktop_confirmation: false,
+            desktop_defaults: false,
             desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
@@ -138,6 +139,7 @@ impl SessionConnector for SqlConnector {
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
+        session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
@@ -174,6 +176,7 @@ struct SqlSession {
     manual_compaction: bool,
     desktop_pairing: bool,
     desktop_confirmation: bool,
+    desktop_defaults: bool,
     desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
@@ -582,7 +585,7 @@ impl SessionTransport for SqlSession {
         }
         let owned_credential_operation = match operation {
             "credential.get" | "credential.list" => Some("query"),
-            "credential.revoke" => Some("command"),
+            "credential.create" | "credential.revoke" => Some("command"),
             _ => None,
         };
         if owned_credential_operation.is_some()
@@ -590,6 +593,12 @@ impl SessionTransport for SqlSession {
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
+        }
+        if operation == "credential.create"
+            && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
+                || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
+        {
+            return Ok(refusal("database_forbidden", "SQLite credential creation requires a bridge token"));
         }
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
@@ -643,16 +652,19 @@ impl SessionTransport for SqlSession {
         let desktop_record = desktop_read.is_none()
             && self.desktop_pairing
             && desktop::sqlite_record(self.owner, operation, payload);
-        let desktop_confirmation = operation == "record.device_policy_commit"
+        let desktop_policy = operation == "record.device_policy_commit"
             && self.desktop_confirmation
             && (desktop::sqlite_confirmation(self.owner, payload).is_some()
                 || desktop::sqlite_rename(self.owner, payload).is_some()
-                || desktop::sqlite_ceiling(self.owner, payload).is_some());
+                || desktop::sqlite_ceiling(self.owner, payload).is_some()
+                || (self.desktop_defaults && desktop::sqlite_defaults(self.owner, operation, payload)));
+        let desktop_defaults = operation == "record.put" && self.desktop_defaults
+            && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
         let kind = if resource_kind.is_some() {
             resource_kind
-        } else if desktop_confirmation || desktop_replacement {
+        } else if desktop_policy || desktop_replacement || desktop_defaults {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
@@ -738,7 +750,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -796,7 +808,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if desktop_confirmation || desktop_replacement || desktop_record || desktop_read == Some(true) {
+        if desktop_policy || desktop_replacement || desktop_defaults || desktop_record || desktop_read == Some(true) {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {

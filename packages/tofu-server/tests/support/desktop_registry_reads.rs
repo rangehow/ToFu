@@ -66,6 +66,43 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let policy = list("/api/v4/devices/defaults");
     assert_eq!(policy["data"]["defaults"]["computer"], "fixture-1");
     assert_eq!(policy["data"]["rev"], 1);
+    let change_default = |value: Value| {
+        request_with_body(
+            server.address,
+            "PUT",
+            "/api/v4/devices/defaults",
+            None,
+            &json!({"computer":value}).to_string(),
+        )
+    };
+    let cleared = json_response(&change_default(Value::Null), 200);
+    assert!(cleared["data"]["defaults"]["computer"].is_null());
+    assert_eq!(cleared["data"]["rev"], 2);
+    let restored = json_response(&change_default(json!("fixture-1")), 200);
+    assert_eq!(restored["data"]["defaults"]["computer"], "fixture-1");
+    assert_eq!(restored["data"]["rev"], 3);
+    assert_eq!(json_response(&change_default(json!("fixture-1")), 200)["data"], restored["data"]);
+    json_response(&change_default(json!("fixture-2")), 404);
+    assert_eq!(list("/api/v4/devices/defaults")["data"]["defaults"]["computer"], "fixture-1");
+    let policy_record = || sidecar.query_fixture(
+        "record.get",
+        json!({"namespace":"desktop.device_policy.v1", "key":"1"}),
+    );
+    let before = policy_record();
+    let mut forged = before["value"].clone();
+    forged["defaults"]["computer"] = json!("fixture-2");
+    let payload = json!({
+        "namespace":"desktop.device_policy.v1", "key":"1",
+        "expected_version":before["version"], "value":forged,
+    });
+    assert_eq!(
+        client.command("record.put", payload.as_object(), Some("forged-default"), None)
+            .unwrap_err().code,
+        "database_conflict",
+    );
+    assert_eq!(policy_record(), before);
+
+
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
     // A command-only v3 poll exercises the real bridge credential without an inventory update.
@@ -506,6 +543,82 @@ fn desktop_sqlite_ceiling_writes_replay_only_on_the_current_revision() {
     let withdrawn = read();
     assert_eq!(withdrawn["version"], revision + 2);
     assert_eq!(withdrawn["value"]["ceilings"][node]["egress"], false);
+}
+
+#[test]
+fn desktop_sqlite_mints_an_owned_bridge_token_once() {
+    let root = scratch("desktop-mint-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root.clone(),
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        |_, _| {},
+    );
+    let minted = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/desktop/token",
+            None,
+            &json!({"name":" Minted bridge "}).to_string(),
+        ),
+        201,
+    );
+    let token = minted["data"]["token"].as_str().unwrap();
+    let key = minted["data"]["id"].as_str().unwrap();
+    assert!(token.starts_with("tofu_live_"));
+    assert_eq!(minted["data"]["name"], "Minted bridge");
+    assert_eq!(minted["data"]["scopes"], json!(["agents:bridge"]));
+    let client =
+        StorageV2Client::new(read_connection_file(&root.join("storage-connection.json")).unwrap())
+            .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    for (owner, tenant, scope) in [
+        (2, "", "agents:bridge"),
+        (1, "foreign", "agents:bridge"),
+        (1, "", "admin"),
+    ] {
+        let forged = json!({
+            "owner_user_id":owner, "tenant_id":tenant, "scopes":[scope],
+            "credential_id":"forged", "metadata":{},
+        });
+        assert_eq!(
+            client
+                .command(
+                    "credential.create",
+                    forged.as_object(),
+                    Some("forged-bridge-mint"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+    }
+    let data = json_response(&get(server.address, "/api/v4/desktop/devices"), 200);
+    let credentials = data["data"]["tokens"].as_array().unwrap();
+    let credential = credentials.iter().find(|item| item["id"] == key).unwrap();
+    assert!(credential.get("token").is_none());
+    assert!(credential.get("secret_hash").is_none());
+    let denied = json!({"owner_user_id":2,"tenant_id":"","credential_id":key});
+    assert_eq!(
+        client
+            .query("credential.get", denied.as_object(), None, None)
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    json_response(&desktop_poll(server.address, token, "mint-fixture"), 200);
+    json_response(
+        &request(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/desktop/token/{key}"),
+        ),
+        200,
+    );
+    json_response(&desktop_poll(server.address, token, "mint-fixture"), 401);
 }
 
 fn verify_paired_revocation(

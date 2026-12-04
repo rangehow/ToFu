@@ -29,6 +29,8 @@ tofu-contracts = { path = "../tofu-contracts" }
 tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
+tofu-conversation-sync = { path = "../tofu-conversation-sync" }
+tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-orchestration = { path = "../tofu-orchestration" }
 tofu-research = { path = "../tofu-research" }
 tofu-paper = { path = "../tofu-paper" }

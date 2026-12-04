@@ -61,6 +61,8 @@ mod knowledge_asset;
 mod daily_report_activity;
 #[path = "support/conversation_search.rs"]
 mod conversation_search;
+#[path = "support/response_document_publish.rs"]
+mod response_document_publish;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
 #[path = "support/paper_library_reads.rs"]

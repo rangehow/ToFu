@@ -219,6 +219,7 @@ fn supported_kind(
         | "knowledge.document.metadata"
         | "knowledge.document.content"
         | "knowledge.asset.get"
+        | "knowledge.enrichment.activity"
         | "knowledge.search.candidates"
         | "knowledge.catalog"
         | "conversation.count"

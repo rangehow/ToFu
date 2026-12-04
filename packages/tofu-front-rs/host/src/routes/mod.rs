@@ -35,6 +35,7 @@ pub mod capabilities;
 pub mod channels;
 pub mod client_support;
 pub mod colab;
+pub mod resource_endpoint_probe;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
@@ -286,6 +287,7 @@ pub struct NativeRoutes {
     last_desktop_poll_ms: AtomicU64,
     resource_presence: devices::ResourcePresence,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
     myday_decompositions: myday::decomposition::Flights,
@@ -390,6 +392,7 @@ impl NativeRoutes {
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
             colab_transport: None,
+            resource_endpoint_probe: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
             myday_decompositions: myday::decomposition::Flights::default(),
@@ -462,6 +465,16 @@ impl NativeRoutes {
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_resource_endpoint_probe(
+        mut self: Arc<Self>,
+        transport: Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("resource probe attaches before routes are shared")
+            .resource_endpoint_probe = Some(transport);
         self
     }
 

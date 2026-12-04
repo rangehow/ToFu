@@ -704,7 +704,9 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
         let messages = body["messages"].as_array().unwrap();
         let first_user = messages[0]["content"].as_str().unwrap_or("");
         let has_tool_result = |call_id: &str| {
-            messages.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            messages
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
         };
 
         write!(
@@ -750,7 +752,10 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
             let _ = socket.flush();
         } else if !has_tool_result("call-read-1") {
             let call = sse_tool_call("call-read-1", "read_file", r#"{"path":"note.txt"}"#);
-            let _ = sse_chunk(&mut socket, &(call + &finish_with_usage("tool_calls", 220, 35)));
+            let _ = sse_chunk(
+                &mut socket,
+                &(call + &finish_with_usage("tool_calls", 220, 35)),
+            );
             let _ = socket.write_all(b"0\r\n\r\n");
             let _ = socket.flush();
         } else {
@@ -878,7 +883,9 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
         assert!(round3_msgs.iter().any(|m| {
             m["role"] == "tool"
                 && m["tool_call_id"] == "call-read-1"
-                && m["content"].as_str().is_some_and(|text| text.contains("hello from tool"))
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("hello from tool"))
         }));
     }
 
@@ -894,12 +901,14 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
     assert_eq!(event_types.last().copied(), Some("done"));
 
     wait_until("terminal conversation wake", || {
-        let record = client.query(
-            "record.get",
-            json!({"namespace": "conversation_wake_v1", "key": "conv-e2e-1"}).as_object(),
-            None,
-            None,
-        ).ok()?;
+        let record = client
+            .query(
+                "record.get",
+                json!({"namespace": "conversation_wake_v1", "key": "conv-e2e-1"}).as_object(),
+                None,
+                None,
+            )
+            .ok()?;
         (record["value"]["event_type"] == "done").then_some(())
     });
 

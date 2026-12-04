@@ -26,7 +26,7 @@ use super::compaction::{
     SummaryFailure,
 };
 use super::ports::{DurableStore, ProviderPort, ProviderRequest};
-use super::types::{Message, Role};
+use super::types::{Message, ProviderOutcome, Role};
 
 /// Default inline character limit before a tool result is offloaded to an artifact.
 pub const DEFAULT_MAX_INLINE_TOOL_CHARS: usize = 24_000;
@@ -303,6 +303,30 @@ pub fn enforce_context_before_round(
     store: &dyn DurableStore,
     cancel: &CancelToken,
 ) -> ContextEnforcement {
+    enforce_context_before_round_with_usage(
+        cfg,
+        model,
+        round_num,
+        messages,
+        provider,
+        store,
+        cancel,
+        &mut None,
+    )
+}
+
+/// Return the provider's reported usage even when a summary cannot be adopted.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enforce_context_before_round_with_usage(
+    cfg: &ContextBudgetConfig,
+    model: &str,
+    round_num: u32,
+    messages: &mut Vec<Message>,
+    provider: &dyn ProviderPort,
+    store: &dyn DurableStore,
+    cancel: &CancelToken,
+    summary_usage: &mut Option<Value>,
+) -> ContextEnforcement {
     restore_checklist(messages, cfg.checklist.as_ref());
     let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
     let tokens_before = estimate_messages_tokens(messages) + cfg.tool_schema_tokens;
@@ -375,6 +399,11 @@ pub fn enforce_context_before_round(
                 round: round_num,
             };
             let outcome = provider.stream(&summary_req, &mut |_| {}, cancel);
+            if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                if usage.as_object().is_some_and(|fields| !fields.is_empty()) {
+                    *summary_usage = Some(usage.clone());
+                }
+            }
             if cancel.is_cancelled() {
                 return ContextEnforcement::Cancelled;
             }

@@ -961,6 +961,36 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
     Ok(Value::Object(result))
 }
 
+/// Resolve and retain attended document input in the owning Turn transaction.
+pub(super) fn retain_turn_documents(
+    session: &Session<'_>,
+    user_id: i64,
+    attachments: &Value,
+) -> OpResult<Vec<Value>> {
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
+
+    let ids = submitted_document_ids(attachments).map_err(protocol_error)?;
+    let mut lock_order = ids.clone();
+    lock_order.sort_unstable();
+    for id in lock_order {
+        session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
+    }
+    let unavailable = || Failure::from(StorageError::new(
+        "database_conflict", "A submitted document attachment is unavailable",
+    ));
+    ids.into_iter().map(|id| {
+        let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?
+            .ok_or_else(unavailable)?);
+        let projection = document_projection(id, &metadata).ok_or_else(unavailable)?;
+        if metadata["scope"] == "draft" {
+            knowledge_document_patch(session, &into_map(json!({
+                "user_id":user_id, "document_id":id, "updates":{"scope":"attachment"},
+            })))?;
+        }
+        Ok(projection)
+    }).collect()
+}
+
 fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     let document_id = required_text(payload, "document_id", 128)?;
@@ -968,6 +998,13 @@ fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResu
     let Some(mut document) = document_metadata_by_id(session, user_id, &document_id)? else {
         return Ok(json!({"deleted": false, "document": null}));
     };
+    if let Some(scope) = payload.get("expected_scope") {
+        let scope = scope.as_str().filter(|scope| DOCUMENT_SCOPES.contains(scope))
+            .ok_or_else(|| protocol_error("Invalid knowledge document delete condition"))?;
+        if document["scope"] != scope {
+            return Ok(json!({"deleted": false, "scope_mismatch": true}));
+        }
+    }
     // The caller unlinks asset files by stored_name; chunk bodies and enriched
     // asset text are never consumed and would blow the bounded command receipt.
     let asset_names = session.fetch_all(

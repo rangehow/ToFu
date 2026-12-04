@@ -352,7 +352,7 @@ retain the intent, approval identity and final status. Status reads make
 no durable writes. External-service registration starts with unknown
 health and no invocation grant. A configured SSH workspace is read-only.
 
-### Google Colab discovery
+### Google Colab discovery and allocation
 
 The Google Colab action in Resources opens the account connection and
 inventory panel. The server reads the owner's assigned runtimes and account
@@ -378,9 +378,25 @@ callback. Removing the Tofu connection erases the local grant without deleting
 Google runtimes. Managed outbound requests inherit the server's shared proxy,
 bypass and route health policy.
 
-Discovery uses Google’s live REST authority rather than projecting a simulated
-device. Runtime provisioning, isolated task sessions and file transfer still
-require their own runtime wiring. [Colab runtime API](https://developers.google.com/colab/api/reference/rest)
+The same review dialog accepts a Colab request from chat or the Google Colab
+panel. A request names any required variant, accelerator, or memory shape.
+Preparing the draft uses an assigned runtime when its specification matches.
+Otherwise it shows an exact eligible specification and the potential cost.
+Requests without hardware preferences prefer standard-memory CPU when
+available. The allocator does not infer prices from hardware names.
+
+Approval binds the Google grant, exact hardware, provider request UUID, and
+deterministic runtime name before the first create call. If matching compute
+became available during review, the confirmation uses it. Reopening the review
+or checking status resumes the persisted request. The server verifies the
+runtime by name and uses the saved Google operation when it has one. If the
+create reply went missing, a replay uses the same UUID and runtime name. A
+different Google grant requires a new review. Public receipts omit provider
+tokens and connection URLs. The assigned-runtime receipt is available to
+subsequent execution wiring.
+
+Isolated task sessions and file transfer still need runtime integration.
+[Colab runtime API](https://developers.google.com/colab/api/reference/rest)
 and [Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
 define the provider boundary.
 
@@ -388,7 +404,7 @@ define the provider boundary.
 
 ```sh
 cargo test --locked --offline -p tofu-resource-fabric
-cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7 resource_
+cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
 npm run test:unit -- frontend/src/features/devices
 npm run typecheck:modules

@@ -11032,7 +11032,7 @@
       "path": "/api/v4/resources/changes/<change_id>/confirm",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Confirm or reconcile a resource registration",
+      "summary": "Confirm or reconcile a resource change",
       "tags": [
         "capabilities"
       ],
@@ -11044,6 +11044,24 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
       "handler": "confirm"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/changes/<change_id>/prepare",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Find reusable Colab compute or prepare a creation offer",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "requiredScopes": [
+        "admin"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
+      "handler": "prepare"
     },
     {
       "method": "DELETE",

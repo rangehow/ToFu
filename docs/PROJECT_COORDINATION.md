@@ -8261,6 +8261,16 @@ witness together, and an exact retry reads back the existing review.
 The revoke endpoint advances the grant revision once and can retry cancellation
 of its bound worker after the durable revocation completes.
 
+The assignment history endpoint reads the selected authority's admission-order
+index and checks each selected document's immutable sequence. Legacy projects
+and frozen cutover snapshots retain their existing history cursors. History
+pages read storage-bounded content previews for the owned result. Exact
+assignment and command lookups return complete views and apply the same owner
+and tenant checks before reading any Turn.
+Batch command receipts resolve the original scoped command identity and verify
+every child against its immutable manifest before returning their views. A
+receipt lookup does not dispatch work or create another grant.
+
 Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.
 A busy child can remain deferred while a sibling is durably queued. An

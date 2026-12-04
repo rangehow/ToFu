@@ -48,9 +48,11 @@ use http::header::{
     LOCATION,
 };
 use http::{HeaderMap, Method, Response, StatusCode};
+use ring::digest::{Context, SHA256};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Cursor};
+use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -71,12 +73,21 @@ async fn executable_digest() -> Option<&'static str> {
                 // On Linux this opens the running inode even after the deployment
                 // path has been atomically replaced by a newer executable.
                 #[cfg(target_os = "linux")]
-                let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+                let file = std::fs::File::open("/proc/self/exe").ok()?;
                 #[cfg(not(target_os = "linux"))]
-                let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
-                let mut digest = Sha256::new();
-                std::io::copy(&mut file, &mut digest).ok()?;
-                Some(hex::encode(digest.finalize()))
+                let file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+                let mut source = BufReader::new(file);
+                let mut digest = Context::new(&SHA256);
+                loop {
+                    let bytes = source.fill_buf().ok()?;
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    digest.update(bytes);
+                    let consumed = bytes.len();
+                    source.consume(consumed);
+                }
+                Some(hex::encode(digest.finish().as_ref()))
             })
             .await
             .ok()
@@ -176,7 +187,7 @@ fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<
 }
 
 /// Pure-Rust stored (uncompressed method=0) ZIP archive writer (`unsafe_code = "forbid"`).
-fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
@@ -285,17 +296,19 @@ fn strip_xml_tags(xml: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(super) const MAX_OFFICE_XML_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
+
 fn extract_ooxml_text(bytes: &[u8]) -> Option<String> {
-    let entries = parse_zip_directory(bytes, 4096, 8 * 1024 * 1024).ok()?;
+    let max_xml_bytes = MAX_OFFICE_XML_MEMBER_BYTES as usize;
+    let entries = parse_zip_directory(bytes, 4096, max_xml_bytes).ok()?;
     let mut texts = Vec::new();
     for entry in &entries {
         let n = entry.filename.as_str();
-        let interesting = n == "word/document.xml"
-            || (n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
+        let interesting = (n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
             || n == "xl/sharedStrings.xml"
             || (n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"));
         if interesting {
-            if let Ok(xml_bytes) = extract_zip_entry(bytes, entry, 8 * 1024 * 1024) {
+            if let Ok(xml_bytes) = extract_zip_entry(bytes, entry, max_xml_bytes) {
                 let s = strip_xml_tags(&String::from_utf8_lossy(&xml_bytes));
                 if !s.is_empty() {
                     texts.push(s);
@@ -1336,7 +1349,14 @@ pub(crate) async fn handle(
             let (p, t) = inspect_pdf_bytes(&fp.data);
             (t, p, "native_pdf")
         } else if lower.ends_with(".docx") || lower.ends_with(".pptx") || lower.ends_with(".xlsx") {
-            match extract_ooxml_text(&fp.data) {
+            let extracted = if lower.ends_with(".docx") {
+                extract_word_document_text(Cursor::new(&fp.data), MAX_OFFICE_XML_MEMBER_BYTES)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+            } else {
+                extract_ooxml_text(&fp.data)
+            };
+            match extracted {
                 Some(t) => (t, 1, "native_ooxml"),
                 None => {
                     return Some(plain_json_error(

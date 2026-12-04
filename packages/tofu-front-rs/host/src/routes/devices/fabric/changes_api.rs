@@ -1,5 +1,8 @@
 //! Owner review and replayable settlement for resource change drafts.
 
+mod colab_allocation;
+pub(in crate::routes::devices) use colab_allocation::prepare;
+
 use super::{
     build_inventory, integrity_err, load_config, owner, write_config_command, NativeRoutes,
     RouteStorageError,
@@ -107,9 +110,13 @@ pub(in crate::routes::devices) async fn create(
     if let Err(message) = intent.preview() {
         return v4_bad_request(method, &message, path, request_id);
     }
-    let (_, base_revision) = match load_config(routes, user).await {
-        Ok(config) => config,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) {
+        0
+    } else {
+        match load_config(routes, user).await {
+            Ok((_, revision)) => revision,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
     };
     let suffix = match random_hex(16) {
         Ok(suffix) => suffix,
@@ -190,6 +197,20 @@ pub(in crate::routes::devices) async fn confirm(
         Ok(None) => return missing(),
         Err(error) => return storage(error),
     };
+    if matches!(&record.intent, ChangeIntent::PrepareColab { .. }) {
+        return colab_allocation::confirm(
+            routes,
+            &colab_allocation::ReviewRequest {
+                method,
+                path,
+                request_id,
+            },
+            &principal.key_id,
+            record,
+            version,
+        )
+        .await;
+    }
     if record.settlement == Settlement::AwaitingConfirmation {
         let (existing, revision) = match load_config(routes, owner).await {
             Ok(pair) => pair,

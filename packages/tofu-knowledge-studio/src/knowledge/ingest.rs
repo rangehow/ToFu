@@ -646,6 +646,76 @@ pub fn op_extract_rtf(payload: &Value) -> StudioResult<Value> {
     Ok(extract_rtf_bytes(&raw, limit))
 }
 
+/// Extract the main Word story from a DOCX package using the caller's XML byte budget.
+pub fn extract_word_document_text<R: Read + Seek>(
+    source: R,
+    max_xml_bytes: u64,
+) -> StudioResult<String> {
+    let invalid = |detail: &str| {
+        StudioError::knowledge_ingest_error(format!("Invalid Word document: {detail}"))
+    };
+    let mut zip = ZipReader::open(source, None, None).map_err(|error| invalid(&error))?;
+    let xml = zip
+        .read_member_by_name("word/document.xml", Some(max_xml_bytes))
+        .map_err(|error| invalid(&error))?
+        .ok_or_else(|| invalid("main document part missing"))?;
+    let root = parse_xml_bytes(&xml).map_err(|error| invalid(&error))?;
+    if root.local_name != "document" {
+        return Err(invalid("unexpected main document part"));
+    }
+    let prefix = root.raw_name.strip_suffix("document").unwrap_or_default();
+    let word_name = |element: &XmlElement| {
+        element.raw_name.strip_prefix(prefix) == Some(element.local_name.as_str())
+    };
+    let body = root
+        .children
+        .iter()
+        .find_map(|node| match node {
+            XmlNode::Element(element) if element.local_name == "body" && word_name(element) => {
+                Some(element)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| invalid("document body missing"))?;
+
+    enum Visit<'a> {
+        Element(&'a XmlElement),
+        EndParagraph,
+    }
+    let mut text = String::new();
+    let mut pending = vec![Visit::Element(body)];
+    while let Some(visit) = pending.pop() {
+        let Visit::Element(element) = visit else {
+            text.push('\n');
+            continue;
+        };
+        if word_name(element) {
+            match element.local_name.as_str() {
+                "t" => {
+                    text.push_str(&element.itertext());
+                    continue;
+                }
+                "tab" => text.push('\t'),
+                "br" | "cr" => text.push('\n'),
+                "p" => pending.push(Visit::EndParagraph),
+                "del" | "moveFrom" => continue,
+                _ => {}
+            }
+        }
+        pending.extend(
+            element
+                .children
+                .iter()
+                .rev()
+                .filter_map(|child| match child {
+                    XmlNode::Element(child) => Some(Visit::Element(child)),
+                    XmlNode::Text(_) => None,
+                }),
+        );
+    }
+    Ok(py_trim(&text).to_owned())
+}
+
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }

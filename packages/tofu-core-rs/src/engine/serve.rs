@@ -1585,6 +1585,53 @@ fn load_owned_reference(
     }
 }
 
+fn load_owned_document(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    id: &str,
+    digest: &str,
+) -> Result<Option<String>, String> {
+    use tofu_contracts::document_attachments::document_projection;
+
+    let invalid = || "Could not read a consistent owned document attachment".to_owned();
+    let mut offset = 0;
+    let mut revision = None;
+    let mut text = String::new();
+    loop {
+        // A single page row stays within the existing knowledge response
+        // limit even for the largest validated chunk.
+        let payload = json!({"user_id":owner_user_id,"document_id":id,"offset":offset,"limit":1});
+        let page = client.query("knowledge.document.content", payload.as_object(), None, None)
+            .map_err(|_| invalid())?;
+        let document = &page["document"];
+        if document["scope"] == "draft" || document["sha256"] != digest
+            || document_projection(id, document).is_none()
+        {
+            return Ok(None);
+        }
+        let total = document["chunk_count"].as_u64().ok_or_else(invalid)?;
+        let updated = document["updated_at"].as_f64().ok_or_else(invalid)?;
+        let proof = (updated, total);
+        if *revision.get_or_insert(proof) != proof {
+            return Err(invalid());
+        }
+        let chunk = &page["chunks"][0];
+        if chunk["ordinal"].as_u64() != Some(offset) || offset >= total {
+            return Err(invalid());
+        }
+        if offset == 0 {
+            let name = document["name"].as_str().ok_or_else(invalid)?;
+            text = format!("Attached document: {name:?}\n");
+        }
+        text.push_str("\n");
+        text.push_str(chunk["content"].as_str().ok_or_else(invalid)?);
+        offset += 1;
+        if offset == total {
+            return Ok(Some(text));
+        }
+    }
+}
+
 fn load_initial_messages(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -1600,6 +1647,7 @@ fn load_initial_messages(
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut references = HashMap::new();
+    let mut documents = HashMap::new();
     let load_references = config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
     let mut cursor = turn
         .get("parentTurnId")
@@ -1652,6 +1700,31 @@ fn load_initial_messages(
                     }
                 }
                 formatted = format_conversation_references(&selected, &formatted);
+            }
+            if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
+                use std::collections::hash_map::Entry;
+                use tofu_contracts::document_attachments::retained_document_digest;
+                for entry in attachments.iter().filter(|entry| entry["kind"] == "document") {
+                    let Some(digest) = retained_document_digest(entry) else {
+                        continue;
+                    };
+                    let id = entry["attachmentId"].as_str().ok_or("Invalid document attachment")?;
+                    let document = match documents.entry((id.to_owned(), digest.to_owned())) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(
+                            load_owned_document(client, owner_user_id, id, digest)?),
+                    };
+                    if !formatted.is_empty() {
+                        formatted.push_str("\n\n");
+                    }
+                    match document {
+                        Some(text) => formatted.push_str(text),
+                        None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
+                            return Err("A submitted document attachment is no longer available".into());
+                        }
+                        None => formatted.push_str("A previously attached document is no longer available."),
+                    }
+                }
             }
         }
         if !formatted.is_empty() {

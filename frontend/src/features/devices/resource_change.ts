@@ -2,6 +2,7 @@
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner } from '../../ui';
 import { el } from './dom';
+import { colabSpecLabel } from './colab';
 import type { DevicesStore } from './live';
 import type { ResourceChange } from './model';
 
@@ -11,6 +12,8 @@ const settlementLabel = {
   applied: 'devicesPage.change.applied',
   revision_changed: 'devicesPage.change.revisionChanged',
   needs_reconciliation: 'devicesPage.change.reconcile',
+  colab_offered: 'devicesPage.colab.offer',
+  colab_failed: 'devicesPage.colab.failed',
 } as const;
 
 export function openResourceChange(store: DevicesStore, id: string, closed: () => void): () => void {
@@ -33,6 +36,10 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
       return;
     }
     const { intent } = current.preview;
+    if (intent.operation === 'prepare_colab') {
+      renderColab(current);
+      return;
+    }
     body.append(el('h3', '', intent.operation === 'register_ssh'
       ? t('devicesPage.fabric.addSshTitle') : t('devicesPage.change.registerService')));
     const facts = el('dl', 'devices-drawer__facts');
@@ -70,12 +77,48 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     }
   }
 
+  function renderColab(change: ResourceChange): void {
+    body.append(el('h3', '', 'Google Colab'));
+    if (change.colab) {
+      body.append(el('p', '', colabSpecLabel(change.colab.spec)));
+      if (change.colab.runtime) body.append(el('p', '', change.colab.runtime));
+      if (typeof change.colab.provider_code === 'number') {
+        body.append(el('p', 'devices-muted', t('devicesPage.colab.providerCode', { code: String(change.colab.provider_code) })));
+      }
+    }
+    const statusKey = change.colab?.outcome === 'reused' ? 'devicesPage.colab.reused'
+      : change.colab?.outcome === 'created' ? 'devicesPage.colab.created'
+      : change.state === 'applying' ? 'devicesPage.colab.pending'
+      : change.state === 'awaiting_confirmation' ? 'devicesPage.colab.checking' : settlementLabel[change.state];
+    const status = el('p', 'devices-muted', t(statusKey));
+    status.setAttribute('role', 'status');
+    body.append(status);
+    if (!change.can_confirm && change.state !== 'applied' && change.state !== 'colab_failed') {
+      body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
+    } else if (change.state === 'awaiting_confirmation' && error) {
+      body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
+    } else if (change.can_confirm && (change.state === 'colab_offered' || change.state === 'applying')) {
+      body.append(createButton({
+        label: t(change.state === 'applying' ? 'devicesPage.colab.checkStatus' : 'devicesPage.colab.create'),
+        variant: 'primary', disabled: busy, onClick: () => void confirm(),
+      }));
+    }
+  }
+
   async function load(): Promise<void> {
     error = '';
     render();
     try {
       if (!store.client.resourceChange) throw new Error(t('devicesPage.resources.unavailable'));
       current = await store.client.resourceChange(id, controller.signal);
+      if (current.preview.intent.operation === 'prepare_colab' && current.can_confirm) {
+        if (current.state === 'awaiting_confirmation' && store.client.prepareResourceChange) {
+          render();
+          current = await store.client.prepareResourceChange(id);
+        } else if (current.state === 'applying') {
+          await confirm();
+        }
+      }
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
@@ -94,6 +137,9 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
+      if (current?.preview.intent.operation === 'prepare_colab' && store.client.resourceChange) {
+        try { current = await store.client.resourceChange(id, controller.signal); } catch { /* Keep the last confirmed status. */ }
+      }
     } finally {
       busy = false;
       render();

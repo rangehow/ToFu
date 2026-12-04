@@ -413,92 +413,212 @@ async fn serve(
         }
     }
 
-    let Some(grant) = authorization
+    let access = match renew(
+        routes,
+        owner,
+        &client,
+        transport.as_ref(),
+        authorization,
+        revision,
+        None,
+    )
+    .await
+    {
+        Ok(access) => access,
+        Err(AccessError::NotConnected) => return ok(json!({"configured":true, "connected":false})),
+        Err(AccessError::Reconnect) => {
+            return ok(json!({"configured":true, "connected":false, "reconnect":true}))
+        }
+        Err(error) => return error.response(method, path, request_id),
+    };
+    let (runtimes, specs) = tokio::join!(access.runtimes(), access.specs());
+    match (runtimes, specs) {
+        (Ok(runtimes), Ok(specs)) => ok(json!({
+            "configured":true, "connected":true, "runtimes":runtimes, "runtime_specs":specs,
+        })),
+        (Err(AccessError::Reconnect), _) | (_, Err(AccessError::Reconnect)) => {
+            ok(json!({"configured":true, "connected":false, "reconnect":true}))
+        }
+        (Err(error), _) | (_, Err(error)) => error.response(method, path, request_id),
+    }
+}
+
+pub(super) enum AccessError {
+    Storage(RouteStorageError),
+    NotConnected,
+    Reconnect,
+    StaleReview,
+    Provider(StatusCode, &'static str, &'static str),
+}
+
+impl AccessError {
+    pub(super) fn response(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
+        let (status, code, detail) = match self {
+            Self::Storage(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            Self::NotConnected | Self::Reconnect => (StatusCode::CONFLICT, "colab_connect_required",
+                "Connect your Google account in Resources to use Colab."),
+            Self::StaleReview => (StatusCode::CONFLICT, "colab_grant_changed",
+                "The Google connection changed after review. Start a new review with the current account."),
+            Self::Provider(status, code, detail) => (status, code, detail),
+        };
+        v4_problem_with_code(method, status, code, detail, path, request_id)
+    }
+}
+
+pub(super) struct Access<'a> {
+    transport: &'a dyn ColabTransport,
+    owner: u64,
+    token: String,
+    pub(super) grant_id: String,
+}
+
+impl Access<'_> {
+    pub(super) async fn send(&self, request: ColabRequest) -> Result<ColabReply, AccessError> {
+        let reply = self
+            .transport
+            .send(self.owner, request, Some(&self.token))
+            .await
+            .map_err(|_| {
+                AccessError::Provider(
+                    StatusCode::BAD_GATEWAY,
+                    "colab_provider_unavailable",
+                    "Google could not be reached for this Colab operation.",
+                )
+            })?;
+        if reply.status == StatusCode::UNAUTHORIZED {
+            return Err(AccessError::Reconnect);
+        }
+        Ok(reply)
+    }
+
+    async fn get(&self, request: ColabRequest) -> Result<Value, AccessError> {
+        let reply = self.send(request).await?;
+        if !reply.status.is_success() {
+            return Err(AccessError::Provider(StatusCode::BAD_GATEWAY, "colab_discovery_unavailable",
+                "Google did not return the Colab runtime inventory. Check that the Colab API is enabled for the OAuth client."));
+        }
+        Ok(reply.body)
+    }
+
+    pub(super) async fn runtimes(&self) -> Result<Vec<colab::Runtime>, AccessError> {
+        colab::parse_runtimes(self.get(colab::list_runtimes()).await?).map_err(invalid_inventory)
+    }
+
+    pub(super) async fn specs(&self) -> Result<Vec<colab::AvailableSpec>, AccessError> {
+        colab::parse_specs(self.get(colab::list_specs()).await?).map_err(invalid_inventory)
+    }
+}
+
+fn invalid_inventory(detail: &'static str) -> AccessError {
+    AccessError::Provider(StatusCode::BAD_GATEWAY, "colab_discovery_invalid", detail)
+}
+
+pub(super) async fn access<'a>(
+    routes: &'a NativeRoutes,
+    owner: i64,
+    expected_grant: Option<&str>,
+) -> Result<Access<'a>, AccessError> {
+    let client = configured_client(routes)
+        .await
+        .map_err(|detail| {
+            AccessError::Provider(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "colab_configuration_invalid",
+                detail,
+            )
+        })?
+        .ok_or(AccessError::NotConnected)?;
+    let transport = routes
+        .colab_transport
+        .as_deref()
+        .ok_or(AccessError::Provider(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "colab_transport_unavailable",
+            "Colab network access is unavailable.",
+        ))?;
+    let (authorization, revision) = load(routes, owner).await.map_err(AccessError::Storage)?;
+    renew(
+        routes,
+        owner,
+        &client,
+        transport,
+        authorization,
+        revision,
+        expected_grant,
+    )
+    .await
+}
+
+async fn renew<'a>(
+    routes: &NativeRoutes,
+    owner: i64,
+    client: &OAuthClient,
+    transport: &'a dyn ColabTransport,
+    mut authorization: Authorization,
+    revision: i64,
+    expected_grant: Option<&str>,
+) -> Result<Access<'a>, AccessError> {
+    let grant = authorization
         .grant
         .as_mut()
-        .filter(|grant| grant.client_id == client.client_id)
-    else {
-        return ok(json!({"configured": true, "connected": false}));
-    };
-    let mut tokens = match grant.open(routes, owner) {
-        Ok(tokens) => tokens,
-        Err(detail) => {
-            return fail(
+        .filter(|grant| grant.client_id == client.client_id);
+    if expected_grant
+        .is_some_and(|expected| grant.as_ref().is_none_or(|grant| grant.id != expected))
+    {
+        return Err(AccessError::StaleReview);
+    }
+    let grant = grant.ok_or(AccessError::NotConnected)?;
+    let grant_id = grant.id.clone();
+    let mut tokens = grant.open(routes, owner).map_err(|detail| {
+        AccessError::Provider(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "colab_grant_invalid",
+            detail,
+        )
+    })?;
+    if tokens.expires_at <= now_millis().div_euclid(1000) {
+        let unavailable = || {
+            AccessError::Provider(
+                StatusCode::BAD_GATEWAY,
+                "colab_refresh_unavailable",
+                "Google could not refresh the Colab grant.",
+            )
+        };
+        let reply = transport
+            .send(owner as u64, client.refresh(&tokens.refresh), None)
+            .await
+            .map_err(|_| unavailable())?;
+        if reply.status == StatusCode::BAD_REQUEST && reply.body["error"] == "invalid_grant" {
+            return Err(AccessError::Reconnect);
+        }
+        if !reply.status.is_success() {
+            return Err(unavailable());
+        }
+        tokens = Tokens::from_google(reply.body, false)
+            .and_then(|incoming| apply_tokens(incoming, Some(tokens.refresh)))
+            .map_err(|detail| {
+                AccessError::Provider(StatusCode::BAD_GATEWAY, "colab_grant_invalid", detail)
+            })?;
+        grant.update(routes, owner, &tokens).map_err(|detail| {
+            AccessError::Provider(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "colab_grant_invalid",
                 detail,
             )
-        }
-    };
-    if tokens.expires_at <= now_millis().div_euclid(1000) {
-        match transport
-            .send(owner as u64, client.refresh(&tokens.refresh), None)
+        })?;
+        save(routes, owner, revision, &authorization)
             .await
-        {
-            Ok(reply) if reply.status.is_success() => {
-                tokens = match Tokens::from_google(reply.body, false)
-                    .and_then(|incoming| apply_tokens(incoming, Some(tokens.refresh)))
-                {
-                    Ok(tokens) => tokens,
-                    Err(detail) => {
-                        return fail(StatusCode::BAD_GATEWAY, "colab_grant_invalid", detail)
-                    }
-                };
-                if let Err(detail) = grant.update(routes, owner, &tokens) {
-                    return fail(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "colab_grant_invalid",
-                        detail,
-                    );
-                }
-                if let Err(error) = save(routes, owner, revision, &authorization).await {
-                    return storage(error);
-                }
-            }
-            Ok(reply)
-                if reply.status == StatusCode::BAD_REQUEST
-                    && reply.body["error"] == "invalid_grant" =>
-            {
-                return ok(json!({"configured":true, "connected":false, "reconnect":true}));
-            }
-            _ => {
-                return fail(
-                    StatusCode::BAD_GATEWAY,
-                    "colab_refresh_unavailable",
-                    "Google could not refresh the Colab grant.",
-                )
-            }
-        }
+            .map_err(AccessError::Storage)?;
     }
-
-    let (runtimes, specs) = tokio::join!(
-        transport.send(owner as u64, colab::list_runtimes(), Some(&tokens.access)),
-        transport.send(owner as u64, colab::list_specs(), Some(&tokens.access)),
-    );
-    let (Ok(runtimes), Ok(specs)) = (runtimes, specs) else {
-        return fail(
-            StatusCode::BAD_GATEWAY,
-            "colab_discovery_unavailable",
-            "Google could not be reached for Colab discovery.",
-        );
-    };
-    if runtimes.status == StatusCode::UNAUTHORIZED || specs.status == StatusCode::UNAUTHORIZED {
-        return ok(json!({"configured":true, "connected":false, "reconnect":true}));
-    }
-    if !runtimes.status.is_success() || !specs.status.is_success() {
-        return fail(StatusCode::BAD_GATEWAY, "colab_discovery_unavailable", "Google did not return the Colab runtime inventory. Check that the Colab API is enabled for the OAuth client.");
-    }
-    match (
-        colab::parse_runtimes(runtimes.body),
-        colab::parse_specs(specs.body),
-    ) {
-        (Ok(runtimes), Ok(specs)) => ok(json!({
-            "configured":true, "connected":true, "runtimes":runtimes, "runtime_specs":specs,
-        })),
-        _ => fail(
-            StatusCode::BAD_GATEWAY,
-            "colab_discovery_invalid",
-            "Google returned an invalid Colab runtime inventory.",
-        ),
-    }
+    Ok(Access {
+        transport,
+        owner: owner as u64,
+        token: tokens.access,
+        grant_id,
+    })
 }

@@ -200,6 +200,7 @@ fn supported_kind(
         | "credential.validate"
         | "knowledge.document.find_digest"
         | "knowledge.document.metadata"
+        | "knowledge.document.content"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
@@ -237,6 +238,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         text("namespace"),
         Some(
             "project.coordination.binding.v1"
+                | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
         )
@@ -312,6 +314,11 @@ impl SessionTransport for SqlSession {
             _ => None,
         }).flatten();
         let kind = if role_admission {
+            Some("command")
+        } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
+            && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
+            && payload.get("dispatch_principal").is_some_and(Value::is_object)
+        {
             Some("command")
         } else if role_operation.is_some() {
             role_operation

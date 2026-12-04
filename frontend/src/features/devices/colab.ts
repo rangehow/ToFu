@@ -4,11 +4,7 @@ import { createAlert, createButton, createDialog, createSpinner } from '../../ui
 import type { DevicesClient } from './client';
 import { el } from './dom';
 
-export interface ColabSpec {
-  variant: string;
-  accelerator: string;
-  shape: string;
-}
+import type { ColabSpec } from './model';
 
 export interface ColabInventory {
   configured: boolean;
@@ -18,14 +14,16 @@ export interface ColabInventory {
   runtime_specs?: { key: ColabSpec; eligible: boolean }[];
 }
 
-function specLabel(spec: ColabSpec): string {
+export function colabSpecLabel(spec: ColabSpec): string {
   const compute = spec.variant.replace(/^VARIANT_/, '');
   const accelerator = spec.accelerator !== 'NONE' ? spec.accelerator : '';
   const shape = spec.shape === 'SHAPE_HIGHMEM' ? t('devicesPage.colab.highMemory') : '';
   return [compute, accelerator, shape].filter(Boolean).join(' · ');
 }
 
-export function openColab(client: DevicesClient, bounced: boolean, closed: () => void): () => void {
+export function openColab(
+  client: DevicesClient, bounced: boolean, closed: () => void, review?: (id: string) => void,
+): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: 'Google Colab', body,
     actions: [{ id: 'close', label: t('common.close') }] });
@@ -63,7 +61,7 @@ export function openColab(client: DevicesClient, bounced: boolean, closed: () =>
     const runtimes = inventory.runtimes ?? [];
     if (runtimes.length) {
       const list = el('ul', 'resource-catalog__facts');
-      list.append(...runtimes.map(({ name, runtimeSpec }) => el('li', '', `${name} · ${specLabel(runtimeSpec)}`)));
+      list.append(...runtimes.map(({ name, runtimeSpec }) => el('li', '', `${name} · ${colabSpecLabel(runtimeSpec)}`)));
       body.append(list);
     } else {
       body.append(el('p', 'devices-muted', t('devicesPage.colab.noRuntimes')));
@@ -72,10 +70,14 @@ export function openColab(client: DevicesClient, bounced: boolean, closed: () =>
     if (specs.length) {
       body.append(el('h3', '', t('devicesPage.colab.specs')));
       const list = el('ul', 'resource-catalog__facts');
-      list.append(...specs.map(({ key }) => el('li', '', specLabel(key))));
+      list.append(...specs.map(({ key }) => el('li', '', colabSpecLabel(key))));
       body.append(list);
     }
     const actions = el('div', 'ui-row ui-row--wrap');
+    if (client.createResourceChange && review) {
+      actions.append(createButton({ label: t('devicesPage.colab.use'), variant: 'primary',
+        onClick: () => void requestCompute() }));
+    }
     actions.append(
       createButton({ label: t('devicesPage.colab.refresh'), variant: 'secondary', onClick: () => void load() }),
       createButton({ label: t('devicesPage.colab.disconnect'), variant: 'ghost', onClick: () => void disconnect() }),
@@ -117,6 +119,22 @@ export function openColab(client: DevicesClient, bounced: boolean, closed: () =>
     } catch (failure) {
       error = message(failure);
       navigating = false;
+      render();
+    }
+  }
+
+  async function requestCompute(): Promise<void> {
+    if (loading || !client.createResourceChange || !review) return;
+    loading = true;
+    error = '';
+    render();
+    try {
+      const change = await client.createResourceChange({ operation: 'prepare_colab' });
+      if (!controller.signal.aborted) review(change.id);
+    } catch (failure) {
+      error = message(failure);
+    } finally {
+      loading = false;
       render();
     }
   }

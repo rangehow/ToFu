@@ -16,6 +16,8 @@ use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
 use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[path = "support/colab_allocation.rs"]
+mod colab_allocation;
 
 #[derive(Default)]
 struct Wave7MockStore {

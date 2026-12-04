@@ -143,16 +143,9 @@ system-supervisord template is `tofu-server serve`; the manager resolves it via
 `TOFU_SERVER_BINARY`, checkout release/debug outputs, or `PATH` and fails
 closed with the build hint when absent. `tofu serve` dispatches to the same
 binary; `tofu-front-host` moved to `tofu front-host` for the optional
-front-door-only topology. `server.py` is now a pure compatibility shim: it
-parses the retained `--host`/`--port`/`--listen`/`--no-tls` spelling and
-`execv`s `tofu-server serve` in the same PID. It contains no application,
-route, storage, execution or lifecycle logic, and it does not hand off to or
-spawn a Python server. `asgi.py` and `bootstrap_pkg.server_entry` fail closed
-with an actionable message instead of starting the retired Python backend. The
-Docker image and supervisord program exec the compiled binary directly. The
-previous Python application modules remain in the tree only as behavioral
-oracles until their owning tests are retired; no production entrypoint imports
-them.
+front-door-only topology. The Python entrypoints, backend source and test
+oracles were removed on 2026-12-04. The Docker image and supervisord program
+exec the compiled binary directly.
 
 **Resident execution.** `tofu-server` composes one
 `tofu_execution_host::NativeExecutionHost` and installs it as both the
@@ -188,6 +181,27 @@ in-process wake hub: the WS socket door needs the Python
 being ignored. Restart/rollback remains with the external `tofu-manager`
 supervisor; the process reports `restartSupported: false` instead of acquiring
 manager duties it does not implement.
+
+**Endpoint migration verification.** The endpoint index inventories the
+registered surface. The front-host Wave 8 audit sends an empty JSON body with
+mock storage, reports the returned status codes, and checks that each indexed
+path is claimed. A registration result cannot establish the success path for a
+live job, a nonempty store, or a WebSocket upgrade. The server's
+`execution_gate_audit` test applies the composed native gate to indexed
+routes and prints each typed refusal. Run both locally with:
+
+```sh
+cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml \
+  --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total -- --nocapture
+cargo test --locked --offline --manifest-path packages/tofu-server/Cargo.toml \
+  --test execution_gate_audit -- --nocapture
+```
+
+Successful branch verification belongs to each route's domain tests. In
+particular, exercise resident handoff for orchestration, scheduler and timer
+triggering, channel delivery, motion rendering, research resume and swarm
+control. For WebSockets, verify authentication, upgrade, subscription and
+message delivery in the standalone server.
 
 **Alternatives considered:** proxying unclaimed paths to `server.py` keeps
 behavior but preserves the Python backend and makes the composition untestable

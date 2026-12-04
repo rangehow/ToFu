@@ -144,28 +144,31 @@ done
 
     let control = root.join("control.json");
     let log = root.join("resident.log");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
-        .args(["serve", "--storage-config"])
-        .arg(&storage)
-        .arg("--data-root")
-        .arg(&data)
-        .arg("--control-file")
-        .arg(&control)
-        .arg("--mcp-host-bin")
-        .arg(&mcp_host)
-        .arg("--provider-base-url")
-        .arg(provider.base_url())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(File::create(&log).unwrap()))
-        .spawn()
-        .unwrap();
-    let readiness = wait_for_ready_line(&mut child, &log);
-    let child = ResidentChild {
-        child,
-        readiness,
-        stderr_path: log,
+    let spawn = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+            .args(["serve", "--storage-config"])
+            .arg(&storage)
+            .arg("--data-root")
+            .arg(&data)
+            .arg("--control-file")
+            .arg(&control)
+            .arg("--mcp-host-bin")
+            .arg(&mcp_host)
+            .arg("--provider-base-url")
+            .arg(provider.base_url())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(File::create(&log).unwrap()))
+            .spawn()
+            .unwrap();
+        let readiness = wait_for_ready_line(&mut child, &log);
+        ResidentChild {
+            child,
+            readiness,
+            stderr_path: log.clone(),
+        }
     };
+    let child = spawn();
     let (_, _, first) = enqueue_turn(
         &client,
         conversation,
@@ -185,6 +188,8 @@ done
     };
     terminal(&first);
     assert_eq!(fs::read(config.join("requests")).unwrap(), b"re");
+    child.terminate_and_expect_clean_exit();
+    let child = spawn();
     recovery_turn.store(true, Ordering::SeqCst);
     let (_, _, second) = enqueue_turn(
         &client,
@@ -202,6 +207,7 @@ done
     assert_eq!(runs[0]["value"]["result"]["state"], "succeeded");
     assert!(runs[0]["value"]["result"]["output"].is_null());
     assert_eq!(runs[0]["value"]["result"]["kernel_closed"], true);
+    assert!(!runs[0]["value"].to_string().contains("print(2+2)"));
     eprintln!(
         "Colab metadata-only run record: {} JSON bytes",
         runs[0]["value"].to_string().len()

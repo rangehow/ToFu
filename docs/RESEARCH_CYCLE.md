@@ -1151,9 +1151,13 @@ group. The resident uses the Rust hierarchy planner, retains the original
 paper IDs deterministically, and settles the response with the original
 producer and budget. A fixture covering 151 papers settles seven maps for
 1,246 tokens before the first reduce group of four summaries adds 94 tokens.
-The group adds one retained response and two physical journal rows. An
-unconfirmed request is held without replay. Later groups, additional reduction
-levels, multi-batch synthesis, and evidence verification remain open.
+Each group adds one retained response and two physical journal rows. A resume
+advances to the next planned group only after the previous group has a usable
+settled response with the exact paper coverage. In the fixture, the remaining
+three summaries cover the final 51 papers and add another 94 tokens, bringing
+the shared ledger to 1,434. A missing receipt holds its group without replay.
+Completing this level covers all mapped paper IDs. Additional reduction levels,
+multi-batch synthesis, and evidence verification remain open.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

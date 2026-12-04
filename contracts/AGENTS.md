@@ -13,17 +13,13 @@ Authority by API surface:
   here are canonical; generated clients and fixtures are outputs.
 - **HTTP surface**: `api_v1.yaml` is canonical for every registered
   first-party HTTP/WebSocket operation (OpenAPI operation plus its
-  `x-tofu-route` record). Handler `@api_meta` declarations implement it and
-  `scripts/gen_api_v1_contract.py` rejects drift in either direction
-  (`lib/openapi/AGENTS.md`). A handler's source directory name does not select
-  the release major. `api_endpoint_index_v1.json` is derived from `api_v1.yaml`
-  by the former `tofu-xtask` generator; the `v1` in both names
+  `x-tofu-route` record). Rust handlers implement the operations.
+  `make contracts` derives `api_endpoint_index_v1.json` and the Rust wire and
+  authorization metadata from `api_v1.yaml`. The `v1` in the file names
   identifies the document schema.
 - **events**: `events_v1.json` is canonical for stream events, phases and push
-  frames; `lib/agent_core/events.py` implements it (`gen_event_contract.py`
-  checks). The clients derived from `api_v1.yaml`, `events_v1.json` and
-  `storage_operations_v1.json` were rendered by `packages/tofu-xtask` (retired 2026-12-04)
-  (`make contracts`; `make contracts-check` rejects stale outputs).
+  frames. The retained event and storage generators were retired with the
+  Python tooling. `make contracts-check` validates the HTTP outputs.
 - **storage operations**: `storage_operations_v1.json` is authored; the sidecar
   registry implements it (`gen_storage_operation_catalog.py` checks).
 - **environment knobs**: `config_knobs_v1.json` is the complete inventory of

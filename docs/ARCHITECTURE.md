@@ -267,40 +267,23 @@ same fallback behind a child process; treating the single-round `EnginePort`
 as a resident host would claim a capability it does not have. All three are
 rejected: the binary either runs the native owner or returns a typed gap.
 
-**Explicit gaps (not claimed by this entrypoint):**
+The server composes native task start and abort, client-tool callbacks, human
+guidance and owner-scoped Swarm controls. Manual scheduled-agent and forced
+timer triggers commit to the selected storage authority and return the queued
+attempt identity. Channel outbox approval commits durable queue state, with
+delivery owned by the channel executor. Headless requests can resolve their
+provider through the owner's stored model routing configuration.
 
-- live steer over HTTP (the internal port is implemented and tested against
-  the next provider request; the conversation-sync write path is not wired),
-  task-scoped `tool_result`/human-response events,
-  scheduler/timer triggers, channel outbox delivery and multi-owner fan-out;
-- provider route resolution from the owner's storage model-routing document is
-  not composed; a native start needs an explicit provider route or the
-  composition-default environment values;
-- the storage store expects an already-accepted Attempt/Turn row and one
-  storage client owner; the native host does not claim schedulers, create
-  successor attempts, or run a resume-recovery sweep after a process restart;
-- durable steer commit/requeue through the application projection writer is
-  not wired; live steers are process-local and are confirmed/requeued only in
-  the host's lane;
-- manager-owned restart commit points, rollback, known-good retention and
-  resident-process replacement (`tofu-manager` still owns them; the server
-  reports `restartSupported: false` and does not acquire those duties);
-- starting the durable storage authority itself: the connection document must
-  point at a live loopback authority (the composition never opens a fallback
-  store, spawns a sidecar, or starts the TofuDB daemon). The Docker image starts
-  `tofu-server` directly, so a container without an externally provided
-  connection document serves health/static and fails storage routes closed;
-- scheduler/timer triggers and external-event
-  execution; channel outbox delivery; plugin/tool-registry loading that still
-  lives in the Python application modules. These Python modules remain in the
-  tree as oracles only and are not reachable from the serving entrypoint;
-- the Python application-level test fixtures (`tests/conftest.py`'s
-  `flask_app`, API route suites) still import the retired application. They are
-  not production paths and are scheduled for retirement with their owning
-  domains; the Rust black-box suites are the acceptance evidence for this
-  entrypoint;
-- TLS termination (deploy behind a reverse proxy) and the deployment docs that
-  still describe `python server.py` as the normal start command.
+The production execution gate reports the remaining unavailable resident
+operations. Route-specific tests cover admission, ownership, response shape
+and durable outcomes. Provider execution, motion rendering, timer readiness
+and orchestration require their own successful-branch tests.
+
+`tofu-manager` owns restart, rollback, resident replacement and storage
+startup. `tofu-server` opens the selected authority through its connection
+document. A Docker process started directly as `tofu-server` requires an
+external authority connection for storage-backed requests. The reverse proxy
+owns TLS termination.
 
 **Verification:** `cd packages/tofu-execution-host && cargo test --locked --offline`
 (start → tool round → terminal with a scripted provider/tool port, event

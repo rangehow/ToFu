@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::Digest;
 use tofu_core_rs::engine::provider_routing::{seal_secret, MODEL_ROUTING_CONTRACT_VERSION};
 use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint, FORMAT};
 use tofu_core_rs::engine::serve::EXECUTION_SERVICE_FORMAT;
@@ -2792,6 +2793,119 @@ fn atomic_turn_admission_survives_caller_loss_and_replay() {
     child.terminate_and_expect_clean_exit();
     drop(db);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resident_serve_executes_only_one_fenced_project_consultation_request() {
+    let root = unique_test_dir("project-consultation-execution");
+    let storage_cfg = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage_cfg);
+    let client = db.client();
+    let project = "/project";
+    for id in ["lead", "consult", "rejected", "revoked"] {
+        client.command("conversation.create", json!({
+            "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project}
+        }).as_object(), Some(&format!("conversation:{id}")), None).unwrap();
+    }
+    let source = client.command("turn.append_settled", json!({
+        "conversation_id":"lead","user_id":OWNER_ID,"command_id":"human-source",
+        "actor":"human","kind":"input","projection":{"content":"human"},
+        "turn_id":"source"
+    }).as_object(), Some("human-source"), None).unwrap();
+    let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
+    client.command("record.put", json!({
+        "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
+        "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
+    }).as_object(), Some("project-binding"), None).unwrap();
+    let now = now_unix_ms() as f64 / 1000.0;
+    let changes: Vec<_> = ["consult", "rejected", "revoked"].into_iter().map(|id| json!({
+        "collection":"assignments","id":id,"expected_version":0,"value":{
+            "id":id,"execution":null,"modelAttempts":[],
+            "grant":{"owner":OWNER_ID,"tenant":null,"createdAt":now - 1.0,"revoked":false,"revision":2,"bindingRevision":1},
+            "request":{
+                "projectPath":project,"coordinatorId":"lead","recipientId":id,
+                "authorizationSource":{"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]},
+                "brief":id,"model":"gpt-4.1",
+                "budget":{"deadline":now + 60.0,"maxTokens":64,"maxModelRequests":1}
+            }
+        }
+    })).collect();
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"head":{},"expected_revision":0,"changes":changes
+    }).as_object(), Some("project-grants"), None).unwrap();
+    let read_assignment = move |storage: &StorageV2Client, id: &str| {
+        storage.query("project.dispatch.get", json!({
+            "user_id":OWNER_ID,"project_path":project,"collection":"assignments","id":id
+        }).as_object(), None, None).unwrap()
+    };
+    let mut staged = std::collections::HashMap::new();
+    for id in ["consult", "rejected", "revoked"] {
+        let command = format!("project-dispatch:{id}");
+        let birth = client.command("turn.create_pair", json!({
+            "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
+            "command_id":command,"expected_conversation_revision":0,
+            "project_birth":{"project_path":project,"assignment_id":id,"assignment_version":1,"tenant":null}
+        }).as_object(), Some(&command), None).unwrap();
+        let attempt = birth["projectExecution"]["attemptId"].as_str().unwrap().to_owned();
+        let task = format!("conversation-attempt:{attempt}");
+        dispatch_attempt_worker(&client, OWNER_ID, &attempt, now_unix_ms(), &format!("enqueue:{id}")).unwrap();
+        staged.insert(id, task);
+    }
+    let revoked = read_assignment(&client, "revoked");
+    let mut row = revoked["value"].clone();
+    row["grant"]["revoked"] = json!(true);
+    client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"changes":[{"collection":"assignments","id":"revoked",
+        "expected_version":revoked["version"],"value":row}]
+    }).as_object(), Some("revoke-before-entry"), None).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let authority = Arc::clone(&client);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let id = request["messages"][0]["content"].as_str().unwrap();
+        seen.lock().unwrap().push(id.to_owned());
+        assert_eq!(request["messages"].as_array().unwrap().len(), 1);
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        assert!(request["max_tokens"].as_u64().is_some_and(|tokens| tokens > 0 && tokens < 64));
+        let intent = read_assignment(&authority, id);
+        assert_eq!(intent["value"]["modelAttempts"][0]["phase"], "dispatch_intent");
+        assert_eq!(intent["value"]["modelAttempts"][0]["reserved_tokens"], 64);
+        if id == "rejected" {
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            return;
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("Bounded answer")).unwrap();
+        sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg, &root.join("data"), &root.join("control.json"), &provider.base_url(),
+        "worker-bounded-project", root.join("engine.stderr"),
+    );
+    for (id, expected) in [("consult","succeeded"),("rejected","failed"),("revoked","cancelled")] {
+        let job = wait_until(id, || {
+            let job = read_worker_job(&client, &staged[id]);
+            matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+        });
+        assert_eq!(job["status"], expected, "{job}");
+    }
+    let mut observed = calls.lock().unwrap().clone();
+    observed.sort();
+    assert_eq!(observed, ["consult", "rejected"]);
+    let settled = read_assignment(&client, "consult");
+    assert_eq!(settled["value"]["modelAttempts"][0]["phase"], "settled");
+    assert_eq!(settled["value"]["modelAttempts"][0]["reported_tokens"], 16);
+    assert_eq!(settled["value"]["modelAttempts"][0]["usage_complete"], true);
+    assert_eq!(read_assignment(&client, "rejected")["value"]["modelAttempts"][0]["usage_complete"], false);
+    assert_eq!(read_assignment(&client, "revoked")["value"]["modelAttempts"], json!([]));
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    db.shutdown();
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

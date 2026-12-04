@@ -6502,6 +6502,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::AutomationRunCancel { .. }
                 | TransactionIrStep::AutomationRunApprove { .. }
                 | TransactionIrStep::WorkerJobEnqueue { .. }
+                | TransactionIrStep::ResearchDiscoveryBirth { .. }
                 | TransactionIrStep::WorkerJobGet { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobClaimHorizon { .. }

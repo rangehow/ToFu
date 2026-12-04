@@ -521,6 +521,58 @@ fn a_proven_unsent_request_stays_queued_until_the_shared_recovery_time() {
 }
 
 #[test]
+fn an_unknown_submission_restarts_read_only_at_the_shared_recovery_time() {
+    let store = Store::new();
+    store.queue(FIRST, THREAD, 1, "queued");
+    executor(&store.client, |request| {
+        assert!(request.body.is_some());
+        Err(GitHubRequestError::Ambiguous)
+    })
+    .run_pass()
+    .unwrap();
+    let before = item(&store.client, FIRST);
+    assert_eq!(before["state"], "unknown");
+
+    let deferred = executor(&store.client, |request| {
+        assert!(request.body.is_none());
+        Err(GitHubRequestError::NotSubmitted {
+            retry_after_ms: Some(60_000),
+        })
+    })
+    .run_pass()
+    .unwrap();
+    let mut waiting = item(&store.client, FIRST);
+    let at = waiting["notBeforeMs"].as_i64().expect("durable route retry time");
+    assert_eq!(deferred.retry_at_ms, Some(at));
+    assert_eq!(waiting["state"], "unknown");
+    assert_eq!(waiting["error"], before["error"]);
+    assert_eq!(waiting["githubDeliveryBinding"], before["githubDeliveryBinding"]);
+    assert_eq!(
+        get(&store.client, &index_key("u7", FIRST, THREAD, 1))["value"]["itemId"],
+        FIRST
+    );
+
+    let early = executor(&store.client, |_| panic!("early restart reached GitHub"))
+        .run_pass()
+        .unwrap();
+    assert_eq!(early.retry_at_ms, Some(at));
+
+    // Advance this item's durable wake time without waiting for a real circuit timer.
+    waiting["notBeforeMs"] = json!(1);
+    put(&store.client, &format!("u7/outbox/{FIRST}"), waiting);
+    executor(&store.client, |request| {
+        assert!(request.body.is_none(), "the uncertain POST must never be repeated");
+        Ok(response(200, json!([comment(20, 19, FIRST)]), &[]))
+    })
+    .run_pass()
+    .unwrap();
+    let sent = item(&store.client, FIRST);
+    assert_eq!(sent["state"], "sent");
+    assert!(sent["notBeforeMs"].is_null());
+    assert!(get(&store.client, &index_key("u7", FIRST, THREAD, 1)).is_null());
+}
+
+#[test]
 fn a_rate_limit_refusal_can_retry_only_after_complete_history() {
     let store = Store::new();
     store.queue(FIRST, THREAD, 1, "unknown");

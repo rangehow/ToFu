@@ -55,6 +55,33 @@ pub const OP_NAMES: &[&str] = &[
     "ls_projection_finish",
 ];
 
+/// Reconstruct provider-neutral wire messages from stored evidence. Route
+/// selection and live context acquisition belong to the execution owner.
+pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
+    let (mut clean, _, _) = fields::strip_non_api_fields_messages(messages, true);
+    let (updates, _, _) = messages::plan_strip_empty_text_blocks(&clean);
+    for update in updates {
+        let index = update["index"].as_u64().expect("generated update index") as usize;
+        match update["action"].as_str() {
+            Some("pop_content") => {
+                clean[index].as_object_mut().unwrap().remove("content");
+            }
+            Some("set_content") => clean[index]["content"] = update["content"].clone(),
+            _ => {}
+        }
+    }
+    let (clean, _) = toolcalls::fix_tool_call_wire_shape(&clean);
+    let (clean, _) = toolcalls::repair_adjacent_tool_runs(&clean);
+    let (clean, _) = messages::drop_empty_assistant_messages(&clean);
+    let mut clean = messages::merge_consecutive_same_role(&clean).merged;
+    let (fixes, _, _) = messages::find_empty_user_message_fixes(&clean);
+    for fix in fixes {
+        let index = fix["index"].as_u64().expect("generated fix index") as usize;
+        clean[index]["content"] = fix["placeholder"].clone();
+    }
+    clean
+}
+
 pub fn dispatch(_state: &mut RpcState, op: &str, payload: &Value) -> CoreUtilsResult<Value> {
     match op {
         "ls_is_blank_text_block" => text_blocks::op_is_blank_text_block(payload),

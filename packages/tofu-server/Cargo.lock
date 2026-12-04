@@ -1202,6 +1202,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "same-file"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1509,6 +1518,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-core-utils"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "hex",
+ "indexmap",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+ "uuid",
+ "walkdir",
+]
+
+[[package]]
 name = "tofu-db"
 version = "0.2.0"
 dependencies = [
@@ -1567,6 +1596,7 @@ dependencies = [
  "tofu-channels-router",
  "tofu-contracts",
  "tofu-conversation-sync",
+ "tofu-core-utils",
  "tofu-front-push",
  "tofu-licensing",
  "tofu-orchestration",
@@ -1575,6 +1605,7 @@ dependencies = [
  "tofu-resource-fabric",
  "tofu-server-platform",
  "tofu-storage-client",
+ "tofu-tasks-handlers",
  "tokio",
  "url",
 ]
@@ -1730,6 +1761,20 @@ dependencies = [
  "serde_json",
  "sha2",
  "tofu-db",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-tasks-handlers"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2",
+ "url",
  "uuid",
 ]
 
@@ -2001,6 +2046,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "walkdir"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+dependencies = [
+ "same-file",
+ "winapi-util",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2092,6 +2147,15 @@ name = "winapi-i686-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "winapi-x86_64-pc-windows-gnu"

@@ -15,6 +15,8 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -1388,6 +1390,12 @@ fn run_update(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
+    if let Some(proof) = p.get(recovery::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input("invalid deterministic orchestration recovery scope"));
+        }
+        return recover_control_run(database, tx, id, proof, request.now_ms);
+    }
     let status = text(p, "status", 64)?;
     if !STATUSES.contains(&status) {
         return Err(invalid_input("invalid orchestration run status"));
@@ -1449,6 +1457,77 @@ fn run_update(
     write_run_state(database, tx, &core, &old, &state, request.now_ms)?;
     bounded_response(&json!({"changed":true}))
 }
+fn recover_control_run(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: ControlRecovery = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid deterministic orchestration recovery"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("orchestration recovery source no longer exists"));
+    };
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    if core.created_at != proof.source_created_at
+        || state.next_event_sequence != proof.source_cursor
+        || !proof.matches_successor(id, &format!("recover_{}", &hash[..40]))
+        || !recovery::is_interrupted(&state.status, &state.error, &core.created_by)
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("orchestration recovery source changed"));
+    }
+    let page = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("orchestration recovery returned no source events"))?;
+    let page: Value = decode(&page, "orchestration recovery source events")?;
+    if !matches!(
+        recovery::source_history(&page, proof.source_cursor),
+        Some(ControlSourceHistory::Ready)
+    ) || !proof.matches_source_journal(&page)
+    {
+        return Err(conflict(
+            "orchestration recovery source has ambiguous events",
+        ));
+    }
+    let successor = Request {
+        operation: "orchestration.run.create".into(),
+        payload: Map::from_iter([
+            ("run_id".into(), json!(proof.successor_run_id)),
+            ("orch_id".into(), json!(core.orch_id)),
+            ("name".into(), json!(core.name)),
+            ("input".into(), json!(core.input)),
+            ("created_by".into(), json!(core.created_by)),
+            (
+                "completed_control_flow".into(),
+                proof.completion(&core.definition),
+            ),
+        ]),
+        now_ms,
+    };
+    run_create(database, tx, &successor, "")?;
+    append_event(
+        database,
+        tx,
+        &core,
+        &mut state,
+        proof.source_cursor,
+        recovery::claim_event(&proof.successor_run_id),
+        now_ms,
+    )?;
+    write_run_state(database, tx, &core, "error", &state, now_ms)?;
+    bounded_response(&json!({"successor_run_id":proof.successor_run_id}))
+}
+
 fn error_value(p: &Map<String, Value>) -> Value {
     p.get("error").cloned().unwrap_or(Value::Null)
 }

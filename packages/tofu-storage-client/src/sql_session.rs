@@ -226,6 +226,7 @@ fn supported_kind(
         | "knowledge.enrichment.activity"
         | "knowledge.search.candidates"
         | "knowledge.catalog"
+        | "conversation.activity_dates"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"

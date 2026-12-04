@@ -55,6 +55,8 @@ mod knowledge_batch_upload;
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]
 mod knowledge_asset;
+#[path = "support/daily_report_activity.rs"]
+mod daily_report_activity;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

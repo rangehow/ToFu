@@ -1092,6 +1092,20 @@ the exact `discardLaterTurnIds` and echoes `laterTurnsReviewRevision` as
 or any saved branch view prevents deletion. Repeated command IDs return the
 original Attempt.
 
+An interrupted ordinary text reply can submit the advertised `continue`
+anchor to the same endpoint when its source Attempt has a completed, owned
+resident checkpoint. The authority checks the source Attempt, conversation,
+Turn and archive together before atomically accepting the successor and its
+worker job. Continue keeps the submitted question and later Turns. The
+resident verifies the archived messages, settled tool results, and original
+paid usage against the source task log before dispatch. An open model round,
+missing usage receipt, uncertain effect or invalid checkpoint produces a
+terminal refusal before a new model call. Resumed usage includes the
+confirmed source usage. This route covers ordinary interrupted generation
+without an unfinished prose tail. If its successor also dies, storage retains
+the interruption for review. Specialized workflow operations retain their
+separate execution boundary.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted

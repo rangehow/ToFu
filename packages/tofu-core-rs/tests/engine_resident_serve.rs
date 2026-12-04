@@ -4061,9 +4061,9 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
     assert_eq!(rounds[0]["cost"]["pricingSource"], "estimated");
     let rows = read_all_task_events(&client, &done_task).unwrap();
     let mut usage = rows.iter().filter(|row| row["event"]["type"] == "round_usage");
-    let billed = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
-    assert!(billed.as_f64().is_some_and(|cost| cost > 0.0));
-    assert_eq!(&rounds[0]["cost"]["costUsd"], billed);
+    let estimate = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
+    assert!(estimate.as_f64().is_some_and(|cost| cost > 0.0));
+    assert_eq!(&rounds[0]["cost"]["costUsd"], estimate);
     assert!(usage.next().is_none());
     let cursor = replay["next_cursor"].as_u64().unwrap();
     let tail = app.request(

@@ -567,9 +567,20 @@ pub(crate) async fn handle(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
+    let supplied_tenant = tenant_id_str(principal);
+    let motion_tenant = if supplied_tenant.is_empty() {
+        routes
+            .motion_subtitle_tasks
+            .as_ref()
+            .and_then(|runtime| runtime.initial_tenant(""))
+            .map(|tenant| tenant.to_string())
+            .unwrap_or_default()
+    } else {
+        supplied_tenant
+    };
+    let motion_tenant = motion_tenant.as_str();
     let scene_revision = |parent: String, scene, operation| async move {
-        let tenant = tenant_id_str(principal);
-        match check_disk_revision_parent(routes, &parent, owner_id, &tenant) {
+        match check_disk_revision_parent(routes, &parent, owner_id, motion_tenant) {
             RevisionParentCheck::NotFound => {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }
@@ -590,7 +601,7 @@ pub(crate) async fn handle(
         };
         let request = StartSceneRevision {
             owner: owner_id,
-            tenant,
+            tenant: motion_tenant.to_owned(),
             parent,
             scene,
             operation,
@@ -601,13 +612,12 @@ pub(crate) async fn handle(
     };
 
     if let Some(response) =
-        subtitle_task::control(routes, method, path, query, principal, owner_id, request_id)
+        subtitle_task::control(routes, method, path, query, motion_tenant, owner_id, request_id)
     {
         return Some(response);
     }
-    let motion_tenant = tenant_id_str(principal);
     if let Some(response) =
-        finished_poll::dispatch(routes, owner_id, &motion_tenant, method, path, query, request_id)
+        finished_poll::dispatch(routes, owner_id, motion_tenant, method, path, query, request_id)
     {
         return Some(response);
     }
@@ -625,7 +635,7 @@ pub(crate) async fn handle(
             mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
             mr_payload.insert(
                 "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
+                Value::String(motion_tenant.to_owned()),
             );
             let tts_avail = match routes.query("model_routing.get", mr_payload).await {
                 Ok(Value::Null) => Some(false),
@@ -951,7 +961,7 @@ pub(crate) async fn handle(
                 };
                 return subtitle_task::start_initial(routes, method, path, StartInitialVideo {
                     owner: owner_id,
-                    tenant: motion_tenant,
+                    tenant: motion_tenant.to_owned(),
                     source,
                     width,
                     height,
@@ -962,7 +972,7 @@ pub(crate) async fn handle(
             }
             subtitle_task::start_film(routes, method, path, StartMotionFilm {
                 owner: owner_id,
-                tenant: tenant_id_str(principal),
+                tenant: motion_tenant.to_owned(),
                 payload: parsed,
                 fallback_model: super::server_config::default_conversation_model(routes),
                 request_id: request_id.to_owned(),
@@ -1005,7 +1015,7 @@ pub(crate) async fn handle(
                 "media-attribution" => ("media_attribution.txt", "text/plain"),
                 _ => return Some(v4_not_found(method, "not_found", path, request_id)),
             };
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -1032,7 +1042,7 @@ pub(crate) async fn handle(
             )
         }
         MotionRoute::Scenes { task_id } => {
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -1098,7 +1108,7 @@ pub(crate) async fn handle(
             if !valid_id(&scene_id) {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, &motion_tenant) {
+            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id, motion_tenant) {
                 WorkdirCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -1237,7 +1247,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            match check_disk_revision_parent(routes, &task_id, owner_id, &motion_tenant) {
+            match check_disk_revision_parent(routes, &task_id, owner_id, motion_tenant) {
                 RevisionParentCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }
@@ -1275,7 +1285,7 @@ pub(crate) async fn handle(
             let Some(runtime) = routes.motion_subtitle_tasks.clone() else {
                 return None;
             };
-            let tenant = tenant_id_str(principal);
+            let tenant = motion_tenant.to_owned();
             let style = Value::Object(style.clone());
             let origin_request = request_id.to_owned();
             let answer = tokio::task::spawn_blocking(move || {

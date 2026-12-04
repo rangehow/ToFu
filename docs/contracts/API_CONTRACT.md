@@ -1114,6 +1114,13 @@ snapshots.
 
 ### 2.18 WorkUnit projection (production tasks)
 
+`DELETE /api/v4/tasks/{task_id}` requires the authenticated owner's admin
+scope. It drops a settled row from the resident task registry and returns
+`{taskId, status: "deleted"}`. An active task receives a cancellation request
+and the route returns `409 task_active`. An attempt still publishing its
+terminal state returns `409 task_settling`. Unknown and foreign tasks return
+`404`. The durable task result and event replay are retained.
+
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident
 execution process (Chat tools start them there) through the private execution

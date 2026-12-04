@@ -77,9 +77,44 @@ pub struct NativeExecutionHost {
     inner: Arc<HostInner>,
 }
 
+/// Outcome of removing a row from the owner-scoped task registry.
+#[derive(Debug, Eq, PartialEq)]
+pub enum TaskRemoval {
+    Removed,
+    Active,
+    Settling,
+    Missing,
+}
+
 impl NativeExecutionHost {
     pub fn new(launcher: Arc<dyn SessionLauncher>) -> Self {
         Self::with_event_sink(launcher, Arc::new(NullEventSink))
+    }
+
+    /// Cancel an active task or drop its settled row once the launcher exits.
+    pub fn remove_owned_task(&self, owner_user_id: u64, task_id: &str) -> TaskRemoval {
+        // Match the worker's lock order when it publishes the settled row.
+        let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = active.get(task_id) {
+            if entry.owner_user_id != owner_user_id {
+                return TaskRemoval::Missing;
+            }
+            if entry.control.status().is_terminal() {
+                return TaskRemoval::Settling;
+            }
+            entry.control.cancel("user_abort");
+            return TaskRemoval::Active;
+        }
+        if settled
+            .get(task_id)
+            .is_some_and(|row| row.owner_user_id == owner_user_id)
+        {
+            settled.remove(task_id);
+            TaskRemoval::Removed
+        } else {
+            TaskRemoval::Missing
+        }
     }
 
     pub fn with_event_sink(launcher: Arc<dyn SessionLauncher>, sink: Arc<dyn EventSink>) -> Self {

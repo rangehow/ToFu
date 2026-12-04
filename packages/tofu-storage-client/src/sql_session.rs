@@ -234,6 +234,7 @@ fn supported_kind(
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
+        | "conversation.search"
         | "compaction_archive.get"
         | "compaction_archive.list"
         | "model_routing.get"

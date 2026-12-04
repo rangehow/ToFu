@@ -45,6 +45,16 @@ pub(crate) fn desktop_device_policy_namespace() -> &'static Value {
     })["x-namespace"]
 }
 
+pub(crate) fn resource_fabric_records() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/resource_fabric_v1.schema.json"
+        ))
+        .expect("Resource Fabric contract")
+    })["x-tofu-storage-records"]
+}
+
 /// One bounded-progress rule (`applicationSemantics.boundedProgressOperations`).
 #[derive(Clone, Debug)]
 pub struct BoundedProgress {

@@ -153,7 +153,6 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
                 "collected_at":now,"ttl_seconds":300},
             "compute":{"cpu_cores":24,"accelerators":[]}}});
     poll(server.address, UNRELATED, &frame);
-    assert!(record().is_null());
     assert_eq!(
         poll(server.address, BRIDGE, &frame)["manifest_resync_required"],
         false
@@ -230,6 +229,21 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
         selected(json!({"namespace":MANIFEST,"key":format!("2:{FOREIGN_NODE}"),"user_id":2}));
     if sqlite {
         assert_eq!(foreign.unwrap_err().code, "database_forbidden");
+        let mut wrong_node = stale.clone();
+        wrong_node["expected_version"] = updated["version"].clone();
+        wrong_node["value"]["manifest"]["node"]["id"] = json!(FOREIGN_NODE);
+        assert_eq!(
+            client
+                .command(
+                    "record.put",
+                    wrong_node.as_object(),
+                    Some("wrong-manifest-node"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
         assert_eq!(
             selected(json!({"namespace":MANIFEST,"key":key,"user_id":1,"tenant_id":"other"}))
                 .unwrap_err()

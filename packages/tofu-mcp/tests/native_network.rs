@@ -150,7 +150,7 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
     std::fs::write(
         &settings,
         json!({"search":{"skip_domains":[
-            "bing.com", "search.brave.com", "duckduckgo.com", "marginalia-search.com"
+            "bing.com", "search.brave.com", "duckduckgo.com", "marginalia-search.com", "mwmbl.org"
         ]}})
         .to_string(),
     )

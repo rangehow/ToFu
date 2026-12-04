@@ -51,7 +51,7 @@ use crate::vertical_parsers::{
     parse_arxiv_atom_entries, parse_crates_io_crate, parse_crossref_doi,
     parse_ddg_instant_answer_json, parse_gateway_json, parse_github_repo,
     parse_github_search_repos, parse_hf_papers, parse_ipinfo_json, parse_marginalia_json,
-    parse_npm_json, parse_nvd_cve_json, parse_pypi_json, parse_searxng_json,
+    parse_mwmbl_json, parse_npm_json, parse_nvd_cve_json, parse_pypi_json, parse_searxng_json,
     parse_semantic_scholar_response, parse_stackoverflow_search, EngineRow, ParsedVerticalRecord,
     SearxngParsed, VerticalItem,
 };
@@ -71,6 +71,7 @@ pub struct EndpointOverrides {
     pub ddg_html_url: Option<String>,
     pub ddg_api_url: Option<String>,
     pub marginalia_url: Option<String>,
+    pub mwmbl_url: Option<String>,
     pub arxiv_url: Option<String>,
     pub github_api_url: Option<String>,
     pub wikipedia_base_url: Option<String>,
@@ -1053,6 +1054,26 @@ impl SearchRuntime {
         parse_marginalia_json(&text, max_results)
     }
 
+    async fn search_mwmbl(&self, query: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
+        let base = self
+            .config
+            .endpoints
+            .mwmbl_url
+            .as_deref()
+            .unwrap_or("https://api.mwmbl.org/api/v2/search/");
+        let params = [("q".to_owned(), query.to_owned())];
+        let headers = [("Accept".into(), "application/json".into())];
+        let response = self
+            .fetch_raw(Method::GET, base, &headers, &params, None, None, false)
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        match response.status {
+            200 => parse_mwmbl_json(&String::from_utf8_lossy(&response.body), max_results),
+            429 => Err("rate_limited".into()),
+            code => Err(format!("Mwmbl HTTP {code}")),
+        }
+    }
+
     pub async fn search_bing(
         &self,
         query: &str,
@@ -1979,6 +2000,15 @@ impl SearchRuntime {
             "Brave" => self.search_brave(q, limit, freshness).await,
             "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
             "Marginalia" => self.search_marginalia(q, limit).await,
+            "Mwmbl" => {
+                let rows = self.search_mwmbl(q, limit).await?;
+                let warnings = if freshness.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["freshness_unsupported".into()]
+                };
+                return Ok((rows, warnings));
+            }
             "SearXNG" => {
                 let batch = self.searxng_batch(q, limit, freshness).await?;
                 return Ok((batch.rows, batch.warnings));
@@ -2066,6 +2096,7 @@ impl SearchRuntime {
             list.push("Bing".into());
             list.push("Brave".into());
             list.push("Marginalia".into());
+            list.push("Mwmbl".into());
             list
         };
         let mut selected = HashSet::new();
@@ -2744,5 +2775,30 @@ mod tests {
         );
         assert!(result.diagnostics.deadline_hit);
         assert!(result.formatted.contains("PARTIAL"));
+    }
+
+    #[tokio::test]
+    async fn mwmbl_keeps_source_constraints_and_discloses_unsupported_freshness() {
+        let server = spawn_mock_http(|request| {
+            assert!(request.starts_with("GET /search?q=urban+water+quality+site%3Autility.example "), "{request}");
+            let body = r#"{"query":"urban water quality site:utility.example","number_of_results":2,"results":[{"url":"https://utility.example/report","title":"Urban water quality","content":"Urban water quality measurements","engine":"mwmbl"},{"url":"https://elsewhere.example/report","title":"Urban water quality","content":"Urban water quality measurements","engine":"mwmbl"}]}"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        }).await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        config.endpoints.mwmbl_url = Some(format!("{server}/search"));
+        let runtime = SearchRuntime::new(config).unwrap();
+        let result = runtime.web_search(&SearchRequest {
+            query: "urban water quality site:utility.example".into(),
+            freshness: "week".into(),
+            engines: vec!["Mwmbl".into()],
+            fetch_pages: false,
+            ..SearchRequest::default()
+        }).await;
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].source, "Mwmbl");
+        assert_eq!(result.results[0].url, "https://utility.example/report");
+        assert_eq!(result.diagnostics.constraint_rejected, 1);
+        assert_eq!(result.diagnostics.engine_warnings["Mwmbl"], ["freshness_unsupported"]);
     }
 }

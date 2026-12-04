@@ -2679,6 +2679,7 @@ fn build_runtime_override(payload: &JsonValue) -> Result<Option<SearchRuntime>, 
         cfg.endpoints.ddg_html_url = ep.get_str("ddg_html_url").map(String::from);
         cfg.endpoints.ddg_api_url = ep.get_str("ddg_api_url").map(String::from);
         cfg.endpoints.marginalia_url = ep.get_str("marginalia_url").map(String::from);
+        cfg.endpoints.mwmbl_url = ep.get_str("mwmbl_url").map(String::from);
         cfg.endpoints.arxiv_url = ep.get_str("arxiv_url").map(String::from);
         cfg.endpoints.github_api_url = ep.get_str("github_api_url").map(String::from);
         cfg.endpoints.wikipedia_base_url = ep.get_str("wikipedia_base_url").map(String::from);

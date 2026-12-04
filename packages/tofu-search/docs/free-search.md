@@ -10,6 +10,11 @@ candidates with uncertain relevance remain distinguishable from established
 matches. Waiting for every engine can spend the full request timeout and
 hide results that already arrived.
 
+The default native engine set includes the independent Mwmbl public index.
+Its anonymous v2 search response feeds the common URL and relevance checks.
+A Mwmbl result carries a coverage warning when the query requests freshness.
+[Mwmbl API v2](https://api.mwmbl.org/api/v2/docs)
+
 The resident model can request independent queries in one `web_search` call.
 The owner-bound search host uses the common native search pipeline and
 the shared outbound transport. `web_fetch` projects focused passages after

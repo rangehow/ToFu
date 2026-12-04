@@ -164,12 +164,16 @@ response.
   no capability degradation.
 - Native nodes (`packages/tofu-node/src/inventory/`) send a full manifest on
   initial connect and on `manifest_resync_required`, and incremental
-  `InventoryDelta` frames (`base_seq` → `next_seq`, `boot_id`) on subsequent
+  `InventoryDelta` frames (`base_generation`, `generation`, `boot_id`) on subsequent
   changes.
-- On sequence gap or `boot_id` change, Rust `apply_delta` returns
-  `ResyncRequired`, `bridge.py` sets `manifest_resync_required: true`, and
+- On a generation gap or `boot_id` change, Rust `apply_delta` returns
+  `ResyncRequired`, the bridge reports `manifest_resync_required: true`, and
   `tofu-node`'s `InventoryTracker` resends a full manifest snapshot on the next
   poll without dropping the session.
+- On SQLite, the bridge publishes observations with the current node key and
+  expected record version. Resource inventory reads the same owner's config,
+  native manifests and SSH observation pages. The SQL transport checks the
+  owner, node identity, expected version and observation cursor.
 
 ## Network Fabric & directed reachability
 

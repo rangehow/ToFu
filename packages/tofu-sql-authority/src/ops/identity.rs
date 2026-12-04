@@ -511,13 +511,21 @@ ORDER BY created_at DESC, id DESC"
 }
 
 pub(super) fn credential_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    credential_get_for_boundary(session, payload, false)
+}
+
+pub(super) fn credential_get_for_boundary(
+    session: &Session<'_>,
+    payload: &Payload,
+    include_revoked: bool,
+) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let credential_id = required_text(payload, "credential_id", 128)?;
+    let filter = if include_revoked { "" } else { " AND revoked_at IS NULL" };
     let row = session.fetch_one(
         &format!(
             "SELECT {CREDENTIAL_COLUMNS} FROM auth_credentials \
-WHERE id = ? AND owner_user_id = ? AND tenant_id = ? \
-AND revoked_at IS NULL"
+WHERE id = ? AND owner_user_id = ? AND tenant_id = ?{filter}"
         ),
         &params![credential_id, owner_user_id, tenant_id],
     )?;

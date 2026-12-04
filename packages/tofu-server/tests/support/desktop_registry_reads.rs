@@ -214,7 +214,7 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
         Some(1),
     ))
     .unwrap();
-    verify_paired_revocation(&server, |namespace, key| {
+    verify_paired_revocation(&server, |_, _, _| {}, |namespace, key| {
         reader
             .query(
                 "record.get",
@@ -235,15 +235,49 @@ fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
     let server = start_server_at_connection(root, connection, |_, _| {});
-    verify_paired_revocation(&server, |namespace, key| {
-        sidecar.query_fixture(
-            "record.get",
-            json!({"namespace":namespace,"key":key,"user_id":1}),
-        )
-    });
+    verify_paired_revocation(
+        &server,
+        |key, token, node| {
+            sidecar.execute_fixture_sql(
+                "CREATE TRIGGER fail_desktop_detach BEFORE DELETE ON storage_records
+                 WHEN OLD.namespace = 'desktop.node.credential.v1'
+                 BEGIN SELECT RAISE(ABORT, 'desktop detach fault'); END",
+            );
+            let failed = request(
+                server.address,
+                "DELETE",
+                &format!("/api/v4/desktop/token/{key}"),
+            );
+            assert!(failed.starts_with("HTTP/1.1 4") || failed.starts_with("HTTP/1.1 5"), "{failed}");
+            json_response(&desktop_poll(server.address, token, node), 200);
+            assert_eq!(
+                sidecar.query_fixture("record.get", json!({
+                    "namespace":"desktop.node.v1", "key":format!("1:{node}")
+                }))["value"]["credentialId"],
+                key,
+            );
+            assert_eq!(
+                sidecar.query_fixture("record.get", json!({
+                    "namespace":"desktop.node.credential.v1", "key":format!("1:{key}")
+                }))["value"]["nodeId"],
+                node,
+            );
+            sidecar.execute_fixture_sql("DROP TRIGGER fail_desktop_detach");
+        },
+        |namespace, key| {
+            sidecar.query_fixture(
+                "record.get",
+                json!({"namespace":namespace,"key":key,"user_id":1}),
+            )
+        },
+    );
 }
 
-fn verify_paired_revocation(server: &RunningServer, read_record: impl Fn(&str, &str) -> Value) {
+fn verify_paired_revocation(
+    server: &RunningServer,
+    before_revoke: impl Fn(&str, &str, &str),
+    read_record: impl Fn(&str, &str) -> Value,
+) {
     let pair_code = json_response(
         &request_with_body(
             server.address,
@@ -292,6 +326,7 @@ fn verify_paired_revocation(server: &RunningServer, read_record: impl Fn(&str, &
         json_response(&desktop_poll(server.address, token, node), 200)["protocol_version"],
         3
     );
+    before_revoke(key, token, node);
     assert_eq!(
         json_response(
             &request(

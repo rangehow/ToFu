@@ -700,7 +700,7 @@ fn resolve_target(
     }
 }
 
-fn read_private_file(
+pub(crate) fn read_private_file(
     path: &Path,
     expected_uid: Option<u32>,
     is_windows: bool,
@@ -730,6 +730,9 @@ fn read_private_file(
     }
     #[cfg(unix)]
     if !is_windows {
+        if (link_meta.dev(), link_meta.ino()) != (info.dev(), info.ino()) {
+            return Err("codex_credentials_unreadable");
+        }
         if let Some(uid) = expected_uid {
             if info.uid() != uid {
                 return Err("codex_credentials_unreadable");

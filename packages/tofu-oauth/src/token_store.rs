@@ -2,9 +2,55 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
+use std::path::Path;
 
+use crate::codex_native::{
+    read_private_file, validate_codex_account_snapshot, validate_native_codex_source,
+};
 use crate::error::OAuthError;
 use crate::json_util::{safe_expiry_f64, sha256_hex};
+use crate::jwt::{account_fingerprint, decode_jwt_exp};
+
+/// Read an active legacy service-owned Codex login from the existing token store.
+/// A desktop or local-CLI reference must be resolved by its own credential source.
+pub fn read_owned_codex_login(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    fallback_local_owner: Option<i64>,
+    now: f64,
+) -> Option<Value> {
+    let directory = config.join("oauth");
+    if !std::fs::symlink_metadata(&directory).ok()?.is_dir() {
+        return None;
+    }
+    let stored: Value = serde_json::from_slice(
+        &read_private_file(&directory.join("codex.json"), None, cfg!(windows)).ok()?,
+    )
+    .ok()?;
+    if !stored["codex_shared_reference"].is_null()
+        || matches!(
+            stored["credential_source"].as_str(),
+            Some("local_codex" | "desktop_codex")
+        )
+    {
+        return None;
+    }
+    let source =
+        validate_native_codex_source(Some(&stored), owner, tenant, fallback_local_owner, false)
+            .ok()?;
+    let subject = account_fingerprint(source["account"].as_str()?);
+    let token = validate_codex_account_snapshot(stored.as_object(), &subject).ok()?;
+    let jwt_expiry = decode_jwt_exp(token["access_token"].as_str()?);
+    let stored_expiry = safe_expiry_f64(stored.get("expire").or_else(|| stored.get("expires_at")));
+    let expires_at = match (stored_expiry > 0.0, jwt_expiry) {
+        (true, Some(jwt)) => stored_expiry.min(jwt),
+        (true, None) => stored_expiry,
+        (false, Some(jwt)) => jwt,
+        (false, None) => return None,
+    };
+    (expires_at > now).then_some(token)
+}
 
 /// Validate an OAuth provider name for token-store path construction.
 pub fn token_store_validate_provider(provider: Option<&str>) -> Result<String, OAuthError> {

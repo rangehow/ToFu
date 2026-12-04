@@ -13,6 +13,20 @@ use tofu_oauth::accounts::{
 use tofu_oauth::cloaking::{build_codex_headers, CODEX_CLIENT_VERSION, CODEX_USER_AGENT};
 use tofu_oauth::codex_native::validate_codex_account_snapshot;
 use tofu_oauth::flow_manager::{validate_codex_destination, validate_scoped_native_headers};
+use tofu_oauth::jwt::account_fingerprint;
+use tofu_oauth::token_store::read_owned_codex_login;
+
+#[derive(Clone)]
+enum Credential {
+    Account {
+        account: String,
+        generation: String,
+        grants: Vec<String>,
+    },
+    Legacy {
+        bearer_digest: String,
+    },
+}
 
 #[derive(Clone)]
 pub(super) struct Route {
@@ -23,40 +37,56 @@ pub(super) struct Route {
     credential: String,
     endpoint: String,
     model: String,
-    account: String,
-    generation: String,
-    grants: Vec<String>,
+    source: Credential,
     headers: Map<String, Value>,
 }
 
 impl Route {
-    pub(super) fn issue(
+    pub(super) async fn issue(
         document: &Value,
         candidate: &Value,
         binding: &Value,
         scope: Value,
         revision: i64,
+        config: &Path,
     ) -> Option<Self> {
         let private = &binding["private"];
         let endpoint = private["endpoint"].as_str()?.to_owned();
         if !validate_codex_destination(&endpoint) {
             return None;
         }
-        let account = candidate["subscription_account_id"].as_str()?.to_owned();
-        let generation = issued_for_account_row(document, "codex", "codex", &account).ok()?;
-        let generation = generation["secret_reference"].as_str()?.to_owned();
-        let grants: Vec<_> = private["codex_account_fingerprints"]
-            .as_array()?
-            .iter()
-            .map(|value| value.as_str().map(str::to_owned))
-            .collect::<Option<_>>()?;
-        let subject = current_subject(document, &account, &generation)?;
-        if !grants.contains(&subject) {
+        let owner = scope["owner_user_id"].as_i64()?;
+        let tenant = scope["tenant_id"].as_str()?.to_owned();
+        let account = candidate["subscription_account_id"]
+            .as_str()
+            .unwrap_or_default();
+        let source = if let Some(raw_grants) = private["codex_account_fingerprints"].as_array() {
+            let generation = issued_for_account_row(document, "codex", "codex", account).ok()?;
+            let generation = generation["secret_reference"].as_str()?.to_owned();
+            let grants: Vec<_> = raw_grants
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?;
+            let subject = current_subject(document, account, &generation)?;
+            if !grants.contains(&subject) {
+                return None;
+            }
+            Credential::Account {
+                account: account.into(),
+                generation,
+                grants,
+            }
+        } else if account.is_empty() && private["codex_account_fingerprints"].is_null() {
+            let snapshot = legacy_snapshot(config, owner, &tenant).await?;
+            Credential::Legacy {
+                bearer_digest: bearer_digest(&snapshot)?,
+            }
+        } else {
             return None;
-        }
+        };
         Some(Self {
-            owner: scope["owner_user_id"].as_i64()?,
-            tenant: scope["tenant_id"].as_str()?.to_owned(),
+            owner,
+            tenant,
             revision,
             provider: binding["metadata"]["provider_id"].as_str()?.to_owned(),
             credential: candidate["credential"]["credential_id"]
@@ -64,23 +94,21 @@ impl Route {
                 .to_owned(),
             endpoint,
             model: binding["metadata"]["wire_model"].as_str()?.to_owned(),
-            account,
-            generation,
-            grants,
+            source,
             headers: private["headers"].as_object()?.clone(),
         })
     }
 
-    async fn subject(&self, store: &RouteStore) -> Option<String> {
+    async fn current_document(&self, store: &RouteStore) -> Option<Value> {
         let request = json!({"owner_user_id":self.owner,"tenant_id":self.tenant});
-        let row = store
+        let mut row = store
             .query("model_routing.get", request.as_object()?.clone())
             .await
             .ok()?;
-        if row["revision"].as_i64()? != self.revision {
+        if row["revision"].as_i64()? != self.revision || !row["document"].is_object() {
             return None;
         }
-        current_subject(&row["document"], &self.account, &self.generation)
+        Some(row["document"].take())
     }
 
     async fn authorize(&self, store: &RouteStore, config: &Path) -> Option<HeaderMap> {
@@ -92,20 +120,43 @@ impl Route {
         if !super::key_is_enabled(&snapshot, &key, &self.model).ok()? {
             return None;
         }
-        let subject = self.subject(store).await?;
-        let secret = super::resolve_secret_plaintext(
-            store,
-            config,
-            self.owner,
-            &self.tenant,
-            &self.generation,
-        )
-        .await?;
-        if self.subject(store).await? != subject {
-            return None;
-        }
-        let plaintext: Value = serde_json::from_str(&secret).ok()?;
-        let token = validate_codex_account_snapshot(plaintext.as_object(), &subject).ok()?;
+        let before = self.current_document(store).await?;
+        let (token, grants) = match &self.source {
+            Credential::Account {
+                account,
+                generation,
+                grants,
+            } => {
+                let subject = current_subject(&before, account, generation)?;
+                let secret = super::resolve_secret_plaintext(
+                    store,
+                    config,
+                    self.owner,
+                    &self.tenant,
+                    generation,
+                )
+                .await?;
+                let after = self.current_document(store).await?;
+                if current_subject(&after, account, generation)? != subject {
+                    return None;
+                }
+                let plaintext: Value = serde_json::from_str(&secret).ok()?;
+                let token =
+                    validate_codex_account_snapshot(plaintext.as_object(), &subject).ok()?;
+                (token, grants.clone())
+            }
+            Credential::Legacy {
+                bearer_digest: issued,
+            } => {
+                let token = legacy_snapshot(config, self.owner, &self.tenant).await?;
+                if &bearer_digest(&token)? != issued {
+                    return None;
+                }
+                self.current_document(store).await?;
+                let fingerprint = account_fingerprint(token["account_id"].as_str()?);
+                (token, vec![fingerprint])
+            }
+        };
         let mut codex_headers = build_codex_headers(
             &Map::new(),
             &self.model,
@@ -122,7 +173,7 @@ impl Route {
         );
         let headers =
             tofu_model_routing::headers::merge_header_layers(&[&self.headers, &codex_headers]);
-        validate_scoped_native_headers(&Value::Object(headers.clone()), &self.grants).ok()?;
+        validate_scoped_native_headers(&Value::Object(headers.clone()), &grants).ok()?;
         headers
             .into_iter()
             .map(|(name, value)| {
@@ -137,6 +188,14 @@ impl Route {
     }
 
     async fn reject_generation(&self, store: &RouteStore) -> Option<()> {
+        let Credential::Account {
+            account,
+            generation,
+            ..
+        } = &self.source
+        else {
+            return None;
+        };
         let scope = json!({"owner_user_id":self.owner,"tenant_id":self.tenant});
         let scope = scope.as_object()?;
         let mut attempted_revision = None;
@@ -150,8 +209,8 @@ impl Route {
             let mut rejected = accounts_reject_generation(
                 document.get(ACCOUNT_FIELD)?.as_array()?,
                 "codex",
-                &self.account,
-                &self.generation,
+                account,
+                generation,
             )
             .ok()?;
             if rejected["changed"] != true {
@@ -240,6 +299,28 @@ impl Route {
             reply => completed_text(reply?).ok_or(StatusCode::BAD_GATEWAY),
         }
     }
+}
+
+fn bearer_digest(snapshot: &Value) -> Option<String> {
+    let token = snapshot["access_token"].as_str()?;
+    Some(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        token.as_bytes(),
+    )))
+}
+
+async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
+    let fallback = (owner == crate::auth::PERSONAL_USER_ID
+        && crate::routes::is_personal_deployment()
+        && std::env::var("TOFU_CODEX_SHARED_LOGIN").as_deref() != Ok("0"))
+    .then_some(owner);
+    let config = config.to_path_buf();
+    let tenant = tenant.to_owned();
+    tokio::task::spawn_blocking(move || {
+        read_owned_codex_login(&config, owner, &tenant, fallback, now_seconds())
+    })
+    .await
+    .ok()?
 }
 
 fn current_subject(document: &Value, account: &str, generation: &str) -> Option<String> {
@@ -431,7 +512,11 @@ mod tests {
         });
         let scope = json!({"owner_user_id":7,"tenant_id":"team"});
         binding["private"]["endpoint"] = json!("https://example.test/backend-api/codex/responses");
-        assert!(Route::issue(&document, &candidate, &binding, scope, 4).is_none());
+        assert!(
+            Route::issue(&document, &candidate, &binding, scope, 4, config.path())
+                .await
+                .is_none()
+        );
         let ciphertext = crate::routes::fernet::seal_bound_secret(
             config.path(),
             &json!({"account_id":"acct-test","access_token":TOKEN}).to_string(),
@@ -536,5 +621,79 @@ mod tests {
         );
         assert!(document[ACCOUNT_FIELD][0]["expires_at"].as_f64().unwrap() > now_seconds());
         assert_eq!(fixture.revision.load(Ordering::SeqCst), 5);
+
+        drop(document);
+        {
+            let mut document = fixture.document.lock().unwrap();
+            document[ACCOUNT_FIELD] = json!([]);
+            document["credentials"][0]["authorization"]
+                .as_object_mut()
+                .unwrap()
+                .remove("codex_account_grants");
+            document["credentials"][0]["authorization"]["models"] =
+                json!([{"creator_id":"openai","model_id":"gpt-test"}]);
+        }
+        let oauth_dir = config.path().join("oauth");
+        std::fs::create_dir(&oauth_dir).unwrap();
+        let local_token = oauth_dir.join("codex.json");
+        let token = json!({
+            "owner_user_id":7,"tenant_id":"team","account_id":"acct-test",
+            "expire":now_seconds() + 1800.0,"access_token":TOKEN,
+        });
+        std::fs::write(&local_token, token.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local_token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(read_owned_codex_login(config.path(), 7, "team", None, now_seconds()).is_some());
+        let legacy = match super::super::authorized_text_target(
+            &store,
+            config.path(),
+            7,
+            "team",
+            true,
+        )
+        .await
+        {
+            Ok(super::super::TextTarget::Codex(route)) => route,
+            _ => panic!("My Day did not select the owner-bound local login"),
+        };
+        assert_eq!(
+            legacy
+                .clone()
+                .complete(&store, config.path(), Some(&transport), &messages)
+                .await,
+            Ok("suggestion".into())
+        );
+        for (field, value) in [
+            ("owner_user_id", json!(8)),
+            ("tenant_id", json!("other")),
+            ("expire", json!(now_seconds() - 1.0)),
+            ("account_id", json!("unproved-account")),
+            ("codex_shared_reference", json!({"kind":"desktop"})),
+            ("access_token", json!(format!("{TOKEN}-replacement"))),
+        ] {
+            let mut replacement = token.clone();
+            replacement[field] = value;
+            std::fs::write(&local_token, replacement.to_string()).unwrap();
+            assert_eq!(
+                legacy
+                    .clone()
+                    .complete(&store, config.path(), Some(&transport), &messages)
+                    .await,
+                Err(StatusCode::SERVICE_UNAVAILABLE),
+                "changed field {field}",
+            );
+        }
+
+        let mut personal_file = token.as_object().unwrap().clone();
+        personal_file.remove("owner_user_id");
+        personal_file.remove("tenant_id");
+        std::fs::write(&local_token, Value::Object(personal_file).to_string()).unwrap();
+        let now = now_seconds();
+        assert!(read_owned_codex_login(config.path(), 1, "", None, now).is_none());
+        assert!(read_owned_codex_login(config.path(), 1, "", Some(1), now).is_some());
+        assert!(read_owned_codex_login(config.path(), 7, "", Some(1), now).is_none());
     }
 }

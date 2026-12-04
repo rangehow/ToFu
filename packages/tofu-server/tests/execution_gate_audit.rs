@@ -8,23 +8,13 @@ use tofu_server::{compose, config::ServerConfig, logging::LogLevel};
 #[test]
 fn audit_indexed_resident_execution_routes() {
     use tofu_front_host::RequestGate;
-    use tofu_server::execution::{is_execution_request, ExecutionGate};
+    use tofu_server::execution::is_execution_request;
 
     let index: Value = serde_json::from_str(include_str!(
         "../../../contracts/api_endpoint_index_v1.json"
     ))
     .expect("valid endpoint index");
-    let composition = compose(ServerConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        static_root: PathBuf::from("static"),
-        index_file: PathBuf::from("index.html"),
-        data_dir: PathBuf::from("data"),
-        storage: None,
-        proxy_secret: None,
-        log_level: LogLevel::Info,
-    })
-    .expect("standalone production composition");
-    let gate = ExecutionGate::new(composition.execution);
+    let gate = standalone_gate();
     let mut admitted = Vec::new();
     let mut refused = Vec::new();
     for endpoint in index["endpoints"].as_array().expect("indexed endpoints") {
@@ -57,6 +47,9 @@ fn audit_indexed_resident_execution_routes() {
             }
         }
     }
+    eprintln!(
+        "Checkpoint-dependent Research recovery: POST /api/v4/research/records/<task_id>/resume"
+    );
     eprintln!("Resident execution gate admitted ({}):", admitted.len());
     for endpoint in &admitted {
         eprintln!("  {endpoint}");
@@ -80,4 +73,42 @@ fn audit_indexed_resident_execution_routes() {
     ] {
         assert!(admitted.iter().any(|item| item == endpoint), "{endpoint}");
     }
+}
+
+fn standalone_gate() -> std::sync::Arc<tofu_server::execution::ExecutionGate> {
+    let composition = compose(ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        static_root: PathBuf::from("static"),
+        index_file: PathBuf::from("index.html"),
+        data_dir: PathBuf::from("data"),
+        storage: None,
+        proxy_secret: None,
+        log_level: LogLevel::Info,
+    })
+    .expect("standalone production composition");
+    tofu_server::execution::ExecutionGate::new(composition.execution)
+}
+
+#[test]
+fn audit_checkpoint_dependent_research_recovery() {
+    use tofu_front_host::RequestGate;
+    use tofu_server::execution::is_execution_request;
+
+    let index: Value = serde_json::from_str(include_str!(
+        "../../../contracts/api_endpoint_index_v1.json"
+    ))
+    .expect("valid endpoint index");
+    assert!(index["endpoints"].as_array().unwrap().iter().any(|entry| {
+        entry["method"] == "POST" && entry["path"] == "/api/v4/research/records/<task_id>/resume"
+    }));
+    let gate = standalone_gate();
+    let record_path = "/api/v4/research/records/audit-id/resume";
+    // The front host checks the durable publication receipt for this route.
+    assert!(!is_execution_request(&Method::POST, record_path));
+    assert!(gate.refuse(&Method::POST, record_path).is_none());
+    let action = gate
+        .refuse(&Method::POST, "/api/v4/research/actions/audit-id/resume")
+        .expect("action continuations require resident execution");
+    assert_eq!(action.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(action.code, "execution_operation_unsupported");
 }

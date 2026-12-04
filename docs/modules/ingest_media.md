@@ -109,12 +109,14 @@ obsolete tests misleading coverage of the live request.
 
 Long pipelines checkpoint at semantic stages (see Invariants). Abort closes runtime state and prevents later background callbacks from overwriting a terminal result. Auto-research overlaps its two independent primary judges behind a two-call ceiling; only material disagreement adds a third call, and final repository publication retries after every model-backed checkpoint. The survey boundary treats `open_gaps[].id` as a mechanical cross-stage handle: missing or duplicate model-authored handles are repaired deterministically after evidence verification, while the stage gate rejects any artifact still lacking a usable handle before ideation begins.
 
-The Rust research domain can reconstruct a terminal discovery result from five
-validated stage checkpoints and confirmed artifact publication. Both storage
-authorities can compare-and-swap the recovered run and its list index in one
-transaction. The record and action resume endpoints still require their
-execution owners, with the first integration limited to the published,
-unbudgeted discovery checkpoint.
+`POST /api/v4/research/records/{task_id}/resume` can finish an owned,
+non-budgeted discovery record whose five workflow stages and durable
+publication acknowledgement are already checkpointed. It reconstructs the
+terminal result and usage from the frozen artifacts, then updates the run and
+its list index together through storage CAS. A retry returns the same task
+identity with a deduplication receipt. Incomplete workflows, budgeted
+discovery and action continuations still require their respective native
+execution owners.
 
 The Rust publication stage validates the harvest, survey, ideation and
 evaluation checkpoints before sending the survey and evaluated ideas to the
@@ -410,8 +412,11 @@ checks that its source artifacts are still current under a per-job lock. Cancell
 before the durable receipt preserves the previous film and style. A publication
 replaces the film at its stable path and can recover the exact film and style after
 an interruption between file replacements. The lock uses one empty file per job.
-The HTTP restyle route still awaits a resident revision task that invokes this owner
-and recovers unfinished publications.
+The revision entry point recovers interrupted publications before it stages a new
+render, checks cancellation at each codec invocation and removes its staging
+files after settlement. The renderer honors the saved font directory and refuses
+to publish when the codec reports missing glyph fallback. The HTTP restyle route still awaits the resident task
+that owns submission, cancellation and replay.
 
 **Media toolchain — Problem:** rendering and frame extraction need FFmpeg with libx264 and libass, but a mandatory dependency taxes every chat-only install and adds a failure surface unrelated to chat. **Decision:** development and isolated verification resolve the declared persistent `ffmpeg` project toolchain, which tracks the current conda-forge release; released builds bootstrap a pinned `imageio-ffmpeg` wheel (`PINNED_IMAGEIO_FFMPEG`, bundled FFmpeg recorded beside it) on first use, so a future FFmpeg release cannot change shipped behavior by removing an option the code still passes. **Alternatives considered:** a mandatory `install.sh` dependency (larger install, new failure surface) and an unpinned `pip install imageio-ffmpeg` (the wheel already drifted to an FFmpeg release that removed `-vsync`, breaking real extraction until the code used `-fps_mode`).
 

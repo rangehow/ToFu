@@ -7604,6 +7604,17 @@ project Attempt after worker loss, it retires that Attempt under the takeover
 fence and closes the job without creating a generic restart successor. The
 Turn keeps its original physical Attempt association.
 
+For an unbound, tool-free consultation, the internal `project_dispatch_birth_v1`
+mode of `turn.create_pair` stages a pending Attempt and binds it to the existing
+assignment in one selected-authority transaction. The authority checks the
+assignment version, live coordination binding, owned conversations, both Stop
+watermarks, the genuine human source revision, and the grant deadline. It derives
+the synthetic brief and frozen model and budget from the stored assignment.
+Ordinary Turn creation installs its replay state in the same transaction as the
+immutable assignment association and birth receipt. The staged Attempt carries
+no native worker dispatch. The production start routes still require an owner
+that applies the admitted model, token, request, tool, and deadline constraints.
+
 Batch admission alone is not a complete autonomous supervisory loop. Current-request
 delegation/review and result-driven continuation reuse ordinary Coordinator Turns
 under the original policy; standing renewal is not implied. Alternatives rejected:

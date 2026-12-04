@@ -50,7 +50,9 @@ use std::path::{Path, PathBuf};
 
 mod distribution;
 mod fabric;
-pub(super) use fabric::{observe_manifest, ResourcePresence};
+mod poll;
+pub(super) use fabric::ResourcePresence;
+pub(super) use poll::poll_device;
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";

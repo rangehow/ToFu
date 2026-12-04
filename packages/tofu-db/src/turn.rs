@@ -13704,7 +13704,7 @@ fn attended_continue_checkpoint(
         return Err(unavailable());
     }
     let source_document = read_attempt_document(database, transaction, source_id)?.ok_or_else(unavailable)?;
-    let source_config = &source_document["_config"];
+    let source_config = source_document.get("_config").ok_or_else(unavailable)?;
     let source_identity = &source_config["_conversationExecutionIdentity"];
     let principal = &request.attended_dispatch.as_ref().ok_or_else(unavailable)?.principal;
     if source_identity["attended"] != true

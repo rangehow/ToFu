@@ -582,6 +582,11 @@ fn attended_sql_continue_pins_the_source_checkpoint_and_rolls_back_dispatch_fail
             "attemptId":attempt,"turnId":turn,"resumeWitness":{"version":1,"turnId":turn}},
         "post_messages":[{"role":"user","content":"Keep the original question"}],
     })).unwrap();
+    let mut foreign = payload.clone();
+    foreign["dispatch_principal"]["tenant_id"] = json!("8");
+    foreign["config"]["_conversationExecutionIdentity"]["principal"] = foreign["dispatch_principal"].clone();
+    assert_eq!(invoke(&backend, "turn.attempt.create", "foreign-source", foreign).unwrap_err().code,
+        "database_conflict");
     let fixture = |sql: &str| backend.command("test.fixture", "", None, &|session| {
         session.execute(sql, &[])?;
         Ok(Value::Null)

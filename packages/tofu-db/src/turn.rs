@@ -13741,7 +13741,10 @@ fn attended_recovery_checkpoint(
 ) -> io::Result<String> {
     let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
     let rewind = request.operation == "checkpoint_resume";
-    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
+    let late_guidance = request.operation == "answer_guidance";
+    let anchor_type = if rewind { "tool_checkpoint" }
+        else if late_guidance { "human_guidance" }
+        else { "replay_only" };
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
@@ -13786,6 +13789,31 @@ fn attended_recovery_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return Err(unavailable());
+    }
+    if late_guidance {
+        use tofu_contracts::pending_guidance::{PendingGuidanceWitness, SOURCE_EVENT_TYPES};
+        let witness = PendingGuidanceWitness::from_checkpoint(receipt).ok_or_else(unavailable)?;
+        let canonical = witness.anchor(&turn["projection"]).ok_or_else(unavailable)?;
+        if canonical.as_object() != Some(anchor)
+            || json_truthy(&turn["projection"]["thinking"])
+            || turn["settlement"]["cause"] != "server_restart"
+        {
+            return Err(unavailable());
+        }
+        let encoded = crate::indexed_stream::list(database, transaction, &crate::indexed_stream::ListRequest {
+            task_id: task_id.clone(),
+            after_sequence: None,
+            limit: 1000,
+            types: SOURCE_EVENT_TYPES.iter().map(|kind| (*kind).to_owned()).collect(),
+            type_prefixes: Vec::new(),
+            payload_types: None,
+            inspector_projection: false,
+        })?;
+        let events: Vec<Value> = serde_json::from_slice(&encoded)
+            .map_err(|_| invalid_data("Malformed source guidance events"))?;
+        if witness.paid_round(&events).is_none() {
+            return Err(unavailable());
+        }
     }
     if rewind {
         let rounds = turn["projection"]["toolRounds"].as_array().ok_or_else(unavailable)?;
@@ -13901,6 +13929,11 @@ pub(crate) fn attempt_create(
     transaction: &mut AuthorityTransaction,
     request: &AttemptCreateRequest,
 ) -> io::Result<Vec<u8>> {
+    let late_answer = request.attended_dispatch.as_ref().filter(|_| request.operation == "answer_guidance")
+        .map(|_| tofu_contracts::pending_guidance::requested_answer(
+            &request.config["_humanGuidanceAnswer"], true,
+        ).ok_or_else(|| invalid_input("Invalid attended guidance answer")))
+        .transpose()?;
     let command_key =
         attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
     if let Some(existing_attempt_id) = database.entity_get(transaction, &command_key)? {
@@ -13916,6 +13949,17 @@ pub(crate) fn attempt_create(
                 || attempt["taskId"] != format!("conversation-attempt:{existing_attempt_id}"))
         {
             return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+        }
+        if let Some(response) = late_answer {
+            let accepted = read_attempt_document(database, transaction, existing_attempt_id)?
+                .ok_or_else(|| invalid_data("Guidance replay Attempt is missing"))?;
+            if accepted["_config"]["_humanGuidanceAnswer"]["response"] != response
+                || request.resume_anchor.as_ref().is_some_and(|anchor| {
+                    attempt["resumeAnchor"].as_object() != Some(anchor)
+                })
+            {
+                return Err(conflict("Human guidance command already accepted differently"));
+            }
         }
         let turn_id = attempt
             .get("turnId")
@@ -14323,6 +14367,20 @@ pub(crate) fn attempt_create(
         projection.insert("thinking".to_owned(), Value::String(String::new()));
     }
 
+    if let Some(response) = late_answer {
+        let rounds = projection.get_mut("toolRounds").and_then(Value::as_array_mut)
+            .ok_or_else(|| conflict("The original human question changed"))?;
+        let [question] = rounds.as_mut_slice() else {
+            return Err(conflict("The original human question changed"));
+        };
+        let question = question.as_object_mut()
+            .filter(|question| question.get("guidanceId") == anchor.get("guidanceId")
+                && question.get("toolCallId") == anchor.get("toolCallId"))
+            .ok_or_else(|| conflict("The original human question changed"))?;
+        complete_guidance_round(question, response, &request.command_id);
+        question.insert("guidanceAnswerAttemptId".into(), json!(request.attempt_id));
+    }
+
     let next_actor = request
         .target_actor
         .as_deref()
@@ -14370,11 +14428,12 @@ pub(crate) fn attempt_create(
     }
     accepted_config.remove("_attendedCheckpointContinue");
     accepted_config.remove("_attendedCheckpointRewind");
+    accepted_config.remove("_attendedLateGuidance");
     if let Some(archive_id) = checkpoint {
-        let marker = if request.operation == "checkpoint_resume" {
-            "_attendedCheckpointRewind"
-        } else {
-            "_attendedCheckpointContinue"
+        let marker = match request.operation.as_str() {
+            "checkpoint_resume" => "_attendedCheckpointRewind",
+            "answer_guidance" => "_attendedLateGuidance",
+            _ => "_attendedCheckpointContinue",
         };
         accepted_config.insert(marker.to_owned(), Value::Bool(true));
         accepted_config.remove("checkpointArchiveId");

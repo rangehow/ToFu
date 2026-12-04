@@ -1372,10 +1372,14 @@ fn attended_recovery_checkpoint(
     source_id: &Value,
     source: Option<&Row>,
     principal: &Value,
-    rewind: bool,
+    operation: &str,
 ) -> OpResult<String> {
     let unavailable = || fail("database_conflict", "The interrupted Turn has no eligible checkpoint for the requested resume");
-    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
+    let rewind = operation == "checkpoint_resume";
+    let late_guidance = operation == "answer_guidance";
+    let anchor_type = if rewind { "tool_checkpoint" }
+        else if late_guidance { "human_guidance" }
+        else { "replay_only" };
     let (Some(source_id), Some(source)) = (source_id.as_str(), source) else {
         return unavailable();
     };
@@ -1419,6 +1423,23 @@ fn attended_recovery_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return unavailable();
+    }
+    if late_guidance {
+        use tofu_contracts::pending_guidance::{PendingGuidanceWitness, SOURCE_EVENT_TYPES};
+        let Some(witness) = PendingGuidanceWitness::from_checkpoint(receipt) else { return unavailable() };
+        let Some(canonical) = witness.anchor(&public["projection"]) else { return unavailable() };
+        if canonical.as_object() != Some(&*anchor)
+            || truthy(&public["projection"]["thinking"])
+            || public["settlement"]["cause"] != "server_restart"
+        {
+            return unavailable();
+        }
+        let query = json!({"user_id":turn.int("user_id")?, "task_id":task_id,
+            "types":SOURCE_EVENT_TYPES, "limit":1000});
+        let events = crate::ops::core::events::event_list(session, query.as_object().expect("guidance event query"))?;
+        if events.as_array().and_then(|events| witness.paid_round(events)).is_none() {
+            return unavailable();
+        }
     }
     if rewind {
         let Some(rounds) = public["projection"]["toolRounds"].as_array() else { return unavailable() };
@@ -1572,9 +1593,9 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let attended_admission = if let Some(principal) = dispatch_principal {
         let identity = &raw_config["_conversationExecutionIdentity"];
         let regenerate = operation == "regenerate";
-        if !matches!(operation.as_str(), "regenerate" | "continue" | "checkpoint_resume") || dispatch_mode != "conversation_executor"
+        if dispatch_mode != "conversation_executor"
             || (regenerate && (get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"))
-            || (!regenerate && (!get(payload, "resume_anchor").is_object()
+            || (!regenerate && ((operation != "answer_guidance" && !get(payload, "resume_anchor").is_object())
                 || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())))
             || principal["kind"] != "user" || identity["version"] != 1 || identity["attended"] != true
             || identity["principal"] != *principal
@@ -1625,20 +1646,18 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         Value::Object(config) => get(config, "_humanGuidanceAnswer").clone(),
         _ => Value::Null,
     };
-    if operation == "answer_guidance" {
-        let valid = match &raw_answer {
-            Value::Object(answer) => {
-                matches!(answer.get("guidanceId"), Some(Value::String(id)) if !id.is_empty() && id.chars().count() <= 128)
-                    && matches!(answer.get("response"), Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= 32768)
-            }
-            _ => false,
-        };
-        if !valid {
+    let late_answer = if operation == "answer_guidance" {
+        let Some(response) = tofu_contracts::pending_guidance::requested_answer(
+            &raw_answer, dispatch_principal.is_some(),
+        ) else {
             return fail("database_protocol_error", "answer_guidance requires a bounded _humanGuidanceAnswer config");
-        }
+        };
+        dispatch_principal.map(|_| response)
     } else if !raw_answer.is_null() {
         return fail("database_protocol_error", "_humanGuidanceAnswer is only valid for answer_guidance");
-    }
+    } else {
+        None
+    };
     let target_actor = get(payload, "target_actor");
     let target_kind = get(payload, "target_kind");
     if operation == "regenerate" {
@@ -1671,6 +1690,15 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 || attempt_row.text("task_id") != format!("conversation-attempt:{}", attempt_row.text("attempt_id")))
         {
             return fail("turn_lane_advanced", "The attempt command belongs to another Turn operation");
+        }
+        if let Some(response) = late_answer {
+            let config = load(attempt_row.get("config_json"))?;
+            let requested = get(payload, "resume_anchor");
+            if config["_humanGuidanceAnswer"]["response"] != response
+                || (!requested.is_null() && load(attempt_row.get("resume_anchor_json"))? != *requested)
+            {
+                return fail("database_conflict", "Human guidance command already accepted differently");
+            }
         }
         let deleted: Vec<Value> = if dispatch_principal.is_some() && operation != "regenerate" {
             Vec::new()
@@ -1758,7 +1786,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
     let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {
         Some(attended_recovery_checkpoint(session, &turn, &public, &mut anchor, &current_id,
-            current.as_ref(), principal, operation == "checkpoint_resume")?)
+            current.as_ref(), principal, &operation)?)
     } else {
         None
     };
@@ -1975,6 +2003,24 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     } else if truthy(get(&rolled_back, "thinking")) {
         projection.insert("thinking".into(), json!(""));
     }
+    let attempt_id = uuid4();
+    if let Some(response) = late_answer {
+        let Some(rounds) = projection.get_mut("toolRounds").and_then(Value::as_array_mut) else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let [question] = rounds.as_mut_slice() else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let Some(current) = question.as_object().filter(|question| {
+            question.get("guidanceId") == anchor.get("guidanceId")
+                && question.get("toolCallId") == anchor.get("toolCallId")
+        }) else {
+            return fail("database_conflict", "The original human question changed");
+        };
+        let mut answered = answered_guidance_round(current, response, &command_id);
+        answered.insert("guidanceAnswerAttemptId".into(), json!(attempt_id));
+        *question = Value::Object(answered);
+    }
     let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
     if dispatch_principal.is_some() && operation == "regenerate" {
         accepted_config.shift_remove("_resumeSource");
@@ -1992,18 +2038,18 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     accepted_config.shift_remove("_attendedCheckpointContinue");
     accepted_config.shift_remove("_attendedCheckpointRewind");
+    accepted_config.shift_remove("_attendedLateGuidance");
     if let Some(archive_id) = checkpoint {
-        let marker = if operation == "checkpoint_resume" {
-            "_attendedCheckpointRewind"
-        } else {
-            "_attendedCheckpointContinue"
+        let marker = match operation.as_str() {
+            "checkpoint_resume" => "_attendedCheckpointRewind",
+            "answer_guidance" => "_attendedLateGuidance",
+            _ => "_attendedCheckpointContinue",
         };
         accepted_config.insert(marker.into(), Value::Bool(true));
         accepted_config.shift_remove("checkpointArchiveId");
         accepted_config.insert("_checkpointArchiveId".into(), json!(archive_id));
     }
     let new_revision = public_revision + 1;
-    let attempt_id = uuid4();
     let accepted_config = bind_accepted_capabilities(Value::Object(accepted_config), &conv_id, &turn_id, &attempt_id);
     session.execute(
         "INSERT INTO storage_generation_attempts (attempt_id,conversation_id,turn_id,command_id,task_id,operation,dispatch_mode,status,base_projection_revision,resume_anchor_json,config_json,error_json,created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

@@ -478,9 +478,21 @@ fn verify_attended_resume(operation: &str) {
 
 #[test]
 fn scoped_live_guidance_answers_the_running_attempt_over_http() {
+    verify_guidance_http(false);
+}
+
+#[test]
+fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
+    verify_guidance_http(true);
+}
+
+fn verify_guidance_http(late: bool) {
+    use tofu_core_rs::engine::recovery::{
+        retire_dead_source_attempt, verify_process_dead, DeadProcessProof, RetireSourceRequest,
+    };
     use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
 
-    let root = scratch("scoped-live-guidance");
+    let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
     let authority = authority_with_database(Some(Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
     ))));
@@ -573,8 +585,7 @@ fn scoped_live_guidance_answers_the_running_attempt_over_http() {
     )
     .unwrap();
     let state = root.join("data/execution-service.json");
-    let log = std::fs::File::create(root.join("resident.stderr")).unwrap();
-    let mut worker = RunningServer {
+    let spawn_worker = || RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -586,13 +597,14 @@ fn scoped_live_guidance_answers_the_running_attempt_over_http() {
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
             .stdout(Stdio::null())
-            .stderr(log)
+            .stderr(std::fs::File::create(root.join("resident.stderr")).unwrap())
             .spawn()
             .unwrap(),
         address,
         data_dir: root.clone(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
+    let mut worker = spawn_worker();
     let deadline = Instant::now() + Duration::from_secs(25);
     let (current_turn, guidance_id) = loop {
         let current = read_turn_record(&client, 1, conversation, turn_id).unwrap();
@@ -614,51 +626,116 @@ fn scoped_live_guidance_answers_the_running_attempt_over_http() {
         );
         thread::sleep(Duration::from_millis(25));
     };
-    let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
-    let revision = current_turn["projectionRevision"].as_u64().unwrap();
-    for (owner, tenant, conv, target, attempt) in [
-        (2, 1, conversation, turn_id, attempt_id),
-        (1, 2, conversation, turn_id, attempt_id),
-        (1, 1, "different-conversation", turn_id, attempt_id),
-        (1, 1, conversation, "different-turn", attempt_id),
-        (1, 1, conversation, turn_id, "different-attempt"),
-    ] {
-        let response = CommandControlClient::call(&endpoint,"guidance_answer",&guidance_id,owner,json!({
-            "response":"forged","liveCommand":{"target":{"tenantId":tenant,"conversationId":conv,
-                "turnId":target,"attemptId":attempt},"commandId":"forged","expectedProjectionRevision":revision},
-        }),None).unwrap();
-        assert!(response.is_null());
-    }
-    let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
-        "response":"stale worker frame","liveCommand":{"target":{"tenantId":1,"conversationId":conversation,
-            "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
-    }),None).unwrap_err();
-    assert_eq!(stale.code, "turn_projection_stale");
     let route = format!("/api/v4/conversations/{conversation}/turns/{turn_id}/attempts");
-    let mut request = json!({"commandId":"answer-live","operation":"answer_guidance","config":{},
-        "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
-    let mut wrong_question = request.clone();
-    wrong_question["guidanceId"] = json!("another-question");
-    post(&server, &route, &wrong_question, 404);
-    request["expectedProjectionRevision"] = json!(revision - 1);
-    assert_eq!(
-        post(&server, &route, &request, 409)["code"],
-        "turn_projection_stale"
-    );
-    request["expectedProjectionRevision"] = json!(revision);
-    let accepted = post(&server, &route, &request, 200);
-    assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);
-    assert_eq!(accepted["data"]["idempotentReplay"], false);
-    let replay = post(&server, &route, &request, 200);
-    assert_eq!(replay["data"]["attempt"]["attemptId"], attempt_id);
-    assert_eq!(replay["data"]["idempotentReplay"], true);
-    let mut different = request.clone();
-    different["humanResponse"] = json!("Different answer");
-    post(&server, &route, &different, 409);
-    different = request;
-    different["commandId"] = json!("different-command");
-    post(&server, &route, &different, 409);
-    let wire = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let command_id = if late { "answer-late" } else { "answer-live" };
+    let answered_attempt = if late {
+        let pid = worker.child.id();
+        worker.child.kill().unwrap();
+        worker.child.wait().unwrap();
+        verify_process_dead(pid).unwrap();
+        let task_id = format!("conversation-attempt:{attempt_id}");
+        let query = json!({"task_id":task_id,"user_id":1});
+        let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+        let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
+        let retired = retire_dead_source_attempt(&client, &RetireSourceRequest {
+            owner_user_id: 1,
+            conversation_id: conversation.into(),
+            turn_id: turn_id.into(),
+            source_attempt_id: attempt_id.into(),
+            proof: DeadProcessProof::WorkerTakeoverClaim(claim.clone()),
+            cause: "server_restart".into(),
+            now_ms: now(),
+            command_id: "retire-late-guidance-source".into(),
+        }).unwrap();
+        complete_worker_job(&client, &task_id, &claim, "cancelled", &task_id,
+            json!({"code":"server_restart_retired"}), now(), "close-late-guidance-source").unwrap();
+        let held = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        let offer = &held["settlement"]["resumeOptions"][0];
+        assert_eq!(offer["operation"], "answer_guidance", "{held}");
+        assert_eq!(offer["anchor"]["guidanceId"], guidance_id);
+        let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{"model":"gpt-4.1"},
+            "humanResponse":" Keep my exact answer ","expectedProjectionRevision":retired.projection_revision});
+        let mut stale = request.clone();
+        stale["expectedProjectionRevision"] = json!(retired.projection_revision - 1);
+        assert_eq!(post(&server, &route, &stale, 409)["code"], "turn_projection_stale");
+        let mut mismatched = request.clone();
+        mismatched["resumeAnchor"] = json!({"guidanceId":"different-question"});
+        post(&server, &route, &mismatched, 409);
+        request["resumeAnchor"] = offer["anchor"].clone();
+        let accepted = post(&server, &route, &request, 200);
+        let next = accepted["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        assert_ne!(next, attempt_id);
+        assert_eq!(accepted["data"]["attempt"]["resumeAnchor"]["guidanceId"], guidance_id);
+        assert_eq!(accepted["data"]["idempotentReplay"], false);
+        let replay = post(&server, &route, &request, 200);
+        assert_eq!(replay["data"]["attempt"]["attemptId"], next);
+        assert_eq!(replay["data"]["idempotentReplay"], true);
+        request["humanResponse"] = json!("Different answer");
+        post(&server, &route, &request, 409);
+        worker = spawn_worker();
+        next
+    } else {
+        let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+        let revision = current_turn["projectionRevision"].as_u64().unwrap();
+        for (owner, tenant, conv, target, attempt) in [
+            (2, 1, conversation, turn_id, attempt_id),
+            (1, 2, conversation, turn_id, attempt_id),
+            (1, 1, "different-conversation", turn_id, attempt_id),
+            (1, 1, conversation, "different-turn", attempt_id),
+            (1, 1, conversation, turn_id, "different-attempt"),
+        ] {
+            let response = CommandControlClient::call(&endpoint,"guidance_answer",&guidance_id,owner,json!({
+                "response":"forged","liveCommand":{"target":{"tenantId":tenant,"conversationId":conv,
+                    "turnId":target,"attemptId":attempt},"commandId":"forged","expectedProjectionRevision":revision},
+            }),None).unwrap();
+            assert!(response.is_null());
+        }
+        let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
+            "response":"stale worker frame","liveCommand":{"target":{"tenantId":1,"conversationId":conversation,
+                "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
+        }),None).unwrap_err();
+        assert_eq!(stale.code, "turn_projection_stale");
+        let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{},
+            "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
+        let mut wrong_question = request.clone();
+        wrong_question["guidanceId"] = json!("another-question");
+        post(&server, &route, &wrong_question, 404);
+        request["expectedProjectionRevision"] = json!(revision - 1);
+        assert_eq!(
+            post(&server, &route, &request, 409)["code"],
+            "turn_projection_stale"
+        );
+        request["expectedProjectionRevision"] = json!(revision);
+        let accepted = post(&server, &route, &request, 200);
+        assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);
+        assert_eq!(accepted["data"]["idempotentReplay"], false);
+        let replay = post(&server, &route, &request, 200);
+        assert_eq!(replay["data"]["attempt"]["attemptId"], attempt_id);
+        assert_eq!(replay["data"]["idempotentReplay"], true);
+        let mut different = request.clone();
+        different["humanResponse"] = json!("Different answer");
+        post(&server, &route, &different, 409);
+        different = request;
+        different["commandId"] = json!("different-command");
+        post(&server, &route, &different, 409);
+        attempt_id.to_owned()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wire = loop {
+        if let Ok(wire) = received.try_recv() { break wire; }
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["status"] != "failed" && turn["status"] != "interrupted", "{turn}");
+        assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
+            "No provider continuation for {turn}\n{}", std::fs::read_to_string(root.join("resident.stderr")).unwrap());
+        thread::sleep(Duration::from_millis(25));
+    };
+    if late {
+        let messages = wire["messages"].as_array().unwrap();
+        let calls = messages.iter().flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1, "{wire}");
+        assert_eq!(calls[0]["function"]["name"], "ask_human");
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 1);
+    }
     let tool = wire["messages"]
         .as_array()
         .unwrap()
@@ -680,11 +757,13 @@ fn scoped_live_guidance_answers_the_running_attempt_over_http() {
                 .filter(|round| round["guidanceId"] == guidance_id)
                 .collect();
             assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0]["guidanceAnswerAttemptId"], attempt_id);
-            assert_eq!(receipts[0]["guidanceAnswerCommandId"], "answer-live");
+            assert_eq!(receipts[0]["guidanceAnswerAttemptId"], answered_attempt);
+            assert_eq!(receipts[0]["guidanceAnswerCommandId"], command_id);
+            assert_eq!(turn["projection"]["usage"]["inputTokens"], 22);
+            assert_eq!(turn["projection"]["usage"]["outputTokens"], 12);
             break;
         }
-        assert!(Instant::now() < deadline, "{turn}");
+        assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(), "{turn}");
         thread::sleep(Duration::from_millis(25));
     }
 }

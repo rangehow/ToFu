@@ -2203,11 +2203,12 @@ fn compile_turn(
             .as_object()
             .and_then(|config| config.get("_humanGuidanceAnswer"));
         if operation == "answer_guidance" {
-            let answer = answer
-                .and_then(Value::as_object)
-                .ok_or(SemanticExecutionError::InvalidPayload)?;
-            required_text(answer, "guidanceId", 128)?;
-            required_text(answer, "response", 32_768)?;
+            let attended = payload.get("dispatch_principal").is_some();
+            if answer.and_then(|answer| {
+                tofu_contracts::pending_guidance::requested_answer(answer, attended)
+            }).is_none() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
         } else if answer.is_some() {
             return Err(SemanticExecutionError::InvalidPayload);
         }
@@ -2301,9 +2302,9 @@ fn compile_turn(
             deterministic_attempt_id(admitted, &conversation_id, &turn_id, &command_id)?;
         let attended_dispatch = payload.get("dispatch_principal").map(|principal| {
             let regenerate = operation == "regenerate";
-            if !matches!(operation.as_str(), "regenerate" | "continue" | "checkpoint_resume") || dispatch_mode != "conversation_executor"
+            if dispatch_mode != "conversation_executor"
                 || (regenerate && (target_actor.as_deref() != Some("assistant") || target_kind.as_deref() != Some("reply")))
-                || (!regenerate && (resume_anchor.is_none()
+                || (!regenerate && ((operation != "answer_guidance" && resume_anchor.is_none())
                     || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())))
                 || input_update.as_ref().is_some_and(|update| {
                     expected_input_projection_revision.is_none()

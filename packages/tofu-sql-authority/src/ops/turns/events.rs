@@ -18,7 +18,7 @@ use super::patch::{apply_projection_patch, build_projection_patch, is_text_proje
 use super::segments::projection_with_stable_segments;
 use super::taskevents::append_event_row;
 use super::trace::merge_client_trace_evidence;
-use super::worker::{require_conversation_publication_claim, starts_tool_effect};
+use super::worker::{require_publication_claim, starts_tool_effect};
 use super::write::{model_projection_for_context, preserve_guidance_answers};
 use crate::attempt_event_metrics;
 use crate::codec::{dump, dump_param, load, py_eq};
@@ -57,13 +57,51 @@ fn loaded_obj(value: &SqlValue) -> OpResult<Obj> {
     }
 }
 
+/// Only the bound task stream can be written inside a Turn transaction.
+fn validate_task_carrier(carrier: &Value, owner: i64, task_id: &str, attempt: &str, root: &str) -> OpResult<()> {
+    let Some(rows) = carrier.as_object() else {
+        return fail("database_protocol_error", "Invalid task event carrier");
+    };
+    let preceding: &[Value] = match rows.get("preceding_events") {
+        None => &[],
+        Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows,
+        _ => return fail("database_protocol_error", "Invalid progress event batch size"),
+    };
+    let owned_attempt = |id: &Value| id.as_str() == Some(attempt) || (!root.is_empty() && id.as_str() == Some(root));
+    for row in preceding.iter().chain(std::iter::once(carrier)) {
+        let event = &row["event"];
+        if row["task_id"].as_str() != Some(task_id)
+            || ["user_id", "owner_user_id"].iter().any(|key| row.get(*key).is_some_and(|value| value.as_i64() != Some(owner)))
+            || event.get("taskId").is_some_and(|id| id.as_str() != Some(task_id))
+            || event.get("attemptId").is_some_and(|id| !owned_attempt(id))
+        {
+            return fail("database_forbidden", "Turn event carrier escaped its owned task");
+        }
+        if let Some(witness) = row.get("require_attempts_live").filter(|value| !value.is_null()) {
+            if !witness.as_array().is_some_and(|ids| ids.iter().all(owned_attempt)) {
+                return fail("database_forbidden", "Turn event carrier escaped its owned Attempt fence");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `turn.event.record` handler.
 pub fn turn_event_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    event_record(session, payload, false)
+    let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
+    record_with_scope(session, payload, false, owner_only)
 }
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_flow_parent: bool) -> OpResult<Value> {
+    record_with_scope(session, payload, settling_flow_parent, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn record_with_scope(
+    session: &Session<'_>, payload: &Payload, settling_flow_parent: bool, owner_only: bool,
+) -> OpResult<Value> {
+
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let background_ack = get(payload, "background_command_ack");
@@ -165,8 +203,14 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         Some(parent) if !flow_root.is_empty() => parent.text("task_id"),
         _ => attempt.text("task_id"),
     };
+    if !task_event.is_null() {
+        if claim_task.is_empty() || payload.get("task_id").is_some_and(|task| task.as_str() != Some(claim_task.as_str())) {
+            return fail("database_forbidden", "Turn event carrier escaped its owned task");
+        }
+        validate_task_carrier(task_event, user_id, &claim_task, &attempt_id, &flow_root)?;
+    }
     let terminal = truthy(get(payload, "terminal"));
-    require_conversation_publication_claim(
+    require_publication_claim(
         session,
         if flow_root.is_empty() { &attempt_id } else { &flow_root },
         &claim_task,
@@ -174,6 +218,7 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
         get(payload, "worker_claim"),
         terminal && !starts_effect,
         !starts_effect,
+        owner_only,
     )?;
     let now = payload_now(payload)?;
     let old_revision = turn.int("projection_revision")?;
@@ -748,7 +793,7 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
             child_payload.insert("error".into(), if truthy(error) { error.clone() } else { json!({}) });
             child_payload.insert("event_type".into(), json!("terminal_settlement"));
             child_payload.insert("event_payload".into(), json!({"phase": null}));
-            let child_result = event_record(session, &child_payload, true)?;
+            let child_result = record_with_scope(session, &child_payload, true, owner_only)?;
             if let Some(Value::Array(child_events)) = child_result.get("_conversationSyncAttemptEvents") {
                 events.extend(child_events.iter().cloned());
             }
@@ -1138,9 +1183,10 @@ pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpRe
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let attempt_id = text(get(&as_obj(&entries[entries.len() - 1]), "attempt_id"));
     let mut results: Vec<Value> = Vec::new();
+    let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
     let outcome = (|| -> OpResult<()> {
         for entry in &entries {
-            let result = event_record(session, &as_obj(entry), false)?;
+            let result = record_with_scope(session, &as_obj(entry), false, owner_only)?;
             if let Some(first) = results.first() {
                 if truthy(get(&as_obj(&result), "applied")) != truthy(get(&as_obj(first), "applied")) {
                     return fail("database_conflict", "Turn event batch entries diverged inside one transaction");

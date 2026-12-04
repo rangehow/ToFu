@@ -83,6 +83,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            turn_event_owner_scope: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -111,6 +112,8 @@ impl SessionConnector for SqlConnector {
             ));
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
+        session.turn_event_owner_scope =
+            session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -121,6 +124,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    turn_event_owner_scope: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -134,8 +138,15 @@ fn refusal(code: &str, message: &'static str) -> WireResponse {
     }
 }
 
-fn supported_kind(operation: &str, worker_owner_scope: bool) -> Option<&'static str> {
+fn supported_kind(
+    operation: &str,
+    worker_owner_scope: bool,
+    turn_event_owner_scope: bool,
+) -> Option<&'static str> {
     match operation {
+        "turn.event.record" | "turn.event.record_batch" if turn_event_owner_scope => {
+            Some("command")
+        }
         "worker_job.active.list" | "worker_job.claim_horizon" | "worker_job.claim_state"
             if worker_owner_scope =>
         {
@@ -239,7 +250,11 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
-        let Some(kind) = supported_kind(operation, self.worker_owner_scope) else {
+        let Some(kind) = supported_kind(
+            operation,
+            self.worker_owner_scope,
+            self.turn_event_owner_scope,
+        ) else {
             return Ok(refusal(
                 "database_unsupported",
                 "SQL Sidecar operation has no verified owner-scoped transport",
@@ -263,6 +278,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if matches!(operation, "turn.event.record" | "turn.event.record_batch") {
+            body.insert("_nativeOwnerScope".into(), Value::Bool(true));
+        }
         if operation == "worker_job.claim_next" {
             // A lost response must replay this claim, never consume another job.
             body.insert("retain_claim".into(), Value::Bool(true));
@@ -395,14 +413,25 @@ mod tests {
 
     #[test]
     fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
-        assert_eq!(supported_kind("worker_job.claim_next", false), None);
-        assert_eq!(supported_kind("worker_job.claim_horizon", false), None);
-        assert_eq!(supported_kind("worker_job.complete", false), None);
-        assert_eq!(supported_kind("turn.attempt.start", false), None);
+        assert_eq!(supported_kind("worker_job.claim_next", false, false), None);
         assert_eq!(
-            supported_kind("worker_job.claim_next", true),
+            supported_kind("worker_job.claim_horizon", false, false),
+            None
+        );
+        assert_eq!(supported_kind("worker_job.complete", false, false), None);
+        assert_eq!(supported_kind("turn.attempt.start", false, false), None);
+        assert_eq!(supported_kind("turn.event.record", true, false), None);
+        assert_eq!(
+            supported_kind("turn.event.record_batch", true, true),
             Some("command")
         );
-        assert_eq!(supported_kind("worker_job.get", false), Some("query"));
+        assert_eq!(
+            supported_kind("worker_job.claim_next", true, false),
+            Some("command")
+        );
+        assert_eq!(
+            supported_kind("worker_job.get", false, false),
+            Some("query")
+        );
     }
 }

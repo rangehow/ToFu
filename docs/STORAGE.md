@@ -3205,3 +3205,13 @@ current and older lease epochs before ordering candidates. The Rust client
 requests a persisted claim receipt so losing its reply cannot claim a second
 job. Legacy Sidecar callers that omit the owner keep their existing internal
 queue semantics.
+
+A SQLite Sidecar that advertises `ownerScopedTurnEvents: 1` accepts typed
+`turn.event.record` and `turn.event.record_batch` on an owner-only connection.
+The active worker claim and stored Attempt or flow-root task bind every carried
+event, including preceding progress events, to the same task journal. An
+owner-only connection refuses tenant-labeled jobs at event publication.
+The Sidecar persists one command receipt per scoped event request, including
+nonterminal batches. A failed entry rolls back the batch's Turn revision and
+journal changes together. Public SQL project consultation dispatch still
+requires a verified resident model run and usage settlement.

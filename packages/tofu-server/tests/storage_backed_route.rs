@@ -67,6 +67,8 @@ mod artifact_owner_reads;
 mod paper_library_reads;
 #[path = "support/native_resource_manifest.rs"]
 mod native_resource_manifest;
+#[path = "support/desktop_registry_reads.rs"]
+mod desktop_registry_reads;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

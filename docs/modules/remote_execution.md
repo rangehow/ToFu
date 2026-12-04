@@ -54,6 +54,11 @@ The command stream inspector reassembles received frames from the Home
 buffer. A stream keeps its owner and tenant binding through replay expiry,
 including after the command caller has collected the result.
 
+The owner-only SQLite connection admits device node, permission policy, and
+credential reads for the configured owner. Node list prefixes and pagination
+cursors stay in that owner's registry partition. The HTTP device list projects
+bridge credential metadata from the selected storage authority.
+
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
 use the non-persisted process capability from `lib/bridge_auth.py`; it is accepted only by the desktop poll boundary. IP
 address, loopback appearance, and a global shared secret grant no authority. Every poll must include a stable `agent_id`
@@ -174,7 +179,9 @@ keeps a durable node registry in its selected storage authority
   until the owner confirms or rejects (`POST /api/v1/desktop/nodes/<id>/confirm`
   `{name?}`, `/reject`). Re-pairing an active node ID is a pending
   *replacement*: the old credential keeps working until confirm (revokes it)
-  or reject (revokes the new one).
+  or reject (revokes the new one). SQLite fresh confirmation checks the
+  pending record version and credential before committing the active node and
+  its reset device policy in the same transaction.
 - **Credentials are bound to one node.** The poll gate (`routes/desktop.py`
   `_node_admission`) admits only an active record bound to the presented
   credential. Another node ID presenting it (a copied config) is refused with

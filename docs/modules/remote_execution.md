@@ -1035,8 +1035,13 @@ and its pending pointer. It handles active registered device IDs in ordinary
 conversations with desktop access saved in conversation settings. It derives
 continuation choices from the stored attempt and reuses an existing pending
 record. It can repair a legacy pointer left before its wait record was
-written. The native agent tool and v3 reconnect dispatch still need wiring,
-so the Rust model runtime does not advertise this tool.
+written. The TofuDB owner operation `record.put` with `device_wait_delivery`
+rechecks the active bridge credential, its node and reverse binding, and
+settles a known-device wait together with the nonhuman notice and its durable
+conversation Attempt. The wait stays pending while Plan mode, an active Turn,
+an already queued human or Goal continuation, or a newer Stop blocks the
+observed connection. Native SQLite delivery, v3 reconnect dispatch, and the
+agent tool still need wiring.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

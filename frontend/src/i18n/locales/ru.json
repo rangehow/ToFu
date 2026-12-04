@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "Результат требует сверки. Сначала проверьте конфигурацию ресурсов.",
   "devicesPage.change.defaultTrust": "Файл доверия домашнего сервера по умолчанию",
   "devicesPage.change.readOnly": "Рабочее пространство регистрируется для чтения.",
+  "devicesPage.change.readWrite": "Рабочая область будет зарегистрирована с правами чтения и записи.",
   "devicesPage.change.registrationOnly": "Регистрация не выдаёт новых прав на сервисы или оболочку.",
   "devicesPage.change.adminOnly": "Изменение может подтвердить администратор.",
   "devicesPage.resources.inventory": "Список ресурсов",

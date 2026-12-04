@@ -385,8 +385,13 @@ function renderSshForm(
   const advanced = el('details');
   advanced.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
   const options = el('div', 'devices-fabric__ssh-grid');
+  const writeAccess = document.createElement('input');
+  writeAccess.type = 'checkbox';
+  const writeLabel = el('label', 'ui-row');
+  writeLabel.append(writeAccess, document.createTextNode(t('devicesPage.change.readWrite')));
   options.append(portField.el, knownHostsField.el, rootField.el);
   advanced.append(options);
+  if (fabric.change_drafts && review) advanced.append(writeLabel);
   form.append(grid, advanced);
 
   const actions = el('div', 'ui-row ui-row--wrap');
@@ -432,6 +437,7 @@ function renderSshForm(
           operation: 'register_ssh', host, user, port, host_key_sha256: hostKey,
           known_hosts: knownHosts === '~/.ssh/known_hosts' ? undefined : knownHosts,
           workspace_root: rootPath || undefined,
+          workspace_write: writeAccess.checked || undefined,
         });
         state.sshFormOpen = false;
         rerender();

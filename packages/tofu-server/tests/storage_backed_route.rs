@@ -61,6 +61,8 @@ mod knowledge_asset;
 mod daily_report_activity;
 #[path = "support/conversation_search.rs"]
 mod conversation_search;
+#[path = "support/artifact_owner_reads.rs"]
+mod artifact_owner_reads;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

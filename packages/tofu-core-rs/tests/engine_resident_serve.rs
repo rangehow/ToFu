@@ -4315,6 +4315,10 @@ impl ComposedHttp {
     }
 
     fn request(&self, method: &str, path: &str, token: &str, body: Option<Value>, status: u16) -> Value {
+        self.request_one_of(method, path, token, body, &[status])
+    }
+
+    fn request_one_of(&self, method: &str, path: &str, token: &str, body: Option<Value>, statuses: &[u16]) -> Value {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
         let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
@@ -4325,8 +4329,8 @@ impl ComposedHttp {
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(
-            response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{method} {path}: expected {status}, received {response}"
+            statuses.iter().any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
+            "{method} {path}: expected {statuses:?}, received {response}"
         );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
@@ -4863,6 +4867,31 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
     let input = seed_gate("input-run", "input", false, false, false);
     let reject = seed_gate("reject-run", "approve", false, false, false);
     let expired = seed_gate("expired-run", "approve", false, false, true);
+    let detail_expiry = seed_gate("expire-on-detail", "approve", false, false, true);
+    seed_gate("expire-on-events", "approve", false, false, true);
+    seed_gate("expire-on-list", "approve", false, false, true);
+    let racing = seed_gate("expire-race", "approve", false, false, true);
+    seed_gate("expired-foreign-effect", "approve", true, false, true);
+    seed_gate("unexpired-wait", "approve", false, false, false);
+    let legacy_expiry = seed_gate("legacy-expiry", "approve", false, false, true);
+    let premature = seed_gate("legacy-expiry-premature", "approve", false, false, false);
+    seed_gate("legacy-expiry-mismatch", "approve", false, false, true);
+    for (id, gate) in [
+        ("legacy-expiry", legacy_expiry.as_str()),
+        ("legacy-expiry-premature", premature.as_str()),
+        ("legacy-expiry-mismatch", legacy_expiry.as_str()),
+    ] {
+        issue(
+            "orchestration.event.project",
+            &format!("legacy-marker:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"sequence":6,"status":"paused","event":{
+                    "type":"human_resolved","request_id":gate,"node_id":"review","mode":"approve",
+                    "resolution":"cancelled","continuation_expired":true
+                }
+            }),
+        );
+    }
     let unresolved = seed_gate("foreign-effect-run", "approve", true, false, false);
     let model = seed_gate("model-after-gate", "approve", false, true, false);
     let app = ComposedHttp::start_with_resident(&root, &storage, None);
@@ -4897,6 +4926,26 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
             "SELECT RAISE(ABORT, 'test-only failure closing a human gate'); END",
         ));
         resolve(approval_path, &approve, "approved", json!(true), 500);
+        app.request(
+            "GET",
+            "/api/v4/orchestrations/tasks/expire-on-detail",
+            token,
+            None,
+            500,
+        );
+        let expiry_scope = json!({"run_id":"expire-on-detail","user_id":OWNER_ID,"tenant_id":""});
+        let expiry_page = client
+            .query(
+                "orchestration.event.page",
+                expiry_scope.as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            expiry_page["events"].as_array().unwrap().last().unwrap()["type"],
+            "human_request"
+        );
         let scope = json!({"run_id":"approve-run","user_id":OWNER_ID,"tenant_id":""});
         let run = client
             .query("orchestration.run.get", scope.as_object(), None, None)
@@ -4910,6 +4959,25 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
             "human_request"
         );
         write_schema("DROP TRIGGER force_human_gate_failure");
+        write_schema(concat!(
+            "CREATE TRIGGER force_legacy_expiry_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.run_id = 'legacy-expiry' AND NEW.type = 'flow_complete' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure finishing a legacy expiry'); END",
+        ));
+        app.request(
+            "GET",
+            "/api/v4/orchestrations/tasks/legacy-expiry",
+            token,
+            None,
+            500,
+        );
+        let scope = json!({"run_id":"legacy-expiry","user_id":OWNER_ID,"tenant_id":""});
+        let page = client
+            .query("orchestration.event.page", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 6);
+        assert_eq!(page["events"][5]["continuation_expired"], true);
+        write_schema("DROP TRIGGER force_legacy_expiry_failure");
     }
     thread::scope(|scope| {
         let second = scope.spawn(|| resolve(approval_path, &approve, "approved", json!(true), 200));
@@ -4924,6 +4992,88 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
     resolve(input_path, &input, "response", json!("Accepted note"), 200);
     resolve(approval_path, &reject, "approved", json!(false), 200);
     resolve(approval_path, &expired, "approved", json!(true), 200);
+    let tasks = "/api/v4/orchestrations/tasks";
+    resolve(approval_path, &legacy_expiry, "approved", json!(true), 409);
+    let legacy_path = format!("{tasks}/legacy-expiry");
+    let legacy = thread::scope(|scope| {
+        let read = scope.spawn(|| app.request("GET", &legacy_path, token, None, 200));
+        let page = app.request("GET", &format!("{legacy_path}/events"), token, None, 200);
+        let run = read.join().unwrap();
+        assert_eq!(run["data"]["run"]["status"], "aborted");
+        assert_eq!(run["data"]["run"]["final"], "");
+        page
+    });
+    assert_eq!(legacy["data"]["status"], "aborted");
+    let legacy_log = legacy["data"]["events"].as_array().unwrap();
+    assert_eq!(legacy_log.len(), 8);
+    assert_eq!(legacy_log[5]["continuation_expired"], true);
+    assert_eq!(legacy_log[5]["request_id"], legacy_expiry);
+    assert_eq!(legacy_log[6]["type"], "execution_effect_completed");
+    assert_eq!(legacy_log[6]["decision_answer"], Value::Null);
+    assert_eq!(legacy_log[7]["type"], "flow_complete");
+    for id in ["legacy-expiry-mismatch", "legacy-expiry-premature"] {
+        let page = app.request("GET", &format!("{tasks}/{id}/events"), token, None, 200);
+        assert_eq!(page["data"]["status"], "paused");
+        assert_eq!(page["data"]["events"].as_array().unwrap().len(), 6);
+    }
+    let detail = app.request(
+        "GET",
+        &format!("{tasks}/expire-on-detail"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(detail["data"]["run"]["status"], "aborted");
+    resolve(approval_path, &detail_expiry, "approved", json!(true), 409);
+    let page = app.request(
+        "GET",
+        &format!("{tasks}/expire-on-events/events?cursor=6"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(page["data"]["status"], "aborted");
+    assert_eq!(page["data"]["events"][1]["continuation_expired"], true);
+    thread::scope(|scope| {
+        let answer = scope.spawn(|| {
+            app.request_one_of(
+                "POST",
+                approval_path,
+                token,
+                Some(json!({"requestId":racing,"approved":true})),
+                &[200, 409],
+            )
+        });
+        let page = app.request(
+            "GET",
+            &format!("{tasks}/expire-race/events"),
+            token,
+            None,
+            200,
+        );
+        assert_eq!(page["data"]["status"], "aborted");
+        let settled: Vec<_> = page["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "human_resolved")
+            .collect();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0]["resolution"], "cancelled");
+        answer.join().unwrap();
+    });
+    let listing = app.request("GET", tasks, token, None, 200);
+    let runs = listing["data"]["runs"].as_array().unwrap();
+    for (id, status) in [
+        ("expire-on-list", "aborted"),
+        ("expired-foreign-effect", "paused"),
+        ("unexpired-wait", "paused"),
+    ] {
+        let row = runs.iter().find(|run| run["id"] == id).unwrap();
+        assert_eq!(row["status"], status);
+        assert!(row.get("input").is_none());
+        assert!(row.get("definition").is_none());
+    }
     resolve(approval_path, &unresolved, "approved", json!(true), 409);
     resolve(approval_path, &model, "approved", json!(true), 409);
     for id in ["foreign-effect-run", "model-after-gate"] {
@@ -4970,6 +5120,25 @@ fn public_resolves_one_durable_human_gate(sqlite: bool) {
         db.write_storage_config(&storage);
     }
     let reopened = ComposedHttp::start_with_resident(&root, &storage, None);
+    let settled = reopened.request("GET", &format!("{legacy_path}/events"), token, None, 200);
+    assert_eq!(settled["data"]["events"], legacy["data"]["events"]);
+    let page = reopened.request(
+        "GET",
+        &format!("{tasks}/expire-on-detail/events"),
+        token,
+        None,
+        200,
+    );
+    let events = page["data"]["events"].as_array().unwrap();
+    assert_eq!(page["data"]["status"], "aborted");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["continuation_expired"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(events[5]["decision_answer"], Value::Null);
     let replay = reopened.request(
         "POST",
         approval_path,

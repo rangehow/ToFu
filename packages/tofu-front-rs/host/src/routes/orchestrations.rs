@@ -1075,6 +1075,7 @@ async fn handle_list_tasks(
     };
 
     let mut runs = Vec::with_capacity(rows.len());
+    let limit_usize = limit as usize;
     for row in rows {
         let Some(mut obj) = row.as_object().cloned() else {
             continue;
@@ -1082,10 +1083,14 @@ async fn handle_list_tasks(
         if run_needs_python_fallthrough(&obj) {
             return None;
         }
+        if runs.len() < limit_usize {
+            if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut obj).await {
+                return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+            }
+        }
         project_run_outcome(&mut obj);
         runs.push(Value::Object(obj));
     }
-    let limit_usize = limit as usize;
     let has_more = runs.len() > limit_usize;
     let visible: Vec<Value> = runs.into_iter().take(limit_usize).collect();
     let next_limit = if has_more && limit < MAX_RUN_LIST_LIMIT {
@@ -1139,6 +1144,9 @@ async fn handle_get_task(
     };
     if run_needs_python_fallthrough(&run) {
         return None;
+    }
+    if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
+        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
     }
     project_run_outcome(&mut run);
     Some(v4_conditional_read_response(
@@ -1221,6 +1229,9 @@ async fn handle_task_events(
 
     if run_needs_python_fallthrough(&run) {
         return None;
+    }
+    if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
+        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
     }
     project_run_outcome(&mut run);
 
@@ -1767,6 +1778,210 @@ async fn handle_run_human_input(
     ))
 }
 
+fn durable_human_effect(
+    run_id: &str,
+    source: &Value,
+    flow: &tofu_orchestration::engine_runtime::HumanGateFlow,
+    opening: &[Value],
+    gate: &Value,
+) -> Option<String> {
+    use tofu_orchestration::journal::read_journal_segment;
+    use tofu_orchestration::recovery_runtime::build_human_request;
+
+    let (effect_key, digest) = flow.effect_identity();
+    let expected =
+        build_human_request(run_id, &effect_key, &flow.node, &flow.context, &digest, 0.0);
+    if !["request_id", "node_id", "name", "mode"]
+        .into_iter()
+        .all(|field| expected[field] == gate[field])
+        || !["key", "input_hash", "context"]
+            .into_iter()
+            .all(|field| expected["continuation"][field] == gate["continuation"][field])
+        || !read_journal_segment(
+            opening,
+            &source["definition"],
+            source["input"].as_str()?,
+            None,
+        )
+        .is_ok_and(|journal| {
+            journal["ready"] == true
+                && journal["pending"]
+                    .as_object()
+                    .is_some_and(|pending| pending.len() == 1 && pending.contains_key(&effect_key))
+        })
+    {
+        return None;
+    }
+    Some(effect_key)
+}
+
+fn human_gate_decision_payload(
+    run: &Value,
+    page: &Value,
+    gate: &Value,
+    answer: &Value,
+    now: f64,
+    expiry_event: Option<(&Value, bool)>,
+) -> Option<(Value, String)> {
+    use tofu_orchestration::engine_runtime::execution_finish_plan;
+    use tofu_orchestration::journal::fingerprint;
+    use tofu_orchestration::lifecycle::classify_terminal_outcome;
+    use tofu_orchestration::recovery_runtime::plan_continuation_resolution;
+
+    let gate_id = gate["request_id"].as_str()?;
+    let mode = gate["mode"].as_str()?;
+    let generation = fingerprint(&json!(gate_id));
+    let decision = plan_continuation_resolution(
+        gate_id,
+        answer,
+        mode,
+        "paused",
+        page["events"].as_array()?,
+        now,
+        &generation[..32],
+    );
+    if decision["action"] != "claim" {
+        return None;
+    }
+    let engine_status = if decision["record"]["result"]["aborted"] == true {
+        "aborted"
+    } else {
+        "completed"
+    };
+    let outcome = classify_terminal_outcome(engine_status, "", "", "", None, &[], &[]);
+    let context = decision["record"]["result"]["context"].as_str()?;
+    let finish = execution_finish_plan(&outcome.as_dict(), 0, 0.0, context, &Value::Null);
+    let mut proof = json!({
+        "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
+        "request_id":gate_id,"mode":mode,"answer":answer,
+        "events":[decision["claim"],expiry_event.map_or(&decision["resolved_request"], |(event, _)| event),finish["flow_complete_event"]],
+    });
+    if expiry_event.is_some_and(|(_, legacy)| legacy) {
+        proof["legacy_expiry"] = json!(true);
+    }
+    let receipt_id = format!("orchestration-human-decision:{}", fingerprint(&proof));
+    Some((proof, receipt_id))
+}
+
+async fn observe_human_gate_expiry(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    run: &mut Map<String, Value>,
+) -> Result<(), crate::routes::RouteStorageError> {
+    use tofu_contracts::orchestration_human_gate::{legacy_expiry_pause, pause, FIELD};
+    use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
+    use tofu_orchestration::recovery_runtime::plan_expire_wait;
+
+    if !tenant.is_empty() || run.get("status").and_then(Value::as_str) != Some("paused") {
+        return Ok(());
+    }
+    let Some(run_id) = run.get("id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let mut scope = boundary_payload(owner, tenant);
+    scope.insert("run_id".into(), json!(run_id));
+    let page = routes
+        .query("orchestration.event.page", scope.clone())
+        .await?;
+    let Some(events) = page["events"]
+        .as_array()
+        .filter(|_| page["caught_up"] == true && page["cursor_reset"] == false)
+    else {
+        return Ok(());
+    };
+    let Some(last) = events.last() else {
+        return Ok(());
+    };
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let expiry = plan_expire_wait(last, now);
+    let mut latest;
+    let legacy = expiry["action"] == "update_only";
+    if legacy || expiry["action"] == "claim_and_update" {
+        let opening = if legacy {
+            &events[..events.len() - 1]
+        } else {
+            events
+        };
+        let gate = if legacy {
+            legacy_expiry_pause(events)
+        } else {
+            pause(events)
+        };
+        let Some(gate) = gate else {
+            return Ok(());
+        };
+        if legacy && plan_expire_wait(gate, now)["action"] != "claim_and_update" {
+            return Ok(());
+        }
+        latest = if run.contains_key("definition") {
+            Value::Object(run.clone())
+        } else {
+            routes.query("orchestration.run.get", scope.clone()).await?
+        };
+        if latest["status"] == "paused" {
+            if matches!(
+                latest["created_by"].as_str(),
+                Some("goal_run" | "chat_goal_mode")
+            ) {
+                return Ok(());
+            }
+            let Some(input) = latest["input"].as_str() else {
+                return Ok(());
+            };
+            let Ok(flow) = prepare_human_gate_continuation(&latest["definition"], input) else {
+                return Ok(());
+            };
+            if durable_human_effect(run_id, &latest, &flow, opening, gate).is_none() {
+                return Ok(());
+            }
+            let expiry_event = if legacy { last } else { &expiry["event"] };
+            let Some((proof, receipt)) = human_gate_decision_payload(
+                &latest,
+                &page,
+                gate,
+                &Value::Null,
+                now,
+                Some((expiry_event, legacy)),
+            ) else {
+                return Ok(());
+            };
+            let mut command = scope.clone();
+            command.insert(FIELD.into(), proof);
+            match routes
+                .command("orchestration.run.update_status", command, Some(receipt))
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if error.code == "database_conflict" => {}
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "database_protocol_error" | "database_unsupported"
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+            latest = routes.query("orchestration.run.get", scope).await?;
+        }
+    } else if last["type"] == "flow_complete" {
+        // An answer may have settled the run between the header and event reads.
+        latest = routes.query("orchestration.run.get", scope).await?;
+    } else {
+        return Ok(());
+    }
+    if latest.get("created_at") == run.get("created_at") {
+        for (key, value) in run {
+            if let Some(current) = latest.get(key) {
+                *value = current.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn resolve_durable_human_gate(
     routes: &NativeRoutes,
     method: &Method,
@@ -1778,14 +1993,8 @@ async fn resolve_durable_human_gate(
     answer: Value,
 ) -> Response<BoxBody> {
     use tofu_contracts::orchestration_human_gate::{pause, FIELD};
-    use tofu_orchestration::engine_runtime::{
-        execution_finish_plan, prepare_human_gate_continuation,
-    };
-    use tofu_orchestration::journal::{fingerprint, read_journal_segment};
-    use tofu_orchestration::lifecycle::classify_terminal_outcome;
-    use tofu_orchestration::recovery_runtime::{
-        build_human_request, parse_and_validate_resolve_args, plan_continuation_resolution,
-    };
+    use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
+    use tofu_orchestration::recovery_runtime::parse_and_validate_resolve_args;
 
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
@@ -1860,28 +2069,12 @@ async fn resolve_durable_human_gate(
     let Some(gate) = pause(opening) else {
         return unsupported();
     };
-    let (effect_key, digest) = flow.effect_identity();
-    let now = crate::routes::now_millis() as f64 / 1000.0;
-    let expected =
-        build_human_request(run_id, &effect_key, &flow.node, &flow.context, &digest, now);
-    if expected["request_id"] != gate_id
-        || gate["request_id"] != gate_id
-        || gate["mode"] != mode
-        || !["node_id", "name", "mode"]
-            .into_iter()
-            .all(|field| expected[field] == gate[field])
-        || !["key", "input_hash", "context"]
-            .into_iter()
-            .all(|field| expected["continuation"][field] == gate["continuation"][field])
-        || !read_journal_segment(opening, definition, input, None).is_ok_and(|journal| {
-            journal["ready"] == true
-                && journal["pending"]
-                    .as_object()
-                    .is_some_and(|pending| pending.len() == 1 && pending.contains_key(&effect_key))
-        })
-    {
+    if gate["request_id"] != gate_id || gate["mode"] != mode {
         return conflict();
     }
+    let Some(effect_key) = durable_human_effect(run_id, &run, &flow, opening, gate) else {
+        return conflict();
+    };
     let action = if mode == "approve" {
         "approve_gate"
     } else {
@@ -1926,40 +2119,12 @@ async fn resolve_durable_human_gate(
     if !tail.is_empty() || run["status"] != "paused" {
         return conflict();
     }
-    let generation = fingerprint(&json!(gate_id));
-    let decision = plan_continuation_resolution(
-        gate_id,
-        &answer,
-        mode,
-        "paused",
-        opening,
-        now,
-        &generation[..32],
-    );
-    if decision["action"] != "claim" {
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let Some((proof, receipt_id)) =
+        human_gate_decision_payload(&run, &page, gate, &answer, now, None)
+    else {
         return conflict();
-    }
-    let outcome = if decision["record"]["result"]["aborted"] == true {
-        "aborted"
-    } else {
-        "completed"
     };
-    let outcome = classify_terminal_outcome(outcome, "", "", "", None, &[], &[]);
-    let finish = execution_finish_plan(
-        &outcome.as_dict(),
-        0,
-        0.0,
-        decision["record"]["result"]["context"]
-            .as_str()
-            .unwrap_or_default(),
-        &Value::Null,
-    );
-    let proof = json!({
-        "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
-        "request_id":gate_id,"mode":mode,"answer":answer,
-        "events":[decision["claim"],decision["resolved_request"],finish["flow_complete_event"]],
-    });
-    let receipt_id = format!("orchestration-human-decision:{}", fingerprint(&proof));
     scope.insert(FIELD.into(), proof);
     match routes
         .command("orchestration.run.update_status", scope, Some(receipt_id))

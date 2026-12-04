@@ -7150,6 +7150,7 @@
   "devicesPage.change.reconcile": "提交结果需要核对，请先查看当前资源配置。",
   "devicesPage.change.defaultTrust": "主服务器的默认信任文件",
   "devicesPage.change.readOnly": "工作区将以只读方式登记。",
+  "devicesPage.change.readWrite": "工作区将以可读写方式登记。",
   "devicesPage.change.registrationOnly": "此次只登记资源，不授予调用服务或执行命令的权限。",
   "devicesPage.change.adminOnly": "此变更需要管理员确认。",
   "devicesPage.resources.inventory": "资源清单",

@@ -26,7 +26,7 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_personal_deployment, is_split_execution, is_strict_int, json_bytes_response, optional_bool,
     optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
+    require_owner_id, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
     v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
 };
@@ -1456,50 +1456,59 @@ async fn handle_resume_task(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    use tofu_contracts::orchestration_control_recovery::{
+        original_control_history, ControlSourceHistory, FIELD,
+    };
+    use tofu_orchestration::engine_runtime::{execute_control_flow, ControlFlowRunError};
+    use tofu_orchestration::journal::read_journal_segment;
+    use tofu_orchestration::recovery_runtime::{
+        build_begin_events, is_interrupted_run, recovery_run_id,
+    };
+
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
     let tenant = tenant_id_str(principal);
-    let mut get_payload = boundary_payload(owner_id, &tenant);
-    get_payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
-    let run_opt = match routes.query("orchestration.run.get", get_payload).await {
-        Ok(Value::Null) => None,
-        Ok(Value::Object(obj)) => Some(obj),
-        Ok(_) => None,
-        Err(_) => {
-            return Some(v4_internal_error(
-                method,
-                "RunServiceError",
-                path,
-                request_id,
-            ));
-        }
+    let scoped = |id| {
+        let mut payload = boundary_payload(owner_id, &tenant);
+        payload.insert("run_id".into(), json!(id));
+        payload
     };
-    let Some(source) = run_opt else {
-        return Some(v4_not_found(method, "not_found", path, request_id));
+    let storage_problem = |error: &crate::routes::RouteStorageError| {
+        crate::routes::v4_storage_problem(method, error, path, request_id, false)
     };
-    if source.get("created_by").and_then(Value::as_str) == Some("goal_run") {
-        return None;
+    let unsupported = || {
+        crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "orchestration_runtime_unavailable",
+            "This run requires a different orchestration recovery authority",
+            path,
+            request_id,
+        )
+    };
+    let history_conflict = || {
+        v4_conflict(
+            method,
+            "The run has no unambiguous deterministic recovery history",
+            path,
+            request_id,
+        )
+    };
+    let source = match routes.query("orchestration.run.get", scoped(run_id)).await {
+        Ok(source) if source.is_object() => source,
+        Ok(_) => return Some(v4_not_found(method, "not_found", path, request_id)),
+        Err(error) => return Some(storage_problem(&error)),
+    };
+    if matches!(
+        source["created_by"].as_str(),
+        Some("goal_run" | "chat_goal_mode")
+    ) || !tenant.is_empty()
+    {
+        return Some(unsupported());
     }
-    let successor_id = format!("recover_{}", &sha256_hex(run_id.as_bytes())[..40]);
-    let mut succ_payload = boundary_payload(owner_id, &tenant);
-    succ_payload.insert("run_id".to_owned(), Value::String(successor_id));
-    match routes.query("orchestration.run.get", succ_payload).await {
-        Ok(Value::Object(_)) => return None,
-        Ok(_) => {}
-        Err(_) => return None,
-    }
-    let status = source.get("status").and_then(Value::as_str).unwrap_or("");
-    let err_obj = source.get("error").and_then(Value::as_object);
-    let is_interrupted = status == "error"
-        && err_obj.and_then(|e| e.get("kind")).and_then(Value::as_str) == Some("worker_lost")
-        && matches!(
-            err_obj
-                .and_then(|e| e.get("source"))
-                .and_then(Value::as_str),
-            Some("orchestration.startup_recovery" | "orchestration.continuation")
-        );
-    if !is_interrupted {
+
+    if !is_interrupted_run(&source) {
         return Some(v4_conflict(
             method,
             "Only a run interrupted by restart or continuation handoff can be resumed",
@@ -1507,7 +1516,110 @@ async fn handle_resume_task(
             request_id,
         ));
     }
-    None
+    let Some(input) = source["input"].as_str() else {
+        return Some(history_conflict());
+    };
+    let definition = &source["definition"];
+    let flow = match execute_control_flow(definition, input) {
+        Ok(flow) => flow,
+        Err(ControlFlowRunError::RequiresResidentExecutor) => return Some(unsupported()),
+        Err(ControlFlowRunError::InvalidDefinition(_)) => return Some(history_conflict()),
+    };
+    let mut boundary = scoped(run_id);
+    boundary.insert("cursor".into(), json!(0));
+    let page = match routes.query("orchestration.event.page", boundary).await {
+        Ok(page) => page,
+        Err(error) => return Some(storage_problem(&error)),
+    };
+    let Some(events) = page["events"]
+        .as_array()
+        .filter(|_| page["caught_up"] == true && page["cursor_reset"] == false)
+    else {
+        return Some(history_conflict());
+    };
+    let Some(history) = original_control_history(events) else {
+        return Some(history_conflict());
+    };
+    if !read_journal_segment(events, definition, input, None)
+        .is_ok_and(|journal| journal["ready"] == true)
+    {
+        return Some(history_conflict());
+    }
+    let successor_id = recovery_run_id(run_id);
+    let already_claimed = matches!(history, ControlSourceHistory::Claimed(_));
+    if let ControlSourceHistory::Claimed(claimed) = history {
+        if claimed != successor_id {
+            return Some(history_conflict());
+        }
+    } else {
+        let opening = build_begin_events(definition, input, &Map::new(), run_id, false, None);
+        let mut terminal_event = flow.events[1].clone();
+        // Both simultaneous HTTP requests must submit the same receipt bytes.
+        terminal_event["elapsed"] = json!(0.0);
+        let mut payload = scoped(run_id);
+        payload.insert(
+            FIELD.into(),
+            json!({
+                "successor_run_id":successor_id,"source_created_at":source["created_at"],
+                "source_cursor":page["next_cursor"],"final_text":flow.result["final"],
+                "events":[opening[0],opening[1],flow.events[0],terminal_event],
+            }),
+        );
+        match routes
+            .command(
+                "orchestration.run.update_status",
+                payload,
+                Some(format!("orchestration-control-resume:{successor_id}")),
+            )
+            .await
+        {
+            Ok(receipt) if receipt["successor_run_id"] == successor_id => {}
+            Ok(_) => return Some(history_conflict()),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "database_protocol_error" | "database_unsupported"
+                ) =>
+            {
+                return Some(unsupported());
+            }
+            Err(error) => return Some(storage_problem(&error)),
+        }
+    }
+    let mut recovered = match routes
+        .query("orchestration.run.get", scoped(&successor_id))
+        .await
+    {
+        Ok(Value::Object(run))
+            if run.get("definition") == Some(definition)
+                && run.get("input") == Some(&source["input"]) =>
+        {
+            run
+        }
+        Ok(_) => return Some(history_conflict()),
+        Err(error) => return Some(storage_problem(&error)),
+    };
+    if already_claimed {
+        let mut successor_page = scoped(&successor_id);
+        successor_page.insert("cursor".into(), json!(0));
+        match routes
+            .query("orchestration.event.page", successor_page)
+            .await
+        {
+            Ok(page)
+                if page["events"][0]["type"] == "execution_journal_start"
+                    && page["events"][0]["parent_run_id"] == run_id => {}
+            Ok(_) => return Some(history_conflict()),
+            Err(error) => return Some(storage_problem(&error)),
+        }
+    }
+    project_run_outcome(&mut recovered);
+    Some(crate::routes::v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"run":recovered}),
+        request_id,
+    ))
 }
 
 fn handle_run_human_approve(

@@ -2,8 +2,10 @@
 //! The TofuDB entry and checkpoint receipts decide what may resume after a crash.
 
 use super::*;
+use crate::engine::ports::{ProviderRequest, StreamItem};
 use crate::engine::storage_v2::{read_all_task_events, HeadlessTaskStore};
 use crate::engine::tools::ClientOnlyToolPort;
+use crate::engine::types::ProviderOutcome;
 use tofu_orchestration::engine_runtime::{
     execution_finish_plan, plan_text_role_flow, role_step_complete, role_step_start, TextRoleFlow,
 };
@@ -121,14 +123,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         })
         .map_err(|error| error.code)?;
 
-        let cancelled = || -> Result<bool, String> {
-            let state = verify_worker_claim_state(&ctx.client, task_id, claim, now_unix_ms())
-                .map_err(|error| error.code)?;
-            if state["ok"] != true {
-                return Err("The role worker lease is no longer current".into());
-            }
-            Ok(worker_cancellation_requested(&state))
-        };
+        let cancelled = || worker_is_cancelled(&ctx.client, task_id, claim);
         if cancelled()? {
             settle_without_invocation(&store, "aborted", "The orchestration was stopped.")?;
         } else if run["status"] == "running" {
@@ -158,7 +153,16 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                     .map_err(|error| error.to_string())?;
                 let attempt = Map::from_iter([("tools".to_owned(), json!([]))]);
                 match build_provider_from_config(ctx, &attempt, model, None, task_id, task_id) {
-                    Ok(provider) => {
+                    Ok(mut provider) => {
+                        provider.retry.max_retries_per_endpoint = 0;
+                        provider.retry.max_total_attempts = 1;
+                        let provider = FencedRoleProvider {
+                            client: &ctx.client,
+                            task_id,
+                            claim,
+                            inner: &provider,
+                            attempted: AtomicBool::new(false),
+                        };
                         let tools =
                             ClientOnlyToolPort::text_only(Arc::clone(&ctx.registry), user, task_id);
                         let config = SessionConfig {
@@ -254,6 +258,55 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     finish_worker_job(&ctx.client, task_id, claim, job_status, job_error)
         .ok_or_else(|| "The storage authority did not acknowledge the settled job".to_owned())?;
     Ok(())
+}
+
+fn worker_is_cancelled(
+    client: &StorageV2Client,
+    task_id: &str,
+    claim: &WorkerClaim,
+) -> Result<bool, String> {
+    let state = verify_worker_claim_state(client, task_id, claim, now_unix_ms())
+        .map_err(|error| error.code)?;
+    if state["ok"] != true {
+        return Err("The role worker lease is no longer current".into());
+    }
+    Ok(worker_cancellation_requested(&state))
+}
+
+/// The durable entry authorizes one send. Session retries and empty responses
+/// cannot authorize another provider effect, even before the next heartbeat.
+struct FencedRoleProvider<'a> {
+    client: &'a StorageV2Client,
+    task_id: &'a str,
+    claim: &'a WorkerClaim,
+    inner: &'a dyn ProviderPort,
+    attempted: AtomicBool,
+}
+
+impl ProviderPort for FencedRoleProvider<'_> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        match worker_is_cancelled(self.client, self.task_id, self.claim) {
+            Ok(true) => {
+                cancel.cancel("orchestration_stopped");
+                return ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                };
+            }
+            Ok(false) => {}
+            Err(detail) => return ProviderOutcome::Internal { detail },
+        }
+        if self.attempted.swap(true, Ordering::AcqRel) || request.round != 1 {
+            return ProviderOutcome::Internal {
+                detail: "The orchestration role already used its model entry.".into(),
+            };
+        }
+        self.inner.stream(request, on_item, cancel)
+    }
 }
 
 struct DurableOnly;

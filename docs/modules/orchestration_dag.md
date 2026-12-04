@@ -67,9 +67,16 @@ existing one-hour, process-local replay lifetime. This path accepts the
 owner's unlabeled scope and applies the same boundary to the task inspection
 and control APIs.
 
-Effectful durable starts and other unsupported graphs return HTTP 501 before
-public admission. The native TofuDB orchestration repository can now admit a
-prepared, tool-free role in one storage transaction. The transaction writes
+The durable `POST /api/v4/orchestrations/tasks` route also admits the same
+single, tool-free role for the unlabeled owner when the selected TofuDB
+resident reports the role job capability for that storage endpoint and
+owner. The existing run and event APIs expose the durable identity and
+completed step usage after the API process reopens. The orchestration abort
+route asks the worker to stop through the durable queue. Other graph effects,
+labeled scopes and storage authorities without this integration return 501
+for model role starts.
+
+TofuDB admits the prepared model role in one transaction that writes
 the pending run, journal opening, headless task checkpoint, initial task
 event and a deterministic worker job. The queue and checkpoint reuse
 the existing task repositories. Retrying the same command replays its
@@ -90,8 +97,8 @@ resident consumes queued roles with the usual owner model routing and
 headless Session. Queued cancellation settles without a model request.
 If the resident exits after entry and before committing a terminal
 checkpoint, its replacement records an interrupted role. Usage received
-before settlement is projected from the committed task replay. Public
-durable admission awaits the API capability check and HTTP composition.
+before settlement is projected from the committed task replay into the
+step completion event.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 

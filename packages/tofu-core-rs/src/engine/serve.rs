@@ -2893,6 +2893,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
+    let kinds: &[_] = if authority.backend == StorageBackend::TofuDb {
+        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
+    } else {
+        &[CONVERSATION_ATTEMPT_KIND]
+    };
+    handler.bind_durable_job_kinds(kinds);
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
@@ -3158,11 +3164,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // Demand-driven claim loop: read-only `claim_horizon`, exclusive `claim_next`
     // only when `claimableInMs == 0`, thread-per-claimed-job (`std::thread::spawn`
     // with zero concurrency caps), and event-driven `worker_watch` sleep when idle.
-    let kinds: &[_] = if authority.backend == StorageBackend::TofuDb {
-        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
-    } else {
-        &[CONVERSATION_ATTEMPT_KIND]
-    };
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.

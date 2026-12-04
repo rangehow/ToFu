@@ -1519,6 +1519,7 @@ pub struct ResidentControlHandler {
     mcp_reconcile_hook: Mutex<Option<McpReconcileCallback>>,
     manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
     storage_client: OnceLock<Arc<StorageV2Client>>,
+    durable_job_kinds: OnceLock<&'static [&'static str]>,
     wake_hook: OnceLock<WakeCallback>,
     shutdown_hook: OnceLock<ShutdownCallback>,
     endpoint: OnceLock<ControlEndpoint>,
@@ -1544,6 +1545,7 @@ impl ResidentControlHandler {
             mcp_reconcile_hook: Mutex::new(None),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
+            durable_job_kinds: OnceLock::new(),
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
@@ -1572,6 +1574,7 @@ impl ResidentControlHandler {
             mcp_reconcile_hook: Mutex::new(None),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
+            durable_job_kinds: OnceLock::new(),
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
@@ -1600,6 +1603,10 @@ impl ResidentControlHandler {
     pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
         client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
         let _ = self.storage_client.set(client);
+    }
+
+    pub(super) fn bind_durable_job_kinds(&self, kinds: &'static [&'static str]) {
+        let _ = self.durable_job_kinds.set(kinds);
     }
 
     /// Bind a wake callback invoked by the resident `wake` RPC to unblock `worker_watch`.
@@ -1679,8 +1686,16 @@ impl ControlHandler for ResidentControlHandler {
                     Some(ep) => (ep.service_id.as_str(), ep.host.as_str(), ep.port),
                     None => ("", "127.0.0.1", 0),
                 };
+                let storage_scope = self.storage_client.get().filter(|client| {
+                    !closing && client.owner_id() == request.owner_id
+                });
+                let durable_jobs = storage_scope.zip(self.durable_job_kinds.get()).map(|(client, kinds)| {
+                    let (host, port) = client.endpoint();
+                    json!({"storageEndpoint":[host,port],"storageTenantId":client.tenant_id(),"kinds":kinds})
+                });
                 Ok(json!({
                     "state": if closing { "closing" } else { "ready" },
+                    "durableJobs": durable_jobs,
                     "serviceId": service_id,
                     "host": host,
                     "port": port,

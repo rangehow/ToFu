@@ -21,10 +21,11 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod control_start;
+pub(super) mod durable_role;
 mod live_replay;
 mod text_role;
 
-pub(super) fn is_text_role_task_alias(path: &str) -> bool {
+pub(super) fn hides_text_role_task_alias(path: &str, tenant_labeled: bool) -> bool {
     [
         "/api/v4/tasks/",
         "/api/v4/chat/abort/",
@@ -34,7 +35,10 @@ pub(super) fn is_text_role_task_alias(path: &str) -> bool {
     .iter()
     .find_map(|prefix| path.strip_prefix(prefix))
     .and_then(|tail| percent_decode_segment(tail.split('/').next()?))
-    .is_some_and(|task| task.starts_with(text_role::ID_PREFIX))
+    .is_some_and(|task| {
+        task.starts_with(durable_role::WORKER_PREFIX)
+            || (tenant_labeled && task.starts_with(text_role::ID_PREFIX))
+    })
 }
 
 

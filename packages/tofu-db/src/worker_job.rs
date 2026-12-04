@@ -1200,6 +1200,7 @@ pub(crate) fn require_conversation_publication_claim(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RolePublication {
     Progress,
+    Replay,
     TerminalCheckpoint { aborted: bool },
     SavedTerminal,
 }
@@ -1241,7 +1242,9 @@ pub(crate) fn require_orchestration_role_claim(
         crate::task_result::orchestration_role_metadata(database, tx, task_id, job.user_id)?
             .ok_or_else(refused)?;
     let compatible_status = match publication {
-        RolePublication::Progress | RolePublication::TerminalCheckpoint { .. } => status == "running",
+        RolePublication::Progress | RolePublication::Replay | RolePublication::TerminalCheckpoint { .. } => {
+            status == "running"
+        }
         RolePublication::SavedTerminal => matches!(status.as_str(), "done" | "error" | "aborted"),
     };
     if !compatible_status
@@ -1451,16 +1454,25 @@ pub(crate) fn request_cancel(
     let orchestration_role = job.task_kind == crate::orchestration::text_role::TASK_KIND
         && job.payload["contract"] == crate::orchestration::text_role::CONTRACT
         && crate::orchestration::text_role::run_id(task_id) == job.payload["runId"].as_str();
-    let role_checkpoint_terminal = orchestration_role
-        && crate::task_result::orchestration_role_metadata(database, transaction, task_id, user_id)?
-            .is_some_and(|(status, _)| matches!(status.as_str(), "done" | "error" | "aborted"));
-    if role_checkpoint_terminal || matches!(job.status.as_str(), "succeeded" | "failed" | "cancelled") {
-        return encoded_json_bytes(&json!({
+    let terminal_role_status = if orchestration_role {
+        crate::task_result::orchestration_role_metadata(database, transaction, task_id, user_id)?
+            .map(|(status, _)| status)
+            .filter(|status| matches!(status.as_str(), "done" | "error" | "aborted"))
+    } else {
+        None
+    };
+    if terminal_role_status.is_some()
+        || matches!(job.status.as_str(), "succeeded" | "failed" | "cancelled")
+    {
+        let mut receipt = json!({
             "accepted": false,
             "alreadyTerminal": true,
             "job": job.response(),
-        }))
-        .map(Some);
+        });
+        if let Some(status) = terminal_role_status {
+            receipt["taskStatus"] = json!(status);
+        }
+        return encoded_json_bytes(&receipt).map(Some);
     }
     if job.cancel_requested_at_ms > 0 {
         return encoded_json_bytes(&json!({

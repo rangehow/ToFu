@@ -16,6 +16,7 @@ path = "src/main.rs"
 [features]
 default = ["native-network"]
 native-network = ["dep:tofu-channels-router", "dep:getrandom", "dep:tofu-core-lib", "dep:tofu-storage-client", "dep:tofu-turn-lifecycle", "reqwest/socks"]
+provider-streaming = ["native-network", "dep:tofu-core-rs"]
 
 [[test]]
 name = "native_github_outbox"
@@ -29,6 +30,7 @@ required-features = ["native-network"]
 tofu-channels-router = { path = "../tofu-channels-router", optional = true, features = ["native-outbox"] }
 getrandom = { version = "0.4", optional = true }
 tofu-core-lib = { path = "../tofu-core-lib", optional = true }
+tofu-core-rs = { path = "../tofu-core-rs", optional = true }
 tofu-storage-client = { path = "../tofu-storage-client", optional = true }
 tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle", optional = true }
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }

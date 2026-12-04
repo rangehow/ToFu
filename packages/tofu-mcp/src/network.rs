@@ -32,6 +32,8 @@ pub(crate) mod channel_observation;
 pub(crate) mod github_outbox;
 #[cfg(feature = "native-network")]
 pub mod native;
+#[cfg(feature = "provider-streaming")]
+pub mod provider_streaming;
 
 use crate::callback::BindingCalls;
 use crate::errors::CallError;

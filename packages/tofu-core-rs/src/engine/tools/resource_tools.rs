@@ -110,7 +110,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, workspace move, service endpoint cutover, rollback, or Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -252,7 +252,7 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
@@ -262,6 +262,16 @@ fn change_schema() -> Value {
             "target_connection_id":{"type":"string","description":"The registered destination model connection in the same provider access."},
             "catalog_endpoint":{"type":"string","description":"Optional OpenAI-compatible model list URL on the target connection origin."},
             "health_endpoint":{"type":"string","description":"Optional readiness URL on the same origin as the destination."},
+            "spec":{
+                "type":"object","description":"The stateless OCI HTTP service to deploy on Home.",
+                "properties":{
+                    "name":{"type":"string"},
+                    "image":{"type":"string","description":"OCI repository pinned by its sha256 digest."},
+                    "container_port":{"type":"integer","description":"The HTTP port inside the container."},
+                    "readiness_path":{"type":"string","description":"An HTTP path inside the service. Defaults to /."}
+                },
+                "required":["name","image","container_port"],"additionalProperties":false
+            },
             "requirements": {
                 "type": "object",
                 "description": "Optional Colab hardware constraints. Omit unused constraints.",

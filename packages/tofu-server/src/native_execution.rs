@@ -660,6 +660,7 @@ impl TaskExecutionPort for NativeExecution {
                 })?;
                 match response.status().as_u16() {
                     200..=299 => {}
+                    401 => return Err(StatusCode::UNAUTHORIZED),
                     402 => return Err(StatusCode::PAYMENT_REQUIRED),
                     429 => return Err(StatusCode::TOO_MANY_REQUESTS),
                     _ => return Err(StatusCode::BAD_GATEWAY),

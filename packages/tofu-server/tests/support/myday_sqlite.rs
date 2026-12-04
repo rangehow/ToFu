@@ -55,7 +55,7 @@ fn myday_goal_round_trips_through_the_sqlite_authority() {
     let listed = success(&get(server.address, "/api/v4/myday/goals"));
     assert_eq!(listed["goals"][0]["id"], id);
 
-    sidecar.seed("model_routing.commit", json!({
+    let routing = json!({
         "owner_user_id":1, "tenant_id":"", "expected_revision":0, "updated_at":1.0,
         "document":{
             "contract_version":"tofu.model-routing/v2", "revision":1,
@@ -69,7 +69,38 @@ fn myday_goal_round_trips_through_the_sqlite_authority() {
             "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"myday","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
             "revocation_history":[]
         }
-    }), "myday-model");
+    });
+    for (field, foreign) in [("owner_user_id", json!(2)), ("tenant_id", json!("other"))] {
+        let mut forged = routing.clone();
+        forged[field] = foreign;
+        let error = storage
+            .command(
+                "model_routing.commit",
+                forged.as_object(),
+                Some(field),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+    let model = storage
+        .command(
+            "model_routing.commit",
+            routing.as_object(),
+            Some("myday-model"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(model["revision"], 1);
+    let stale = storage
+        .command(
+            "model_routing.commit",
+            routing.as_object(),
+            Some("myday-model-stale"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(stale.code, "database_conflict");
     let model = thread::spawn(move || {
         let (socket, _) = provider.accept().unwrap();
         socket

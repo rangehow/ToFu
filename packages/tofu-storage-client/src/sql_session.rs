@@ -247,6 +247,7 @@ fn supported_kind(
         | "credential.touch"
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
+        | "model_routing.commit"
         | "turn.append_settled"
         | "turn.create_pair"
         | "project.dispatch.commit"
@@ -579,7 +580,10 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar request escaped the configured owner",
             ));
         }
-        let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
+        let model_routing = matches!(
+            operation,
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get"
+        );
         if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {

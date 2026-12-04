@@ -217,8 +217,12 @@ fn binary() -> &'static str {
 }
 
 fn scratch(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "tofu-server-storage-route-{}-{name}",
+        "tofu-server-storage-route-{}-{sequence}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&path);

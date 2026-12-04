@@ -65,6 +65,8 @@ mod conversation_search;
 mod artifact_owner_reads;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
+#[path = "support/native_resource_manifest.rs"]
+mod native_resource_manifest;
 #[path = "support/desktop_registry_reads.rs"]
 mod desktop_registry_reads;
 

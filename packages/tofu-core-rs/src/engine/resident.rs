@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 18] = [
+pub const METHODS: [&str; 20] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -74,10 +74,12 @@ pub const METHODS: [&str; 18] = [
     "retained_source_fingerprint",
     "channel_outbox_wake",
     "channel_outbox_state",
+    "browser_poll",
+    "browser_status",
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 7] = [
+pub const OWNER_METHODS: [&str; 9] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -85,6 +87,8 @@ pub const OWNER_METHODS: [&str; 7] = [
     "retained_source_fingerprint",
     "channel_outbox_wake",
     "channel_outbox_state",
+    "browser_poll",
+    "browser_status",
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
@@ -1497,6 +1501,7 @@ pub struct ResidentControlHandler {
     wake_hook: OnceLock<WakeCallback>,
     shutdown_hook: OnceLock<ShutdownCallback>,
     endpoint: OnceLock<ControlEndpoint>,
+    browser: OnceLock<Arc<tofu_browser::bridge::BrowserBridge>>,
     started_at_ms: u64,
     steer_seq: AtomicU64,
 }
@@ -1520,6 +1525,7 @@ impl ResidentControlHandler {
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
+            browser: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
         })
@@ -1546,6 +1552,7 @@ impl ResidentControlHandler {
             wake_hook: OnceLock::new(),
             shutdown_hook: OnceLock::new(),
             endpoint: OnceLock::new(),
+            browser: OnceLock::new(),
             started_at_ms: now_unix_ms(),
             steer_seq: AtomicU64::new(1),
         })
@@ -1559,6 +1566,10 @@ impl ResidentControlHandler {
 
     /// Bind the authoritative `StorageV2Client` for storage-backed RPCs (`wake`,
     /// `manual_detect`, metrics observer).
+    pub fn bind_browser(&self, browser: Arc<tofu_browser::bridge::BrowserBridge>) {
+        let _ = self.browser.set(browser);
+    }
+
     pub fn bind_storage_client(&self, client: Arc<StorageV2Client>) {
         client.set_observer(Arc::clone(&self.storage_metrics) as Arc<dyn StorageObserver>);
         let _ = self.storage_client.set(client);
@@ -1815,6 +1826,16 @@ impl ControlHandler for ResidentControlHandler {
                 .swarms
                 .status_owned(request.owner_id, &request.task_id)
                 .unwrap_or(Value::Null)),
+            "browser_poll" | "browser_status" => {
+                use tofu_browser::bridge::BridgePort;
+                let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
+                let result = if request.method == "browser_poll" {
+                    browser.poll(request.owner_id, &Value::Object(request.params.clone()))
+                } else {
+                    browser.status(request.owner_id)
+                };
+                result.map_err(|error| error.code().to_owned())
+            }
             "client_tool_result" => Ok(if self.registry.resolve_client_tool(
                 request.owner_id, &request.task_id, &request.params,
             ) {
@@ -2042,6 +2063,8 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty())
         }
+        "browser_status" => params.is_empty(),
+        "browser_poll" => true,
         "client_tool_result" => client_tool_handoff::valid_callback(task_id, params),
         "stdin_response" => {
             task_id.chars().count() <= 256 && params.len() == 1
@@ -2423,6 +2446,7 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                                 if matches!(
                                     code.as_str(),
                                     "control_refused" | "control_unavailable" | "control_failed"
+                                        | "invalid_browser_poll" | "browser_upgrade_required" | "browser_bridge_unavailable"
                                 ) =>
                             {
                                 (Value::Null, Some(code))
@@ -2486,7 +2510,8 @@ impl CommandControlClient {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let deadline = deadline_unix_ms.unwrap_or_else(|| now_unix_ms() + ACKNOWLEDGEMENT_MS);
+        let budget_ms = ACKNOWLEDGEMENT_MS + if method == "browser_poll" { tofu_browser::bridge::POLL_WAIT.as_millis() as u64 } else { 0 };
+        let deadline = deadline_unix_ms.unwrap_or_else(|| now_unix_ms() + budget_ms);
         let payload = json!({
             "format": FORMAT,
             "serviceId": endpoint.service_id,
@@ -2544,13 +2569,17 @@ impl CommandControlClient {
                 code: "control_unavailable".into(),
                 detail: format!("connect failed: {err}"),
             })?;
-        let _ = stream.set_read_timeout(Some(timeout));
+        let reply_timeout = if payload["method"] == "browser_poll" { timeout + tofu_browser::bridge::POLL_WAIT } else { timeout };
+        let _ = stream.set_read_timeout(Some(reply_timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_nodelay(true);
         let encoded = encode_frame(payload).map_err(|err| ControlClientError {
             code: "control_failed".into(),
             detail: format!("encode failed: {err}"),
         })?;
+        if payload["method"] == "browser_poll" && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES {
+            return Err(ControlClientError {code:"browser_poll_too_large".into(),detail:"browser poll exceeds the private frame limit".into()});
+        }
         stream
             .write_all(&encoded)
             .and_then(|()| stream.flush())

@@ -1801,13 +1801,13 @@ fn native_patch_git_todo_and_domain_cli_pool_dispatch() {
     fs::write(ws.join("alpha.txt"), "line1\nline2\nline3\n").unwrap();
 
     // Fake domain CLI speaking `<bin> jsonl`.
-    let fake_browser = dir.join("fake-browser-cli.sh");
+    let fake_project = dir.join("fake-project-cli.sh");
     fs::write(
         &fake_browser,
         r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  printf '{"id":%s,"ok":true,"result":{"navigated":true,"domain":"browser"}}\n' "$id"
+  printf '{"id":%s,"ok":true,"result":{"project":true,"domain":"project"}}\n' "$id"
 done
 "#,
     )
@@ -1917,21 +1917,21 @@ done
         other => panic!("unexpected todo_list: {other:?}"),
     }
 
-    // 4. Domain CLI pool dispatch (`browser_navigate`)
+    // 4. Domain CLI pool dispatch (`project_info`)
     let br = port.run(
         &ToolCall {
             id: "br1".into(),
-            name: "browser_navigate".into(),
-            arguments: json!({"url": "https://example.com"}).to_string(),
+            name: "project_info".into(),
+            arguments: "{}".into(),
         },
         &cancel,
     );
     match br {
         ToolRun::Finished { output, is_error } => {
             assert!(!is_error, "{output}");
-            assert!(output.contains("\"navigated\": true"));
+            assert!(output.contains("\"project\": true"));
         }
-        other => panic!("unexpected browser_navigate: {other:?}"),
+        other => panic!("unexpected project_info: {other:?}"),
     }
 
     pool.close();

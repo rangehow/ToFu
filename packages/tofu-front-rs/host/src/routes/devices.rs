@@ -3589,8 +3589,12 @@ async fn handle_defaults_put(
             Value::Null => {}
             Value::String(node_id) if !node_id.is_empty() && node_id.chars().count() <= 256 => {
                 if kind == "browser" {
-                    if routes.has_recent_browser_poll() {
-                        return None;
+                    match super::browser::bridge_status(routes, owner).await {
+                        Ok(status) if status["clients"].as_array().is_some_and(|clients|
+                            clients.iter().any(|client| client["client_id"] == *node_id)) => continue,
+                        Err(_) => return Some(v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE,
+                            "browser_bridge_unavailable", "Browser device status is unavailable.", path, request_id)),
+                        _ => {}
                     }
                     return Some(v4_not_found(
                         method,

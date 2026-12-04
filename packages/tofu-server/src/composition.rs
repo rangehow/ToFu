@@ -65,6 +65,8 @@ pub struct Composition {
 fn native_execution(
     config: &ServerConfig,
     storage_client: Option<Arc<StorageV2Client>>,
+    browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
+    resident_control: Option<PathBuf>,
 ) -> Arc<NativeExecution> {
     let data_root = config
         .static_root
@@ -87,7 +89,9 @@ fn native_execution(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty()),
     };
-    let factory = Arc::new(NativeEnginePortsFactory::new(engine_config));
+    let mut factory = NativeEnginePortsFactory::new(engine_config);
+    if let Some(browser) = browser { factory = factory.with_browser(browser); }
+    let factory = Arc::new(factory);
     let commands = factory.command_registry().cloned().expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());
     let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory));
@@ -96,16 +100,10 @@ fn native_execution(
         Arc::new(NullEventSink),
     ));
     let execution = NativeExecution::new(host).with_command_registry(commands).with_human_gates(human_gates);
-    if std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api") {
-        let data = std::env::var_os("TOFU_PROJECT_PATH").filter(|path| !path.is_empty())
-            .map(|project| PathBuf::from(project).join("data"))
-            .unwrap_or_else(|| config.data_dir.clone());
-        Arc::new(execution.with_resident_control(
-            data.join(tofu_execution_host::engine::EXECUTION_SERVICE_STATE_NAME),
-        ))
-    } else {
-        Arc::new(execution)
-    }
+    Arc::new(match resident_control {
+        Some(path) => execution.with_resident_control(path),
+        None => execution,
+    })
 }
 
 /// Build the composition. Configuration/storage errors are typed and abort
@@ -117,7 +115,19 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         .as_ref()
         .map(|storage| storage.owner_id)
         .unwrap_or_else(default_owner_id);
-    let execution = native_execution(&config, storage.client.clone());
+    let resident_control = (std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api")).then(|| {
+        std::env::var_os("TOFU_PROJECT_PATH").filter(|path| !path.is_empty())
+            .map(|project| PathBuf::from(project).join("data"))
+            .unwrap_or_else(|| config.data_dir.clone())
+            .join(tofu_execution_host::engine::EXECUTION_SERVICE_STATE_NAME)
+    });
+    let local_browser = resident_control.is_none().then(||
+        tofu_browser::bridge::BrowserBridge::new(config.data_dir.join("config")));
+    let browser: Arc<dyn tofu_browser::bridge::BridgePort> = match &resident_control {
+        Some(path) => Arc::new(crate::browser_bridge::ResidentBrowserBridge(path.clone())),
+        None => local_browser.clone().expect("standalone browser owner"),
+    };
+    let execution = native_execution(&config, storage.client.clone(), local_browser, resident_control);
     let execution_port: Arc<dyn ExecutionPort> = execution.clone();
     let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
@@ -138,7 +148,7 @@ pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
         None => NativeRoutes::with_store(Arc::new(UnconfiguredStorage))
             .with_push_hub(Arc::clone(&push_hub))
             .with_task_execution(Arc::clone(&task_execution)),
-    };
+    }.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser);
 
     let front_config = FrontConfig {
         listen: config.listen,

@@ -2426,6 +2426,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "http",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tofu-browser",

@@ -70,6 +70,16 @@ authenticated account's wallet and active billing. The authority reserves a
 budget before sending, admits one paid exchange per source revision, and
 settles the frozen price and usage before publishing the compaction. If
 usage is incomplete, the hold and original transcript are preserved.
+The API stores one response record per paid source revision before creating
+the invoice. It contains the quoted measured usage, the accepted redacted
+summary when available, and the original publication indices and timestamp.
+A retry with the same authenticated wallet and unchanged source snapshot
+uses that record to recover the same invoice and Turn command even after
+the provider route has been removed. A request with only an admission
+keeps the hold unresolved and cannot make another provider call.
+Once publication succeeds, the record keeps only its identity and source
+digest. The canonical original and compacted transcripts live in the
+archive, so recovery never stores an additional transcript.
 The authority archives the original transcript before summarization and applies
 the summary, post-compaction snapshot and completed receipt together after
 rechecking conversation revision and project protection. Unverified prices

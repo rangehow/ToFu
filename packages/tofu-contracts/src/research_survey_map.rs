@@ -16,12 +16,15 @@ pub const MAP_BATCH_JOB: &str = "research-survey-map-batch";
 const MAP_BATCHES: &str = "survey_map_batches_v1";
 pub const REDUCE_JOB: &str = "research-survey-reduce";
 pub const REDUCE_STATE: &str = "survey_reduce_v1";
+pub const REDUCE_GROUP_JOB: &str = "research-survey-reduce-group";
+const REDUCE_GROUPS: &str = "survey_reduce_groups_v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Map,
     MapBatch(u64),
     Reduce(u64),
+    ReduceGroup { ordinal: u64, group: u64 },
     Synthesis,
 }
 
@@ -31,6 +34,7 @@ impl Phase {
             Self::Map => JOB_KIND,
             Self::MapBatch(_) => MAP_BATCH_JOB,
             Self::Reduce(_) => REDUCE_JOB,
+            Self::ReduceGroup { .. } => REDUCE_GROUP_JOB,
             Self::Synthesis => SYNTHESIS_JOB,
         }
     }
@@ -38,6 +42,7 @@ impl Phase {
     pub fn job_id(self, owner: u64, task: &str) -> String {
         match self {
             Self::MapBatch(ordinal) => format!("{}:{owner}:{task}:{ordinal}", self.kind()),
+            Self::ReduceGroup { group, .. } => format!("{}:{owner}:{task}:{group}", self.kind()),
             _ => format!("{}:{owner}:{task}", self.kind()),
         }
     }
@@ -45,7 +50,7 @@ impl Phase {
     pub fn name(self) -> &'static str {
         match self {
             Self::Map | Self::MapBatch(_) => "map",
-            Self::Reduce(_) => "reduce",
+            Self::Reduce(_) | Self::ReduceGroup { .. } => "reduce",
             Self::Synthesis => "synthesis",
         }
     }
@@ -60,6 +65,9 @@ impl Phase {
                 .and_then(|index| checkpoint[MAP_BATCHES].get(index))
                 .unwrap_or(&Value::Null),
             Self::Reduce(_) => &checkpoint[REDUCE_STATE],
+            Self::ReduceGroup { group, .. } => reduce_group_index(group)
+                .and_then(|index| checkpoint[REDUCE_GROUPS].get(index))
+                .unwrap_or(&Value::Null),
             Self::Synthesis => &checkpoint[SYNTHESIS_STATE],
         }
     }
@@ -70,19 +78,16 @@ impl Phase {
             Self::Map => checkpoint[STATE] = json!(state),
             Self::Reduce(_) => checkpoint[REDUCE_STATE] = json!(state),
             Self::Synthesis => checkpoint[SYNTHESIS_STATE] = json!(state),
-            Self::MapBatch(ordinal) => {
-                let index = usize::try_from(ordinal.checked_sub(2)?).ok()?;
-                let states = &mut checkpoint[MAP_BATCHES];
-                if states.is_null() {
-                    *states = json!([]);
-                }
-                let states = states.as_array_mut()?;
-                if index == states.len() {
-                    states.push(json!(state));
-                } else {
-                    *states.get_mut(index)? = json!(state);
-                }
-            }
+            Self::MapBatch(ordinal) => write_indexed_state(
+                &mut checkpoint[MAP_BATCHES],
+                usize::try_from(ordinal.checked_sub(2)?).ok()?,
+                state,
+            )?,
+            Self::ReduceGroup { group, .. } => write_indexed_state(
+                &mut checkpoint[REDUCE_GROUPS],
+                reduce_group_index(group)?,
+                state,
+            )?,
         }
         Some(())
     }
@@ -90,7 +95,7 @@ impl Phase {
     pub fn response_key(self) -> &'static str {
         match self {
             Self::Map | Self::MapBatch(_) => "map_summary",
-            Self::Reduce(_) => "reduce_summary",
+            Self::Reduce(_) | Self::ReduceGroup { .. } => "reduce_summary",
             Self::Synthesis => "synthesis",
         }
     }
@@ -98,9 +103,37 @@ impl Phase {
     pub fn ordinal(self) -> u64 {
         match self {
             Self::Map => 1,
-            Self::MapBatch(ordinal) | Self::Reduce(ordinal) => ordinal,
+            Self::MapBatch(ordinal) | Self::Reduce(ordinal) | Self::ReduceGroup { ordinal, .. } => {
+                ordinal
+            }
             Self::Synthesis => 2,
         }
+    }
+}
+
+fn reduce_group_index(group: u64) -> Option<usize> {
+    usize::try_from(group.checked_sub(2)?).ok()
+}
+
+fn write_indexed_state(states: &mut Value, index: usize, state: State) -> Option<()> {
+    if states.is_null() {
+        *states = json!([]);
+    }
+    let states = states.as_array_mut()?;
+    if index == states.len() {
+        states.push(json!(state));
+    } else {
+        *states.get_mut(index)? = json!(state);
+    }
+    Some(())
+}
+
+pub fn reduction_phase(map_count: u64, group: u64) -> Phase {
+    let ordinal = map_count + group;
+    if group == 1 {
+        Phase::Reduce(ordinal)
+    } else {
+        Phase::ReduceGroup { ordinal, group }
     }
 }
 
@@ -163,6 +196,16 @@ pub enum Transition {
         ordinal: u64,
         settlement: Settlement,
     },
+    ReserveReduceGroup {
+        ordinal: u64,
+        group: u64,
+        intent: Intent,
+    },
+    SettleReduceGroup {
+        ordinal: u64,
+        group: u64,
+        settlement: Settlement,
+    },
 }
 
 impl Transition {
@@ -173,6 +216,11 @@ impl Transition {
             Self::ReserveReduce { ordinal, .. } | Self::SettleReduce { ordinal, .. } => {
                 Phase::Reduce(*ordinal)
             }
+            Self::ReserveReduceGroup { ordinal, group, .. }
+            | Self::SettleReduceGroup { ordinal, group, .. } => Phase::ReduceGroup {
+                ordinal: *ordinal,
+                group: *group,
+            },
             Self::ReserveMapBatch { ordinal, .. } | Self::SettleMapBatch { ordinal, .. } => {
                 Phase::MapBatch(*ordinal)
             }
@@ -186,6 +234,7 @@ impl Transition {
                 | Self::SettleSynthesis(_)
                 | Self::SettleMapBatch { .. }
                 | Self::SettleReduce { .. }
+                | Self::SettleReduceGroup { .. }
         )
     }
 }
@@ -320,11 +369,13 @@ struct ReductionWitness {
 }
 
 impl ReductionWitness {
-    fn matches(&self, request: &BirthRequest, intent: &Intent) -> bool {
-        !intent.paper_ids.is_empty()
+    fn group_end(&self, request: &BirthRequest, start: usize, intent: &Intent) -> Option<usize> {
+        let end = start.checked_add(intent.paper_ids.len())?;
+        (!intent.paper_ids.is_empty()
             && self.digest == intent.evidence_sha256
-            && self.group_end_candidates.contains(&intent.paper_ids.len())
-            && request.seed_arxiv_ids.starts_with(&intent.paper_ids)
+            && self.group_end_candidates.contains(&end)
+            && request.seed_arxiv_ids.get(start..end)? == intent.paper_ids)
+            .then_some(end)
     }
 }
 
@@ -335,6 +386,7 @@ pub struct MapLedger {
     retained_batches: Vec<State>,
     retained_synthesis: Option<State>,
     retained_reduce: Option<State>,
+    retained_reduce_groups: Vec<State>,
     reduction_witness: Option<ReductionWitness>,
     synthesis_input_hash: Option<String>,
     observed: usize,
@@ -383,6 +435,10 @@ impl MapLedger {
                 .ok()?,
             retained_reduce: serde_json::from_value(run["checkpoint"][REDUCE_STATE].clone())
                 .ok()?,
+            retained_reduce_groups: match &run["checkpoint"][REDUCE_GROUPS] {
+                Value::Null => Vec::new(),
+                states => serde_json::from_value(states.clone()).ok()?,
+            },
             reduction_witness: reduction_summaries(task, run).map(|summaries| {
                 let mut end = 0;
                 let group_end_candidates = summaries
@@ -445,6 +501,26 @@ impl MapLedger {
         })
     }
 
+    fn reduction_coverage_before(&self, group: u64) -> Option<usize> {
+        let witness = self.reduction_witness.as_ref()?;
+        let mut end = 0;
+        for prior in 1..group {
+            let state = if prior == 1 {
+                self.retained_reduce.as_ref()?
+            } else {
+                self.retained_reduce_groups
+                    .get(reduce_group_index(prior)?)?
+            };
+            let settlement = state.settlement.as_ref()?;
+            usage_tokens(settlement, &self.request, &state.intent)?;
+            if settlement.response["reduce_summary"]["paper_ids"] != json!(state.intent.paper_ids) {
+                return None;
+            }
+            end = witness.group_end(&self.request, end, &state.intent)?;
+        }
+        Some(end)
+    }
+
     pub fn observe(&mut self, prefix: &str, value: &Value) -> Option<()> {
         let ordinal = self.observed / 2;
         let terminal = self.observed % 2 == 1;
@@ -452,11 +528,16 @@ impl MapLedger {
             (Phase::Map, self.retained_map.as_ref()?)
         } else if ordinal == 1 && self.retained_synthesis.is_some() {
             (Phase::Synthesis, self.retained_synthesis.as_ref()?)
-        } else if ordinal == self.retained_batches.len() + 1 {
-            (
-                Phase::Reduce(ordinal as u64 + 1),
-                self.retained_reduce.as_ref()?,
-            )
+        } else if ordinal > self.retained_batches.len() {
+            let maps = self.retained_batches.len() as u64 + 1;
+            let group = ordinal as u64 + 1 - maps;
+            let state = if group == 1 {
+                self.retained_reduce.as_ref()?
+            } else {
+                self.retained_reduce_groups
+                    .get(reduce_group_index(group)?)?
+            };
+            (reduction_phase(maps, group), state)
         } else {
             (
                 Phase::MapBatch(ordinal as u64 + 1),
@@ -469,13 +550,16 @@ impl MapLedger {
         {
             return None;
         }
-        if matches!(phase, Phase::Reduce(_))
-            && !self
-                .reduction_witness
+        let reduce_group = match phase {
+            Phase::Reduce(_) => Some(1),
+            Phase::ReduceGroup { group, .. } => Some(group),
+            _ => None,
+        };
+        if let Some(group) = reduce_group {
+            let start = self.reduction_coverage_before(group)?;
+            self.reduction_witness
                 .as_ref()?
-                .matches(&self.request, &retained.intent)
-        {
-            return None;
+                .group_end(&self.request, start, &retained.intent)?;
         }
         let settlement = if terminal {
             Some(retained.settlement.as_ref()?)
@@ -503,12 +587,14 @@ impl MapLedger {
         let expected_rows = self.retained_map.as_ref().map_or(0, rows)
             + self.retained_synthesis.as_ref().map_or(0, rows)
             + self.retained_reduce.as_ref().map_or(0, rows)
+            + self.retained_reduce_groups.iter().map(rows).sum::<usize>()
             + self.retained_batches.iter().map(rows).sum::<usize>();
         if self.observed != expected_rows {
             return None;
         }
         let phase = event.phase();
         let mut covered = None;
+        let mut reduced = None;
         let retained = match phase {
             Phase::Map
                 if self.retained_synthesis.is_none()
@@ -523,9 +609,34 @@ impl MapLedger {
                 self.synthesis_input_hash.as_ref()?;
                 self.retained_synthesis.take()
             }
-            Phase::Reduce(ordinal) if ordinal == self.retained_batches.len() as u64 + 2 => {
-                self.reduction_witness.as_ref()?;
+            Phase::Reduce(ordinal)
+                if ordinal == self.retained_batches.len() as u64 + 2
+                    && self.retained_reduce_groups.is_empty() =>
+            {
+                reduced = Some(self.reduction_coverage_before(1)?);
                 self.retained_reduce.take()
+            }
+            Phase::ReduceGroup { ordinal, group } => {
+                let index = reduce_group_index(group)?;
+                let map_count = self.retained_batches.len() as u64 + 1;
+                let retained_count = self.retained_reduce_groups.len();
+                if map_count.checked_add(group) != Some(ordinal)
+                    || retained_count
+                        .checked_sub(index)
+                        .is_none_or(|remaining| remaining > 1)
+                {
+                    return None;
+                }
+                let start = self.reduction_coverage_before(group)?;
+                if start >= self.request.seed_arxiv_ids.len() {
+                    return None;
+                }
+                reduced = Some(start);
+                if index < self.retained_reduce_groups.len() {
+                    self.retained_reduce_groups.pop()
+                } else {
+                    None
+                }
             }
             Phase::MapBatch(ordinal)
                 if self.retained_synthesis.is_none() && self.retained_reduce.is_none() =>
@@ -555,16 +666,18 @@ impl MapLedger {
             Transition::Reserve(intent)
             | Transition::ReserveSynthesis(intent)
             | Transition::ReserveMapBatch { intent, .. }
-            | Transition::ReserveReduce { intent, .. } => {
+            | Transition::ReserveReduce { intent, .. }
+            | Transition::ReserveReduceGroup { intent, .. } => {
                 if retained.is_some()
                     || (phase == Phase::Synthesis
                         && (Some(&intent.evidence_sha256) != self.synthesis_input_hash.as_ref()
                             || intent.paper_ids != self.request.seed_arxiv_ids))
-                    || (matches!(phase, Phase::Reduce(_))
-                        && !self
-                            .reduction_witness
-                            .as_ref()?
-                            .matches(&self.request, &intent))
+                    || reduced.is_some_and(|start| {
+                        self.reduction_witness
+                            .as_ref()
+                            .and_then(|witness| witness.group_end(&self.request, start, &intent))
+                            .is_none()
+                    })
                     || covered.is_some_and(|start| {
                         self.request
                             .seed_arxiv_ids
@@ -603,7 +716,8 @@ impl MapLedger {
             Transition::Settle(settlement)
             | Transition::SettleSynthesis(settlement)
             | Transition::SettleMapBatch { settlement, .. }
-            | Transition::SettleReduce { settlement, .. } => {
+            | Transition::SettleReduce { settlement, .. }
+            | Transition::SettleReduceGroup { settlement, .. } => {
                 let mut state = retained?;
                 if let Some(retained) = &state.settlement {
                     return (retained == &settlement).then_some((state, None));
@@ -675,6 +789,7 @@ mod tests {
                 retained_batches: Vec::new(),
                 retained_synthesis: None,
                 retained_reduce: None,
+                retained_reduce_groups: Vec::new(),
                 reduction_witness: None,
                 synthesis_input_hash: Some(evidence.clone()),
                 observed: 0,

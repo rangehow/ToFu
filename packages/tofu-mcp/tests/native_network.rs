@@ -47,8 +47,8 @@ async fn real_native_binding_uses_exact_local_direct_and_returns_redirects() {
             .err()
             .expect("zero owner must be rejected");
     assert_eq!(invalid_owner.kind(), std::io::ErrorKind::InvalidInput);
-    let binding = NativeNetworkBinding::for_process(7, config.path().to_path_buf(), runtime, None)
-        .unwrap();
+    let binding =
+        NativeNetworkBinding::for_process(7, config.path().to_path_buf(), runtime, None).unwrap();
     let (address, fixture) = local_redirect();
     let url = format!("http://{address}/first");
     let network = binding.exact_client(None);
@@ -199,14 +199,24 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(error) => panic!("expected one approved local request: {error}"),
+                    Err(error) => panic!("expected approved local request {path}: {error}"),
                 }
-                Err(error) => panic!("expected one approved local request: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).unwrap();
+            assert!(request.starts_with(path), "{request}");
+            let mut rest = [0; 1];
+            socket.read_exact(&mut rest).unwrap();
+            write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
             .unwrap();
         }
         listener

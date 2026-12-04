@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tofu_core_rs::engine::tools::McpHostClient;
 use tofu_front_host::conversation_sse::ConversationSse;
 use tofu_front_host::routes::NativeRoutes;
 use tofu_front_host::storage_auth::{default_owner_id, AuthGate};

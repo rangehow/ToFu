@@ -1055,6 +1055,10 @@ claim; send intents check it before and after journal ACK. The worker passes
 one shared account through the public recipe into translation, survey,
 ideation, auxiliary search filtering and independent review. Completed
 checkpoints skip paid work; typed model aborts stop stage retries unchanged.
+Both storage authorities check for a retained budget binding in the same
+transaction that finalizes an unbudgeted discovery record, its list summary,
+and any new publication artifacts. A binding committed after the HTTP
+eligibility read causes the finalization transaction to refuse all changes.
 
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later

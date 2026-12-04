@@ -4691,17 +4691,6 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     assert_eq!(completion["output"], "Checklist applied by the worker");
     assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 32);
     assert_effect(&client, &done, &graph);
-    let ungranted = start(&app, "ungranted");
-    let graph = settle(&app, &ungranted, "done");
-    assert!(graph["events"].as_array().unwrap().iter().any(|event| {
-        event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
-            && event["event"]["isError"] == true
-    }));
-    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, 0);
-    let denied_replay = client.query("event.list", json!({
-        "task_id":denied_task,"after_sequence":0,"limit":64,
-    }).as_object(), None, None).unwrap();
-    assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
     let stopped = start(&app, "stop");
     app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
     release.send(()).unwrap();
@@ -4721,7 +4710,21 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     let recovered = settle(&app, &interrupted, "error");
     assert_eq!(recovered["run"]["error"], "The worker stopped after entering the model invocation.");
     assert_effect(&client, &interrupted, &recovered);
-    assert_eq!(calls.load(Ordering::SeqCst), 8);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+    // The ordinary Session can send an additional closing round after a
+    // refused tool. Keep its provider observations out of the restart proof.
+    let ungranted = start(&app, "ungranted");
+    let graph = settle(&app, &ungranted, "done");
+    assert!(graph["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+            && event["event"]["isError"] == true
+    }));
+    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, 0);
+    let denied_replay = client.query("event.list", json!({
+        "task_id":denied_task,"after_sequence":0,"limit":64,
+    }).as_object(), None, None).unwrap();
+    assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
     drop(app);
     replacement.terminate_and_expect_clean_exit();
     drop(provider);

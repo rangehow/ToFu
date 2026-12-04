@@ -273,8 +273,19 @@ fn role_admission_rolls_back_with_final_enqueue_and_replays_after_reopen() {
 #[test]
 fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
     let directory = tempfile::tempdir().unwrap();
-    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let config = || Config::for_data_dir(directory.path().to_path_buf());
     let deadline = || Instant::now() + Duration::from_secs(10);
+    let previous = Backend::start(config()).unwrap();
+    previous.command(
+        "test.previous_schema", "", None, &|session| {
+            session.execute("ALTER TABLE orchestration_runs DROP COLUMN resident_role_cursor", &[])?;
+            session.execute("UPDATE storage_meta SET meta_value='71' WHERE meta_key='schema_version'", &[])?;
+            session.execute("INSERT INTO orchestration_runs(id,user_id,status) VALUES ('old-run',11,'done')", &[])?;
+            Ok(Value::Null)
+        }, deadline(), false, None,
+    ).unwrap();
+    previous.close();
+    let backend = Backend::start(config()).unwrap();
     let issue = |name: &str, receipt: &str, value: Value| {
         let spec = &registry()[name];
         let scope = value.as_object().unwrap();
@@ -287,6 +298,7 @@ fn role_chain_handoff_rolls_back_after_successor_birth_and_replays_once() {
     let view = |name: &str, value: Value| {
         backend.query(|session| (registry()[name].handler)(session, value.as_object().unwrap()), deadline()).unwrap()
     };
+    assert_eq!(view("orchestration.run.get", json!({"user_id":11,"run_id":"old-run"}))["status"], "done");
     let alter = |sql: &str| backend.command(
         "test.setup", "", None, &|session| {
             session.execute(sql, &[])?;

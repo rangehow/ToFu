@@ -24,6 +24,7 @@ struct RoleProgress {
     run_id: String,
     step: Value,
     model_route: Value,
+    checklist: bool,
 }
 
 struct HeadlessState {
@@ -93,11 +94,13 @@ impl HeadlessTaskStore {
         run_id: &str,
         step: &Value,
         model_route: &Value,
+        checklist: bool,
     ) -> Self {
         self.role_progress = Some(RoleProgress {
             run_id: run_id.to_owned(),
             step: step.clone(),
             model_route: model_route.clone(),
+            checklist,
         });
         self
     }
@@ -211,7 +214,7 @@ impl DurableStore for HeadlessTaskStore {
                         &role.model_route,
                     )
                     .into_iter()
-                    .filter(|item| item["type"] != "step_tool_event")
+                    .filter(|item| role.checklist || item["type"] != "step_tool_event")
                     .collect::<Vec<_>>();
                     json!({"sequence":row["sequence"],"event":row["event"],"projected":projected})
                 })

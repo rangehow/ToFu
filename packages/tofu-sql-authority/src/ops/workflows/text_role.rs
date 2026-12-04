@@ -31,7 +31,7 @@ fn matches_job(task_id: &str, job: &Value) -> bool {
         return false;
     }
     match chain::task_identity(task_id) {
-        Some((_, index)) => (job["taskKind"] == chain::JOB_KIND || job["taskKind"] == chain::FIRST_EDGE_JOB_KIND)
+        Some((_, index)) => matches!(job["taskKind"].as_str(), Some(chain::JOB_KIND | chain::FIRST_EDGE_JOB_KIND | chain::CHECKLIST_JOB_KIND))
             && payload["contract"] == chain::JOB_CONTRACT && payload["stepIndex"] == index,
         None => job["taskKind"] == TASK_KIND && payload["contract"] == CONTRACT,
     }
@@ -55,7 +55,7 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
         .as_object()
         .filter(|fields| fields.len() == 6 && match fields.get("version").and_then(Value::as_u64) {
             Some(1) => true,
-            Some(2 | 3) => sqlite,
+            Some(2 | 3 | 4) => sqlite,
             _ => false,
         })
     else {
@@ -81,6 +81,7 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
     let cursor = match fields["version"].as_u64() {
         Some(2) => Some(Cursor::new(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid linear role chain"))?),
         Some(3) => Some(Cursor::first_edge(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid first-edge role chain"))?),
+        Some(4) => Some(Cursor::with_checklist(definition).ok_or_else(|| crate::error::StorageError::protocol("Invalid checklist role chain"))?),
         _ => None,
     };
     let mut roles = nodes.iter().filter(|node| node["type"] == "role");
@@ -88,11 +89,11 @@ pub(super) fn prepare<'a>(value: &'a Value, tenant: &str, sqlite: bool) -> OpRes
         let role = roles.next()?;
         roles.next().is_none().then(|| role["id"].as_str()).flatten()
     });
-    let invocation = require_invocation(fields, nodes, expected)?;
+    let invocation = require_invocation(fields, nodes, expected, cursor.as_ref().is_some_and(Cursor::uses_checklist))?;
     Ok(Prepared { definition, events, cursor, invocation })
 }
 
-fn require_invocation<'a>(fields: &'a Payload, nodes: &[Value], expected: Option<&str>) -> OpResult<Invocation<'a>> {
+fn require_invocation<'a>(fields: &'a Payload, nodes: &[Value], expected: Option<&str>, checklist: bool) -> OpResult<Invocation<'a>> {
     let node_id = required_text(fields, "node_id", 200)?;
     let model = required_text(fields, "model", 256)?;
     let Some(messages) = fields.get("messages").and_then(Value::as_array).filter(|messages| {
@@ -105,7 +106,7 @@ fn require_invocation<'a>(fields: &'a Payload, nodes: &[Value], expected: Option
         return protocol("Orchestration text role requires a plain-text child invocation");
     };
     if expected != Some(node_id.as_str())
-        || !nodes.iter().any(|node| node["id"] == node_id && chain::role_model(node) == Some(model.as_str()))
+        || !nodes.iter().any(|node| node["id"] == node_id && chain::authorized_role_model(node, checklist) == Some(model.as_str()))
     {
         return protocol("Orchestration text role differs from the saved definition");
     }
@@ -480,7 +481,7 @@ fn finish_chain(
         let Some(nodes) = definition["nodes"].as_array() else {
             return protocol("Orchestration successor definition is missing");
         };
-        let invocation = require_invocation(fields, nodes, cursor.next_node_id())?;
+        let invocation = require_invocation(fields, nodes, cursor.next_node_id(), cursor.uses_checklist())?;
         cursor.advance().ok_or_else(|| crate::error::StorageError::protocol("Missing successor cursor"))?;
         next = stage_invocation(session, run_id, owner, now, &invocation, Some(&cursor))?;
         write_cursor(session, run_id, owner, &cursor)?;
@@ -565,7 +566,8 @@ pub(super) fn progress(session: &Session<'_>, run_id: &str, owner: i64, tenant: 
         return fail("database_conflict", "Orchestration role is no longer running");
     }
     let (task_id, checkpoint) = publication(session, run_id, owner, tenant, body, true)?;
-    if checkpoint["status"] != "running" || read_cursor(session, run_id, owner)?.is_some_and(|cursor| !cursor.entered) {
+    let cursor = read_cursor(session, run_id, owner)?;
+    if checkpoint["status"] != "running" || cursor.as_ref().is_some_and(|cursor| !cursor.entered) {
         return fail("database_conflict", "Orchestration role no longer accepts progress");
     }
     let node_id = &checkpoint["metadata"]["orchestrationTextRole"]["nodeId"];
@@ -598,7 +600,7 @@ pub(super) fn progress(session: &Session<'_>, run_id: &str, owner: i64, tenant: 
         if event["taskId"] != task_id
             || event["seq"] != sequence
             || sequence > frontier
-            || !valid_projection(event, kind, node_id, projected)
+            || !valid_projection(event, kind, node_id, projected, cursor.as_ref().is_some_and(Cursor::uses_checklist))
         {
             return protocol("Orchestration role progress differs from its task event");
         }
@@ -626,7 +628,7 @@ pub(super) fn progress(session: &Session<'_>, run_id: &str, owner: i64, tenant: 
     Ok(json!({"results":frames}))
 }
 
-fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value]) -> bool {
+fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Value], checklist: bool) -> bool {
     if projected.iter().any(|projection| projection["node_id"] != *node_id) {
         return false;
     }
@@ -646,6 +648,9 @@ fn valid_projection(event: &Value, kind: &str, node_id: &Value, projected: &[Val
                 (row["type"] == "step_delta" && row["chunk"] == event[field]).then_some(field)
             });
             fields.map(Some).eq(mirrored)
+        }
+        kind if checklist && chain::is_role_tool_projection(kind) => {
+            matches!(projected, [row] if row["type"] == "step_tool_event" && row["event"] == *event)
         }
         _ => projected.is_empty(),
     }

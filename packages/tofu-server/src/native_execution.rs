@@ -640,6 +640,12 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
+    fn supports_durable_orchestration_checklist_role(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-checklist-role-chain", Some("ownerScopedOrchestrationChecklistRole"),
+        )
+    }
+
     fn compact_idle_conversation(
         &self,
         owner: i64,

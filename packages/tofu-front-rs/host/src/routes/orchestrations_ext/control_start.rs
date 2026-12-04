@@ -4,7 +4,8 @@ use super::*;
 use crate::routes::optional_str;
 use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
 use tofu_orchestration::engine_runtime::{
-    execute_control_flow, plan_text_role_chain, plan_text_role_flow, ControlFlowRunError,
+    execute_control_flow, plan_text_role_chain, plan_text_role_chain_with_tools,
+    plan_text_role_flow, ControlFlowRunError,
 };
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
@@ -84,6 +85,12 @@ pub(super) async fn handle(
                     plan_text_role_chain(&definition, &input).ok()
                         .filter(|chain| chain.has_branches() || chain.node_ids().len() > 1)
                         .map(RolePlan::Chain)
+                        .or_else(|| {
+                            use tofu_contracts::orchestration_role_chain::{permits_checklist_tools, Cursor};
+                            plan_text_role_chain_with_tools(&definition, &input, permits_checklist_tools)
+                                .ok().filter(|chain| chain.definition.as_object().and_then(Cursor::with_checklist).is_some())
+                                .map(RolePlan::Checklist)
+                        })
                 });
                 if let Some(plan) = plan {
                     if let Some(response) = super::durable_role::start(

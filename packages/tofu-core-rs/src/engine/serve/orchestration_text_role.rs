@@ -5,11 +5,12 @@ use super::*;
 use crate::engine::ports::{ProviderRequest, StreamItem};
 use crate::engine::storage_v2::{read_all_task_events, HeadlessTaskStore};
 use crate::engine::tools::ClientOnlyToolPort;
-use crate::engine::types::ProviderOutcome;
+use crate::engine::types::{EffectClass, ProviderOutcome, ToolRun};
+use std::sync::atomic::AtomicU32;
 use tofu_contracts::orchestration_role_chain as chain;
 use tofu_orchestration::engine_runtime::{
-    execution_finish_plan, plan_text_role_chain, plan_text_role_flow, role_step_complete,
-    role_step_start, TextRoleChain,
+    execution_finish_plan, plan_text_role_chain, plan_text_role_chain_with_tools,
+    plan_text_role_flow, role_step_complete, role_step_start, TextRoleChain,
 };
 use tofu_orchestration::lifecycle::classify_terminal_outcome;
 use tofu_orchestration::runtime_state::append_role_context;
@@ -18,6 +19,7 @@ use tofu_orchestration::usage_accounting::{accumulate_usage_into, project_child_
 pub(super) const KIND: &str = "orchestration-text-role";
 pub(super) const CHAIN_KIND: &str = chain::JOB_KIND;
 pub(super) const FIRST_EDGE_KIND: &str = chain::FIRST_EDGE_JOB_KIND;
+pub(super) const CHECKLIST_KIND: &str = chain::CHECKLIST_JOB_KIND;
 const CONTRACT: &str = "tofu.orchestration-text-role-job/v1";
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) {
@@ -29,9 +31,13 @@ pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &Wo
 fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> Result<(), String> {
     let payload = &job["payload"];
     let chain_identity = chain::task_identity(task_id);
+    let checklist_role = job["taskKind"] == CHECKLIST_KIND;
     let (run_id, index, contract) = if let Some((run_id, index)) = chain_identity {
         if payload["stepIndex"] != index
-            || !matches!(job["taskKind"].as_str(), Some(CHAIN_KIND | FIRST_EDGE_KIND))
+            || !matches!(
+                job["taskKind"].as_str(),
+                Some(CHAIN_KIND | FIRST_EDGE_KIND | CHECKLIST_KIND)
+            )
         {
             return Err("The worker job does not match its accepted orchestration step".into());
         }
@@ -63,8 +69,16 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     )?;
     let input = run["input"].as_str().ok_or("Missing orchestration input")?;
     let (role_chain, prior) = if chain_identity.is_some() {
-        let planned = plan_text_role_chain(&run["definition"], input)
-            .map_err(|error| format!("Could not recover the accepted role chain: {error:?}"))?;
+        let planned = if checklist_role {
+            plan_text_role_chain_with_tools(
+                &run["definition"],
+                input,
+                chain::permits_checklist_tools,
+            )
+        } else {
+            plan_text_role_chain(&run["definition"], input)
+        }
+        .map_err(|error| format!("Could not recover the accepted role chain: {error:?}"))?;
         if planned.has_branches() != (job["taskKind"] == FIRST_EDGE_KIND) {
             return Err("The accepted role chain topology changed".into());
         }
@@ -111,6 +125,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     if node["id"] != *selection {
         return Err("The accepted role changed".into());
     }
+    let has_tool = checklist_role && node["params"]["tools"] == json!([chain::CHECKLIST_TOOL]);
     let get_checkpoint = || {
         query(
             "task_results.replay_get",
@@ -175,7 +190,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             )
         })
         .map_err(|error| error.code)?
-        .with_role_progress(run_id, &step, &model_route);
+        .with_role_progress(run_id, &step, &model_route, checklist_role);
 
         let cancelled = || worker_is_cancelled(&ctx.client, task_id, claim);
         let accepted_status = if role_chain.is_some() {
@@ -183,6 +198,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         } else {
             run["status"] == "pending"
         };
+        let snapshot_matches = response["value"]["messages_snapshot"] == json!(messages);
         if cancelled()? {
             settle_without_invocation(&store, "aborted", "The orchestration was stopped.")?;
         } else if role_chain.is_none() && run["status"] == "running" {
@@ -191,7 +207,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                 "error",
                 "The worker stopped after entering the model invocation.",
             )?;
-        } else if !accepted_status || response["value"]["messages_snapshot"] != json!(messages) {
+        } else if !accepted_status || (!checklist_role && !snapshot_matches) {
             settle_without_invocation(&store, "error", "The accepted model input changed.")?;
         } else {
             let entry = transition(
@@ -209,10 +225,28 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             );
             if cancelled()? {
                 settle_without_invocation(&store, "aborted", "The orchestration was stopped.")?;
+            } else if entry
+                .as_ref()
+                .is_ok_and(|receipt| receipt["entered"] == true)
+                && !snapshot_matches
+            {
+                settle_without_invocation(&store, "error", "The accepted model input changed.")?;
             } else if entry?["entered"] == true {
                 let messages = parse_checkpoint_messages(&response["value"]["messages_snapshot"])
                     .map_err(|error| error.to_string())?;
-                let attempt = Map::from_iter([("tools".to_owned(), json!([]))]);
+                let wire_tools = if has_tool {
+                    let module =
+                        tofu_tools::tool_catalog::static_module_catalog(chain::CHECKLIST_TOOL)
+                            .map_err(|error| error.to_string())?;
+                    let spec = module["TODO_WRITE_TOOL"].clone();
+                    if spec["function"]["name"] != chain::CHECKLIST_TOOL {
+                        return Err("The checklist tool schema is unavailable".into());
+                    }
+                    vec![spec]
+                } else {
+                    Vec::new()
+                };
+                let attempt = Map::from_iter([("tools".to_owned(), json!(wire_tools))]);
                 match build_provider_from_config(ctx, &attempt, model, None, task_id, task_id) {
                     Ok(mut provider) => {
                         provider.retry.max_retries_per_endpoint = 0;
@@ -222,10 +256,29 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                             task_id,
                             claim,
                             inner: &provider,
-                            attempted: AtomicBool::new(false),
+                            last_round: AtomicU32::new(0),
+                            more_rounds: has_tool,
                         };
-                        let tools =
-                            ClientOnlyToolPort::text_only(Arc::clone(&ctx.registry), user, task_id);
+                        let tools: Box<dyn ToolPort + '_> = if has_tool {
+                            Box::new(FencedChecklistTool {
+                                client: &ctx.client,
+                                task_id,
+                                claim,
+                                production: ProductionToolPort::new(
+                                    PathBuf::new(),
+                                    user,
+                                    task_id,
+                                    None,
+                                    None,
+                                ),
+                            })
+                        } else {
+                            Box::new(ClientOnlyToolPort::text_only(
+                                Arc::clone(&ctx.registry),
+                                user,
+                                task_id,
+                            ))
+                        };
                         let config = SessionConfig {
                             task_id: task_id.into(),
                             attempt_id: task_id.into(),
@@ -238,7 +291,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                         };
                         let ports = Ports {
                             provider: &provider,
-                            tools: &tools,
+                            tools: tools.as_ref(),
                             store: &store,
                             sink: &DurableOnly,
                             redactor: ctx.redactor.as_ref(),
@@ -482,14 +535,15 @@ fn worker_is_cancelled(
     Ok(worker_cancellation_requested(&state))
 }
 
-/// The durable entry authorizes one send. Session retries and empty responses
-/// cannot authorize another provider effect, even before the next heartbeat.
+/// Each Session round can enter the provider once under the accepted worker lease.
+/// Replacement workers settle entered roles instead of reopening their Session.
 struct FencedRoleProvider<'a> {
     client: &'a StorageV2Client,
     task_id: &'a str,
     claim: &'a WorkerClaim,
     inner: &'a dyn ProviderPort,
-    attempted: AtomicBool,
+    last_round: AtomicU32,
+    more_rounds: bool,
 }
 
 impl ProviderPort for FencedRoleProvider<'_> {
@@ -509,12 +563,58 @@ impl ProviderPort for FencedRoleProvider<'_> {
             Ok(false) => {}
             Err(detail) => return ProviderOutcome::Internal { detail },
         }
-        if self.attempted.swap(true, Ordering::AcqRel) || request.round != 1 {
+        if request.round == 0
+            || (!self.more_rounds && request.round != 1)
+            || self
+                .last_round
+                .compare_exchange(
+                    request.round - 1,
+                    request.round,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
             return ProviderOutcome::Internal {
                 detail: "The orchestration role already used its model entry.".into(),
             };
         }
         self.inner.stream(request, on_item, cancel)
+    }
+}
+
+/// The authored checklist scope is task-local. The shared Session durably
+/// records its effect intent before calling this existing production tool.
+struct FencedChecklistTool<'a> {
+    client: &'a StorageV2Client,
+    task_id: &'a str,
+    claim: &'a WorkerClaim,
+    production: ProductionToolPort,
+}
+
+impl ToolPort for FencedChecklistTool<'_> {
+    fn effect_class(&self, name: &str) -> EffectClass {
+        if name == chain::CHECKLIST_TOOL {
+            self.production.effect_class(name)
+        } else {
+            EffectClass::ReadOnly
+        }
+    }
+
+    fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        if call.name != chain::CHECKLIST_TOOL {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Tool is outside the accepted role checklist scope.".into(),
+            };
+        }
+        match worker_is_cancelled(self.client, self.task_id, self.claim) {
+            Ok(true) => {
+                cancel.cancel("orchestration_stopped");
+                ToolRun::Cancelled { entered: false }
+            }
+            Ok(false) => self.production.run(call, cancel),
+            Err(reason) => ToolRun::RefusedBeforeEntry { reason },
+        }
     }
 }
 

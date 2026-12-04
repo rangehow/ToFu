@@ -1,0 +1,247 @@
+use super::*;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SRT: &str = "1\n00:00:01,000 --> 00:00:07,000\nFirst <card>.\n\n2\n00:00:07,000 --> 00:00:13,000\nSecond card.\n";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tofu-motion-initial-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spec() -> InitialVideoSpec {
+    InitialVideoSpec {
+        srt: SRT.into(),
+        width: 1080,
+        height: 1440,
+        quality: "standard".into(),
+    }
+}
+
+fn render(job: &InitialVideoAcceptance) -> InitialVideoRender<'_> {
+    InitialVideoRender {
+        workdir: &job.workdir,
+        tenant_id: 11,
+        owner_user_id: 23,
+        hyperframes: Path::new("hyperframes"),
+        ffmpeg: Path::new("ffmpeg"),
+        ffprobe: Path::new("ffprobe"),
+    }
+}
+
+fn mock_codec(command: &mut Command) -> io::Result<Output> {
+    let mut stdout = Vec::new();
+    let out = Path::new(command.get_args().last().unwrap());
+    match command.get_program().to_str().unwrap() {
+        "hyperframes" => {
+            let html = fs::read_to_string(command.get_current_dir().unwrap().join("index.html"))?;
+            assert!(!html.contains("<card>"));
+            assert!(command
+                .get_current_dir()
+                .unwrap()
+                .join("assets")
+                .join(GSAP_NAME)
+                .is_file());
+            write_new(out, b"mock scene video")?;
+        }
+        "ffmpeg" => {
+            assert!(command.get_args().any(|arg| arg == "-filter_complex"));
+            write_new(out, b"mock combined video")?;
+        }
+        "ffprobe" => {
+            require_file(out)?;
+            let duration = if out.ends_with("final_silent.mp4") {
+                "12.000"
+            } else {
+                "6.000"
+            };
+            stdout = serde_json::to_vec(&json!({
+                "streams":[{"codec_type":"video","codec_name":"h264","width":1080,"height":1440,
+                    "avg_frame_rate":"30/1","r_frame_rate":"30/1","duration":duration}],
+                "format":{"duration":duration}
+            }))?;
+        }
+        _ => panic!("unexpected subprocess {command:?}"),
+    }
+    Ok(Output {
+        status: ExitStatus::from_raw(0),
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+#[test]
+fn concurrent_admission_assigns_one_owned_job_and_rejects_invalid_input() {
+    let root = Scratch::new();
+    let original = spec();
+    let accept = || accept_initial_video(&root.0, 11, 23, &original).unwrap();
+    let (one, two) = std::thread::scope(|scope| {
+        let first = scope.spawn(accept);
+        (accept(), first.join().unwrap())
+    });
+    assert_eq!(one.task_id, two.task_id);
+    assert_ne!(one.deduped, two.deduped);
+    assert_eq!(
+        job_manifest(&one.workdir, 11, 23).unwrap()["state"],
+        "queued"
+    );
+    assert!(job_manifest(&one.workdir, 12, 23).is_err());
+    assert_ne!(
+        accept_initial_video(&root.0, 12, 23, &original)
+            .unwrap()
+            .task_id,
+        one.task_id
+    );
+    assert_ne!(
+        accept_initial_video(&root.0, 11, 24, &original)
+            .unwrap()
+            .task_id,
+        one.task_id
+    );
+    let mut malformed = spec();
+    malformed.srt.push_str("\n\n3\nnot a timestamp\ninvalid");
+    assert_eq!(
+        accept_initial_video(&root.0, 11, 23, &malformed)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn abandoned_attempt_resumes_same_id_and_publishes_verified_movie_once() {
+    let root = Scratch::new();
+    let job = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    let held = lock(&job.workdir.join(".initial-worker.lock"), true).unwrap();
+    let mut manifest = job_manifest(&job.workdir, 11, 23).unwrap();
+    manifest["state"] = json!("running");
+    replace_manifest(&job.workdir, &manifest).unwrap();
+    let stage = directory(&job.workdir, STAGE).unwrap();
+    write_new(&stage.join("interrupted-render"), b"partial").unwrap();
+    let error = render_initial_video(
+        &render(&job),
+        &mut |_| panic!("active job started twice"),
+        || false,
+        || true,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(held);
+
+    let retry = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    assert!(retry.deduped && !retry.terminal);
+    assert_eq!(retry.task_id, job.task_id);
+    let result = render_initial_video(&render(&retry), &mut mock_codec, || false, || true).unwrap();
+    assert_eq!(result.path, retry.workdir.join("final.mp4"));
+    assert_eq!(result.duration, 12.0);
+    assert_eq!(result.scenes, 2);
+    assert_eq!(fs::read(&result.path).unwrap(), b"mock combined video");
+    assert!(fs::read_to_string(retry.workdir.join("final.srt"))
+        .unwrap()
+        .contains("00:00:00,000"));
+    assert!(!stage.exists());
+    assert!(!scene_publication::is_pending(&retry.workdir).unwrap());
+    assert_eq!(
+        job_manifest(&retry.workdir, 11, 23).unwrap()["state"],
+        "done"
+    );
+    let done = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    assert!(done.deduped && done.terminal);
+    assert_eq!(done.task_id, job.task_id);
+    assert_eq!(
+        render_initial_video(
+            &render(&done),
+            &mut |_| panic!("completed film re-rendered"),
+            || false,
+            || true
+        )
+        .unwrap()
+        .path,
+        result.path
+    );
+}
+
+#[test]
+fn render_failure_and_denied_commit_never_expose_a_finished_film() {
+    let root = Scratch::new();
+    let failed = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    let mut failure = |_: &mut Command| Err(io::Error::other("codec fixture failed"));
+    let retry = render_initial_video(&render(&failed), &mut failure, || false, || true);
+    assert!(retry.is_err());
+    assert_eq!(
+        job_manifest(&failed.workdir, 11, 23).unwrap()["state"],
+        "failed"
+    );
+    assert!(!failed.workdir.join("final.mp4").exists());
+    assert!(!failed.workdir.join(STAGE).exists());
+
+    let mut another = spec();
+    another.quality = "draft".into();
+    let aborted = accept_initial_video(&root.0, 11, 23, &another).unwrap();
+    let error =
+        render_initial_video(&render(&aborted), &mut mock_codec, || false, || false).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(
+        job_manifest(&aborted.workdir, 11, 23).unwrap()["state"],
+        "aborted"
+    );
+    assert!(!aborted.workdir.join("final.mp4").exists());
+    assert!(!aborted.workdir.join(STAGE).exists());
+}
+
+#[test]
+fn durable_publication_recovers_without_rendering_again() {
+    let root = Scratch::new();
+    let job = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    let destination = job.workdir.join("scenes/scene-002");
+    let obstructed = job.workdir.join("obstructed-scene");
+    let result = render_initial_video(
+        &render(&job),
+        &mut mock_codec,
+        || false,
+        || {
+            fs::rename(&destination, &obstructed).unwrap();
+            true
+        },
+    );
+    assert!(result.is_err());
+    assert!(scene_publication::is_pending(&job.workdir).unwrap());
+    assert_eq!(
+        job_manifest(&job.workdir, 11, 23).unwrap()["state"],
+        "running"
+    );
+    assert!(!job.workdir.join("final.mp4").exists());
+
+    fs::rename(&obstructed, &destination).unwrap();
+    let retry = accept_initial_video(&root.0, 11, 23, &spec()).unwrap();
+    assert_eq!(retry.task_id, job.task_id);
+    let result = render_initial_video(
+        &render(&retry),
+        &mut |_| panic!("durable publication unexpectedly rendered"),
+        || false,
+        || panic!("durable publication is already committed"),
+    )
+    .unwrap();
+    assert_eq!(fs::read(result.path).unwrap(), b"mock combined video");
+    assert!(!scene_publication::is_pending(&job.workdir).unwrap());
+    assert_eq!(job_manifest(&job.workdir, 11, 23).unwrap()["state"], "done");
+}

@@ -2823,6 +2823,43 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     drop(client);
     let db = IsolatedTofuDb::open_or_init(db.shutdown());
     let client = db.client();
+    client
+        .command(
+            "orchestration.run.create",
+            json!({"user_id":OWNER_ID,"run_id":"legacy","definition":{"name":"Legacy"}})
+                .as_object(),
+            Some("legacy-run"),
+            None,
+        )
+        .unwrap();
+    let retired = client
+        .command(
+            "orchestration.run.retire_interrupted",
+            json!({"user_id":OWNER_ID}).as_object(),
+            Some("boot-role-retire"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(retired["retired"], 1);
+    assert_eq!(retired["candidates"][0]["run_id"], "legacy");
+    let retired_all = client
+        .command(
+            "orchestration.run.retire_interrupted_all",
+            json!({"user_id":OWNER_ID}).as_object(),
+            Some("boot-role-retire-all"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(retired_all["retired"], 0);
+    let recovered = client
+        .command(
+            "task_results.recover_running",
+            json!({"user_id":OWNER_ID}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(recovered["recovered"], json!([]));
     let receipt = accept(&client, &begin).unwrap();
     assert_eq!(
         receipt,
@@ -2876,6 +2913,39 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     assert_eq!(replay.as_array().unwrap().len(), 1);
     assert_eq!(replay[0]["event"]["type"], "start");
 
+    let append = |storage: &StorageV2Client,
+                  sequence: u64,
+                  event_type: &str,
+                  claim: Option<&Value>| {
+        let mut body = json!({
+            "task_id":task_id,"sequence":sequence,"event":{"type":event_type,"detail":"Fixture"},
+        });
+        if let Some(claim) = claim {
+            body["worker_claim"] = claim.clone();
+        }
+        storage
+            .command("event.append", body.as_object(), None, None)
+            .unwrap()
+    };
+    assert_eq!(
+        append(&client, 2, "phase", None)["rejected"],
+        "worker_claim_stale"
+    );
+    let unclaimed_batch = client
+        .command(
+            "event.append_batch",
+            json!({
+                "events":[{"task_id":task_id,"sequence":2,"event":{"type":"phase"}}],
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        unclaimed_batch["results"][0]["rejected"],
+        "worker_claim_stale"
+    );
     let kind = &["orchestration-text-role"];
     assert_eq!(read_worker_job(&client, task_id)["status"], "queued");
     let claimed = claim_next_worker_job(
@@ -2901,7 +2971,95 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     )
     .unwrap();
     assert!(next.is_null(), "{next}");
+    let stale = json!({"worker_id":"role-worker","fencing_token":claimed["fencingToken"]});
+    client.close();
+    drop(client);
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    let client = db.client();
+    let taken_over = claim_next_worker_job(
+        &client,
+        "replacement-worker",
+        kind,
+        now_unix_ms(),
+        60_000,
+        "claim-replacement",
+    )
+    .unwrap();
+    assert_eq!(taken_over["taskId"], task_id);
+    assert!(taken_over["fencingToken"].as_u64() > stale["fencing_token"].as_u64());
+    let active =
+        json!({"worker_id":"replacement-worker","fencing_token":taken_over["fencingToken"]});
+    assert_eq!(
+        append(&client, 2, "phase", Some(&stale))["rejected"],
+        "worker_claim_stale"
+    );
+    use tofu_core_rs::engine::ports::DurableStore;
+    use tofu_core_rs::engine::storage_v2::HeadlessTaskStore;
 
+    let store = HeadlessTaskStore::new(
+        client.clone(),
+        OWNER_ID,
+        task_id,
+        result["value"].clone(),
+        1,
+    )
+    .unwrap()
+    .with_worker_claim(
+        WorkerClaim::from_job_document(&taken_over, "replacement-worker").unwrap(),
+        2,
+    )
+    .unwrap();
+    store
+        .record_events(&[json!({"type":"phase","detail":"Fixture"})])
+        .unwrap();
+    assert_eq!(
+        append(&client, 3, "done", Some(&active))["rejected"],
+        "orchestration_role_checkpoint_required"
+    );
+
+    let mut checkpoint = result["value"].clone();
+    checkpoint["status"] = json!("done");
+    checkpoint["content"] = json!("Settled role");
+    checkpoint["completed_at"] = json!(now_unix_ms());
+    let settle = |id, sequence, proof: &Value| {
+        client.command("task_results.checkpoint", json!({
+            "key":task_id,"user_id":OWNER_ID,"expected_version":1,
+            "guard_contract":"tofu.task-results.checkpoint.guard/v1",
+            "worker_claim":proof,"value":checkpoint,
+            "headless_event":{"seq":sequence,"type":"done","taskId":task_id,"content":"Settled role"}
+        }).as_object(), Some(id), None)
+    };
+    assert!(settle("stale-settlement", 3, &stale).is_err());
+    // Sequence 2 already contains a phase event, so the result update and
+    // failed terminal append must roll back together.
+    assert!(settle("collision-settlement", 2, &active).is_err());
+    let read_checkpoint = || {
+        client.query("task_results.replay_get", json!({
+        "key":task_id,"user_id":OWNER_ID,"include_terminal_payload":true,"include_metadata":true,
+    }).as_object(), None, None).unwrap()
+    };
+    let rolled_back = read_checkpoint();
+    assert_eq!(rolled_back["version"], 1);
+    assert_eq!(rolled_back["status"], "running");
+    let terminal = settle("terminal-settlement", 3, &active).unwrap();
+    assert_eq!(terminal["version"], 2);
+    assert_eq!(settle("terminal-settlement", 3, &active).unwrap(), terminal);
+    assert!(settle("terminal-settlement", 4, &active).is_err());
+    assert_eq!(read_checkpoint()["status"], "done");
+    assert_eq!(read_checkpoint()["content"], "Settled role");
+    let replay = client
+        .query(
+            "event.list",
+            json!({
+                "task_id":task_id,"after_sequence":0,"limit":5,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(replay.as_array().unwrap().len(), 3);
+    assert_eq!(replay[2]["event"]["type"], "done");
     db.shutdown();
     fs::remove_dir_all(root).unwrap();
 }

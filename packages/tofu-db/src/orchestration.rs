@@ -1529,7 +1529,10 @@ fn retire_owner(
         let Some((c, s)) = read_run(database, tx, &index.id, index.owner, label)? else {
             return Err(invalid_data("run index target missing"));
         };
-        if !is_terminal(&s.status) && !durable_human_wait(database, tx, &c, &s)? {
+        if !is_terminal(&s.status)
+            && !durable_human_wait(database, tx, &c, &s)?
+            && !text_role::has_resident_work(database, tx, &c)?
+        {
             targets.push((c, s));
             if targets.len() > MAX_ORCHESTRATION_MAINTENANCE_ROWS {
                 return Err(crate::resource_exhaustion::domain_bound(
@@ -1585,7 +1588,9 @@ fn retire_all(
         if is_terminal(&s.status) {
             return Err(invalid_data("active run index points to terminal state"));
         }
-        if durable_human_wait(database, tx, &c, &s)? {
+        if durable_human_wait(database, tx, &c, &s)?
+            || text_role::has_resident_work(database, tx, &c)?
+        {
             continue;
         }
         retire_one(database, tx, &c, s, error.clone(), request.now_ms, true)?;

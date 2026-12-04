@@ -90,9 +90,30 @@ fn execute_fenced_indexed_append(
     require_attempts_live: &[String],
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
 ) -> io::Result<Vec<u8>> {
+    if crate::orchestration::text_role::is_task_id(&request.task_id) {
+        let reserved_type = matches!(request.event_type.as_str(), "start" | "done" | "error" | "aborted");
+        let denied = if reserved_type {
+            Some("orchestration_role_checkpoint_required")
+        } else {
+            match crate::worker_job::require_orchestration_role_claim(
+                database, transaction, &request.task_id, worker_claim, false,
+            ) {
+                Ok(_) => None,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some("worker_claim_stale"),
+                Err(error) => return Err(error),
+            }
+        };
+        if let Some(reason) = denied {
+            return serde_json::to_vec(&json!({"inserted": false, "rejected": reason,
+                "task_id": request.task_id, "sequence": request.application_sequence}))
+                .map_err(|_| invalid_input("role event rejection cannot be encoded"));
+        }
+    }
     let worker_root =
         crate::task_result::worker_root_for_event_stream(database, transaction, &request.task_id)?;
-    if worker_root.is_some() || worker_claim.is_some() {
+    if !crate::orchestration::text_role::is_task_id(&request.task_id)
+        && (worker_root.is_some() || worker_claim.is_some())
+    {
         let root = worker_root.as_deref().unwrap_or(&request.task_id);
         let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or("");
         let starts_effect =
@@ -1995,7 +2016,8 @@ impl TransactionIr {
                     ..
                 } => {
                     if let Some(event) = headless_event {
-                        if !*guarded || *require_parent || worker_claim.is_some()
+                        let role = crate::orchestration::text_role::is_task_id(task_id);
+                        if !*guarded || *require_parent || worker_claim.is_some() != role
                             || event.task_id != *task_id || !event.require_attempts_live.is_empty()
                             || event.worker_claim.is_some()
                             || !matches!(event.event_type.as_str(), "start" | "done" | "error" | "aborted")
@@ -8620,19 +8642,20 @@ fn prepare_transaction_ir_mode(
                     let result: Value = serde_json::from_slice(&checkpoint)
                         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task checkpoint receipt"))?;
                     if result["owned"] == true {
-                        let appended = execute_fenced_indexed_append(
-                            database,
-                            &mut transaction,
-                            &crate::indexed_stream::AppendRequest {
-                                task_id: event.task_id.clone(),
-                                application_sequence: event.application_sequence,
-                                event_type: event.event_type.clone(),
-                                payload_json: event.payload_json.clone(),
-                                created_at_ms: event.created_at_ms,
-                            },
-                            &[],
-                            None,
-                        )?;
+                        let append = crate::indexed_stream::AppendRequest {
+                            task_id: event.task_id.clone(),
+                            application_sequence: event.application_sequence,
+                            event_type: event.event_type.clone(),
+                            payload_json: event.payload_json.clone(),
+                            created_at_ms: event.created_at_ms,
+                        };
+                        let appended = if crate::orchestration::text_role::is_task_id(task_id) {
+                            // The guarded checkpoint already checked this exact worker lease and
+                            // terminal task binding in the same transaction.
+                            crate::indexed_stream::append(database, &mut transaction, &append)?
+                        } else {
+                            execute_fenced_indexed_append(database, &mut transaction, &append, &[], None)?
+                        };
                         let appended: Value = serde_json::from_slice(&appended)
                             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task event receipt"))?;
                         if appended.get("rejected").is_some() {
@@ -9422,6 +9445,7 @@ fn prepare_transaction_ir_mode(
                 let mut fenced = items.iter().any(|item| {
                     !item.require_attempts_live.is_empty()
                         || item.task_id.starts_with("conversation-attempt:")
+                        || crate::orchestration::text_role::is_task_id(&item.task_id)
                         || item.worker_claim.is_some()
                 });
                 if !fenced {

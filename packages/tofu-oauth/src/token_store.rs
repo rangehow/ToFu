@@ -115,6 +115,9 @@ pub fn read_owned_codex_record(
 }
 
 pub fn codex_snapshot_expiry(stored: &Value, token: &Value) -> Option<f64> {
+    if !stored["access_invalidated_at"].is_null() {
+        return Some(0.0);
+    }
     let jwt_expiry = decode_jwt_exp(token["access_token"].as_str()?);
     let stored_expiry = safe_expiry_f64(stored.get("expire").or_else(|| stored.get("expires_at")));
     Some(match (stored_expiry > 0.0, jwt_expiry) {

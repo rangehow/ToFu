@@ -197,7 +197,11 @@ impl Route {
             .collect()
     }
 
-    async fn reject_generation(&self, store: &RouteStore) -> Option<()> {
+    async fn reject_generation(&self, store: &RouteStore, config: &Path) -> Option<()> {
+        if let Credential::Legacy { bearer_digest } = &self.source {
+            return refresh::invalidate_bearer(config, self.owner, &self.tenant, bearer_digest)
+                .await;
+        }
         let Credential::Account {
             account,
             generation,
@@ -289,14 +293,14 @@ impl Route {
         let owner = self.owner;
         let endpoint = self.endpoint.clone();
         let authorization_store = store.clone();
-        let config = config.to_path_buf();
+        let authorization_config = config.to_path_buf();
         let route = Arc::new(self);
         let held_route = Arc::clone(&route);
         let authorize: AuthorizeCodexHeaders = Arc::new(move || {
             let (route, store, config) = (
                 held_route.clone(),
                 authorization_store.clone(),
-                config.clone(),
+                authorization_config.clone(),
             );
             Box::pin(async move { route.authorize(&store, &config).await })
         });
@@ -310,7 +314,7 @@ impl Route {
             .await;
         match reply {
             Err(StatusCode::UNAUTHORIZED) => {
-                route.reject_generation(store).await;
+                route.reject_generation(store, config).await;
                 Err(StatusCode::SERVICE_UNAVAILABLE)
             }
             reply => completed_text(reply?).ok_or(StatusCode::BAD_GATEWAY),
@@ -887,6 +891,51 @@ mod tests {
         assert_eq!(updated["refresh_token"], "rotated");
         assert!(updated["expire"].as_f64().unwrap() > now_seconds());
 
+        let rejected_digest = bearer_digest(
+            &read_legacy_codex_login(config.path(), 7, "team", None, now_seconds(), None).unwrap(),
+        )
+        .unwrap();
+        let mut replacement = updated.clone();
+        replacement["access_token"] = json!(format!("{TOKEN}-new-login"));
+        write_private_file(&local_token, &replacement);
+        assert_eq!(
+            refresh::invalidate_bearer(config.path(), 7, "team", &rejected_digest).await,
+            Some(())
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&local_token).unwrap()).unwrap(),
+            replacement
+        );
+        write_private_file(&local_token, &updated);
+
+        let rejected_bearer: SharedTaskExecutionPort =
+            Arc::new(Execution(Err(StatusCode::UNAUTHORIZED)));
+        assert_eq!(
+            select()
+                .await
+                .complete(&store, config.path(), Some(&rejected_bearer), &messages)
+                .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let mut invalidated_bearer: Value =
+            serde_json::from_slice(&std::fs::read(&local_token).unwrap()).unwrap();
+        assert!(invalidated_bearer["access_invalidated_at"].is_number());
+        assert_eq!(invalidated_bearer["refresh_token"], "rotated");
+        assert!(
+            read_legacy_codex_login(config.path(), 7, "team", None, now_seconds(), None).is_none()
+        );
+        invalidated_bearer["refresh_token"] = json!("old + token%");
+        write_private_file(&local_token, &invalidated_bearer);
+        assert_eq!(
+            select()
+                .await
+                .complete(&store, config.path(), Some(&refreshed), &messages)
+                .await,
+            Ok("suggestion".into())
+        );
+        let renewed: Value = serde_json::from_slice(&std::fs::read(&local_token).unwrap()).unwrap();
+        assert!(renewed["access_invalidated_at"].is_null());
+
         write_private_file(&local_token, &expired);
         let rejected = make_refresh(None, true);
         assert_eq!(
@@ -911,6 +960,6 @@ mod tests {
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
         assert!(!local_token.exists());
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

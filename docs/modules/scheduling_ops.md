@@ -670,8 +670,10 @@ he checks items off himself.
   Concurrent callers reuse the persisted refresh result. Before writeback the
   route checks that the original record still exists and has not changed.
   Terminal exchange rejection clears only that generation's refresh token.
-  Desktop references, CLI-managed refresh and file mutation on inference
-  HTTP 401 require separate lifecycle integration.
+  A model HTTP 401 invalidates the exact rejected service-owned file bearer.
+  An existing refresh token can recover the login on a later request, and an
+  intervening replacement survives the older rejection. Desktop references
+  and CLI-managed refresh require separate lifecycle integration.
   The route returns a rate-limit error if the
   provider declines the optional call. Failed calls and incomplete Responses
   preserve the goal record. A concurrent item edit is retained by

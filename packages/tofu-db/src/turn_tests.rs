@@ -3768,6 +3768,7 @@ mod event_evidence_witness_tests {
 
     fn resume_tail_request(operation: &str) -> AttemptCreateRequest {
         AttemptCreateRequest {
+            attended_dispatch: None,
             conversation_id: "resume-tail".to_owned(),
             turn_id: "target".to_owned(),
             attempt_id: "resumed-attempt".to_owned(),
@@ -4244,6 +4245,7 @@ mod event_evidence_witness_tests {
                 "content": "", "thinking": "", "segments": [], "keptToolRounds": kept_boundary,
             });
             let request = AttemptCreateRequest {
+                attended_dispatch: None,
                 conversation_id: "resume-shorthand".to_owned(),
                 turn_id: "target".to_owned(),
                 attempt_id: "resumed-attempt".to_owned(),

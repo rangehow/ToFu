@@ -599,6 +599,11 @@ idle-only rewrite; while their task runs the same request schedules the
 working-view marker (`protection: null`) instead of returning 409, and a
 withdrawn request is never applied by a later model call. The storage authority
 checks the project binding again inside the canonical compaction transaction.
+When that command carries a `manual_archive` result, it finalizes the root
+archive identified by the summary marker in the same transaction. The pending
+archive must belong to the same conversation and record the expected source
+revision. Completion requires a verified summary receipt and its post view.
+A rejected or stale rewrite leaves the pending archive available for recovery.
 No idle fresh-context endpoint or
 implicit rebind is provided; see
 [CONTEXT_COMPACTION.md](../CONTEXT_COMPACTION.md#coordinator-context-lifecycle).
@@ -1070,6 +1075,15 @@ URLs, preserves live projection data for replay, and omits the provider-only
 fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
+
+The browser can regenerate an ordinary text reply at the end of its lane
+through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
+existing Turn keeps its identity. The storage authority checks both the
+observed conversation revision and the supplied projection revision, applies
+the Stop fence, and atomically binds the new Attempt to a durable worker job.
+The worker rebuilds the prompt from the original input Turn. Repeated command
+IDs return the original Attempt. Input editing, discarding
+later Turns and specialized recovery keep their separate admission rules.
 
 ### 2.16 Content-addressed Paper report start
 

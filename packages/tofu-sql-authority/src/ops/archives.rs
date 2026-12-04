@@ -387,6 +387,56 @@ pub(crate) fn resume_selection_inputs(session: &Session<'_>, conversation_id: &s
     }
 }
 
+pub(super) fn finish_manual_compaction(
+    session: &Session<'_>,
+    user_id: i64,
+    conversation_id: &str,
+    archive_id: &str,
+    source_revision: i64,
+    archive: &Value,
+) -> OpResult<()> {
+    let Some(mut payload) = archive.as_object().cloned() else {
+        return protocol("Invalid manual archive result");
+    };
+    let receipt = &archive["receipt"];
+    if receipt["status"] != "completed"
+        || receipt["trigger"] != "manual"
+        || receipt["summary"]["complete"] != true
+        || receipt["summary"]["accepted"] != true
+    {
+        return protocol("Manual archive needs a complete accepted receipt");
+    }
+    if text(&payload, "summary", 200_000)?.trim().is_empty() {
+        return protocol("Invalid manual archive summary");
+    }
+    let Some(post) = archive["post_messages"].as_array().filter(|messages| !messages.is_empty()) else {
+        return protocol("Manual archive needs its post-compaction view");
+    };
+    let unavailable = "Manual archive does not match the pending conversation revision";
+    let Some(row) = session.fetch_one_for_update(
+        "SELECT trigger,receipt_json FROM storage_compaction_archives \
+         WHERE archive_id=? AND user_id=? AND conversation_id=? AND archive_scope=''",
+        &params![archive_id, user_id, conversation_id],
+    )? else {
+        return fail("database_conflict", unavailable);
+    };
+    let pending = decoded_receipt(&row)?;
+    if row.text("trigger") != "manual"
+        || pending.get("status").and_then(Value::as_str) != Some("pending")
+        || pending.get("sourceConversationRevision").and_then(Value::as_i64) != Some(source_revision)
+    {
+        return fail("database_conflict", unavailable);
+    }
+    payload.insert("archive_id".to_owned(), json!(archive_id));
+    payload.insert("archive_scope".to_owned(), json!(""));
+    payload.insert("user_id".to_owned(), json!(user_id));
+    payload.insert("msgs_after".to_owned(), json!(post.len()));
+    if archive_update_summary(session, &payload)?["updated"] != true {
+        return fail("database_conflict", unavailable);
+    }
+    Ok(())
+}
+
 fn archive_update_summary(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let archive_id = required_text(payload, "archive_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;

@@ -1369,6 +1369,34 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     let acknowledged = later_turn_discard_acknowledgement(payload)?;
     let raw_config = get(payload, "config");
+    let dispatch_principal = payload.get("dispatch_principal");
+    let attended_admission = if let Some(principal) = dispatch_principal {
+        let identity = &raw_config["_conversationExecutionIdentity"];
+        if operation != "regenerate" || dispatch_mode != "conversation_executor"
+            || get(payload, "target_actor") != "assistant" || get(payload, "target_kind") != "reply"
+            || principal["kind"] != "user" || identity["version"] != 1 || identity["attended"] != true
+            || identity["principal"] != *principal || !get(payload, "input_update").is_null()
+            || acknowledged.as_ref().is_some_and(|ids| !ids.is_empty())
+            || !raw_config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
+        {
+            return fail("database_protocol_error", "Invalid attended regenerate admission");
+        }
+        super::dispatch::validate_dispatch_principal(principal, user_id)?;
+        let expected = integer(payload, "expected_conversation_revision", None, Some(0), None)?;
+        // Take the Stop lock before the conversation row, matching Turn birth.
+        let stopped = pending_stop_matches(
+            session, user_id, &conv_id,
+            raw_config.get("_dispatchRequestStartedAtMs"), now_ms(),
+        )?;
+        let conversation = session.fetch_one_for_update(
+            "SELECT rev FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conv_id.clone(), user_id],
+        )?;
+        let revision = conversation.map(|row| row.int("rev")).transpose()?;
+        Some((stopped, revision, expected))
+    } else {
+        None
+    };
     let raw_answer = match raw_config {
         Value::Object(config) => get(config, "_humanGuidanceAnswer").clone(),
         _ => Value::Null,
@@ -1413,6 +1441,13 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let Some(turn_row) = fetch_turn(session, existing.get("turn_id"))? else {
             return fail("database_integrity", "Attempt command replay references a missing turn");
         };
+        if dispatch_principal.is_some()
+            && (attempt_row.text("operation") != "regenerate"
+                || attempt_row.text("turn_id") != turn_id
+                || attempt_row.text("task_id") != format!("conversation-attempt:{}", attempt_row.text("attempt_id")))
+        {
+            return fail("turn_lane_advanced", "The attempt command belongs to another Turn operation");
+        }
         let deleted: Vec<Value> = session
             .fetch_all(
                 "SELECT turn_id FROM storage_turn_tombstones WHERE conversation_id=? AND user_id=? AND deleted_at=?",
@@ -1431,6 +1466,14 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             "deletedTurnIds": deleted,
         }));
     }
+    if let Some((stopped, revision, expected)) = attended_admission {
+        if stopped {
+            return Ok(json!({"aborted": true}));
+        }
+        if revision != Some(expected) {
+            return fail("turn_lane_advanced", "The conversation changed before admission.");
+        }
+    }
     let Some(turn) = session.fetch_one(
         "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
         &params![conv_id.clone(), user_id, turn_id.clone()],
@@ -1439,6 +1482,24 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         return fail("database_not_found", "Turn not found");
     };
     let public = turn_public(session, &turn)?;
+    if dispatch_principal.is_some() {
+        let parent = session.fetch_one(
+            "SELECT * FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? AND turn_id=?",
+            &[SqlValue::Text(conv_id.clone()), SqlValue::Integer(user_id), turn.get("parent_turn_id").clone()],
+        )?;
+        let Some(parent) = parent else {
+            return fail("turn_parent_invalid", "The submitted regenerate Turn is missing");
+        };
+        let projection = projection_map(session, &parent)?;
+        if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
+            || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
+            || !get(&projection, "content").as_str().is_some_and(|text| !text.trim().is_empty())
+            || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
+                .any(|key| truthy(get(&projection, key)))
+        {
+            return fail("turn_parent_invalid", "Only ordinary submitted text can regenerate here");
+        }
+    }
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
@@ -1635,16 +1696,20 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         projection.insert("thinking".into(), json!(""));
     }
     let mut accepted_config = if truthy(raw_config) { as_obj(raw_config) } else { Obj::new() };
-    let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
-    accepted_config.insert(
-        "_resumeSource".into(),
-        json!({
-            "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
-            "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
-            "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
-            "cause": text(cause),
-        }),
-    );
+    if dispatch_principal.is_some() {
+        accepted_config.shift_remove("_resumeSource");
+    } else {
+        let cause = if truthy(get(&settlement, "cause")) { get(&settlement, "cause") } else { get(&settlement, "reason") };
+        accepted_config.insert(
+            "_resumeSource".into(),
+            json!({
+                "attemptId": if truthy(&current_id) { current_id.clone() } else { json!("") },
+                "taskId": match &current { Some(row) => row.text("task_id"), None => String::new() },
+                "status": match &current { Some(row) => row.get("status").text_or_empty(), None => String::new() },
+                "cause": text(cause),
+            }),
+        );
+    }
     let new_revision = public_revision + 1;
     let attempt_id = uuid4();
     let accepted_config = bind_accepted_capabilities(Value::Object(accepted_config), &conv_id, &turn_id, &attempt_id);
@@ -1732,8 +1797,23 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     };
     session.execute(
         "UPDATE storage_conversations SET rev=?, updated_at_ms=? WHERE id=? AND user_id=?",
-        &params![revision, now, conv_id, user_id],
+        &params![revision, now, &conv_id, user_id],
     )?;
+    let mut events = vec![event];
+    let (revision, attempt_value) = if let Some(principal) = dispatch_principal {
+        let dispatch = json!({"attempt_id":attempt_id,"user_id":user_id,"now_ms":now,"principal":principal});
+        let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
+        let Some(attempt) = dispatched.get("attempt").filter(|attempt| attempt.is_object()) else {
+            return internal("Created regenerate attempt was not dispatched");
+        };
+        let Some(dispatch_events) = dispatched["_conversationSyncAttemptEvents"].as_array() else {
+            return internal("Regenerate dispatch returned no replay events");
+        };
+        events.extend(dispatch_events.iter().cloned());
+        (conversation_revision(session, &conv_id, user_id)?, attempt.clone())
+    } else {
+        (revision, attempt_value)
+    };
     let Some(turn) = fetch_turn(session, &SqlValue::Text(turn_id))? else {
         return fail("database_integrity", "Created attempt turn is missing");
     };
@@ -1743,8 +1823,8 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     result.insert("conversationRevision".into(), Value::from(revision));
     result.insert("streamCursor".into(), json!(1));
     result.insert("idempotentReplay".into(), json!(false));
-    result.insert("_needsStart".into(), json!(true));
-    result.insert("_conversationSyncAttemptEvents".into(), Value::Array(vec![event]));
+    result.insert("_needsStart".into(), json!(dispatch_principal.is_none()));
+    result.insert("_conversationSyncAttemptEvents".into(), Value::Array(events));
     result.insert("_conversationSyncTurnPatches".into(), Value::Array(submitted_changes));
     if let Some(submitted) = submitted {
         result.insert("submittedTurn".into(), submitted);

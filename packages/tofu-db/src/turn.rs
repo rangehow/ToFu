@@ -336,7 +336,15 @@ pub(crate) struct BranchDeleteRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct AttendedRegenerateDispatch {
+    pub principal: Value,
+    pub tenant_label: String,
+    pub conversation_revision: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct AttemptCreateRequest {
+    pub attended_dispatch: Option<AttendedRegenerateDispatch>,
     pub conversation_id: String,
     pub turn_id: String,
     pub attempt_id: String,
@@ -453,6 +461,7 @@ pub struct CompactRequest {
     pub expected_conversation_revision: u64,
     pub summary_turn_id: String,
     pub summary_projection_json: Vec<u8>,
+    pub manual_archive_json: Option<Vec<u8>>,
     pub delete_turn_ids: Vec<String>,
     pub projection_updates: Vec<CompactProjectionUpdate>,
     pub insert_after_turn_id: Option<String>,
@@ -9513,6 +9522,24 @@ pub(crate) fn compact(
     if revision != request.expected_conversation_revision + 1 {
         return Err(invalid_data("Turn compaction revision differs"));
     }
+    if let Some(archive) = &request.manual_archive_json {
+        let archive_id = summary_projection
+            .get("compaction")
+            .filter(|marker| marker["trigger"] == "manual")
+            .and_then(|marker| marker.get("archiveId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.chars().count() <= 128)
+            .ok_or_else(|| invalid_input("Manual compaction archive identity is missing"))?;
+        crate::compaction_archive::finish_manual_compaction(
+            database,
+            transaction,
+            &request.conversation_id,
+            archive_id,
+            request.expected_conversation_revision,
+            archive,
+            request.now_ms,
+        )?;
+    }
     store_activity_sync_event(
         database,
         transaction,
@@ -13655,6 +13682,13 @@ pub(crate) fn attempt_create(
             .ok_or_else(|| invalid_data("attempt command index target is missing"))?;
         let attempt: Value = serde_json::from_slice(&attempt)
             .map_err(|_| invalid_data("attempt replay response is malformed"))?;
+        if request.attended_dispatch.is_some()
+            && (attempt["turnId"] != request.turn_id
+                || attempt["operation"] != "regenerate"
+                || attempt["taskId"] != format!("conversation-attempt:{existing_attempt_id}"))
+        {
+            return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+        }
         let turn_id = attempt
             .get("turnId")
             .and_then(Value::as_str)
@@ -13696,6 +13730,19 @@ pub(crate) fn attempt_create(
         return encode_response(&Value::Object(response));
     }
 
+    if let Some(dispatch) = &request.attended_dispatch {
+        if pending_stop_matches(
+            database, transaction, &request.conversation_id,
+            request.config.get("_dispatchRequestStartedAtMs"), request.committed_at_ms,
+        )? {
+            return encode_response(&json!({"aborted": true}));
+        }
+        if crate::conversation_header::revision(database, transaction, &request.conversation_id)?
+            != dispatch.conversation_revision
+        {
+            return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+        }
+    }
     let turn_key_value = turn_key(transaction, &request.conversation_id, &request.turn_id)?;
     let stored = database
         .entity_get(transaction, &turn_key_value)?
@@ -13707,6 +13754,21 @@ pub(crate) fn attempt_create(
     )?;
     let raw_turn = materialize_turn(database, transaction, &stored)?;
     let public = public_turn(raw_turn.clone(), execution_epoch)?;
+    if request.attended_dispatch.is_some() {
+        let parent = public["parentTurnId"].as_str().ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
+        let parent = get(database, transaction, &request.conversation_id, parent)?
+            .ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
+        let parent: Value = serde_json::from_slice(&parent)
+            .map_err(|_| invalid_data("Submitted regenerate Turn cannot be decoded"))?;
+        if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
+            || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
+            || !parent["projection"]["content"].as_str().is_some_and(|text| !text.trim().is_empty())
+            || ["images", "attachments", "videos", "pdfTexts", "convRefs", "replyQuotes"].iter()
+                .any(|key| json_truthy(&parent["projection"][*key]))
+        {
+            return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+        }
+    }
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt) =
         attempt_source(database, transaction, &public, current_revision)?;
@@ -14017,13 +14079,18 @@ pub(crate) fn attempt_create(
         &request.turn_id,
         &request.attempt_id,
     );
-    let settlement = &public["settlement"];
-    accepted_config.insert("_resumeSource".to_owned(), json!({
-        "attemptId": current_attempt_id.as_deref().unwrap_or(""),
-        "taskId": current_attempt.as_ref().and_then(|value| value.get("taskId")).and_then(Value::as_str).unwrap_or(""),
-        "status": current_attempt.as_ref().and_then(|value| value.get("status")).and_then(Value::as_str).unwrap_or(""),
-        "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
-    }));
+    if request.attended_dispatch.is_some() {
+        // The resident worker rebuilds the prompt from the parent of a fresh reply.
+        accepted_config.remove("_resumeSource");
+    } else {
+        let settlement = &public["settlement"];
+        accepted_config.insert("_resumeSource".to_owned(), json!({
+            "attemptId": current_attempt_id.as_deref().unwrap_or(""),
+            "taskId": current_attempt.as_ref().and_then(|value| value.get("taskId")).and_then(Value::as_str).unwrap_or(""),
+            "status": current_attempt.as_ref().and_then(|value| value.get("status")).and_then(Value::as_str).unwrap_or(""),
+            "cause": settlement.get("cause").or_else(|| settlement.get("reason")).and_then(Value::as_str).unwrap_or("")
+        }));
+    }
     let attempt_document = Map::from_iter([
         (
             "attemptId".to_owned(),
@@ -14232,13 +14299,40 @@ pub(crate) fn attempt_create(
             publish_conversation_sync: true,
         },
     )?;
+    let (public_attempt, turn, revision) = if let Some(dispatch) = &request.attended_dispatch {
+        let owner = transaction.owner_user_id();
+        let dispatched = attempt_dispatch_worker(
+            database, transaction,
+            &AttemptDispatchWorkerRequest {
+                attempt_id: request.attempt_id.clone(),
+                user_id: owner,
+                project_assignment: None,
+                principal: dispatch.principal.clone(),
+                tenant_label: dispatch.tenant_label.clone(),
+                priority: 100,
+                now_ms: request.committed_at_ms,
+            },
+        )?;
+        let mut dispatched: Value = serde_json::from_slice(&dispatched)
+            .map_err(|_| invalid_data("Worker dispatch response cannot be decoded"))?;
+        let attempt = dispatched.get_mut("attempt").filter(|attempt| attempt.is_object())
+            .map(Value::take).ok_or_else(|| invalid_data("Regenerate attempt was not dispatched"))?;
+        let turn = get(database, transaction, &request.conversation_id, &request.turn_id)?
+            .ok_or_else(|| invalid_data("Dispatched regenerate Turn is missing"))?;
+        let turn = serde_json::from_slice(&turn)
+            .map_err(|_| invalid_data("Dispatched regenerate Turn cannot be decoded"))?;
+        let revision = crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
+        (attempt, turn, revision)
+    } else {
+        (public_attempt, staged_turn.turn, revision)
+    };
     let mut response = Map::from_iter([
-        ("turn".to_owned(), staged_turn.turn),
+        ("turn".to_owned(), turn),
         ("attempt".to_owned(), public_attempt),
         ("conversationRevision".to_owned(), Value::from(revision)),
         ("streamCursor".to_owned(), Value::from(1)),
         ("idempotentReplay".to_owned(), Value::Bool(false)),
-        ("_needsStart".to_owned(), Value::Bool(true)),
+        ("_needsStart".to_owned(), Value::Bool(request.attended_dispatch.is_none())),
     ]);
     if let Some(submitted) = submitted {
         response.insert("submittedTurn".to_owned(), submitted);

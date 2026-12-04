@@ -1524,6 +1524,25 @@ fn validate_conversation_dispatch_principal(
     Ok(tenant_label)
 }
 
+fn validate_attended_dispatch(
+    raw: &Value,
+    identity: &Value,
+    user_id: u64,
+    tenant_id: u64,
+) -> Result<String, SemanticExecutionError> {
+    let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+    let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+    if principal.get("kind").and_then(Value::as_str) != Some("user")
+        || identity["version"] != 1
+        || identity["attended"] != true
+        || identity["principal"] != *raw
+        || tenant_label != tenant_id.to_string()
+    {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    Ok(tenant_label)
+}
+
 fn compile_turn(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -1785,6 +1804,18 @@ fn compile_turn(
         let mut outbox_payload = payload.clone();
         outbox_payload.remove("summary_projection");
         outbox_payload.remove("projection_updates");
+        let manual_archive_json = match outbox_payload.remove("manual_archive") {
+            None => None,
+            Some(archive @ Value::Object(_)) => {
+                let encoded = canonical_json(&archive)?;
+                outbox_payload.insert(
+                    "manualArchiveSha256".to_owned(),
+                    Value::String(format!("{:x}", Sha256::digest(&encoded))),
+                );
+                Some(encoded)
+            }
+            Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+        };
         outbox_payload.insert(
             "summaryProjectionSha256".to_owned(),
             Value::String(format!(
@@ -1808,6 +1839,7 @@ fn compile_turn(
                     expected_conversation_revision,
                     summary_turn_id,
                     summary_projection_json: canonical_json(&Value::Object(summary_projection))?,
+                    manual_archive_json,
                     delete_turn_ids,
                     projection_updates,
                     insert_after_turn_id,
@@ -2267,6 +2299,25 @@ fn compile_turn(
         };
         let attempt_id =
             deterministic_attempt_id(admitted, &conversation_id, &turn_id, &command_id)?;
+        let attended_dispatch = payload.get("dispatch_principal").map(|principal| {
+            if operation != "regenerate" || dispatch_mode != "conversation_executor"
+                || target_actor.as_deref() != Some("assistant")
+                || target_kind.as_deref() != Some("reply")
+                || input_update.is_some()
+                || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+                || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let tenant_label = validate_attended_dispatch(
+                principal, &config["_conversationExecutionIdentity"], user_id, tenant_id,
+            )?;
+            let conversation_revision = payload.get("expected_conversation_revision")
+                .and_then(Value::as_u64).ok_or(SemanticExecutionError::InvalidPayload)?;
+            Ok(crate::turn::AttendedRegenerateDispatch {
+                principal: principal.clone(), tenant_label, conversation_revision,
+            })
+        }).transpose()?;
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,
@@ -2274,6 +2325,7 @@ fn compile_turn(
             operation_kind: admitted.operation.kind,
             steps: vec![TransactionIrStep::TurnAttemptCreate {
                 request: crate::turn::AttemptCreateRequest {
+                    attended_dispatch,
                     conversation_id,
                     turn_id,
                     attempt_id,
@@ -2625,16 +2677,11 @@ fn compile_turn(
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let dispatch_principal = payload.get("dispatch_principal").map(|raw| {
-                let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
-                let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
-                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
-                if !dispatch_worker || project_birth.is_some()
-                    || input_actor != "human" || principal.get("kind").and_then(Value::as_str) != Some("user")
-                    || identity["version"] != 1 || identity["attended"] != true || identity["principal"] != *raw
-                    || tenant_label != tenant_id.to_string()
-                {
+                if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
+                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
+                let tenant_label = validate_attended_dispatch(raw, identity, user_id, tenant_id)?;
                 Ok((raw.clone(), tenant_label))
             }).transpose()?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());

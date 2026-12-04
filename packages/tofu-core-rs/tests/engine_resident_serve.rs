@@ -3065,6 +3065,74 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
 }
 
 #[test]
+fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpoint() {
+    let root = unique_test_dir("owned-regenerate");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let conversation = "native-regenerate-conversation";
+    let command = |operation, id, body: Value| {
+        client.command(operation, body.as_object(), Some(id), None).unwrap()
+    };
+    command("conversation.create", "conversation", json!({
+        "conv_id":conversation,"user_id":OWNER_ID,"title":"Regenerate",
+    }));
+    command("turn.append_settled", "input", json!({
+        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"input","turn_id":"input",
+        "actor":"human","kind":"input","projection":{"content":"Original user prompt"},
+    }));
+    let previous = command("turn.append_settled", "previous", json!({
+        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"previous","turn_id":"reply",
+        "actor":"assistant","kind":"reply","projection":{"content":"Discarded answer"},
+    }));
+    let principal = json!({"kind":"user","subject_id":"account:browser",
+        "owner_user_id":OWNER_ID,"tenant_id":TENANT_ID.to_string(),"scopes":[]});
+    let result = command("turn.attempt.create", "regenerate", json!({
+        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"regenerate","turn_id":"reply",
+        "operation":"regenerate","dispatch_mode":"conversation_executor",
+        "expected_conversation_revision":previous["conversationRevision"],
+        "expected_projection_revision":previous["turn"]["projectionRevision"],
+        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+        "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
+            "_dispatchRequestStartedAtMs":now_unix_ms(),
+            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+    }));
+    let task = result["attempt"]["taskId"].as_str().unwrap();
+    assert_eq!(read_worker_job(&client, task)["status"], "queued");
+    let (calls, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        calls.send(read_http_post_json(&mut socket)).unwrap();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        let events = sse_text("Fresh regenerated reply.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &events).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(&storage, &data, &control, &provider.base_url(),
+        "owned-regenerate", root.join("engine.stderr"));
+    let settled = wait_until("regenerated Turn", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, "reply").ok()?;
+        matches!(turn["status"].as_str(), Some("completed" | "failed")).then_some(turn)
+    });
+    assert_eq!(settled["status"], "completed", "{settled}");
+    assert_eq!(settled["projection"]["content"], "Fresh regenerated reply.");
+    let request = requests.recv_timeout(WATCHDOG).unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|msg| msg["content"] == "Original user prompt"));
+    assert!(messages.iter().all(|msg| msg["content"] != "Discarded answer"));
+    wait_until("regenerate worker success", || {
+        (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
+    });
+    assert!(requests.try_recv().is_err());
+    child.terminate_and_expect_clean_exit();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let root = unique_test_dir("atomic-turn-admission");
     let data = root.join("data");

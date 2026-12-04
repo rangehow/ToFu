@@ -2098,7 +2098,14 @@ fn compile_turn(
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = worker_job_now(&payload, now_unix_ms)?;
+        let now_ms = if project_assignment.is_some() {
+            if payload.contains_key("now_ms") {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            now_unix_ms
+        } else {
+            worker_job_now(&payload, now_unix_ms)?
+        };
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,

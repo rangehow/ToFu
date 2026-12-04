@@ -433,11 +433,16 @@ process-local for the original one-hour retention window. The film and style
 use the durable recovery receipt independently of live replay.
 
 The Rust initial-production owner accepts inline SRT for a silent film with
-local template scenes and a separate subtitle track. It scopes its durable
-request and task ID to the authenticated tenant, user and exact inputs. A
-repeat submission returns the original ID. Each attempt takes a per-job lock,
-so an abandoned attempt can resume on resubmission while an active attempt
-keeps exclusive control. HyperFrames renders the scenes, FFmpeg assembles
+local template scenes and a separate subtitle track. When burn-in is requested,
+it verifies subtitle visibility with the shared subtitle codec and stores the
+initial style beside the final film and silent master. Requests without burn-in
+retain their existing task IDs and can resume from their original records.
+The authenticated tenant, user and exact inputs identify a sequence of
+attempts. Resubmission reuses the active or successful attempt. A failed or
+cancelled attempt retains its terminal record, and resubmission starts a new
+attempt with its own task ID. Each attempt takes a per-job lock, so an
+abandoned attempt can resume on resubmission while an active attempt keeps
+exclusive control. HyperFrames renders the scenes, FFmpeg assembles
 the film and FFprobe checks the scene and final video before the existing
 media publication receipt installs the artifacts and marks the job finished.
 

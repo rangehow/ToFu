@@ -215,3 +215,52 @@ pub fn project_with_ssh_observations(
     }
     Ok(inventory)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::ssh::parse_discovery_output;
+
+    #[test]
+    fn observation_from_a_replaced_ssh_registration_cannot_reuse_legacy_evidence() {
+        let manifest = parse_discovery_output(
+            NodeId::parse("ssh-sample").unwrap(),
+            "Storage",
+            "os=linux\ncpu=4\n",
+            1.0,
+            300.0,
+        )
+        .unwrap();
+        let mut config = json!({
+            "ssh_hosts":[{
+                "node_id":"ssh-sample", "name":"Storage", "online":false, "roots":[],
+                "ssh":{"host":"example.test","user":"owner","known_hosts":"/old/trust","host_key_sha256":"SHA256:knownfingerprint"}
+            }],
+            "ssh_manifests":[manifest.clone()]
+        });
+        let mut host: inventory::SshHostProjection =
+            serde_json::from_value(config["ssh_hosts"][0].clone()).unwrap();
+        let observation = SshObservation::new(&host, manifest);
+        let fresh = project_with_ssh_observations(
+            config.as_object().unwrap(),
+            vec![],
+            vec![],
+            vec![observation.clone()],
+            2.0,
+        )
+        .unwrap();
+        assert!(fresh.node(&host.node_id).unwrap().is_reachable());
+        host.ssh.known_hosts = "/new/trust".into();
+        config["ssh_hosts"][0] = json!(host);
+        let replaced = project_with_ssh_observations(
+            config.as_object().unwrap(),
+            vec![],
+            vec![],
+            vec![observation],
+            2.0,
+        )
+        .unwrap();
+        assert!(!replaced.node(&host.node_id).unwrap().is_reachable());
+        assert!(replaced.manifest(&host.node_id).is_none());
+    }
+}

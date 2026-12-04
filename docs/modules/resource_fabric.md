@@ -138,6 +138,7 @@ when they share one reported filesystem. Disk measurements are observational.
 The SSH probe stores one latest observation per owner and node. Its digest
 binds the observation to the registered connection and roots. Discovery
 refreshes leave the reviewed configuration revision available for approval.
+The loopback SSH fixture recorded 1,109 JSON bytes for one observation.
 
 Native network discovery requests HTTP status for each configured endpoint
 through the node’s existing route authority. Declarations referring to the

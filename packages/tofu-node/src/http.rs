@@ -162,9 +162,10 @@ fn response(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Respons
         Err(ureq::Error::Transport(transport)) => {
             let text = transport.to_string();
             if text.contains("timed out") || text.contains("Timeout") {
-                return Err(HttpError::Timeout);
+                Err(HttpError::Timeout)
+            } else {
+                Err(HttpError::Unreachable(text))
             }
-            return Err(HttpError::Unreachable(text));
         }
     }
 }

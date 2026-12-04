@@ -1,16 +1,15 @@
 //! Store one authenticated composer document through the knowledge repository.
 
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_knowledge_studio::knowledge::{chunking::chunk_document, ingest, tokenize::index_text};
+use tofu_knowledge_studio::knowledge::indexed_document::{self, ParseError};
 
 use super::media::{attachment_ref, is_safe_basename, knowledge_source_root};
 use super::multipart::parse_multipart;
-use super::non_v4::MAX_OFFICE_XML_MEMBER_BYTES;
 use super::{
     now_seconds, random_hex, sha256_hex, v4_bad_request, v4_internal_error, v4_json_response,
     v4_problem_with_code, v4_storage_problem, NativeRoutes,
@@ -44,35 +43,10 @@ fn prepare_document(
     fs::create_dir_all(root)?;
     let mut original = tempfile::NamedTempFile::new_in(root)?;
     original.write_all(bytes)?;
-    let staged = json!({"path":original.path(),"filename":name});
-    let kind = ingest::op_detect_kind(&staged).map_err(|_| UploadError::Unsupported)?;
-    let kind = kind.as_str().ok_or(UploadError::Invalid)?;
-    let payload = json!({"path":original.path(),"kind":kind});
-    let parsed = match kind {
-        ".csv" | ".tsv" => ingest::op_delimited_text(&payload).map_err(|_| UploadError::Invalid)?,
-        ".rtf" => ingest::op_extract_rtf(&payload).map_err(|_| UploadError::Invalid)?,
-        ".docx" => {
-            let text =
-                ingest::extract_word_document_text(Cursor::new(bytes), MAX_OFFICE_XML_MEMBER_BYTES)
-                    .map_err(|_| UploadError::Invalid)?;
-            json!({"text":text,"method":"docx-local","warnings":[]})
-        }
-        kind if ingest::PLAIN_EXTENSIONS.contains(&kind) => {
-            let (text, warnings) = ingest::decode_plaintext_bytes(bytes, usize::MAX);
-            json!({"text":text,"method":"text-local","warnings":warnings})
-        }
-        _ => return Err(UploadError::Unsupported),
-    };
-    let text = parsed["text"].as_str().ok_or(UploadError::Invalid)?;
-    let mut chunks = chunk_document(text);
-    if chunks.is_empty() {
-        return Err(UploadError::Invalid);
-    }
-    for chunk in &mut chunks {
-        let section = chunk["section"].as_str().ok_or(UploadError::Invalid)?;
-        let content = chunk["content"].as_str().ok_or(UploadError::Invalid)?;
-        chunk["search_text"] = Value::String(index_text(name, section, content, None));
-    }
+    let parsed = indexed_document::parse(name, bytes).map_err(|error| match error {
+        ParseError::Unsupported => UploadError::Unsupported,
+        ParseError::Invalid => UploadError::Invalid,
+    })?;
     let stored_name = format!("{id}.source");
     let source = root.join(&stored_name);
     original.as_file().sync_all()?;
@@ -82,21 +56,16 @@ fn prepare_document(
     File::open(root)?.sync_all()?;
 
     let now = now_seconds();
-    let mime_type = match kind {
-        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        ".rtf" => "application/rtf",
-        _ => "text/plain",
-    };
-    let metadata = json!({"media_kind":"document","status":"ready","mime_type":mime_type});
+    let metadata = json!({"media_kind":"document","status":"ready","mime_type":parsed.mime_type});
     Ok(PreparedDocument {
         source,
         document: json!({
             "id":id,"sha256":digest,"name":name,"stored_name":stored_name,
-            "kind":kind.trim_start_matches('.'),"size_bytes":bytes.len(),"method":parsed["method"],
-            "warnings_json":parsed["warnings"].to_string(),"text_chars":text.chars().count(),
-            "chunk_count":chunks.len(),"pages":parsed["pages"].as_i64().unwrap_or(0),
+            "kind":parsed.kind,"size_bytes":bytes.len(),"method":parsed.method,
+            "warnings_json":parsed.warnings.to_string(),"text_chars":parsed.text_chars,
+            "chunk_count":parsed.chunks.len(),"pages":parsed.pages,
             "scope":"draft","created_at":now,"updated_at":now,
-            "media_metadata_json":metadata.to_string(),"chunks":chunks,"assets":[],
+            "media_metadata_json":metadata.to_string(),"chunks":parsed.chunks,"assets":[],
         }),
     })
 }

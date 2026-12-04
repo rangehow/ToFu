@@ -1,5 +1,6 @@
 //! Native binding of the shared outbound route authority to the existing reqwest transport.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,6 +96,37 @@ pub struct NativeNetworkBinding {
 }
 
 impl NativeNetworkBinding {
+    /// Bind an owner and Settings directory using the current process's proxy
+    /// environment, fresh report authentication key and shared backoff jitter.
+    pub fn for_process(
+        owner_id: u64,
+        config_dir: PathBuf,
+        runtime: Handle,
+        other_callbacks: Option<Arc<dyn BindingCalls>>,
+    ) -> io::Result<Arc<Self>> {
+        if owner_id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing native network owner",
+            ));
+        }
+        let mut report_key = [0; 32];
+        getrandom::fill(&mut report_key)
+            .map_err(|_| io::Error::other("cannot create native network report key"))?;
+        Ok(Self::new(
+            NativeNetworkOptions {
+                owner_id,
+                config_dir,
+                environment: ProxyEnvironment::capture(),
+                direct_hosts: Vec::new(),
+                report_key,
+                backoff_jitter: native_backoff_jitter,
+            },
+            runtime,
+            other_callbacks,
+        ))
+    }
+
     pub fn new(
         options: NativeNetworkOptions,
         runtime: Handle,
@@ -169,6 +201,12 @@ impl BindingCalls for NativeNetworkBinding {
                 )
             })
     }
+}
+
+fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {
+    // The shared network owner jitters circuit backoff by 0.8–1.2.
+    let factor = getrandom::u64().map_or(1.0, |value| 0.8 + 0.4 * (value as f64 / u64::MAX as f64));
+    delay.mul_f64(factor)
 }
 
 #[cfg(test)]

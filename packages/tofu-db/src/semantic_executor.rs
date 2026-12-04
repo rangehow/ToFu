@@ -2033,6 +2033,9 @@ fn compile_turn(
     }
     if admitted.operation.name == "turn.attempt.dispatch_worker" {
         let attempt_id = required_text(&payload, "attempt_id", 128)?.to_owned();
+        let project_assignment = payload.get("project_assignment").map(|_| {
+            required_text(&payload, "project_assignment", 128).map(str::to_owned)
+        }).transpose()?;
         let principal = payload
             .get("principal")
             .and_then(Value::as_object)
@@ -2104,6 +2107,7 @@ fn compile_turn(
             steps: vec![TransactionIrStep::TurnAttemptDispatchWorker {
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
+                    project_assignment,
                     user_id,
                     principal: Value::Object(principal.clone()),
                     tenant_label,

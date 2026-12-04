@@ -1472,6 +1472,7 @@ dependencies = [
  "tofu-front-push",
  "tofu-licensing",
  "tofu-orchestration",
+ "tofu-project",
  "tofu-research",
  "tofu-storage-client",
  "tokio",
@@ -1517,6 +1518,20 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "tofu-project"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "fs2",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
 ]
 
 [[package]]

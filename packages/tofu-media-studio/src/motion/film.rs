@@ -1,7 +1,8 @@
 //! Render and publish a native motion film from timed scenes.
 
-use super::subtitle_publication::sync_directory;
-use super::subtitle_revision::{probe, stage_subtitle_filter, verify_media};
+use super::scene_publication::{self, Replacement, Source};
+use super::subtitle_publication::{locked_job, sync_directory};
+use super::subtitle_revision::{owned_manifest, probe, stage_subtitle_filter, verify_media};
 use super::{
     audio_cues, concat, gates, runtime_assets, srt, storyboard, subtitle, template, timeline,
 };
@@ -12,6 +13,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const FPS: f64 = 30.0;
+const FILM_PUBLICATION_STAGE: &str = ".film-publication-stage";
 
 pub struct FilmRequest<'a> {
     pub directory: &'a Path,
@@ -323,13 +325,6 @@ pub fn render_film(
     File::open(&candidate)?.sync_all()?;
     sync_directory(&scene_root)?;
     sync_directory(request.directory)?;
-    if !begin_publication() {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "motion film cancelled",
-        ));
-    }
-    fs::rename(candidate, request.directory.join("final.mp4"))?;
     let degraded = narration_requested && narration.is_none();
     manifest["narration"] = json!(narration.is_some());
     manifest["state"] = json!(if degraded { "degraded" } else { "done" });
@@ -339,11 +334,109 @@ pub fn render_film(
     if degraded {
         manifest["quality_summary"] = json!({"findings":["requested narration unavailable"]});
     }
-    write_manifest(request.directory, &manifest)?;
+    publish_film(request.directory, &candidate, &manifest, begin_publication)?;
+    film_result(request.directory, &manifest)
+}
+
+fn publish_film(
+    directory: &Path,
+    candidate: &Path,
+    manifest: &Value,
+    begin_publication: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    let owner = manifest["user_id"]
+        .as_u64()
+        .ok_or_else(|| invalid("missing motion film owner"))?;
+    let stage = directory.join(FILM_PUBLICATION_STAGE);
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        fs::rename(candidate, stage.join("final.mp4"))?;
+        write_file(&stage.join("job.json"), &serde_json::to_vec(manifest)?)?;
+        let replacements = ["final.mp4", "job.json"]
+            .into_iter()
+            .map(|name| {
+                let name = Path::new(name).to_path_buf();
+                Replacement::prepare(Source::capture(directory, name.clone())?, &stage, name)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        scene_publication::publish(directory, &stage, owner, Vec::new(), replacements, || {
+            !begin_publication()
+        })
+    })();
+    // The published receipt owns this directory once the commit starts.
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
+fn scoped_film_manifest(directory: &Path, owner: u64, tenant: &str) -> io::Result<Value> {
+    let manifest = owned_manifest(directory, owner)?;
+    if tenant.is_empty()
+        || manifest["tenant_id"].as_str() != Some(tenant)
+        || manifest["film_publication_version"] != 1
+        || directory.file_name().and_then(|name| name.to_str()) != manifest["task_id"].as_str()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion film not found",
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Finish only a previously committed publication for the original owner and
+/// tenant. The manifest remains running if no durable publication began.
+pub fn recover_film_publication(directory: &Path, owner: u64, tenant: &str) -> io::Result<Value> {
+    if !fs::symlink_metadata(directory)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "motion film not found",
+        ));
+    }
+    let directory = directory.canonicalize()?;
+    let manifest = scoped_film_manifest(&directory, owner, tenant)?;
+    if manifest["state"] != "running" {
+        return Ok(manifest);
+    }
+    let _lock = locked_job(&directory, owner)?;
+    scoped_film_manifest(&directory, owner, tenant)?;
+    scene_publication::recover(&directory, owner)?;
+    scoped_film_manifest(&directory, owner, tenant)
+}
+
+/// Record a worker failure only while no committed publication can determine
+/// the outcome. A recovered success uses the same result as the live renderer.
+pub fn settle_film_failure(
+    directory: &Path,
+    owner: u64,
+    tenant: &str,
+    aborted: bool,
+) -> io::Result<Option<Value>> {
+    let directory = directory.canonicalize()?;
+    scoped_film_manifest(&directory, owner, tenant)?;
+    let _lock = locked_job(&directory, owner)?;
+    scene_publication::recover(&directory, owner)?;
+    let mut manifest = scoped_film_manifest(&directory, owner, tenant)?;
+    match manifest["state"].as_str() {
+        Some("done" | "degraded") => film_result(&directory, &manifest).map(Some),
+        Some("running") => {
+            manifest["state"] = json!(if aborted { "aborted" } else { "error" });
+            write_manifest(&directory, &manifest)?;
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn film_result(directory: &Path, manifest: &Value) -> io::Result<Value> {
+    let media = fs::symlink_metadata(directory.join("final.mp4"))?;
+    if !media.is_file() || media.len() == 0 {
+        return Err(invalid("missing verified published film"));
+    }
     Ok(json!({
-        "task_id":manifest["task_id"], "final_path":"final.mp4", "duration":duration,
-        "scene_count":scenes.len(), "authored_scenes":authored, "narration":narration.is_some(),
-        "artifact_quality": if degraded { "degraded" } else { "verified" },
+        "task_id":manifest["task_id"], "final_path":"final.mp4", "duration":manifest["duration"],
+        "scene_count":manifest["total_scenes"], "authored_scenes":manifest["authored_scenes"],
+        "narration":manifest["narration"],
+        "artifact_quality": if manifest["state"] == "degraded" { "degraded" } else { "verified" },
     }))
 }
 
@@ -377,3 +470,7 @@ fn execute(
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
+
+#[cfg(test)]
+#[path = "film_publication_tests.rs"]
+mod tests;

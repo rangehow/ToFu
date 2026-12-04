@@ -208,7 +208,18 @@ enum WorkdirCheck {
     Owned(PathBuf),
 }
 
-fn initial_tenant_matches(routes: &NativeRoutes, task: &str, tenant: &str, manifest: &Value) -> bool {
+fn motion_tenant_matches(routes: &NativeRoutes, task: &str, tenant: &str, manifest: &Value) -> bool {
+    if task.starts_with(FILM_TASK_PREFIX) {
+        return if manifest.get("film_publication_version").is_some() || manifest.get("tenant_id").is_some() {
+            !tenant.is_empty()
+                && manifest["tenant_id"].as_str() == Some(tenant)
+                && manifest["task_id"] == task
+                && manifest["film_publication_version"] == 1
+        } else {
+            // Pre-tenant film receipts retain the existing owner-only compatibility path.
+            true
+        };
+    }
     if !task.starts_with(INITIAL_TASK_PREFIX) {
         return true;
     }
@@ -242,10 +253,10 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64,
         _ => 0,
     };
     let manifest = Value::Object(manifest);
-    if manifest_uid != owner_id || !initial_tenant_matches(routes, task_id, tenant, &manifest) {
+    if manifest_uid != owner_id || !motion_tenant_matches(routes, task_id, tenant, &manifest) {
         return WorkdirCheck::NotFound;
     }
-    if task_id.starts_with(INITIAL_TASK_PREFIX)
+    if (task_id.starts_with(INITIAL_TASK_PREFIX) || manifest["film_publication_version"] == 1)
         && !matches!(manifest["state"].as_str(), Some("done" | "degraded"))
     {
         return WorkdirCheck::NotFound;
@@ -266,8 +277,12 @@ fn check_disk_revision_parent(
     routes: &NativeRoutes,
     task_id: &str,
     owner_id: i64,
+    tenant: &str,
 ) -> RevisionParentCheck {
-    if routes.has_recent_motion_start() {
+    if routes.motion_subtitle_tasks.is_some()
+        && !(task_id.starts_with(INITIAL_TASK_PREFIX) || task_id.starts_with(FILM_TASK_PREFIX))
+        && routes.has_recent_motion_start()
+    {
         return RevisionParentCheck::ReadyFallthrough;
     }
     if !valid_motion_job_id(task_id) {
@@ -278,14 +293,14 @@ fn check_disk_revision_parent(
         .join("motion_video")
         .join("jobs")
         .join(task_id);
-    if !workdir.is_dir() {
+    if !std::fs::symlink_metadata(&workdir).is_ok_and(|metadata| metadata.is_dir()) {
         return RevisionParentCheck::NotFound;
     }
     let manifest_path = workdir.join("job.json");
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
         return RevisionParentCheck::NotFound;
     };
-    let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
+    let Ok(manifest @ Value::Object(_)) = serde_json::from_str::<Value>(&text) else {
         return RevisionParentCheck::NotFound;
     };
     let manifest_uid = match manifest.get("user_id") {
@@ -293,7 +308,7 @@ fn check_disk_revision_parent(
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
     };
-    if manifest_uid != owner_id {
+    if manifest_uid != owner_id || !motion_tenant_matches(routes, task_id, tenant, &manifest) {
         return RevisionParentCheck::NotFound;
     }
     let state = manifest.get("state").and_then(Value::as_str).unwrap_or("");
@@ -552,7 +567,22 @@ pub(crate) async fn handle(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
-    let scene_revision = |parent, scene, operation| {
+    let scene_revision = |parent: String, scene, operation| async move {
+        let tenant = tenant_id_str(principal);
+        match check_disk_revision_parent(routes, &parent, owner_id, &tenant) {
+            RevisionParentCheck::NotFound => {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            }
+            RevisionParentCheck::NotDone => {
+                return Some(v4_bad_request(
+                    method,
+                    "job must be done before revising a scene",
+                    path,
+                    request_id,
+                ));
+            }
+            RevisionParentCheck::ReadyFallthrough => {}
+        }
         let fallback_model = if matches!(operation, SceneOperation::Rewrite(_)) {
             super::server_config::default_conversation_model(routes)
         } else {
@@ -560,14 +590,14 @@ pub(crate) async fn handle(
         };
         let request = StartSceneRevision {
             owner: owner_id,
-            tenant: tenant_id_str(principal),
+            tenant,
             parent,
             scene,
             operation,
             fallback_model,
             request_id: request_id.to_owned(),
         };
-        subtitle_task::start_scene(routes, method, path, request)
+        subtitle_task::start_scene(routes, method, path, request).await
     };
 
     if let Some(response) =
@@ -1207,7 +1237,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            match check_disk_revision_parent(routes, &task_id, owner_id) {
+            match check_disk_revision_parent(routes, &task_id, owner_id, &motion_tenant) {
                 RevisionParentCheck::NotFound => {
                     return Some(v4_not_found(method, "not_found", path, request_id));
                 }

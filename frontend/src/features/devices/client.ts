@@ -12,6 +12,8 @@ import type {
   HomeFacts, PermissionsView, ResourceChange, ResourceChangeIntent, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
+import type { ColabInventory } from './colab';
+
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
 
 export interface PairCode {
@@ -42,6 +44,9 @@ export interface DevicesClient {
   createResourceChange?(intent: ResourceChangeIntent): Promise<ResourceChange>;
   resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
   confirmResourceChange?(id: string): Promise<ResourceChange>;
+  colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
+  authorizeColab?(): Promise<{ authorization_url: string }>;
+  disconnectColab?(): Promise<{ connected: boolean }>;
   discoverSshHost?(nodeId: string): Promise<{ rev: number; manifest: unknown }>;
 }
 
@@ -111,6 +116,9 @@ export function createDevicesClient(request: Request = transportRequest): Device
       };
     }),
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
+    colabInventory: signal => get('/api/v4/resources/colab', signal),
+    authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
+    disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
     createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),
     resourceChange: (id, signal) => get(`/api/v4/resources/changes/${path(id)}`, signal),
     confirmResourceChange: id => send(`/api/v4/resources/changes/${path(id)}/confirm`, 'POST'),

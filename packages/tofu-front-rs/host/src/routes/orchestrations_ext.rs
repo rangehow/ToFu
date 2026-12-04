@@ -5,7 +5,7 @@
 //! - `POST` `/api/v4/orchestrations/validate` (100% native DAG/node/edge validator)
 //! - `POST` `/api/v4/orchestrations/compose` (validation fast-path; LLM composer falls through)
 //! - `POST` `/api/v4/orchestrations/plan` (validation + definition existence check)
-//! - `POST` `/api/v4/orchestrations/run` (validation + definition existence check)
+//! - `POST` `/api/v4/orchestrations/run` (ephemeral linear control flow execution)
 //! - `POST` `/api/v4/orchestrations/tasks` (durable linear control flow execution)
 
 use crate::auth::AuthContext;
@@ -21,6 +21,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod control_start;
+mod live_replay;
+
+pub(super) use live_replay::{poll_completed, CompletedReplays};
 
 const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
 
@@ -478,7 +481,7 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
-        OrchExtRoute::CreateTask => Some(
+        kind @ (OrchExtRoute::CreateTask | OrchExtRoute::Run) => Some(
             control_start::handle(
                 routes,
                 method,
@@ -488,11 +491,12 @@ pub(crate) async fn handle(
                 owner,
                 &tenant_id,
                 principal.map_or("", |auth| auth.key_id.as_str()),
+                matches!(kind, OrchExtRoute::CreateTask),
                 request_id,
             )
             .await,
         ),
-        OrchExtRoute::Plan | OrchExtRoute::Run => {
+        OrchExtRoute::Plan => {
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),

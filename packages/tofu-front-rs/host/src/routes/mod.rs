@@ -279,6 +279,7 @@ pub struct NativeRoutes {
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
+    orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
@@ -323,6 +324,7 @@ impl NativeRoutes {
             push_hub: None,
             wake_broker: None,
             browser_bridge: None,
+            orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             license_store: OnceLock::new(),
         })
@@ -1119,6 +1121,11 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            orchestrations_ext::poll_completed(self, method, path, query, principal, request_id)
         {
             return Some(response);
         }

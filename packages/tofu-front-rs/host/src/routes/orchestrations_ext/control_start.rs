@@ -28,6 +28,12 @@ pub(super) async fn handle(
         Ok(input) => input,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
+    let storage_boundary = || {
+        Map::from_iter([
+            ("user_id".to_owned(), json!(owner_id)),
+            ("tenant_id".to_owned(), json!(tenant)),
+        ])
+    };
     let (definition, source, orch_id) = if let Some(inline) =
         body.get("definition").filter(|value| value.is_object())
     {
@@ -43,7 +49,7 @@ pub(super) async fn handle(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
     {
-        let mut boundary = boundary_payload(owner_id, tenant);
+        let mut boundary = storage_boundary();
         boundary.insert("orchestration_id".into(), json!(stored_id));
         match routes.query("orchestration.definition.get", boundary).await {
             Ok(row) if row["definition"].is_object() => (
@@ -86,7 +92,7 @@ pub(super) async fn handle(
     let definition = project_definition_layout(&run.definition);
     let journal = build_begin_events(&definition, &input, &Map::new(), "", false, None);
     let events = [&journal[0], &journal[1], &run.events[0], &run.events[1]];
-    let mut payload = boundary_payload(owner_id, tenant);
+    let mut payload = storage_boundary();
     payload.extend([
         ("run_id".into(), json!(run_id)),
         ("orch_id".into(), json!(orch_id)),

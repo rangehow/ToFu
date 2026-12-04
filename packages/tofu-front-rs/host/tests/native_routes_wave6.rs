@@ -478,6 +478,7 @@ impl ApiStoragePort for Wave6MockStore {
         match operation {
             "orchestration.run.create" => {
                 let run_id = payload["run_id"].as_str().unwrap().to_owned();
+                assert!(payload["user_id"].as_i64().is_some());
                 assert!(_command_id.is_some_and(|id| id.ends_with(&run_id)));
                 assert!(!payload.contains_key("definition"));
                 let completed = &payload["completed_control_flow"];

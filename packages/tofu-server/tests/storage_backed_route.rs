@@ -2117,6 +2117,11 @@ fn manual_compaction_over_http(paid: bool, complete_usage: bool, crash: Option<C
         let (line, _) = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(line.starts_with("POST /v1/chat/completions "));
         serving.join().unwrap();
+        // A newly free route cannot replay an admitted paid revision that
+        // has no recoverable response.
+        routing["revision"] = json!(2);
+        routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+        put_routing(&routing, 1);
         let (response, duplicate) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
         assert_eq!(duplicate["code"], "compaction_already_admitted");

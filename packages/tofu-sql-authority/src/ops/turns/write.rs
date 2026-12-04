@@ -224,6 +224,25 @@ fn ensure_turn_conversation_header(session: &Session<'_>, payload: &Payload) -> 
     Ok((rev, now))
 }
 
+/// Inspect the same open Attempt lane used by Turn admission.
+pub(crate) fn lane_has_live_attempt(session: &Session<'_>, user_id: i64, conv_id: &str, lane_id: &str) -> OpResult<bool> {
+    let live = session.fetch_one(
+        &format!(
+            "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} ORDER BY t.ordinal DESC LIMIT 1",
+            super::core::FINISHED_ATTEMPT_SQL
+        ),
+        &params![
+            conv_id,
+            user_id,
+            lane_id,
+            super::core::WORKER_TERMINAL_STATES[0],
+            super::core::WORKER_TERMINAL_STATES[1],
+            super::core::WORKER_TERMINAL_STATES[2],
+        ],
+    )?;
+    Ok(live.is_some())
+}
+
 /// `_turn_create_pair`.
 pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if get(payload, "dispatch_mode") == super::project_birth::MODE {
@@ -370,21 +389,7 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         }
     }
     if (input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")) {
-        let live = session.fetch_one(
-            &format!(
-                "SELECT t.* FROM storage_conversation_turns AS t JOIN storage_generation_attempts AS a ON a.attempt_id=t.current_attempt_id WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? AND a.status IN ('pending','running') AND a.queue_state='' AND NOT {} ORDER BY t.ordinal DESC LIMIT 1",
-                super::core::FINISHED_ATTEMPT_SQL
-            ),
-            &params![
-                conv_id.clone(),
-                user_id,
-                lane_id.clone(),
-                super::core::WORKER_TERMINAL_STATES[0],
-                super::core::WORKER_TERMINAL_STATES[1],
-                super::core::WORKER_TERMINAL_STATES[2],
-            ],
-        )?;
-        if live.is_some() {
+        if lane_has_live_attempt(session, user_id, &conv_id, &lane_id)? {
             return fail("turn_in_progress", "This lane already has a live generation attempt.");
         }
     }

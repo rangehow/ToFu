@@ -911,7 +911,7 @@ It is bounded metadata, never the original binary or extracted evidence.
 | `POST /api/v4/videos/upload` | Multipart field `file`; reserves launch-profile analysis capacity (503 when full), validates the bounded upload, commits the original, and returns the canonical `attachment` plus legacy top-level status aliases. |
 | `GET /api/v4/media/attachments/<id>` | Returns canonical owner-resolved metadata as `{ok, attachment}` or 404. |
 | `GET /api/v4/media/attachments/<id>/source` | Streams the original with private/no-store, nosniff, conditional/Range behavior; `download=1` selects attachment disposition. |
-| `DELETE /api/v4/media/attachments/<id>` | Removes the attachment lifecycle or only its shared scope; `draft=1` is composer cleanup and returns 409 rather than deleting content already retained by a turn/library. |
+| `DELETE /api/v4/media/attachments/<id>` | Explicitly removes a draft or attachment-only document. Removing the attachment from a shared document preserves the library copy. `draft=1` cancels only an unretained composer draft. Returns 409 if the attachment's scope changes before deletion or a composer draft has already been retained. |
 | `GET /api/v4/videos/<id>` | Compatibility status projection backed by durable attachment metadata after the transient worker registry expires or the process restarts. |
 
 The native composer document parser indexes plain text, CSV/TSV, RTF and Word

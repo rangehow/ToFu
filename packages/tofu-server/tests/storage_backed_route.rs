@@ -26,6 +26,7 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 struct PausedStorageCommand {
     operation: &'static str,
     kind: Option<&'static str>,
+    disconnect: bool,
     arrived: mpsc::Sender<Option<String>>,
     release: mpsc::Receiver<()>,
 }
@@ -65,7 +66,7 @@ fn pause_before_command(
     if let Some(fault) = current {
         let _ = fault.arrived.send(command_id);
         let _ = fault.release.recv_timeout(Duration::from_secs(20));
-        return true;
+        return fault.disconnect;
     }
     false
 }
@@ -2346,7 +2347,7 @@ fn manual_compaction_over_http(
         let (arrived, reached) = mpsc::channel();
         let (release, released) = mpsc::channel();
         *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-            operation, kind, arrived, release: released,
+            operation, kind, disconnect: true, arrived, release: released,
         });
         let mut interrupted = TcpStream::connect(server.address).unwrap();
         write!(interrupted,

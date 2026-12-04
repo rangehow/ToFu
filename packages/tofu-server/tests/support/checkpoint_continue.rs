@@ -178,17 +178,13 @@ fn verify_attended_resume(operation: &str) {
                 events.emit("round_usage", paid).unwrap(),
             ])
             .unwrap();
-        let mut effect = json!({"roundNum":1,"toolCallId":"retained","toolName":"read_file",
+        let mut effect = json!({"type":"tool_effect","roundNum":1,"toolCallId":"retained","toolName":"read_file",
             "executionEffect":{"operationId":"fixture-read","state":"entered",
                 "recovery":"reconcile","scope":"attempt"}});
-        durable
-            .commit_tool_intent(&events.emit("tool_effect", effect.clone()).unwrap())
-            .unwrap();
+        durable.commit_tool_intent(&effect).unwrap();
         effect["executionEffect"]["state"] = json!("returned");
         effect["toolContent"] = json!(results);
-        durable
-            .commit_tool_settlement(&events.emit("tool_effect", effect).unwrap())
-            .unwrap();
+        durable.commit_tool_settlement(&effect).unwrap();
         durable
             .record_events(&[events
                 .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
@@ -409,6 +405,16 @@ fn verify_attended_resume(operation: &str) {
     loop {
         let good_state = read_attempt(&client, 1, &good, false).unwrap();
         let held_state = read_attempt(&client, 1, &held, false).unwrap();
+        assert_ne!(
+            good_state["status"],
+            "failed",
+            "recoverable Turn refused: {}",
+            read_turn_record(&client, 1, "checked-continue", &good_turn).unwrap()["settlement"]
+        );
+        assert_ne!(
+            held_state["status"], "completed",
+            "unreceipted Turn called the provider"
+        );
         if good_state["status"] == "completed" && held_state["status"] == "failed" {
             break;
         }

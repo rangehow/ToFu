@@ -836,12 +836,15 @@ fn oauth_token_resolution_auto_refreshes_and_reseals_into_tofudb() {
     assert_eq!(route2.api_key, "oauth-fresh-access-999");
     assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
 
+    // The authority will delete a secret after its route releases the reference.
+    let released_reference = "oauth_codex_unlinked";
+    put_routing_secret(&client, released_reference, &key, &expired_oauth);
     let deleted_secret = json!({
         "owner_user_id": OWNER_ID,
         "tenant_id": "",
-        "secret_reference": "oauth_codex_1",
+        "secret_reference": released_reference,
     });
-    client
+    let deleted = client
         .command(
             "model_routing.secret.delete",
             deleted_secret.as_object(),
@@ -849,11 +852,12 @@ fn oauth_token_resolution_auto_refreshes_and_reseals_into_tofudb() {
             None,
         )
         .unwrap();
+    assert_eq!(deleted["deleted"], true);
     let error = make_manager()
         .resolve_access_token(
             OWNER_ID,
             "",
-            "oauth_codex_1",
+            released_reference,
             OAuthProviderKind::Codex,
             Some(&expired_oauth),
         )

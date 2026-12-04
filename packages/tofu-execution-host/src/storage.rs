@@ -305,7 +305,7 @@ impl NativeEnginePortsFactory {
             }
         }
         if task.context.get("headlessCheckpoint").is_none() {
-            if advertise_resource_query
+            if advertise_resource_tools
                 && task.context.as_object().is_none_or(web::search_enabled)
                 && self.web_search_host(task.identity.owner_user_id).is_some()
             {

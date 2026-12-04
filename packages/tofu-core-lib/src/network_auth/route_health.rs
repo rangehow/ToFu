@@ -374,6 +374,27 @@ impl RouteHealth {
         Ok(admission)
     }
 
+    /// Read the earliest current network circuit reopening without starting probes.
+    pub fn retry_delay(
+        &self,
+        destination: &Url,
+        routes: &[RouteSpec],
+        now: Instant,
+    ) -> Option<Duration> {
+        let state = self.origins.get(&origin_key(destination.as_str()))?;
+        routes
+            .iter()
+            .filter_map(|route| {
+                let health = state.routes.get(&route.id)?;
+                if health.identity != route_identity(route) {
+                    return None;
+                }
+                let when = health.circuit_until?;
+                (when > now).then(|| when.saturating_duration_since(now))
+            })
+            .min()
+    }
+
     pub fn report_request(
         &mut self,
         ticket: RequestTicket,

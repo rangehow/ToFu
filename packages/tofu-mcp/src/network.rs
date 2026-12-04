@@ -25,6 +25,8 @@
 //! closed rather than bypassing the authority's proxy policy.
 
 #[cfg(feature = "native-network")]
+pub(crate) mod github_outbox;
+#[cfg(feature = "native-network")]
 pub mod native;
 
 use crate::callback::BindingCalls;
@@ -368,6 +370,24 @@ impl NetworkClient {
         url: &str,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, NetworkError> {
+        self.send_authorized(
+            url,
+            || std::future::ready(Ok(())),
+            |client, ()| build(client),
+        )
+        .await
+    }
+
+    /// Authorize after shared route admission, immediately before each transport attempt.
+    pub async fn send_authorized<T, F>(
+        &self,
+        url: &str,
+        authorize: impl Fn() -> F,
+        build: impl Fn(&reqwest::Client, T) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, NetworkError>
+    where
+        F: Future<Output = Result<T, NetworkError>>,
+    {
         let expected = self
             .exact
             .then(|| reqwest::Url::parse(url))
@@ -376,9 +396,11 @@ impl NetworkClient {
         self.attempt(
             url,
             |client| {
-                let request = build(&client);
+                let authorized = authorize();
                 let expected = expected.as_ref();
+                let build = &build;
                 async move {
+                    let request = build(&client, authorized.await?);
                     if let Some(expected) = expected {
                         let request = request.build().map_err(NetworkError::Http)?;
                         if request.url() != expected {

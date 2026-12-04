@@ -85,6 +85,8 @@ struct Host {
     /// Host-to-binding calls (`callback.rs`), shared with every owner that needs them.
     binding: Arc<dyn crate::callback::BindingCalls>,
     bound_owner: Option<u64>,
+    #[cfg(feature = "native-network")]
+    github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
     settings: Arc<RwLock<Settings>>,
     bridges: Mutex<BTreeMap<Option<u64>, Arc<Bridge>>>,
     calls: Mutex<BTreeMap<String, CancellationToken>>,
@@ -176,6 +178,16 @@ impl Host {
             self.owner(params)?;
         }
         match method {
+            #[cfg(feature = "native-network")]
+            "channel_outbox_wake" => {
+                let worker = self.github.as_ref().ok_or_else(|| {
+                    CallError::Error("GitHub outbox worker is unavailable".into())
+                })?;
+                worker
+                    .wake()
+                    .map_err(|_| CallError::Error("GitHub outbox storage is unavailable".into()))?;
+                Ok(json!({"woken": true}))
+            }
             "configure" => {
                 let mut settings = self.settings.write().unwrap_or_else(|p| p.into_inner());
                 let text = |key: &str| {
@@ -636,9 +648,13 @@ impl Host {
 
 /// Run the host on stdin/stdout until stdin closes.
 pub async fn run() -> std::io::Result<()> {
-    run_with_binding(None, |binding| HostCallbacks {
-        binding,
-        close: None,
+    run_with_binding(None, |binding| {
+        Ok(HostCallbacks {
+            binding,
+            close: None,
+            #[cfg(feature = "native-network")]
+            github: None,
+        })
     })
     .await
 }
@@ -646,11 +662,17 @@ pub async fn run() -> std::io::Result<()> {
 struct HostCallbacks {
     binding: Arc<dyn crate::callback::BindingCalls>,
     close: Option<Box<dyn FnOnce()>>,
+    #[cfg(feature = "native-network")]
+    github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
 }
 
 /// Run the child bound to the resident's authenticated owner and Settings root.
 #[cfg(feature = "native-network")]
-pub async fn run_native(owner_id: u64, config_dir: std::path::PathBuf) -> std::io::Result<()> {
+pub async fn run_native(
+    owner_id: u64,
+    config_dir: std::path::PathBuf,
+    channel_storage_config: Option<std::path::PathBuf>,
+) -> std::io::Result<()> {
     use crate::network::native::{NativeNetworkBinding, NativeNetworkOptions};
     use tofu_core_lib::network_auth::route_specs::ProxyEnvironment;
 
@@ -667,7 +689,7 @@ pub async fn run_native(owner_id: u64, config_dir: std::path::PathBuf) -> std::i
         let native = NativeNetworkBinding::new(
             NativeNetworkOptions {
                 owner_id,
-                config_dir,
+                config_dir: config_dir.clone(),
                 environment: ProxyEnvironment::capture(),
                 direct_hosts: Vec::new(),
                 report_key,
@@ -676,11 +698,20 @@ pub async fn run_native(owner_id: u64, config_dir: std::path::PathBuf) -> std::i
             tokio::runtime::Handle::current(),
             Some(pipe),
         );
+        let github = channel_storage_config.map(|path| {
+            Arc::new(crate::network::github_outbox::GitHubMount::new(
+                owner_id,
+                path,
+                config_dir,
+                native.clone(),
+            ))
+        });
         let close = native.clone();
-        HostCallbacks {
+        Ok(HostCallbacks {
             binding: native,
             close: Some(Box::new(move || close.close())),
-        }
+            github,
+        })
     })
     .await
 }
@@ -694,7 +725,7 @@ fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {
 
 async fn run_with_binding(
     owner: Option<u64>,
-    wrap: impl FnOnce(Arc<CallbackChannel>) -> HostCallbacks,
+    wrap: impl FnOnce(Arc<CallbackChannel>) -> std::io::Result<HostCallbacks>,
 ) -> std::io::Result<()> {
     let (out, mut receiver) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -711,10 +742,12 @@ async fn run_with_binding(
         }
     });
     let pipe = Arc::new(CallbackChannel::new(out.clone()));
-    let callbacks = wrap(pipe.clone());
+    let callbacks = wrap(pipe.clone())?;
     let host = Arc::new(Host {
         binding: callbacks.binding,
         bound_owner: owner,
+        #[cfg(feature = "native-network")]
+        github: callbacks.github,
         settings: Arc::new(RwLock::new(Settings::default())),
         bridges: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(BTreeMap::new()),
@@ -748,6 +781,10 @@ async fn run_with_binding(
             let _ = out.send(reply);
         }));
         tasks.retain(|task| !task.is_finished());
+    }
+    #[cfg(feature = "native-network")]
+    if let Some(github) = host.github.as_ref() {
+        github.close().await;
     }
     if let Some(close) = callbacks.close {
         close();

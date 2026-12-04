@@ -140,6 +140,7 @@ impl OutboundRouteService {
         match method {
             "network.route_candidates" => self.candidates(payload),
             "network.report" => self.report(payload),
+            "network.recovery_delay" => self.recovery_delay(payload),
             _ => Err(RouteServiceError::InvalidRequest),
         }
     }
@@ -189,28 +190,7 @@ impl OutboundRouteService {
     }
 
     fn candidates(self: &Arc<Self>, payload: &Value) -> Result<Value, RouteServiceError> {
-        let payload = payload
-            .as_object()
-            .ok_or(RouteServiceError::InvalidRequest)?;
-        if payload
-            .keys()
-            .any(|key| !matches!(key.as_str(), "url" | "scope"))
-        {
-            return Err(RouteServiceError::InvalidRequest);
-        }
-        let destination = Url::parse(
-            payload
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or(RouteServiceError::InvalidRequest)?,
-        )
-        .map_err(|_| RouteServiceError::InvalidRequest)?;
-        let scope = match payload.get("scope") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) if value == "global" => Some(RouteScope::Global),
-            Some(Value::String(value)) if value == "subscription" => Some(RouteScope::Subscription),
-            _ => return Err(RouteServiceError::InvalidRequest),
-        };
+        let (destination, scope) = parse_query(payload)?;
         let deadline = Instant::now() + COLD_PROBE_TIMEOUT;
         let mut state = self.lock_state();
         loop {
@@ -325,6 +305,26 @@ impl OutboundRouteService {
         started
     }
 
+    fn recovery_delay(&self, payload: &Value) -> Result<Value, RouteServiceError> {
+        let (destination, scope) = parse_query(payload)?;
+        let mut state = self.lock_state();
+        let policy = self.refresh(&mut state)?;
+        let routes = policy
+            .specs(&destination, scope, RequestRoute::Managed, |name| {
+                self.vault.resolve(name)
+            })
+            .map_err(RouteServiceError::Policy)?;
+        let duration = state
+            .health
+            .retry_delay(&destination, &routes, Instant::now())
+            .map(|duration| {
+                u64::try_from(duration.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1)
+            });
+        Ok(json!({"delay_ms": duration}))
+    }
+
     fn report(&self, payload: &Value) -> Result<Value, RouteServiceError> {
         let token = payload["route"]["report_token"]
             .as_str()
@@ -425,4 +425,30 @@ impl Drop for ProbeCompletion {
     fn drop(&mut self) {
         self.finish(Some(RouteObservation::Failed(RouteFailure::Network)));
     }
+}
+
+fn parse_query(payload: &Value) -> Result<(Url, Option<RouteScope>), RouteServiceError> {
+    let payload = payload
+        .as_object()
+        .ok_or(RouteServiceError::InvalidRequest)?;
+    if payload
+        .keys()
+        .any(|key| !matches!(key.as_str(), "url" | "scope"))
+    {
+        return Err(RouteServiceError::InvalidRequest);
+    }
+    let destination = Url::parse(
+        payload
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or(RouteServiceError::InvalidRequest)?,
+    )
+    .map_err(|_| RouteServiceError::InvalidRequest)?;
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value == "global" => Some(RouteScope::Global),
+        Some(Value::String(value)) if value == "subscription" => Some(RouteScope::Subscription),
+        _ => return Err(RouteServiceError::InvalidRequest),
+    };
+    Ok((destination, scope))
 }

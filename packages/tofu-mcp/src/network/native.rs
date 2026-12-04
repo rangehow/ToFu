@@ -137,7 +137,10 @@ impl Drop for NativeNetworkBinding {
 #[async_trait]
 impl BindingCalls for NativeNetworkBinding {
     async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {
-        if !matches!(method, "network.route_candidates" | "network.report") {
+        if !matches!(
+            method,
+            "network.route_candidates" | "network.report" | "network.recovery_delay"
+        ) {
             return match &self.other_callbacks {
                 Some(binding) => binding.ask(method, params).await,
                 None => Err(CallError::Unavailable(

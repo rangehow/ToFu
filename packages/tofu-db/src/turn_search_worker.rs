@@ -1377,6 +1377,7 @@ mod tests {
                 &MetadataUpdateRequest {
                     conversation_id: "edited".into(),
                     title: Some("newneedle".into()),
+                    expected_title: None,
                     updated_at_ms: Some(200),
                     committed_at_ms: 200,
                 },

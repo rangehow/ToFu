@@ -134,6 +134,15 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
 }
 
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use crate::ops::workflows::text_role;
+    if eq_str(map_get(payload, "namespace"), "task_results") {
+        if let Some(key) = map_get(payload, "key").as_str().filter(|key| text_role::is_task_id(key)) {
+            let owner = integer(payload, "user_id", None, Some(1), None)?;
+            if text_role::owned_checkpoint(session, key, owner)?.is_null() {
+                return Ok(Value::Null);
+            }
+        }
+    }
     guard_dispatch_namespace(payload)?;
     if eq_str(payload.get("namespace").unwrap_or(&Value::Null), SWARM_RUN_RESULT_NAMESPACE) {
         return crate::ops::workflows::swarm_teardown::get_archive(session, payload);
@@ -146,6 +155,9 @@ pub fn record_get_value(session: &Session<'_>, namespace: &str, key: &str) -> Op
     let mut payload = Map::new();
     payload.insert("namespace".into(), Value::from(namespace));
     payload.insert("key".into(), Value::from(key));
+    if namespace == "task_results" {
+        return record_get_owned(session, &payload);
+    }
     record_get(session, &payload)
 }
 

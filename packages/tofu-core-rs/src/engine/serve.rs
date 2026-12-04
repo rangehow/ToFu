@@ -3184,7 +3184,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let kinds: &[_] = if authority.backend == StorageBackend::TofuDb {
+    let can_execute_roles = authority.backend == StorageBackend::TofuDb
+        || (authority.backend == StorageBackend::Sqlite
+            && authority.client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1);
+    let kinds: &[_] = if can_execute_roles {
         &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
     } else {
         &[CONVERSATION_ATTEMPT_KIND]

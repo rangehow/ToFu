@@ -15,6 +15,8 @@ RUN cargo build --release --locked --features embedded-mimalloc \
     && cargo build --release --locked \
       --manifest-path packages/tofu-server/Cargo.toml \
     && cargo build --release --locked \
+      --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host \
+    && cargo build --release --locked \
       --manifest-path packages/tofu-sql-authority/Cargo.toml \
     && cargo build --release --locked \
       --manifest-path packages/tofu-tasks-runtime/Cargo.toml \
@@ -57,6 +59,9 @@ COPY --from=rust-builder --chown=tofu:tofu \
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/packages/tofu-server/target/release/tofu-server \
     /app/packages/tofu-server/target/release/tofu-server
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/packages/tofu-mcp/target/release/tofu-mcp-host \
+    /usr/local/bin/tofu-mcp-host
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/target/release/tofu \
     /app/target/release/tofu

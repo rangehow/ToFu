@@ -5,11 +5,11 @@
 //! per-hop URL blocklist & SSRF enforcement, streaming byte budgets, TTL caching,
 //! domain circuit breaking, and pure-Rust readability extraction.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::future::{join_all, BoxFuture};
 use futures_util::StreamExt;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use reqwest::header::{
@@ -31,13 +31,15 @@ use crate::fusion::{
 use crate::passages::select_relevant_passages;
 use crate::providers_api::{build_provider_request, parse_provider_response};
 use crate::pyurl;
-use crate::quality::{is_established_evidence, partition_fetchable};
+use crate::quality::{
+    is_established_evidence, partition_fetchable, unrelated_serp_evidence, RowFields,
+};
 use crate::query_plan::{
     bing_accept_language, bing_market_for_query, is_cjk_query, plan_domain_subtypes, plan_query,
 };
 use crate::readability::{
     decode_html_bytes, extract_readable_document, parse_bing_html, parse_brave_html,
-    parse_ddg_html, ContentQuality,
+    parse_charset_from_ct, parse_ddg_html, ContentQuality,
 };
 use crate::safety::{
     check_url_fetchable_async, is_text_asset_ct, looks_like_text_asset, normalize_code_hosting_url,
@@ -51,7 +53,7 @@ use crate::vertical_parsers::{
     parse_github_search_repos, parse_hf_papers, parse_ipinfo_json, parse_marginalia_json,
     parse_npm_json, parse_nvd_cve_json, parse_pypi_json, parse_searxng_json,
     parse_semantic_scholar_response, parse_stackoverflow_search, EngineRow, ParsedVerticalRecord,
-    VerticalItem,
+    SearxngParsed, VerticalItem,
 };
 
 pub const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -303,27 +305,50 @@ impl FetchCache {
     }
 }
 
+/// Host-owned delivery of one fully prepared HTTP request. The transport
+/// returns redirect responses for the search runtime to validate.
+pub trait SearchHttpTransport: Send + Sync {
+    fn send(
+        &self,
+        request: reqwest::Request,
+    ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>>;
+}
+
 pub struct SearchRuntime {
     pub config: RuntimeConfig,
     client: Client,
+    transport: Option<Arc<dyn SearchHttpTransport>>,
     circuit: Arc<DomainCircuitBreaker>,
     cache: Arc<Mutex<FetchCache>>,
 }
 
 impl SearchRuntime {
     pub fn new(config: RuntimeConfig) -> Result<Self, String> {
+        Self::build(config, None)
+    }
+
+    pub fn with_transport(
+        config: RuntimeConfig,
+        transport: Arc<dyn SearchHttpTransport>,
+    ) -> Result<Self, String> {
+        Self::build(config, Some(transport))
+    }
+
+    fn build(
+        config: RuntimeConfig,
+        transport: Option<Arc<dyn SearchHttpTransport>>,
+    ) -> Result<Self, String> {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(config.timeout_secs.clamp(2, 15)))
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
             .danger_accept_invalid_certs(config.allow_insecure_ssl);
 
-        if let Some(ref proxy_str) = config.proxy_url {
-            if !proxy_str.is_empty() {
-                let proxy = Proxy::all(proxy_str)
-                    .map_err(|e| format!("invalid proxy URL '{proxy_str}': {e}"))?;
-                builder = builder.proxy(proxy);
-            }
+        if transport.is_some() {
+            builder = builder.no_proxy();
+        } else if let Some(proxy_str) = config.proxy_url.as_deref().filter(|url| !url.is_empty()) {
+            let proxy = Proxy::all(proxy_str).map_err(|e| format!("invalid proxy URL: {e}"))?;
+            builder = builder.proxy(proxy);
         }
 
         let client = builder
@@ -333,6 +358,7 @@ impl SearchRuntime {
         Ok(Self {
             config,
             client,
+            transport,
             circuit: Arc::new(DomainCircuitBreaker::default()),
             cache: Arc::new(Mutex::new(FetchCache::default())),
         })
@@ -399,7 +425,17 @@ impl SearchRuntime {
                         format!("URL is blocked by skip_domains ({entry})"),
                     ));
                 }
-                if api_policy.block_private_addresses {
+                let same_configured_metasearch = self.transport.is_some()
+                    && self
+                        .config
+                        .searxng_url
+                        .as_deref()
+                        .and_then(|url| reqwest::Url::parse(url).ok())
+                        .zip(reqwest::Url::parse(&current_url).ok())
+                        .is_some_and(|(configured, requested)| {
+                            configured.origin() == requested.origin()
+                        });
+                if api_policy.block_private_addresses && !same_configured_metasearch {
                     let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
                     if !crate::safety::check_host_safe_async(&host, &api_policy.allow_private_hosts)
                         .await
@@ -455,18 +491,26 @@ impl SearchRuntime {
                 req = req.body(body.clone());
             }
 
-            let resp = req.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    ("timeout".to_string(), format!("Request timed out: {e}"))
-                } else if e.is_connect() {
-                    (
-                        "connect_error".to_string(),
-                        format!("Connection failed: {e}"),
-                    )
-                } else {
-                    ("http_error".to_string(), format!("HTTP error: {e}"))
-                }
-            })?;
+            let request = req
+                .build()
+                .map_err(|_| ("bad_url".into(), "Invalid HTTP request.".into()))?;
+            let request_url = request.url().clone();
+            let resp = if let Some(transport) = &self.transport {
+                transport.send(request).await
+            } else {
+                self.client.execute(request).await.map_err(|e| {
+                    if e.is_timeout() {
+                        ("timeout".to_string(), format!("Request timed out: {e}"))
+                    } else if e.is_connect() {
+                        (
+                            "connect_error".to_string(),
+                            format!("Connection failed: {e}"),
+                        )
+                    } else {
+                        ("http_error".to_string(), format!("HTTP error: {e}"))
+                    }
+                })
+            }?;
 
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -482,8 +526,17 @@ impl SearchRuntime {
                         format!("HTTP {status} without Location header"),
                     ));
                 };
-                current_url = pyurl::urljoin(&current_url, loc.trim())
-                    .unwrap_or_else(|_| loc.trim().to_string());
+                let next = request_url
+                    .join(loc.trim())
+                    .map_err(|_| ("bad_url".into(), "Invalid redirect target.".into()))?;
+                if self.transport.is_some() && request_url.origin() != next.origin() {
+                    return Err((
+                        "redirect_refused".into(),
+                        "Cross-origin redirect refused for a provider or credentialed request."
+                            .into(),
+                    ));
+                }
+                current_url = next.to_string();
                 if matches!(status, 301..=303) && current_method == Method::POST {
                     current_method = Method::GET;
                     current_body = None;
@@ -922,6 +975,18 @@ impl SearchRuntime {
         max_results: usize,
         freshness: &str,
     ) -> Result<Vec<EngineRow>, String> {
+        Ok(self
+            .searxng_batch(query, max_results, freshness)
+            .await?
+            .rows)
+    }
+
+    async fn searxng_batch(
+        &self,
+        query: &str,
+        max_results: usize,
+        freshness: &str,
+    ) -> Result<SearxngParsed, String> {
         let base = self
             .config
             .searxng_url
@@ -949,7 +1014,7 @@ impl SearchRuntime {
             return Err(format!("SearXNG HTTP {}", resp.status));
         }
         let text = String::from_utf8_lossy(&resp.body);
-        Ok(parse_searxng_json(&text, max_results)?.rows)
+        parse_searxng_json(&text, max_results)
     }
 
     pub async fn search_marginalia(
@@ -1901,11 +1966,51 @@ impl SearchRuntime {
     //  Async Multi-Engine Web Search Orchestrator
     // ═══════════════════════════════════════════════════════
 
+    async fn search_engine(
+        &self,
+        name: &str,
+        req: &SearchRequest,
+        limit: usize,
+    ) -> Result<(Vec<EngineRow>, Vec<String>), String> {
+        let q = req.query.as_str();
+        let freshness = req.freshness.as_str();
+        let rows = match name {
+            "Bing" => self.search_bing(q, limit, freshness).await,
+            "Brave" => self.search_brave(q, limit, freshness).await,
+            "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
+            "Marginalia" => self.search_marginalia(q, limit).await,
+            "SearXNG" => {
+                let batch = self.searxng_batch(q, limit, freshness).await?;
+                return Ok((batch.rows, batch.warnings));
+            }
+            other if other.starts_with("GATEWAY:") => {
+                self.search_gateway_source(&other["GATEWAY:".len()..], q, limit, freshness)
+                    .await
+            }
+            other if other.starts_with("API:") => {
+                let provider = &other["API:".len()..];
+                let key = match provider {
+                    "tavily" => self.config.tavily_api_key.as_deref(),
+                    "brave_api" => self.config.brave_api_key.as_deref(),
+                    "exa" => self.config.exa_api_key.as_deref(),
+                    "serper" => self.config.serper_api_key.as_deref(),
+                    "bocha" => self.config.bocha_api_key.as_deref(),
+                    _ => None,
+                }
+                .ok_or("not_configured")?;
+                self.search_byok_provider(provider, q, limit, freshness, req.fetch_pages, key)
+                    .await
+            }
+            _ => Err(format!("unknown engine: {name}")),
+        }?;
+        Ok((rows, Vec::new()))
+    }
+
     pub async fn web_search(&self, req: &SearchRequest) -> SearchResponse {
         let plan = plan_query(&req.query, &self.config.language);
         let max_results = req.max_results.clamp(1, 20);
-        let deadline =
-            Instant::now() + Duration::from_secs(self.config.search_deadline_secs.max(5));
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(self.config.search_deadline_secs.max(5));
 
         if plan.exceeds_max_chars {
             let diag = SearchDiagnostics {
@@ -1963,54 +2068,15 @@ impl SearchRuntime {
             list.push("Marginalia".into());
             list
         };
-        engine_names.dedup();
+        let mut selected = HashSet::new();
+        engine_names.retain(|name| selected.insert(name.clone()));
 
         // Dispatch all engines concurrently
-        let engine_futs = engine_names.iter().map(|ename| {
-            let name = ename.clone();
-            let q = req.query.clone();
-            let fresh = req.freshness.clone();
-            async move {
-                let res: Result<Vec<EngineRow>, String> = match name.as_str() {
-                    "Bing" => self.search_bing(&q, max_results * 2, &fresh).await,
-                    "Brave" => self.search_brave(&q, max_results * 2, &fresh).await,
-                    "DuckDuckGo" | "DDG" => self.search_ddg(&q, max_results * 2, &fresh).await,
-                    "SearXNG" => self.search_searxng(&q, max_results * 2, &fresh).await,
-                    "Marginalia" => self.search_marginalia(&q, max_results * 2).await,
-                    other if other.starts_with("GATEWAY:") => {
-                        let sid = &other["GATEWAY:".len()..];
-                        self.search_gateway_source(sid, &q, max_results * 2, &fresh)
-                            .await
-                    }
-                    other if other.starts_with("API:") => {
-                        let prov = &other["API:".len()..];
-                        let key = match prov {
-                            "tavily" => self.config.tavily_api_key.as_deref(),
-                            "brave_api" => self.config.brave_api_key.as_deref(),
-                            "exa" => self.config.exa_api_key.as_deref(),
-                            "serper" => self.config.serper_api_key.as_deref(),
-                            "bocha" => self.config.bocha_api_key.as_deref(),
-                            _ => None,
-                        };
-                        match key {
-                            Some(k) => {
-                                self.search_byok_provider(
-                                    prov,
-                                    &q,
-                                    max_results * 2,
-                                    &fresh,
-                                    req.fetch_pages,
-                                    k,
-                                )
-                                .await
-                            }
-                            None => Err("not_configured".into()),
-                        }
-                    }
-                    _ => Err(format!("unknown engine: {name}")),
-                };
-                (name, res)
-            }
+        let engine_futs = engine_names.into_iter().map(|name| async move {
+            let outcome =
+                tokio::time::timeout_at(deadline, self.search_engine(&name, req, max_results * 2))
+                    .await;
+            (name, outcome)
         });
 
         let engine_outputs = join_all(engine_futs).await;
@@ -2024,12 +2090,22 @@ impl SearchRuntime {
         );
 
         for (ename, outcome) in engine_outputs {
+            let Ok(outcome) = outcome else {
+                diag.deadline_hit = true;
+                diag.engine_error_facts
+                    .insert(ename.clone(), EngineErrorFact::Timeout);
+                diag.engine_errors
+                    .insert(ename, "search deadline expired".into());
+                continue;
+            };
             match outcome {
-                Ok(rows) => {
+                Ok((rows, warnings)) => {
+                    if !warnings.is_empty() {
+                        diag.engine_warnings.insert(ename.clone(), warnings);
+                    }
                     if rows.is_empty() {
                         diag.engine_empty.push(ename);
                     } else {
-                        diag.engine_ok.push(ename.clone());
                         let candidates: Vec<SearchCandidate> = rows
                             .into_iter()
                             .filter(|r| {
@@ -2050,6 +2126,22 @@ impl SearchRuntime {
                                 ..Default::default()
                             })
                             .collect();
+                        let evidence: Vec<_> = candidates
+                            .iter()
+                            .map(|row| RowFields {
+                                title: &row.title,
+                                snippet: &row.snippet,
+                                url: &row.url,
+                                full_content: &row.full_content,
+                                source: &row.source,
+                            })
+                            .collect();
+                        if unrelated_serp_evidence(&req.query, &evidence).is_some() {
+                            diag.engine_unavailable
+                                .insert(ename, "unrelated_serp".into());
+                            continue;
+                        }
+                        diag.engine_ok.push(ename.clone());
                         acc.add_batch(candidates, &ename);
                     }
                 }
@@ -2072,7 +2164,7 @@ impl SearchRuntime {
 
         // Pre-fetch gate + parallel page fetch
         let mut candidates = acc.unique_results;
-        if req.fetch_pages && !candidates.is_empty() && Instant::now() < deadline {
+        if req.fetch_pages && !candidates.is_empty() && tokio::time::Instant::now() < deadline {
             let pairs: Vec<(String, String)> = candidates
                 .iter()
                 .map(|c| (c.title.clone(), c.snippet.clone()))
@@ -2085,22 +2177,20 @@ impl SearchRuntime {
                     continue;
                 }
                 let url = candidates[idx].url.clone();
-                let remaining = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    .clamp(1, self.config.timeout_secs);
                 let opts = FetchOptions {
                     max_chars: self.config.max_chars,
-                    query: String::new(),
-                    timeout_secs: Some(remaining),
-                    bypass_cache: false,
+                    ..FetchOptions::default()
                 };
                 fetch_futs.push(async move {
-                    let res = self.fetch_page(&url, &opts).await;
+                    let res = tokio::time::timeout_at(deadline, self.fetch_page(&url, &opts)).await;
                     (idx, res)
                 });
             }
             for (idx, fres) in join_all(fetch_futs).await {
+                let Ok(fres) = fres else {
+                    diag.deadline_hit = true;
+                    continue;
+                };
                 if let Some(content) = fres.content {
                     candidates[idx].full_content = content;
                     if candidates[idx].published_date.is_empty() && !fres.publish_date.is_empty() {
@@ -2156,19 +2246,22 @@ impl SearchRuntime {
             &excluded,
         );
 
+        diag.unverified_count = unverified.len();
+        diag.unverified_candidates = unverified
+            .iter()
+            .take(max_results)
+            .map(|c| UnverifiedCandidate {
+                url: c.url.clone(),
+                title: c.title.clone(),
+                similar_snippets: c.similar_snippets.clone(),
+                similar_snippets_omitted: c.similar_snippets_omitted,
+            })
+            .collect();
         if established.is_empty() {
-            diag.unverified_count = unverified.len();
-            diag.unverified_candidates = unverified
-                .iter()
-                .take(max_results)
-                .map(|c| UnverifiedCandidate {
-                    url: c.url.clone(),
-                    title: c.title.clone(),
-                    similar_snippets: c.similar_snippets.clone(),
-                    similar_snippets_omitted: c.similar_snippets_omitted,
-                })
-                .collect();
-            diag.reason = if !diag.engine_errors.is_empty() && diag.engine_ok.is_empty() {
+            diag.reason = if (!diag.engine_errors.is_empty() || !diag.engine_unavailable.is_empty())
+                && diag.engine_ok.is_empty()
+                && diag.engine_empty.is_empty()
+            {
                 "network_error".into()
             } else if diag.unverified_count > 0 {
                 "no_usable_evidence".into()
@@ -2426,21 +2519,6 @@ pub struct SearchResponse {
     pub formatted: String,
 }
 
-fn parse_charset_from_ct(ct: &str) -> Option<String> {
-    for part in ct.split(';').skip(1) {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("charset") {
-                let val = v.trim().trim_matches(['"', '\'']);
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 fn decoded_non_empty(bytes: &[u8]) -> bool {
     !bytes.is_empty()
 }
@@ -2565,7 +2643,7 @@ mod tests {
         let base = spawn_mock_http(|req| {
             let line = req.lines().next().unwrap_or("");
             if line.contains("/search?") {
-                let body = r#"{"results":[{"title":"Tokio Async","content":"Rust async runtime guide","url":"https://tokio.rs/guide","engines":["duckduckgo"]}]}"#;
+                let body = r#"{"results":[{"title":"Tokio Async","content":"Rust async runtime guide","url":"https://tokio.rs/guide","engines":["duckduckgo"]}],"unresponsive_engines":[["bing","timeout"]]}"#;
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
@@ -2609,6 +2687,11 @@ mod tests {
         assert_eq!(search_resp.results.len(), 1);
         assert_eq!(search_resp.results[0].url, "https://tokio.rs/guide");
         assert!(search_resp.formatted.contains("[1] Tokio Async"));
+        assert_eq!(
+            search_resp.diagnostics.engine_warnings["SearXNG"],
+            ["upstream_unavailable"]
+        );
+        assert!(search_resp.formatted.contains("Partial engine coverage"));
 
         let pubmed = rt
             .fetch_vertical("pubmed", "CRISPR", &[])
@@ -2617,5 +2700,49 @@ mod tests {
             .unwrap();
         assert_eq!(pubmed.source, "PubMed");
         assert!(pubmed.content.contains("CRISPR Advances"));
+    }
+
+    #[tokio::test]
+    async fn keeps_completed_evidence_when_an_engine_misses_the_search_deadline() {
+        let fast = spawn_mock_http(|_| {
+            let body = r#"{"results":[{"title":"Regional grid storage","content":"Regional grid storage capacity data","url":"https://grid.example/storage"}]}"#;
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        })
+        .await;
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_url = format!("http://{}/search", silent.local_addr().unwrap());
+        let silent_engine = tokio::spawn(async move {
+            let (mut socket, _) = silent.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            // Holding the connection open without headers leaves the client
+            // waiting for its much longer per-request timeout.
+            std::future::pending::<()>().await;
+        });
+        let mut config = RuntimeConfig {
+            search_deadline_secs: 5,
+            searxng_url: Some(fast),
+            ..RuntimeConfig::default()
+        };
+        config.safety.block_private_addresses = false;
+        config.endpoints.brave_url = Some(silent_url);
+        let rt = SearchRuntime::new(config).unwrap();
+        let search = SearchRequest {
+            query: "regional grid storage".into(),
+            engines: vec!["Brave".into(), "SearXNG".into()],
+            fetch_pages: false,
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), rt.web_search(&search)).await;
+        silent_engine.abort();
+        let result = result.expect("search exceeded its five-second deadline");
+        assert_eq!(result.results[0].url, "https://grid.example/storage");
+        assert_eq!(result.diagnostics.engine_ok, ["SearXNG"]);
+        assert_eq!(
+            result.diagnostics.engine_error_facts["Brave"],
+            EngineErrorFact::Timeout
+        );
+        assert!(result.diagnostics.deadline_hit);
+        assert!(result.formatted.contains("PARTIAL"));
     }
 }

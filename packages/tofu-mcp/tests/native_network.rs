@@ -147,12 +147,21 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
 
     let config = tempfile::tempdir().unwrap();
     let settings = config.path().join("server_config.json");
-    std::fs::write(&settings, "{}").unwrap();
+    std::fs::write(
+        &settings,
+        json!({"search":{"skip_domains":[
+            "bing.com", "search.brave.com", "duckduckgo.com", "marginalia-search.com"
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
         .args(["--native-network-owner", "7", "--native-network-config"])
         .arg(config.path())
+        .env_clear()
+        .env("TOFU_SEARCH_SEARXNG_URL", format!("http://{address}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -174,14 +183,23 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
     let fixture = std::thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
+        for (path, body) in [
+            ("GET /approved HTTP/1.1", "yes"),
+            (
+                "GET /search?q=public+transit&format=json HTTP/1.1",
+                r#"{"results":[{"title":"Public transit report","url":"https://transit.example/report","content":"Public transit operating statistics"}]}"#,
+            ),
+        ] {
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("expected one approved local request: {error}"),
                 }
                 Err(error) => panic!("expected one approved local request: {error}"),
             }
@@ -190,17 +208,7 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut socket = BufReader::new(socket);
-        let mut request = String::new();
-        socket.read_line(&mut request).unwrap();
-        assert!(request.starts_with("GET /approved HTTP/1.1"));
-        let mut rest = [0; 1];
-        socket.read_exact(&mut rest).unwrap();
-        write!(
-            socket.get_mut(),
-            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nyes"
-        )
-        .unwrap();
+        }
         listener
     });
 
@@ -221,6 +229,13 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
         json!({"owner_user_id": 8, "url": format!("http://{address}/forbidden")}),
     );
     assert_eq!(wrong_owner["error"]["kind"], "invalid");
+    let foreign_search = request(
+        &mut input,
+        21,
+        "native_web_search",
+        json!({"owner_user_id": 8, "query": "public transit"}),
+    );
+    assert_eq!(foreign_search["error"]["kind"], "invalid");
 
     let private = request(
         &mut input,
@@ -237,9 +252,30 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
         json!({"owner_user_id": 7, "url": format!("http://{address}/approved")}),
     );
     assert_eq!(healthy["result"], json!({"status":200,"body":"yes"}));
+    let search = request(
+        &mut input,
+        23,
+        "native_web_search",
+        json!({"owner_user_id": 7, "query": "public transit"}),
+    );
+    assert_eq!(search["result"]["is_error"], false, "{search}");
+    assert!(search["result"]["output"]
+        .as_str()
+        .unwrap()
+        .contains("https://transit.example/report"));
     let listener = fixture.join().unwrap();
 
     std::fs::remove_file(settings).unwrap();
+    let unconfigured_search = request(
+        &mut input,
+        22,
+        "native_web_search",
+        json!({"owner_user_id": 7, "query": "public transit"}),
+    );
+    assert_eq!(
+        unconfigured_search["error"]["message"],
+        "Web search settings cannot be verified"
+    );
     let unavailable = request(
         &mut input,
         4,

@@ -24,12 +24,14 @@ pub use crate::fusion::{
     FusePipelineOutput, SearchCandidate, SimilarSnippet,
 };
 pub use crate::html;
+#[cfg(feature = "http-runtime")]
 pub use crate::http_fetch::{
     self, EndpointOverrides, FetchOptions, FetchPageResult, RuntimeConfig, SearchRequest,
     SearchResponse, SearchRuntime,
 };
 pub use crate::json_lite::{self, JsonValue};
 pub use crate::lexical;
+#[cfg(feature = "http-runtime")]
 pub use crate::mcp_server;
 pub use crate::passages;
 pub use crate::providers_api;
@@ -53,8 +55,8 @@ pub use crate::readability::{
 };
 pub use crate::rerank;
 pub use crate::safety::{
-    self, blocked_url, blocklist_entry_error, check_host_safe_async, check_host_safe_sync,
-    fetch_skip_entry, host_is_allowlisted, ip_is_blocked, ip_str_is_blocked, is_binary_media_url,
+    self, blocked_url, blocklist_entry_error, check_host_safe_sync, fetch_skip_entry,
+    host_is_allowlisted, ip_is_blocked, ip_str_is_blocked, is_binary_media_url,
     is_bot_extracted_text, is_bot_protection_html, is_known_spa_domain, is_teredo_address,
     is_teredo_str, is_text_asset_ct, looks_like_login_wall, looks_like_text_asset,
     normalize_code_hosting_url, same_blocklist_entry, url_is_blocked, valid_blocklist_entry,
@@ -574,6 +576,7 @@ pub fn is_async_op(op: &str) -> bool {
 }
 
 /// Dispatch an async HTTP search/fetch/vertical/citation-verification operation.
+#[cfg(feature = "http-runtime")]
 pub async fn dispatch_async_op(
     op: &str,
     payload: &JsonValue,
@@ -2609,6 +2612,7 @@ fn dispatch_host_search(payload: &JsonValue) -> Result<JsonValue, String> {
     }
 }
 
+#[cfg(feature = "http-runtime")]
 fn build_runtime_override(payload: &JsonValue) -> Result<Option<SearchRuntime>, String> {
     let has_override = payload.get("config").is_some()
         || payload.get("block_private_addresses").is_some()
@@ -2692,6 +2696,7 @@ fn build_runtime_override(payload: &JsonValue) -> Result<Option<SearchRuntime>, 
     Ok(Some(SearchRuntime::new(cfg)?))
 }
 
+#[cfg(feature = "http-runtime")]
 async fn dispatch_async_fetch(
     payload: &JsonValue,
     rt: &SearchRuntime,
@@ -2739,6 +2744,7 @@ async fn dispatch_async_fetch(
     ]))
 }
 
+#[cfg(feature = "http-runtime")]
 async fn dispatch_async_search(
     payload: &JsonValue,
     rt: &SearchRuntime,
@@ -2787,6 +2793,7 @@ async fn dispatch_async_search(
     ]))
 }
 
+#[cfg(feature = "http-runtime")]
 async fn dispatch_async_vertical(
     payload: &JsonValue,
     rt: &SearchRuntime,
@@ -2828,6 +2835,7 @@ async fn dispatch_async_vertical(
         .map_or(JsonValue::Null, vertical_record_to_json))
 }
 
+#[cfg(feature = "http-runtime")]
 async fn dispatch_async_verify(
     payload: &JsonValue,
     rt: &SearchRuntime,

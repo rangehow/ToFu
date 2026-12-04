@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::AuthMode;
@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 #[derive(Default)]
 struct Wave7MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    resource_receipts: Mutex<HashMap<String, (Map<String, Value>, Value)>>,
+    lose_resource_receipt: AtomicBool,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     orch_defs: Mutex<HashMap<(i64, String), Value>>,
     orch_clock: AtomicUsize,
@@ -137,7 +139,7 @@ impl ApiStoragePort for Wave7MockStore {
         &self,
         operation: &str,
         payload: &Map<String, Value>,
-        _command_id: Option<&str>,
+        command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
         let owner = payload
             .get("user_id")
@@ -157,6 +159,12 @@ impl ApiStoragePort for Wave7MockStore {
                     .unwrap_or("")
                     .to_owned();
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let resource_apply = command_id.filter(|id| id.starts_with("resource-change-apply:"));
+                let mut receipts = self.resource_receipts.lock().unwrap();
+                if let Some((prior, receipt)) = resource_apply.and_then(|id| receipts.get(id)) {
+                    assert_eq!(prior, payload, "the replay must preserve the approved payload");
+                    return Ok(receipt.clone());
+                }
                 let mut guard = self.records.lock().unwrap();
                 let current = guard
                     .get(&(ns.clone(), key.clone()))
@@ -168,7 +176,14 @@ impl ApiStoragePort for Wave7MockStore {
                 }
                 let next_ver = current + 1;
                 guard.insert((ns, key.clone()), (val.clone(), next_ver));
-                Ok(json!({ "key": key, "ok": true, "version": next_ver, "value": val }))
+                let receipt = json!({ "key": key, "ok": true, "version": next_ver, "value": val });
+                if let Some(id) = resource_apply {
+                    receipts.insert(id.into(), (payload.clone(), receipt.clone()));
+                    if self.lose_resource_receipt.swap(false, Ordering::SeqCst) {
+                        return Err(RouteStorageError::new("database_timeout", "Simulated lost apply reply", true, None, None));
+                    }
+                }
+                Ok(receipt)
             }
             "record.delete" => {
                 let ns = payload
@@ -1487,4 +1502,104 @@ async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result
     let _ = shutdown.send(());
     let _ = server.await;
     supervisor_task.abort();
+}
+
+async fn resource_change_request(
+    routes: &NativeRoutes, method: Method, path: &str, principal: &AuthContext, body: Value,
+) -> (StatusCode, Value) {
+    use http_body_util::BodyExt;
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let result = routes.handle(
+        &method, path, None, &headers, bytes::Bytes::from(body.to_string()), Some(principal), "resource-change",
+    ).await.expect("native resource change route");
+    let status = result.status();
+    let bytes = result.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn resource_change_requires_owner_approval_and_recovers_a_lost_apply_reply() {
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let author = make_principal(1, "chat", &["capabilities"], false);
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let other = make_principal(2, "outside", &["admin"], false);
+    let (status, result) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &author,
+        json!({"operation": "register_service", "name": "Notebook metrics", "endpoint": "https://metrics.example.test/v1"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    assert_eq!(result["data"]["state"], "awaiting_confirmation");
+    assert_eq!(result["data"]["can_confirm"], false);
+    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    let id = result["data"]["id"].as_str().unwrap();
+    let review = format!("/api/v4/resources/changes/{id}");
+    let confirm = format!("{review}/confirm");
+    assert_eq!(resource_change_request(&routes, Method::GET, &review, &other, json!(null)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(routes);
+    let restarted = NativeRoutes::with_store(store.clone());
+    let (_, pending) = resource_change_request(&restarted, Method::GET, &review, &admin, json!(null)).await;
+    assert_eq!(pending["data"]["state"], "applying");
+    assert!(pending["data"].get("config").is_none());
+    let (status, receipt) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"]["state"], "applied");
+    assert_eq!(receipt["data"]["revision"], 1);
+    let (_, replay) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(replay["data"], receipt["data"]);
+    let guard = store.records.lock().unwrap();
+    let (config, revision) = guard.get(&("resource_fabric_config".into(), "1".into())).unwrap();
+    assert_eq!(*revision, 1);
+    assert_eq!(config["service_nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(config["grants"], json!([]));
+}
+
+#[tokio::test]
+async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate() {
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let admin = make_principal(1, "admin", &["admin"], false);
+    let (status, draft) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        json!({"operation":"register_ssh", "host":"compute.example.test", "user":"dev",
+            "host_key_sha256":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "workspace_root":"/srv/project",
+            "known_hosts":"/srv/trust/known_hosts"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let old = draft["data"]["id"].as_str().unwrap();
+    let (status, response) = resource_change_request(
+        &routes, Method::PUT, "/api/v4/devices/fabric/config", &admin, json!({"expected_version":0,"ssh_hosts":[]}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (_, stale) = resource_change_request(
+        &routes, Method::POST, &format!("/api/v4/resources/changes/{old}/confirm"), &admin, json!({}),
+    ).await;
+    assert_eq!(stale["data"]["state"], "revision_changed");
+    assert_eq!(stale["data"]["revision"], 1);
+    assert!(store.resource_receipts.lock().unwrap().is_empty());
+    let (status, fresh) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        draft["data"]["preview"]["intent"].clone(),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{fresh}");
+    let fresh = fresh["data"]["id"].as_str().unwrap();
+    let (_, approved) = resource_change_request(
+        &routes, Method::POST, &format!("/api/v4/resources/changes/{fresh}/confirm"), &admin, json!({}),
+    ).await;
+    assert_eq!(approved["data"]["state"], "applied");
+    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0.clone();
+    assert_eq!(config["ssh_hosts"][0]["roots"][0]["read_only"], true);
+    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read", "workspace.search"]));
+    assert_eq!(config["ssh_manifests"], json!([]));
+    let (status, error) = resource_change_request(
+        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        json!({"operation":"register_service","name":"Unauthorized credential",
+            "endpoint":"https://person:credential@service.example.test"}),
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains("person:credential"));
 }

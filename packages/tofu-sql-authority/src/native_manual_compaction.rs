@@ -1,0 +1,90 @@
+//! SQLite owner binding for the Rust manual compaction bridge.
+
+use serde_json::Value;
+
+use crate::error::{fail, OpResult};
+use crate::ops::{billing, identity};
+use crate::payload::Payload;
+use crate::session::Session;
+
+pub(crate) const RECORD_NAMESPACE: &str = "conversation.manual_compaction.response.v1";
+const REQUEST_PREFIX: &str = "manual-compact-";
+
+fn forbidden<T>() -> OpResult<T> {
+    fail("database_forbidden", "Manual compaction escaped the SQL owner scope")
+}
+
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
+    let Some(owner) = payload.get("owner_user_id").and_then(Value::as_i64).filter(|owner| *owner > 0) else {
+        return forbidden();
+    };
+    let text = |field: &str| payload.get(field).and_then(Value::as_str);
+    match operation {
+        "record.get" | "record.put" => {
+            let owner_prefix = format!("{owner}:");
+            let owned = text("namespace") == Some(RECORD_NAMESPACE)
+                && text("key").and_then(|key| key.strip_prefix(&owner_prefix)).is_some_and(is_digest)
+                && payload.get("user_id").and_then(Value::as_i64) == Some(owner);
+            let compared =
+                operation == "record.get" || payload.get("expected_version").and_then(Value::as_u64).is_some();
+            return if owned && compared { Ok(()) } else { forbidden() };
+        }
+        "turn.compact" => {
+            let owned = payload.get("user_id").and_then(Value::as_i64) == Some(owner)
+                && payload.get("manual_archive").is_some_and(Value::is_object);
+            return if owned { Ok(()) } else { forbidden() };
+        }
+        "tenant.user.get"
+        | "billing.wallet.get"
+        | "billing.ledger.find"
+        | "billing.wallet.apply"
+        | "billing.wallet.settle" => {}
+        _ => return forbidden(),
+    }
+    let Some(wallet) = text("user_id") else {
+        return forbidden();
+    };
+    identity::require_wallet_owner(session, wallet, owner)?;
+    if operation == "tenant.user.get" || operation == "billing.wallet.get" {
+        return Ok(());
+    }
+    let Some(request) = text("ref_id").filter(|id| id.strip_prefix(REQUEST_PREFIX).is_some_and(is_digest)) else {
+        return forbidden();
+    };
+    let kind = text("kind").unwrap_or("");
+    match operation {
+        "billing.ledger.find" => {
+            let reference = match kind {
+                "debit" => "task",
+                "reserve" | "reserve_release" | "request_admission" | "request_invoice" => "reserve",
+                _ => return forbidden(),
+            };
+            if text("ref_type") != Some(reference) {
+                return forbidden();
+            }
+        }
+        "billing.wallet.apply" => {
+            let amount = payload.get("amount_micro").and_then(Value::as_i64);
+            let exact_kind = match kind {
+                "reserve" => {
+                    amount.is_some_and(|amount| amount < 0)
+                        && payload.get("allow_negative") == Some(&Value::Bool(false))
+                }
+                "request_admission" | "request_invoice" => amount == Some(0),
+                _ => false,
+            };
+            if text("ref_type") != Some("reserve") || !exact_kind {
+                return forbidden();
+            }
+        }
+        "billing.wallet.settle" => {
+            billing::verify_compaction_settlement(session, payload, owner, wallet, request)?;
+        }
+        _ => return forbidden(),
+    }
+    Ok(())
+}

@@ -116,18 +116,27 @@ fn read_material(
 fn confirmed_final_answer(message: &Value) -> Option<&str> {
     let text = message["content"].as_str()?;
     let (final_answer, leading) = message["_responses_items"].as_array()?.split_last()?;
-    if leading.iter().any(|item| item["type"] != "reasoning") {
+    if leading.iter().any(|item| item["type"] != "reasoning")
+        || final_answer["type"] != "message"
+        || final_answer["role"] != "assistant"
+        || final_answer["phase"] != "final_answer"
+        || final_answer.get("status").is_some_and(|status| status != "completed")
+        || (!final_answer["agent"].is_null() && final_answer["agent"]["agent_name"] != "/root")
+    {
         return None;
     }
-    let [content] = final_answer["content"].as_array()?.as_slice() else {
+    let content = final_answer["content"].as_array()?;
+    if content.is_empty() {
         return None;
-    };
-    (final_answer["type"] == "message"
-        && final_answer["role"] == "assistant"
-        && final_answer["phase"] == "final_answer"
-        && content["type"] == "output_text"
-        && content["text"] == text)
-        .then_some(text)
+    }
+    let mut remaining = text;
+    for part in content {
+        if part["type"] != "output_text" {
+            return None;
+        }
+        remaining = remaining.strip_prefix(part["text"].as_str()?)?;
+    }
+    remaining.is_empty().then_some(text)
 }
 
 pub(super) struct VerifiedFirstAnswer<'a> {
@@ -403,6 +412,22 @@ mod tests {
         };
         assert!(check(vec![answer.clone()]));
         assert!(check(vec![reasoning.clone(), answer.clone()]));
+        let mut split = answer.clone();
+        split["content"] = json!([
+            {"type":"output_text","text":"dra"},
+            {"type":"output_text","text":"ft"}
+        ]);
+        split["status"] = json!("completed");
+        split["agent"] = json!({"agent_name":"/root"});
+        assert!(check(vec![reasoning.clone(), split.clone()]));
+        let mut unresolved = split.clone();
+        unresolved["status"] = json!("in_progress");
+        assert!(!check(vec![unresolved]));
+        let mut foreign = split.clone();
+        foreign["agent"] = json!({"agent_name":"/worker"});
+        assert!(!check(vec![foreign]));
+        split["content"][1]["type"] = json!("refusal");
+        assert!(!check(vec![split]));
         assert!(!check(vec![reasoning.clone()]));
         assert!(!check(vec![answer.clone(), reasoning.clone()]));
         assert!(!check(vec![answer.clone(), answer.clone()]));
@@ -446,7 +471,8 @@ mod tests {
         "_responses_items":[
             {"type":"reasoning","id":"rs_fixture","encrypted_content":"opaque","summary":[]},
             {"type":"message","role":"assistant","phase":"final_answer",
-             "content":[{"type":"output_text","text":content}]}
+             "content":[{"type":"output_text","text":&content[..1]},
+                        {"type":"output_text","text":&content[1..]}]}
         ]}});
         assert!(confirmed_final_answer(&json!({"role":"assistant","content":content})).is_none());
         let (mut response_header, mut response_parts) = material(&binding, "response", &response);

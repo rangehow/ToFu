@@ -1,4 +1,4 @@
-//! Binds the front host's Colab protocol to Tofu's shared outbound network.
+//! Composes resource-provider requests with the shared owner-bound network.
 
 use std::{
     collections::HashMap,
@@ -10,15 +10,18 @@ use std::{
 use tofu_front_host::routes::colab::{
     ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
 };
+use tofu_front_host::routes::resource_endpoint_probe::{
+    ResourceEndpointNetworkError, ResourceEndpointProbe,
+};
 use tofu_mcp::network::{native::NativeNetworkBinding, NetworkClient};
 use tokio::runtime::Handle;
 
-pub(crate) struct ColabNetwork {
+pub(crate) struct ResourceNetwork {
     config_dir: PathBuf,
     clients: Mutex<HashMap<u64, Arc<NetworkClient>>>,
 }
 
-impl ColabNetwork {
+impl ResourceNetwork {
     pub(crate) fn new(config_dir: PathBuf) -> Self {
         Self {
             config_dir,
@@ -26,22 +29,22 @@ impl ColabNetwork {
         }
     }
 
-    fn client(&self, owner: u64) -> Result<Arc<NetworkClient>, ColabNetworkError> {
-        let mut clients = self.clients.lock().map_err(|_| ColabNetworkError)?;
+    fn client(&self, owner: u64) -> Option<Arc<NetworkClient>> {
+        let mut clients = self.clients.lock().ok()?;
         if let Some(client) = clients.get(&owner) {
-            return Ok(Arc::clone(client));
+            return Some(Arc::clone(client));
         }
-        let runtime = Handle::try_current().map_err(|_| ColabNetworkError)?;
+        let runtime = Handle::try_current().ok()?;
         let binding =
             NativeNetworkBinding::for_process(owner, self.config_dir.clone(), runtime, None)
-                .map_err(|_| ColabNetworkError)?;
+                .ok()?;
         let client = Arc::new(binding.exact_client(None));
         clients.insert(owner, Arc::clone(&client));
-        Ok(client)
+        Some(client)
     }
 }
 
-impl ColabTransport for ColabNetwork {
+impl ColabTransport for ResourceNetwork {
     fn send<'a>(
         &'a self,
         owner: u64,
@@ -49,7 +52,7 @@ impl ColabTransport for ColabNetwork {
         bearer: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<ColabReply, ColabNetworkError>> + Send + 'a>> {
         Box::pin(async move {
-            let client = self.client(owner)?;
+            let client = self.client(owner).ok_or(ColabNetworkError)?;
             let url = request.url.as_str();
             let response = client
                 .send(url, |client| {
@@ -75,6 +78,28 @@ impl ColabTransport for ColabNetwork {
                 Err(_) => return Err(ColabNetworkError),
             };
             Ok(ColabReply { status, body })
+        })
+    }
+}
+
+impl ResourceEndpointProbe for ResourceNetwork {
+    fn status<'a>(
+        &'a self,
+        owner: u64,
+        url: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<http::StatusCode, ResourceEndpointNetworkError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let client = self.client(owner).ok_or(ResourceEndpointNetworkError)?;
+            // Exact routing returns redirect responses and carries no service credential.
+            client
+                .send(url, |client| client.get(url))
+                .await
+                .map(|reply| reply.status())
+                .map_err(|_| ResourceEndpointNetworkError)
         })
     }
 }

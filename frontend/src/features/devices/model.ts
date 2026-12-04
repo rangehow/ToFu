@@ -482,7 +482,9 @@ export type ResourceChangeIntent =
   | { operation: 'register_service'; name: string; endpoint: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
-  | { operation: 'rollback_workspace'; change_id: string };
+  | { operation: 'rollback_workspace'; change_id: string }
+  | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
+  | { operation: 'rollback_service'; change_id: string; health_endpoint?: string };
 
 export interface ResourceChange {
   id: string;
@@ -491,6 +493,7 @@ export interface ResourceChange {
   revision: number | null;
   preview: { resource_id?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
+  service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
   workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
     version: { sha256: string; files: number; bytes: number }; reason?: string | null };
   can_confirm: boolean;

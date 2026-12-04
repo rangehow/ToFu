@@ -121,3 +121,36 @@ it('reviews the workspace destination and displays the verified move receipt', a
     close();
   }
 });
+
+it('shows the exact service readiness URL before approving the endpoint switch', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'move_service', service_id: 'metrics',
+      endpoint: 'https://new.example.test/v1', health_endpoint: 'https://new.example.test/ready',
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({
+    ...draft, state: 'applied', revision: 5,
+    service_endpoint: {
+      service_id: 'metrics', source: 'https://old.example.test/v1', target: 'https://new.example.test/v1',
+      readiness_endpoint: 'https://new.example.test/ready',
+    },
+  });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://new.example.test/ready'));
+    expect(document.body.textContent).toContain('https://new.example.test/v1');
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://old.example.test/v1'));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});

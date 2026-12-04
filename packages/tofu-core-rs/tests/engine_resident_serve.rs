@@ -4056,13 +4056,15 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
     assert_eq!(completion["output"], "Durable SQL model output");
     assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 16);
     let done_task = format!("orchestration-role:{done}");
+    let rounds = &completion["outputProjection"]["apiRounds"];
+    assert_eq!(rounds.as_array().unwrap().len(), 1);
+    assert_eq!(rounds[0]["cost"]["pricingSource"], "estimated");
     let rows = read_all_task_events(&client, &done_task).unwrap();
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row["event"]["type"] == "round_usage")
-            .count(),
-        1
-    );
+    let mut usage = rows.iter().filter(|row| row["event"]["type"] == "round_usage");
+    let billed = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
+    assert!(billed.as_f64().is_some_and(|cost| cost > 0.0));
+    assert_eq!(&rounds[0]["cost"]["costUsd"], billed);
+    assert!(usage.next().is_none());
     let cursor = replay["next_cursor"].as_u64().unwrap();
     let tail = app.request(
         "GET",

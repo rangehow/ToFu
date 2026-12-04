@@ -398,7 +398,7 @@ pub(crate) async fn handle(
         }
         return handle_chat_human_response(
             routes, method, path, headers, body, principal, request_id,
-        );
+        ).await;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/abort/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
@@ -8451,8 +8451,7 @@ async fn handle_chat_flow_trace(
 
 // ── Wave 6 Chat Control, Compaction & Turn Usage Recovery ─────────────
 
-const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 256;
-const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
+use super::execution::{MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH};
 const PROJECT_COORDINATOR_BINDINGS_NAMESPACE: &str = "project.coordinator.bindings.v1";
 
 fn handle_chat_stdin_response(
@@ -8523,7 +8522,7 @@ fn handle_chat_stdin_response(
     ))
 }
 
-fn handle_chat_human_response(
+async fn handle_chat_human_response(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -8532,9 +8531,9 @@ fn handle_chat_human_response(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -8581,6 +8580,19 @@ fn handle_chat_human_response(
     }
     if response_text.trim().is_empty() {
         return Some(v4_bad_request(method, "No response text", path, request_id));
+    }
+    if let Some(execution) = routes.task_execution().cloned() {
+        let result = tokio::task::spawn_blocking(move || {
+            execution.answer_human_guidance(owner_id, &guidance_id, &response_text)
+        }).await;
+        return Some(match result {
+            Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Ok(Err(error)) => v4_problem(method, error.status, &error.code, &error.title, &error.detail, path, request_id),
+            Err(_) => v4_problem_with_code(
+                method, StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
+                "The execution owner did not confirm the guidance response.", path, request_id,
+            ),
+        });
     }
     if is_split_execution() || routes.has_execution_activity() {
         return None;

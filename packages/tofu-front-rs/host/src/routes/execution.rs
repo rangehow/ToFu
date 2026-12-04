@@ -57,8 +57,25 @@ impl TaskExecutionFailure {
     }
 }
 
+pub const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 256;
+pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn answer_human_guidance(
+        &self,
+        _owner: i64,
+        _guidance_id: &str,
+        _response: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "The execution owner cannot accept human guidance.",
+        ))
+    }
+
     /// Stop the current command while keeping the Turn active.
     fn interrupt_task_command(&self, _owner: i64, _task_id: &str) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(

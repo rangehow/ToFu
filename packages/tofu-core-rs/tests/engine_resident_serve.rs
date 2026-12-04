@@ -2284,3 +2284,107 @@ fn resident_serve_builtin_tools_and_effect_intent_barriers() {
     let _ = db.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
+    let root = unique_test_dir("human-guidance");
+    let data_root = root.join("data");
+    fs::create_dir_all(&data_root).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let (resumed_tx, resumed_rx) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let tool_result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool");
+        let payload = if let Some(result) = tool_result {
+            let _ = resumed_tx.send(result["content"].clone());
+            sse_text("Guidance received.") + &sse_finish("stop")
+        } else {
+            sse_tool_call(
+                "ask",
+                "ask_human",
+                r#"{"question":"Which target?","response_type":"choice","options":["Client","Server"]}"#,
+            ) + &sse_finish("tool_calls")
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage,
+        &data_root,
+        &control,
+        &provider.base_url(),
+        "guidance",
+        root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let conversation = "guidance-conversation";
+    let (turn_id, _, task_id) = enqueue_turn(
+        &client,
+        conversation,
+        "Ask about the target.",
+        json!({"model": "gpt-4.1", "protocol": "openai", "apiKey": "sk-test"}),
+        "guidance",
+    );
+    CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+    let guidance = wait_until("durable guidance prompt", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+        turn["projection"]["toolRounds"]
+            .as_array()?
+            .iter()
+            .find(|round| {
+                round["status"] == "awaiting_human" && round["guidanceQuestion"] == "Which target?"
+            })?
+            .get("guidanceId")?
+            .as_str()
+            .map(str::to_owned)
+    });
+    assert!(read_all_task_events(&client, &task_id)
+        .unwrap()
+        .iter()
+        .any(|row| {
+            row["event"]["type"] == "human_guidance_request"
+                && row["event"]["guidanceId"] == guidance
+        }));
+    let answer = |owner, response| {
+        CommandControlClient::call(
+            &endpoint,
+            "guidance_answer",
+            &guidance,
+            owner,
+            json!({"response": response}),
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(answer(OWNER_ID + 1, "foreign"), Value::Null);
+    assert_eq!(answer(OWNER_ID, "Server")["resolved"], true);
+    let prompt = resumed_rx
+        .recv_timeout(WATCHDOG)
+        .expect("model received the reply");
+    assert!(prompt.as_str().unwrap().contains("Server"));
+    let turn = wait_until("guided Turn completion", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).ok()?;
+        (turn["status"] == "completed").then_some(turn)
+    });
+    assert_eq!(turn["projection"]["content"], "Guidance received.");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+    let accepted: Vec<_> = rounds
+        .iter()
+        .filter(|round| round["guidanceId"] == guidance)
+        .collect();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["guidanceResponse"], "Server");
+    assert_eq!(answer(OWNER_ID, "Client"), Value::Null);
+    child.terminate_and_expect_clean_exit();
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

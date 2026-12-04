@@ -19,6 +19,7 @@
 pub mod command;
 pub mod domain_cli;
 pub mod fs_ops;
+mod human_guidance;
 pub mod mcp;
 pub mod pyhost;
 pub mod registry;
@@ -70,6 +71,7 @@ pub struct ProductionToolPort {
     pub conversation_id: String,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
+    guidance_turn_id: Option<String>,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
@@ -97,6 +99,7 @@ impl ProductionToolPort {
             conversation_id: String::new(),
             registry,
             human_gates: None,
+            guidance_turn_id: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
@@ -294,6 +297,15 @@ impl ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn prepare_human_guidance<'a>(
+        &'a self,
+        call: &ToolCall,
+        guidance_id: &str,
+        cancel: &'a CancelToken,
+    ) -> Result<Option<super::ports::PreparedHumanGuidance<'a>>, String> {
+        self.prepare_conversation_question(call, guidance_id, cancel)
+    }
+
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
         let _round = self.registry.as_ref().and_then(|registry| {
             (call.name == "run_command")

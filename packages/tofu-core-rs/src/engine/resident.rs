@@ -1065,7 +1065,10 @@ impl SwarmSessionRegistry {
 
 // ── Owner-scoped Pending Human-Gate Registry ─────────────────────────────────
 
+type HumanGateCommit = Box<dyn Fn(&str) -> Result<(), super::ports::StoreError> + Send + Sync>;
+
 struct HumanGateSlot {
+    commit: Option<HumanGateCommit>,
     cancel: CancelToken,
     answer: Mutex<Option<String>>,
     answered: Condvar,
@@ -1091,12 +1094,33 @@ impl PendingHumanGateRegistry {
         guidance_id: impl Into<String>,
         cancel: &CancelToken,
     ) -> Option<HumanGateWaiter> {
-        let key = (owner_user_id, guidance_id.into());
+        self.register_gate(owner_user_id, guidance_id.into(), cancel, None)
+    }
+
+    pub(crate) fn open_scoped_gate(
+        self: &Arc<Self>,
+        owner_user_id: u64,
+        guidance_id: String,
+        cancel: &CancelToken,
+        commit: HumanGateCommit,
+    ) -> Option<HumanGateWaiter> {
+        self.register_gate(owner_user_id, guidance_id, cancel, Some(commit))
+    }
+
+    fn register_gate(
+        self: &Arc<Self>,
+        owner_user_id: u64,
+        guidance_id: String,
+        cancel: &CancelToken,
+        commit: Option<HumanGateCommit>,
+    ) -> Option<HumanGateWaiter> {
+        let key = (owner_user_id, guidance_id);
         let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         let Entry::Vacant(entry) = gates.entry(key.clone()) else {
             return None;
         };
         let slot = Arc::new(HumanGateSlot {
+            commit,
             cancel: cancel.clone(),
             answer: Mutex::new(None),
             answered: Condvar::new(),
@@ -1116,14 +1140,37 @@ impl PendingHumanGateRegistry {
         guidance_id: &str,
         response: &str,
     ) -> Option<Value> {
-        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = gates.remove(&(owner_user_id, guidance_id.to_owned()))?;
-        if slot.cancel.is_cancelled() {
-            return None;
+        self.answer_owned(owner_user_id, guidance_id, response).ok().flatten()
+    }
+
+    /// Commit a scoped answer before waking the tool. A refused write leaves
+    /// the active question available for an owner retry.
+    pub fn answer_owned(
+        &self,
+        owner_user_id: u64,
+        guidance_id: &str,
+        response: &str,
+    ) -> Result<Option<Value>, super::ports::StoreError> {
+        let key = (owner_user_id, guidance_id.to_owned());
+        let slot = self.gates.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let Some(slot) = slot else { return Ok(None) };
+        let mut answer = slot.answer.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.gates.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).is_some_and(|active| Arc::ptr_eq(active, &slot));
+        if !current {
+            return Ok(None);
         }
-        *slot.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.to_owned());
+        if slot.cancel.is_cancelled() {
+            self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return Ok(None);
+        }
+        if let Some(commit) = &slot.commit {
+            commit(response)?;
+        }
+        self.gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        *answer = Some(response.to_owned());
         slot.answered.notify_all();
-        Some(json!({"resolved": true}))
+        Ok(Some(json!({"resolved": true})))
     }
 }
 
@@ -1148,6 +1195,7 @@ impl HumanGateWaiter {
 impl Drop for HumanGateWaiter {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
+            let _answer = self.slot.answer.lock().unwrap_or_else(|e| e.into_inner());
             let mut gates = registry.gates.lock().unwrap_or_else(|e| e.into_inner());
             if gates
                 .get(&self.key)
@@ -1622,7 +1670,8 @@ impl ControlHandler for ResidentControlHandler {
                     .unwrap_or("");
                 if let Some(res) =
                     self.human_gates
-                        .resolve_owned(request.owner_id, &request.task_id, response)
+                        .answer_owned(request.owner_id, &request.task_id, response)
+                        .map_err(|error| error.code)?
                 {
                     return Ok(res);
                 }
@@ -2847,6 +2896,32 @@ mod tests {
             second.wait_timeout(Duration::ZERO).as_deref(),
             Some("second")
         );
+    }
+
+    #[test]
+    fn scoped_human_gate_keeps_waiting_after_a_refused_commit() {
+        let gates = PendingHumanGateRegistry::new();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::clone(&commits);
+        let cancel = CancelToken::new();
+        let waiter = gates.open_scoped_gate(7, "scoped".into(), &cancel, Box::new(move |_| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(super::super::ports::StoreError {
+                    code: "database_unavailable".into(),
+                    message: "test refusal".into(),
+                    transient: true,
+                    not_dispatched: true,
+                });
+            }
+            Ok(())
+        })).unwrap();
+        assert!(gates.answer_owned(9, "scoped", "foreign").unwrap().is_none());
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+        assert!(gates.answer_owned(7, "scoped", "first").is_err());
+        assert_eq!(waiter.wait_timeout(Duration::ZERO), None);
+        assert!(gates.answer_owned(7, "scoped", "accepted").unwrap().is_some());
+        assert_eq!(waiter.wait_timeout(Duration::ZERO).as_deref(), Some("accepted"));
+        assert_eq!(commits.load(Ordering::SeqCst), 2);
     }
 
     #[test]

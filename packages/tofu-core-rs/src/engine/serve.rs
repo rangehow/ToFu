@@ -867,16 +867,36 @@ impl StorageProjection for LiveProjection {
                 guard.content.clear();
                 guard.thinking.clear();
             }
+            Some("human_guidance_request") if event["guidanceId"].as_str().is_some_and(|id| id.starts_with("hg_")) => {
+                guard.tool_rounds.push(json!({
+                    "roundNum": event["roundNum"],
+                    "toolCallId": event["toolCallId"],
+                    "toolName": "ask_human",
+                    "status": "awaiting_human",
+                    "guidanceId": event["guidanceId"],
+                    "guidanceType": event["responseType"],
+                    "guidanceQuestion": event["question"],
+                    "guidanceOptions": event["options"],
+                }));
+            }
             Some("tool_effect") => {
                 let state = event["executionEffect"]["state"].as_str().unwrap_or("");
                 if matches!(state, "returned" | "not_started" | "unknown") {
-                    guard.tool_rounds.push(json!({
+                    let finished = json!({
                         "toolCallId": event["toolCallId"],
                         "toolName": event["toolName"],
                         "executionEffect": event["executionEffect"],
                         "toolContent": event["toolContent"],
                         "status": if event["isError"] == true { "error" } else { "done" },
-                    }));
+                    });
+                    if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
+                        round["toolCallId"] == event["toolCallId"] && round["status"] == "awaiting_human"
+                    }) {
+                        prompt.as_object_mut().expect("guidance round is an object")
+                            .extend(finished.as_object().expect("finished round is an object").clone());
+                    } else {
+                        guard.tool_rounds.push(finished);
+                    }
                 }
             }
             Some("round_usage") => {
@@ -2271,7 +2291,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone())
-    .with_human_gates(Arc::clone(&ctx.human_gates));
+    .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),

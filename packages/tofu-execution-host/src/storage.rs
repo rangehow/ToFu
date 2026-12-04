@@ -25,7 +25,7 @@ use tofu_core_rs::engine::provider_wire::{
     HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
-use tofu_core_rs::engine::resident::ActiveTurnRegistry;
+use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use tofu_core_rs::engine::serve::LiveProjection;
 use tofu_core_rs::engine::storage_v2::{
     CheckpointArchive, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
@@ -54,6 +54,7 @@ pub struct NativeEngineConfig {
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
     command_registry: Arc<ActiveTurnRegistry>,
+    human_gates: Arc<PendingHumanGateRegistry>,
 }
 
 impl NativeEnginePortsFactory {
@@ -61,7 +62,12 @@ impl NativeEnginePortsFactory {
         Self {
             config,
             command_registry: ActiveTurnRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
         }
+    }
+
+    pub fn human_gates(&self) -> &Arc<PendingHumanGateRegistry> {
+        &self.human_gates
     }
 
     fn provider(
@@ -262,6 +268,19 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             Some(Arc::clone(&self.command_registry)),
             None,
         );
+        // Autonomous delegated work uses the project decision gate.
+        let delegated = ["dagNodeId", "dag_node_id"].iter().any(|key| {
+            task.context[*key].as_str().is_some_and(|value| !value.trim().is_empty())
+        });
+        let role = task.context.get("sessionRole").or_else(|| task.context.get("session_role"))
+            .and_then(Value::as_str).map(|role| role.trim().to_ascii_lowercase());
+        if !delegated && role.as_deref().is_none_or(|role| {
+            matches!(role, "" | "unspecified" | "global_router_l0" | "l0" | "global_router")
+        }) && self.config.storage_client.is_some() && !task.identity.conversation_id.is_empty() {
+            tools = tools.with_conversation_human_gates(
+                Arc::clone(&self.human_gates), task.identity.turn_id.clone(),
+            );
+        }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(
                 Arc::clone(client),

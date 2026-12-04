@@ -1,0 +1,131 @@
+//! Prepare one conversational question and bind its answer to the owned Turn.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::super::cancel::CancelToken;
+use super::super::ports::PreparedHumanGuidance;
+use super::super::resident::PendingHumanGateRegistry;
+use super::super::storage_v2::commit_human_guidance_answer;
+use super::super::types::{ToolCall, ToolRun};
+use super::ProductionToolPort;
+
+impl ProductionToolPort {
+    pub fn with_conversation_human_gates(
+        mut self,
+        gates: Arc<PendingHumanGateRegistry>,
+        turn_id: impl Into<String>,
+    ) -> Self {
+        self.human_gates = Some(gates);
+        self.guidance_turn_id = Some(turn_id.into());
+        self
+    }
+
+    pub(super) fn prepare_conversation_question<'a>(
+        &'a self,
+        call: &ToolCall,
+        guidance_id: &str,
+        cancel: &'a CancelToken,
+    ) -> Result<Option<PreparedHumanGuidance<'a>>, String> {
+        let (Some(gates), Some(turn_id), Some(client)) = (
+            &self.human_gates,
+            &self.guidance_turn_id,
+            &self.storage_client,
+        ) else {
+            return Ok(None);
+        };
+        if !matches!(
+            call.name.as_str(),
+            "ask_human" | "ask_user_question" | "request_approval"
+        ) {
+            return Ok(None);
+        }
+        let args: Value =
+            serde_json::from_str(&call.arguments).map_err(|error| error.to_string())?;
+        let question = args["question"]
+            .as_str()
+            .or_else(|| args["prompt"].as_str())
+            .or_else(|| args["detail"].as_str())
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("ask_human requires a question")?
+            .to_owned();
+        let response_type = args["response_type"]
+            .as_str()
+            .unwrap_or("free_text")
+            .to_owned();
+        let options = match response_type.as_str() {
+            "free_text" => Vec::new(),
+            "choice" => {
+                let options = args["options"]
+                    .as_array()
+                    .filter(|options| !options.is_empty())
+                    .ok_or("ask_human choice requires options")?;
+                options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        let label = value
+                            .as_str()
+                            .or_else(|| value["label"].as_str())
+                            .filter(|label| !label.trim().is_empty())
+                            .ok_or("ask_human choice options require labels")?;
+                        let id = value["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| (index + 1).to_string());
+                        Ok(json!({"id": id, "label": label}))
+                    })
+                    .collect::<Result<Vec<_>, &str>>()?
+            }
+            _ => return Err("ask_human response_type must be free_text or choice".into()),
+        };
+        let guidance_id = guidance_id.to_owned();
+        let answer_guidance_id = guidance_id.clone();
+        let owner = self.owner_user_id;
+        let conversation = self.conversation_id.clone();
+        let turn = turn_id.clone();
+        let client = Arc::clone(client);
+        let waiter = gates
+            .open_scoped_gate(
+                owner,
+                guidance_id.clone(),
+                cancel,
+                Box::new(move |response| {
+                    commit_human_guidance_answer(
+                        &client,
+                        owner,
+                        &conversation,
+                        &turn,
+                        &answer_guidance_id,
+                        response,
+                    )
+                }),
+            )
+            .ok_or("human guidance ID is already pending")?;
+
+        let prompt_question = question.clone();
+        Ok(Some(PreparedHumanGuidance {
+            question,
+            response_type,
+            options,
+            wait: Box::new(move || loop {
+                if cancel.is_cancelled() {
+                    return ToolRun::Cancelled { entered: true };
+                }
+                if let Some(response) = waiter.wait_timeout(Duration::from_millis(50)) {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "guidance_id": guidance_id,
+                            "question": prompt_question,
+                            "response": response,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    };
+                }
+            }),
+        }))
+    }
+}

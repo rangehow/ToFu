@@ -141,7 +141,7 @@ the active role, retire the previous job, append its completion, and stage the
 next checkpoint and job in one transaction. The active role pointer also selects
 the job to stop in that transaction boundary. A replacement worker may pick up
 a successor that has yet to enter the model, or settle a role that had already
-entered as interrupted. PostgreSQL, tools, shared-context roles, and other graph
+entered as interrupted. PostgreSQL, shared-context roles, and other graph
 effects still require their own verified execution paths.
 
 On the same two authorities, durable text-role graphs can follow the first
@@ -154,8 +154,8 @@ unselected path. A multi-exit classifier branch still needs the model-router
 execution path.
 
 The same durable task route accepts an explicitly allowed `todo_write` in a
-linear or first-edge role graph on TofuDB and SQLite. A role keeps its checklist in the
-existing production tool host for that Session. The Session publishes the tool
+linear or first-edge role graph on TofuDB and SQLite. A role keeps its checklist
+in the existing production tool host for that Session. The Session publishes the tool
 intent before entry and records the returned tool result in the fenced task
 journal. Public graph replay includes the corresponding tool events. A
 successor model round reads that result through the ordinary tool transcript.

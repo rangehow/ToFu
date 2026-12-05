@@ -1474,13 +1474,13 @@ mod tests {
     #[test]
     fn embedded_round_trips_the_same_semantics_as_the_framed_path() {
         let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("authority");
         // A not-yet-existing projection path OUTSIDE the authority (the
         // daemon's projection/authority separation rule): the runtime
         // initializes it like `tofu-db init` + `serve` on a fresh deployment.
-        let projection_parent = tempfile::tempdir().unwrap();
-        let projection = projection_parent.path().join("projection");
+        let projection = directory.path().join("projection");
         {
-            let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+            let mut authority = AuthorityDatabase::initialize(&data_dir).unwrap();
             let mut transaction = authority.begin(7, 11).unwrap();
             authority
                 .entity_put(
@@ -1494,7 +1494,7 @@ mod tests {
         }
         let mut secret = *b"embedded-transport-test-secret-0001";
         let runtime = EmbeddedRuntime::open(
-            directory.path(),
+            &data_dir,
             11,
             Some(7),
             Some(&projection),
@@ -1585,7 +1585,7 @@ mod tests {
         runtime.close().unwrap();
         drop(runtime);
         // Reopen replays ~nothing and keeps the data.
-        let authority = AuthorityDatabase::open(directory.path()).unwrap();
+        let authority = AuthorityDatabase::open(&data_dir).unwrap();
         let mut read = authority.begin(7, 11).unwrap();
         assert!(authority
             .entity_get(

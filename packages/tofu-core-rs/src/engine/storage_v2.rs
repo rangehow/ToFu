@@ -15,7 +15,7 @@
 mod binding;
 mod headless;
 pub use headless::HeadlessTaskStore;
-pub(crate) use binding::commit_human_guidance_answer;
+pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
 pub use binding::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_all_task_events,

@@ -15060,6 +15060,7 @@ pub(crate) fn attempt_start(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -15073,6 +15074,7 @@ pub(crate) fn attempt_start_with_automation(
     automation_context: Option<&crate::automation_events::TaskStartedContext>,
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
     worker_process: Option<&Value>,
+    project_segmented_grants: bool,
 ) -> io::Result<Vec<u8>> {
     let Some(loaded) = load_attempt_for_update(database, transaction, attempt_id)? else {
         return encode_response(&Value::Null);
@@ -15151,6 +15153,7 @@ pub(crate) fn attempt_start_with_automation(
         }
         Some(project_birth::reserve_model(
             database, transaction, &attempt, &loaded.conversation_id, task_id, now_ms,
+            project_segmented_grants,
         )?)
     } else {
         None

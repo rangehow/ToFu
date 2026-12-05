@@ -4,7 +4,8 @@ use super::*;
 use crate::generated_project_dispatch_storage as contract;
 use crate::versioned_document::{self, PutRequest};
 use tofu_contracts::project_dispatch::{
-    dependency_states_permit, DependencyScope, TextDependency, TextDependencyGraph,
+    dependency_states_permit, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
+    TextDependencyGraph,
 };
 
 pub(crate) const MODE: &str = "project_dispatch_birth_v1";
@@ -134,6 +135,27 @@ fn record(
     .transpose()
 }
 
+fn assignment_document(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    project_key: &str,
+    id: &str,
+) -> io::Result<Option<DispatchDocument>> {
+    let slot = |id| format!("{project_key}:assignments:{id}");
+    let hashed = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let direct = record(database, transaction, contract::DOCUMENTS, &slot(id))?;
+    let segmented = record(database, transaction, contract::DOCUMENTS, &slot(&hashed))?;
+    let document = DispatchDocument::resolve(id, &hashed, direct, segmented)
+        .map_err(|_| conflict("Project assignment identity has inconsistent storage evidence"))?;
+    if document.as_ref().is_some_and(DispatchDocument::is_segmented) {
+        let head = record(database, transaction, contract::HEADS, project_key)?;
+        if !head.as_ref().is_some_and(|(head, _)| segmented_ready(head)) {
+            return Err(conflict("Project grant cutover has not finished"));
+        }
+    }
+    Ok(document)
+}
+
 fn assigned_path(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -215,11 +237,10 @@ fn check_dependencies(
         project: request["projectPath"].as_str().ok_or_else(unready)?,
     };
     while let Some(id) = graph.next_assignment() {
-        let key = format!("{project_key}:assignments:{id}");
-        let Some((assignment, _)) = record(database, transaction, contract::DOCUMENTS, &key)? else {
+        let Some(document) = assignment_document(database, transaction, project_key, &id)? else {
             continue;
         };
-        let mut node = TextDependency { assignment, ..Default::default() };
+        let mut node = TextDependency { assignment: document.into_record(), ..Default::default() };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
             assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
@@ -266,7 +287,6 @@ pub(super) fn create_pair(
 ) -> io::Result<Vec<u8>> {
     let owner = transaction.owner_user_id();
     let project_key = format!("{owner}:{:x}", Sha256::digest(birth.project.as_bytes()));
-    let assignment_key = format!("{project_key}:assignments:{}", birth.assignment_id);
     let receipt_key = format!("{project_key}:birth_receipts:{}", birth.assignment_id);
     let identity = json!({
         "assignment_version":birth.assignment_version, "tenant":birth.tenant,
@@ -282,9 +302,10 @@ pub(super) fn create_pair(
             "projectExecution":receipt["execution"], "_needsStart":false, "idempotentReplay":true
         }));
     }
-    let (mut row, version) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
-        .filter(|(_, version)| *version == birth.assignment_version)
+    let mut document = assignment_document(database, transaction, &project_key, &birth.assignment_id)?
+        .filter(|document| document.version == birth.assignment_version)
         .ok_or_else(|| conflict("Project assignment version changed"))?;
+    let row = document.record();
     let grant = &row["grant"];
     let frozen = &row["request"];
     let source = &frozen["authorizationSource"];
@@ -358,7 +379,7 @@ pub(super) fn create_pair(
         return Err(conflict("Project coordination binding changed"));
     }
     check_participants(database, transaction, [coordinator, &request.conversation_id], &birth.project, created)?;
-    check_dependencies(database, transaction, &row, &project_key, false)?;
+    check_dependencies(database, transaction, row, &project_key, false)?;
     let source_id = source["turnId"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -400,6 +421,12 @@ pub(super) fn create_pair(
             "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
         },
     }).as_object().unwrap().clone();
+    if document.is_segmented() {
+        pair.config.insert(
+            tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG.into(),
+            Value::Bool(true),
+        );
+    }
 
     let response = super::create_pair(database, transaction, &pair)?;
     let mut response: Value = serde_json::from_slice(&response)
@@ -416,13 +443,13 @@ pub(super) fn create_pair(
         ));
     }
     let execution = json!({"turnId":pair.output_turn_id,"attemptId":pair.output_attempt_id});
-    row["execution"] = execution.clone();
+    document.record_mut()["execution"] = execution.clone();
     put(
         database,
         transaction,
-        assignment_key,
-        version,
-        &row,
+        format!("{project_key}:assignments:{}", document.storage_id),
+        document.version,
+        document.stored_value(),
         request.committed_at_ms,
     )?;
     put(
@@ -453,6 +480,7 @@ pub(super) fn reserve_model(
     conversation_id: &str,
     task_id: &str,
     now_ms: u64,
+    project_segmented_grants: bool,
 ) -> io::Result<Value> {
     let config = attempt
         .get("_config")
@@ -466,13 +494,16 @@ pub(super) fn reserve_model(
         .as_str()
         .ok_or_else(|| invalid_input("Missing project identity"))?;
     let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
-    let assignment_key = format!("{project_key}:assignments:{id}");
     let receipt_key = format!("{project_key}:birth_receipts:{id}");
     let (receipt, _) = record(database, transaction, contract::DOCUMENTS, &receipt_key)?
         .ok_or_else(|| conflict("Missing verified project birth receipt"))?;
     let execution = json!({"turnId":attempt["turnId"],"attemptId":attempt["attemptId"]});
-    let (mut row, version) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
+    let mut document = assignment_document(database, transaction, &project_key, id)?
         .ok_or_else(|| conflict("Project grant disappeared"))?;
+    if document.is_segmented() && !project_segmented_grants {
+        return Err(conflict("The worker cannot settle a segmented project grant"));
+    }
+    let row = document.record();
     let grant = &row["grant"];
     let request = &row["request"];
     let budget = &request["budget"];
@@ -527,7 +558,7 @@ pub(super) fn reserve_model(
         return Err(conflict("Project coordination binding changed"));
     }
     check_participants(database, transaction, [coordinator, conversation_id], project, created)?;
-    check_dependencies(database, transaction, &row, &project_key, true)?;
+    check_dependencies(database, transaction, row, &project_key, true)?;
     let source = &request["authorizationSource"];
     let source_id = source["turnId"]
         .as_str()
@@ -549,9 +580,12 @@ pub(super) fn reserve_model(
         "reserved_tokens":tokens,"phase":"dispatch_intent","reported_tokens":0,
         "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
     });
-    row["modelAttempts"] = json!([event]);
-    put(database, transaction, assignment_key, version, &row, now_ms)?;
-    Ok(json!({"event":event,"brief":request_brief(&row)?,"deadline":deadline,"tokens":tokens}))
+    document.record_mut()["modelAttempts"] = json!([event]);
+    put(
+        database, transaction, format!("{project_key}:assignments:{}", document.storage_id),
+        document.version, document.stored_value(), now_ms,
+    )?;
+    Ok(json!({"event":event,"brief":request_brief(document.record())?,"deadline":deadline,"tokens":tokens}))
 }
 
 fn request_brief(row: &Value) -> io::Result<&str> {
@@ -584,10 +618,10 @@ pub(super) fn check_queue_association(
         return Err(refusal());
     }
     let key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
-    let assignment_key = format!("{key}:assignments:{expected_assignment}");
     let receipt_key = format!("{key}:birth_receipts:{expected_assignment}");
-    let (row, _) = record(database, transaction, contract::DOCUMENTS, &assignment_key)?
+    let document = assignment_document(database, transaction, &key, expected_assignment)?
         .ok_or_else(refusal)?;
+    let row = document.record();
     let (receipt, _) = record(database, transaction, contract::DOCUMENTS, &receipt_key)?
         .ok_or_else(refusal)?;
     let execution = json!({"turnId":attempt["turnId"],"attemptId":attempt["attemptId"]});
@@ -604,5 +638,5 @@ pub(super) fn check_queue_association(
     {
         return Err(refusal());
     }
-    check_dependencies(database, transaction, &row, &key, true)
+    check_dependencies(database, transaction, row, &key, true)
 }

@@ -2733,6 +2733,7 @@ mod evidence_tests {
         };
 
         let root = archive_root("web-shared-review");
+        std::fs::create_dir_all(&root).unwrap();
         let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
         let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = format!("http://{}", unavailable.local_addr().unwrap());

@@ -14,9 +14,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    civil_from_unix_secs, is_strict_int, now_millis, parse_json_body, parse_query_pairs,
+    is_strict_int, now_millis, parse_json_body, parse_query_pairs,
     percent_decode_segment, require_owner_id, sha256_hex, sort_json_value, tenant_id_str,
-    unix_secs_from_civil, v4_conditional_read_response, v4_json_response, v4_payload_too_large,
+    v4_conditional_read_response, v4_json_response, v4_payload_too_large,
     v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
@@ -3147,187 +3147,6 @@ fn validate_condition(cond: &Value) -> Result<(), AutoErr> {
     ))
 }
 
-fn parse_cron_field(
-    field: &str,
-    min: u32,
-    max: u32,
-    wrap_sunday: bool,
-) -> Result<Vec<u32>, String> {
-    let mut vals = std::collections::BTreeSet::new();
-    for part in field.split(',') {
-        if part.is_empty() {
-            return Err(format!("Empty cron field segment in '{field}'"));
-        }
-        let (range_part, step) = match part.split_once('/') {
-            Some((r, s)) => {
-                let step = s
-                    .parse::<u32>()
-                    .map_err(|_| format!("Invalid cron step '{s}'"))?;
-                if step == 0 {
-                    return Err("Cron step must be positive".to_owned());
-                }
-                (r, step)
-            }
-            None => (part, 1),
-        };
-        let (start, end) = if range_part == "*" {
-            (min, max)
-        } else if let Some((a, b)) = range_part.split_once('-') {
-            let mut sa = a
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid cron value '{a}'"))?;
-            let mut sb = b
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid cron value '{b}'"))?;
-            if wrap_sunday && sa == 7 {
-                sa = 0;
-            }
-            if wrap_sunday && sb == 7 {
-                sb = 0;
-            }
-            if sa < min || sb > max || sa > sb {
-                return Err(format!(
-                    "Cron range '{range_part}' out of bounds {min}..={max}"
-                ));
-            }
-            (sa, sb)
-        } else {
-            let mut v = range_part
-                .parse::<u32>()
-                .map_err(|_| format!("Invalid cron value '{range_part}'"))?;
-            if wrap_sunday && v == 7 {
-                v = 0;
-            }
-            if v < min || v > max {
-                return Err(format!("Cron value {v} out of bounds {min}..={max}"));
-            }
-            if part.contains('/') {
-                (v, max)
-            } else {
-                (v, v)
-            }
-        };
-        let mut cur = start;
-        while cur <= end {
-            vals.insert(cur);
-            match cur.checked_add(step) {
-                Some(n) => cur = n,
-                None => break,
-            }
-        }
-    }
-    if vals.is_empty() {
-        return Err("Cron field produced no values".to_owned());
-    }
-    Ok(vals.into_iter().collect())
-}
-
-fn is_valid_iana_timezone(tz: &str) -> bool {
-    if tz.is_empty()
-        || tz.len() > 100
-        || tz.starts_with('/')
-        || tz.contains("..")
-        || tz.contains('\0')
-    {
-        return false;
-    }
-    if matches!(tz, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Asia/Shanghai") {
-        return true;
-    }
-    Path::new("/usr/share/zoneinfo").join(tz).is_file()
-}
-
-fn fixed_tz_offset_secs(tz: &str) -> Option<i64> {
-    match tz {
-        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" => Some(0),
-        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" | "Asia/Taipei" => Some(8 * 3600),
-        "Asia/Tokyo" | "Asia/Seoul" => Some(9 * 3600),
-        _ => None,
-    }
-}
-
-fn next_cron_due_ms(schedule: &str, tz_offset_secs: i64, after_ms: i64) -> Result<i64, AutoErr> {
-    let parts: Vec<&str> = schedule.split_whitespace().collect();
-    if parts.len() != 5 {
-        return Err(AutoErr::bad_request(
-            "invalid_schedule",
-            "Cron schedule must have 5 fields",
-        ));
-    }
-    let minutes = parse_cron_field(parts[0], 0, 59, false)
-        .map_err(|e| AutoErr::bad_request("invalid_schedule", e))?;
-    let hours = parse_cron_field(parts[1], 0, 23, false)
-        .map_err(|e| AutoErr::bad_request("invalid_schedule", e))?;
-    let doms = parse_cron_field(parts[2], 1, 31, false)
-        .map_err(|e| AutoErr::bad_request("invalid_schedule", e))?;
-    let months = parse_cron_field(parts[3], 1, 12, false)
-        .map_err(|e| AutoErr::bad_request("invalid_schedule", e))?;
-    let dows = parse_cron_field(parts[4], 0, 6, true)
-        .map_err(|e| AutoErr::bad_request("invalid_schedule", e))?;
-    let dom_star = parts[2] == "*";
-    let dow_star = parts[4] == "*";
-
-    // Advance to the start of the next whole minute after `after_ms`.
-    let base_secs = (after_ms.div_euclid(1000) / 60 + 1) * 60;
-    let start_local = base_secs + tz_offset_secs;
-    let start_dt = civil_from_unix_secs(start_local, 0);
-    let max_year = start_dt.year + 5;
-    let mut cur_local = start_local;
-
-    for _ in 0..526_000 {
-        let dt = civil_from_unix_secs(cur_local, 0);
-        if dt.year > max_year {
-            break;
-        }
-        if !months.contains(&dt.month) {
-            let (ny, nm) = if dt.month == 12 {
-                (dt.year + 1, 1)
-            } else {
-                (dt.year, dt.month + 1)
-            };
-            cur_local = unix_secs_from_civil(&crate::routes::CivilDateTime {
-                year: ny,
-                month: nm,
-                day: 1,
-                hour: 0,
-                minute: 0,
-                second: 0,
-                microsecond: 0,
-                weekday: 0,
-            });
-            continue;
-        }
-        // Sunday=0..Saturday=6: 1970-01-01 was Thursday (4).
-        let days = cur_local.div_euclid(86400);
-        let cron_dow = (days + 4).rem_euclid(7) as u32;
-        let dom_match = doms.contains(&dt.day);
-        let dow_match = dows.contains(&cron_dow);
-        let day_ok = match (dom_star, dow_star) {
-            (true, true) => true,
-            (false, true) => dom_match,
-            (true, false) => dow_match,
-            (false, false) => dom_match || dow_match,
-        };
-        if !day_ok {
-            cur_local = (days + 1) * 86400;
-            continue;
-        }
-        if !hours.contains(&dt.hour) {
-            cur_local += (60 - dt.minute as i64) * 60;
-            continue;
-        }
-        if !minutes.contains(&dt.minute) {
-            cur_local += 60;
-            continue;
-        }
-        return Ok((cur_local - tz_offset_secs) * 1000);
-    }
-    Err(AutoErr::bad_request(
-        "schedule_exhausted",
-        "Cron schedule has no occurrence within 5 years",
-    ))
-}
-
 fn validate_action_arguments_allowing_sources(
     action_id: &str,
     args: &Map<String, Value>,
@@ -3643,30 +3462,26 @@ async fn handle_definition_publish(
                         .into_response(method, path, request_id),
                 );
             }
-            if !is_valid_iana_timezone(tz) {
-                return Some(
-                    AutoErr::bad_request("invalid_timezone", "Unknown IANA timezone")
-                        .into_response(method, path, request_id),
-                );
-            }
-            if let Some(offset) = fixed_tz_offset_secs(tz) {
-                let due = match next_cron_due_ms(sched, offset, now_ms_val) {
-                    Ok(ms) => ms,
-                    Err(err) => return Some(err.into_response(method, path, request_id)),
-                };
-                if enabled {
-                    Some(due)
-                } else {
-                    None
+            use tofu_scheduler::calendar::{parse_zone, validate_calendar_schedule};
+            let zone = match parse_zone(tz) {
+                Ok(zone) => zone,
+                Err(message) => return Some(AutoErr::bad_request("invalid_timezone", message)
+                    .into_response(method, path, request_id)),
+            };
+            let schedule = match validate_calendar_schedule(sched, tz) {
+                Ok(schedule) => schedule,
+                Err(message) => return Some(AutoErr::bad_request("invalid_schedule", message)
+                    .into_response(method, path, request_id)),
+            };
+            if enabled {
+                match schedule.next_after_ms(zone, now_ms_val) {
+                    Ok(Some(due)) => Some(due),
+                    Ok(None) => return Some(AutoErr::bad_request("schedule_exhausted", "Calendar has no future occurrence")
+                        .into_response(method, path, request_id)),
+                    Err(message) => return Some(AutoErr::bad_request("invalid_schedule", message)
+                        .into_response(method, path, request_id)),
                 }
             } else {
-                // Validate cron syntax first; if enabled with a DST timezone, fall through to Python ZoneInfo.
-                if let Err(err) = next_cron_due_ms(sched, 0, now_ms_val) {
-                    return Some(err.into_response(method, path, request_id));
-                }
-                if enabled {
-                    return None;
-                }
                 None
             }
         }

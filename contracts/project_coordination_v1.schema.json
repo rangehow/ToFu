@@ -278,6 +278,21 @@
         }
       }
     },
+    "reportFilePaths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+      "description": "Existing paths inside the verified conversation workspace. All files and the report are published together."
+    },
+    "reportTaskTitles": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional titles of tasks on the project board or in its task history. Unmatched titles leave the published report unlinked from those tasks."
+    },
     "reportRequest": {
       "type": "object",
       "additionalProperties": false,

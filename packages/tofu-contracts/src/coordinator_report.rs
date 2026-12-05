@@ -1,5 +1,6 @@
 //! Coordinator report publication, attention acknowledgement, and task-link contracts.
 
+use crate::coordinator_report_files::{ReportAttachment, RECEIPT_CONFIG};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
@@ -7,6 +8,7 @@ use std::sync::OnceLock;
 pub const PUBLISH_OPERATION: &str = "project.coordinator.report.publish";
 pub const ATTEMPT_SCOPE: &str = "_coordinatorReportScope";
 pub const PUBLICATION_CAPABILITY: &str = "ownerScopedCoordinatorReportPublication";
+pub const FILES_CAPABILITY: &str = "ownerScopedCoordinatorReportFiles";
 
 /// A report cannot replace another binding at the same revision or a newer
 /// binding's head. An older binding's unread state does not cross replacement.
@@ -41,6 +43,43 @@ impl ReportScope {
     }
 }
 
+/// A successor cannot remove or replace the authority of its current source Attempt.
+pub fn successor_scope(
+    source_config: Option<&Value>,
+    requested_config: &Value,
+    owner: u64,
+    conversation: &str,
+    lane: &str,
+    attended: bool,
+) -> Result<Option<ReportScope>, &'static str> {
+    const CHANGED: &str = "Coordinator Attempt source scope changed";
+    let requested = requested_config.get(ATTEMPT_SCOPE);
+    let Some(source) = source_config else {
+        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+    };
+    let Some(stored) = source.get(ATTEMPT_SCOPE) else {
+        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+    };
+    if !attended || lane != "main" || requested != Some(stored) {
+        return Err(CHANGED);
+    }
+    let scope: ReportScope = serde_json::from_value(stored.clone()).map_err(|_| CHANGED)?;
+    let source_identity = &source["_conversationExecutionIdentity"];
+    let source_principal = &source_identity["principal"];
+    let successor_principal = &requested_config["_conversationExecutionIdentity"]["principal"];
+    if scope.owner != owner
+        || scope.coordinator_id != conversation
+        || source_identity["version"] != 1
+        || source_identity["attended"] != true
+        || source_principal["kind"] != "user"
+        || source_principal["owner_user_id"] != owner
+        || source_principal["tenant_id"] != successor_principal["tenant_id"]
+    {
+        return Err(CHANGED);
+    }
+    Ok(Some(scope))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportRequest {
@@ -68,6 +107,8 @@ pub struct Publication {
     pub attempt_id: String,
     pub task_id: String,
     pub worker_claim: WorkerClaim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ReportAttachment>,
 }
 
 impl Publication {
@@ -102,7 +143,69 @@ impl Publication {
     }
 
     pub fn receipt(&self, report_turn_id: &str) -> Value {
-        json!({"conversationId": self.scope.coordinator_id, "turnId": report_turn_id, "published": true})
+        self.receipt_with_files(report_turn_id, Vec::new())
+    }
+
+    pub fn receipt_with_files(&self, report_turn_id: &str, files: Vec<Value>) -> Value {
+        let mut receipt = json!({
+            "conversationId": self.scope.coordinator_id, "turnId": report_turn_id, "published": true,
+        });
+        if !files.is_empty() {
+            receipt["files"] = json!(files);
+        }
+        receipt
+    }
+
+    pub fn valid_files(
+        &self,
+        digest: impl Fn(&[u8]) -> String,
+        decode: impl Fn(&str) -> Option<Vec<u8>>,
+    ) -> bool {
+        let mut paths = std::collections::HashSet::new();
+        self.files
+            .iter()
+            .all(|file| paths.insert(&file.path) && file.valid(&digest, &decode))
+    }
+
+    pub fn file_config(
+        &self,
+        files: &[Value],
+        digest: impl FnOnce(&str) -> String,
+    ) -> Option<Value> {
+        (!self.files.is_empty()).then(
+            || json!({RECEIPT_CONFIG: {"digest": self.file_fingerprint(digest), "files": files}}),
+        )
+    }
+
+    pub fn replay_files(
+        &self,
+        config: &Value,
+        digest: impl FnOnce(&str) -> String,
+    ) -> Option<Vec<Value>> {
+        match config.get(RECEIPT_CONFIG) {
+            None if self.files.is_empty() => Some(Vec::new()),
+            Some(record)
+                if !self.files.is_empty() && record["digest"] == self.file_fingerprint(digest) =>
+            {
+                record["files"]
+                    .as_array()
+                    .filter(|files| files.len() == self.files.len())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn file_fingerprint(&self, digest: impl FnOnce(&str) -> String) -> String {
+        let evidence: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| {
+                let canonical_info: std::collections::BTreeMap<_, _> = file.info.iter().collect();
+                (&file.path, &file.format, canonical_info)
+            })
+            .collect();
+        digest(&serde_json::to_string(&evidence).expect("serialize Coordinator file evidence"))
     }
 
     pub fn command_id(&self, digest: impl FnOnce(&str) -> String) -> String {

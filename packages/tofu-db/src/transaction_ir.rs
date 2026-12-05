@@ -1326,6 +1326,11 @@ pub enum TransactionIrStep {
         updated_at_ms: u64,
         slot: usize,
     },
+    RouterReportNotice {
+        delivery: tofu_contracts::router_report_notice::Delivery,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     DailyCostMonth {
         year: u64,
         month: u64,
@@ -2752,6 +2757,15 @@ impl TransactionIr {
                     }
                     *initialized_slots.get_or_insert(*slot) = true;
                     literal_bytes = literal_bytes.checked_add(serde_json::to_vec(report)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::RouterReportNotice { delivery, updated_at_ms, slot } => {
+                    let initialized = initialized_slots.get_or_insert(*slot);
+                    if !delivery.valid() || delivery.user_id != self.owner_user_id || *updated_at_ms == 0 || *initialized {
+                        return Err(invalid_input("Invalid Router report delivery IR"));
+                    }
+                    *initialized = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(delivery)?.len())
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::DailyCostUpsert {
@@ -6120,6 +6134,7 @@ impl TransactionIr {
                         || matches!(step, TransactionIrStep::Scheduler { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Timer { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::CoordinatorReport { .. })
+                        || matches!(step, TransactionIrStep::RouterReportNotice { .. })
                         || matches!(step, TransactionIrStep::Paper { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::PaperLibrary { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::PaperArtifact { request, .. } if request.mutates_state())
@@ -6773,6 +6788,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::Scheduler { .. }
                 | TransactionIrStep::Timer { .. }
                 | TransactionIrStep::CoordinatorReport { .. }
+                | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::Optimizer { .. }
                 | TransactionIrStep::PaperPodcast { .. }
                 | TransactionIrStep::AutomationEventSettle { .. }
@@ -6985,6 +7001,11 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::coordinator_report_publication::publish(
                     database, &mut transaction, report, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::RouterReportNotice { delivery, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::router_report_delivery::deliver(
+                    database, &mut transaction, delivery, *updated_at_ms,
                 )?));
             }
             TransactionIrStep::BillingLedgerAppend { entry, slot } => {
@@ -7299,6 +7320,8 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
+                        (tofu_contracts::router_report_notice::CAPABILITY): 1,
+                        (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): 1
                     }))
@@ -9541,6 +9564,11 @@ fn prepare_transaction_ir_mode(
                 crate::swarm::guard_run_result_write(
                     database, &mut transaction, namespace, logical_key, Some(value_json),
                 )?;
+                if namespace == tofu_contracts::coordinator_report::head_namespace() {
+                    crate::coordinator_report_publication::note_read_acknowledgement(
+                        database, &mut transaction, key, logical_key, value_json, *expected_version,
+                    )?;
+                }
                 slots[*slot] = Some(Some(crate::versioned_document::put(
                     database,
                     &mut transaction,

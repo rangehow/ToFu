@@ -1,6 +1,6 @@
 //! Publish a Coordinator report from the live, bound conversation Attempt.
 
-use std::sync::OnceLock;
+use std::{collections::HashSet, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,34 +11,47 @@ use tofu_contracts::coordinator_report::{
 
 use super::super::cancel::CancelToken;
 use super::super::types::ToolRun;
+use super::coordinator_report_tasks;
+use super::response_documents::{prepare_report_file, PublicationRoot};
 use super::storage_tools::{storage_err_run, StorageToolContext};
 
 pub(in crate::engine) const NAME: &str = "report_to_user";
 
-pub(in crate::engine) fn specification() -> &'static Value {
-    static SPEC: OnceLock<Value> = OnceLock::new();
-    SPEC.get_or_init(|| {
-        let contract: Value = serde_json::from_str(include_str!(
-            "../../../../../contracts/project_coordination_v1.schema.json",
-        )).expect("project coordination contract");
+pub(in crate::engine) fn specification(accepts_files: bool) -> &'static Value {
+    static TEXT: OnceLock<Value> = OnceLock::new();
+    static WITH_FILES: OnceLock<Value> = OnceLock::new();
+    let specification = if accepts_files { &WITH_FILES } else { &TEXT };
+    specification.get_or_init(|| {
+        let contract = coordinator_report_tasks::project_contract();
         let report = &contract["$defs"]["reportRequest"]["properties"];
-        json!({
+        let mut specification = json!({
             "type": "function",
             "function": {
                 "name": NAME,
                 "description": "Publish a concise project report to the owner in this Coordinator conversation.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"kind": report["kind"], "title": report["title"], "message": report["message"]},
+                    "properties": {
+                        "kind": report["kind"],
+                        "title": report["title"],
+                        "message": report["message"],
+                        "tasks": contract["$defs"]["reportTaskTitles"],
+                    },
                     "required": ["title", "message"],
                     "additionalProperties": false,
                 },
             },
-        })
+        });
+        if accepts_files {
+            specification["function"]["parameters"]["properties"]["files"] =
+                contract["$defs"]["reportFilePaths"].clone();
+        }
+        specification
     })
 }
 
 pub(in crate::engine) struct Binding {
+    pub accepts_files: bool,
     pub scope: ReportScope,
     pub turn_id: String,
     pub attempt_id: String,
@@ -51,11 +64,15 @@ struct Arguments {
     kind: Option<String>,
     title: String,
     message: String,
+    tasks: Option<Value>,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 pub(super) fn execute(
     ctx: &StorageToolContext<'_>,
     binding: &Binding,
+    publication_root: Option<&PublicationRoot>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -71,10 +88,11 @@ pub(super) fn execute(
     }
     let Ok(args) = serde_json::from_value::<Arguments>(args.clone()) else {
         return ToolRun::RefusedBeforeEntry {
-            reason: "Expected a report title, message and optional kind".into(),
+            reason: "Expected a report title, message and optional kind, task titles or file paths"
+                .into(),
         };
     };
-    let publication = Publication {
+    let mut publication = Publication {
         scope: binding.scope.clone(),
         request: ReportRequest {
             kind: args.kind.unwrap_or_else(|| "progress".into()),
@@ -86,11 +104,38 @@ pub(super) fn execute(
         attempt_id: binding.attempt_id.clone(),
         task_id: ctx.task_id.to_owned(),
         worker_claim: binding.worker_claim.clone(),
+        files: Vec::new(),
     };
     if !publication.valid() {
         return ToolRun::RefusedBeforeEntry {
             reason: "The report does not satisfy the Coordinator report contract".into(),
         };
+    }
+    if !args.files.is_empty() {
+        if !binding.accepts_files {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Report files require a verified workspace and a storage authority that supports them".into(),
+            };
+        }
+        let Some(root) = publication_root else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "No verified conversation workspace for report files".into(),
+            };
+        };
+        let mut seen = HashSet::new();
+        for path in args.files.iter().map(|path| path.trim()) {
+            if path.is_empty() || path.chars().count() > 4096 || path.contains('\0') {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Invalid report file path".into(),
+                };
+            }
+            if seen.insert(path) {
+                match prepare_report_file(root, path, cancel) {
+                    Ok(file) => publication.files.push(file),
+                    Err(error) => return error,
+                }
+            }
+        }
     }
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
@@ -98,7 +143,7 @@ pub(super) fn execute(
     let command_id =
         publication.command_id(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
     let payload = serde_json::to_value(&publication).expect("serialize Coordinator report");
-    let receipt = match ctx.client.command(
+    let mut receipt = match ctx.client.command(
         PUBLISH_OPERATION,
         payload.as_object(),
         Some(&command_id),
@@ -118,11 +163,19 @@ pub(super) fn execute(
     if receipt["published"] != true
         || receipt["conversationId"] != binding.scope.coordinator_id
         || receipt["turnId"].as_str().is_none_or(str::is_empty)
+        || receipt["files"].as_array().map_or(0, Vec::len) != publication.files.len()
     {
         return ToolRun::LostAfterEntry {
             detail: "Coordinator report returned an invalid publication receipt".into(),
         };
     }
+    coordinator_report_tasks::enrich_receipt(
+        ctx,
+        &binding.scope,
+        args.tasks.as_ref(),
+        cancel,
+        &mut receipt,
+    );
     ToolRun::Finished {
         output: receipt.to_string(),
         is_error: false,

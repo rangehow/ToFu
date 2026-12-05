@@ -1,12 +1,49 @@
 # Environment providers
 
-`packages/tofu-environments/` is an optional, independently installed SDK and
-MCP service and native compatibility adapters for image/workspace provisioning
-and remote batch compute. Its public
-contract is `tofu_environments/spec.schema.json`; provider implementations conform
-to `tofu_environments.contracts.Provider`. Neither schema nor workflow assumes a
-company, cloud, registry or login system. The core agent wheel has no dependency
-on this package. Installing it does not start Docker, authenticate or allocate.
+`packages/tofu-environments/` is the optional Rust SDK for image and workspace
+provisioning and batch compute. The provider-neutral API v1 JSON schemas live
+under `tofu_environments/`. The package starts no provider, authentication or
+allocation at initialization.
+
+## Native embedding
+
+An embedding constructs an authenticated `repository::Actor` and supplies an
+actor-aware `service::EnvironmentProviders` implementation. The SDK exposes
+`catalog`, `plan`, `apply` and `status` from `service::EnvironmentService`.
+A plan binds stable provider evidence, actor scope and canonical project root.
+Apply checks the displayed plan and its digest, consumes the embedding's exact
+authorization, revalidates provider admission and records the write claim before
+calling the provider. Status reads or reconciles the claimed operation and checks
+that any returned resource identity matches the owned record.
+
+Use `StorageRepository` with the configured authenticated semantic storage
+client. It registers the existing `tofu.environments` version 1 manifest and
+preserves the original scope and operation keys. Each CAS has a fresh command ID
+so receipt replay cannot make two independent claims succeed. Storage refuses
+an exact checkpoint whose contents require credential redaction, preserving the
+plan and admission seals. `MemoryRepository` covers transient embeddings.
+
+The Linux `tofu-job-runner` executes job-runner v1 and v2 contracts. Run
+`make test-environment-runner` for the native SDK, both storage authorities and
+process supervision receipts. An owned `jobs::JobProviders` resolver supplies
+`JobService` with provider admission, submission, status, reconciliation,
+cancellation and output streams. Submission and cancellation use exact
+approval and a CAS claim. A renewed admission check immediately precedes
+submission. Read-only reconciliation preserves pending cancellation intent
+and only explicit cancellation progress can obtain a provider write claim.
+Linux collection requires a proven zero exit and seals all declared files
+under the approved aggregate byte limit before publishing the complete
+directory into the actor's project.
+
+Native deployments can embed `mcp::serve_stdio` with an explicit
+`mcp::McpBinding`. Tool schemas and plan validation are shared with the SDK.
+The connection exposes the configured environment and compute tool families.
+Writes require the binding's exact-argument approval callback. Connection
+shutdown drains any provider calls already in progress before cleanup.
+
+The following historical deployment and compute
+sections preserve the behavior contract for adapters still in the migration
+ledger. The Python and pip commands are retired.
 
 ## Design decision
 
@@ -280,13 +317,13 @@ Hope run ID type, and rejects unconfigured ports. Host composition and live
 acceptance remain outstanding; installing the package alone cannot allocate.
 The SDK contains no Hope hosts, login mechanism or platform credentials.
 
-The public POSIX `job_runner` entrypoint executes real argv under a wall deadline
-and reclaims its process group, including descendants that retain output pipes.
-Captured stdout/stderr and declared result reads share the approved result-byte
-bound. File hashes and the real exit code are emitted as a machine-readable
-receipt. This does not enforce scheduler resources or temporary disk use, and
-is not an untrusted-code sandbox; platform preparation must enforce allocation
-and bind source/operation identity before declaring admission.
+The Linux `tofu-job-runner` entry point executes validated argv through the
+shared Rust process supervisor. Its deadline covers the process tree,
+including descendants holding output pipes, and the final declared output
+reads. Captured stdout, stderr and output files draw from one approved byte
+allowance. The runner opens output files relative to the pinned working
+directory and emits the exit code and SHA-256 receipts. Platform preparation
+owns source and operation admission, resource allocation and sandboxing.
 
 Cancellation has its own durable CAS claim. Unknown stop outcomes remain
 `cancel_uncertain`; queued/running status cannot erase that claim and permit
@@ -342,13 +379,12 @@ making local control depend on provider availability.
 its owned project or staging directory, change after hashing, or exhaust storage
 through unbounded expansion.
 
-**Decision:** `tofu_environments.job_sources.extract_job_source` accepts an owned
-local ZIP plus pinned SHA-256 and caller-provided byte/entry limits. It reads a
-private unlinked snapshot and extracts regular files into the caller's empty
-private staging directory. The caller retains ownership of staging cleanup;
-this helper adds no persistent cache, daemon or repository authority. Capacity
-bounds come from the existing host context probe. Snapshot plus expanded inputs
-need transient disk capacity; the caller must reserve it before preparation.
+**Decision:** Rust `job_source::stage_job_source` accepts an owned local ZIP with
+a pinned SHA-256 and caller-approved byte and entry limits. It uses the shared
+Rust ZIP reader for stored and deflate entries, extracts from a private unlinked
+snapshot and opens regular files relative to the pinned staging directory.
+The caller owns a `StagedJobSource` handle with the validated path and file
+receipts. Dropping it removes the stage and failure removes a partial stage.
 
 **Alternatives considered:** direct `extractall` does not enforce this contract;
 reopening a hashed mutable archive leaves a race. A module-owned indefinite

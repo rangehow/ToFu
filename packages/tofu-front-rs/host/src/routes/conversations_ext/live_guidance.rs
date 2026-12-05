@@ -1,7 +1,8 @@
 //! Authenticated answer to the current ask_human gate. The resident owns its write and wake.
 use tofu_conversation_sync::command_policy::validate_create_attempt_request;
+use tofu_contracts::coordinator_report;
 
-use super::turn_submit::{scoped_tenant, AdmissionError};
+use super::turn_submit::{attended_tenant, AdmissionError};
 use super::*;
 use crate::routes::execution::{
     LiveGuidanceCommand, LiveGuidanceTarget, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
@@ -89,11 +90,15 @@ pub(super) async fn answer(
     let command_id = normalized["commandId"]
         .as_str()
         .expect("validated command name");
-    let tenant = match scoped_tenant(routes, principal) {
-        Ok(tenant) => match tenant.parse::<u64>().ok().filter(|id| *id > 0) {
-            Some(tenant) => tenant,
+    if parsed["config"].get(coordinator_report::ATTEMPT_SCOPE).is_some() {
+        return v4_forbidden(method, "Coordinator scope is assigned by the server", path, request_id);
+    }
+    let tenant = match attended_tenant(routes, principal, owner) {
+        Ok(Some(tenant)) => match tenant.parse::<u64>().ok().filter(|id| *id > 0) {
+            Some(tenant) => Some(tenant),
             None => return unavailable(),
         },
+        Ok(None) => None,
         Err(error) => return error.response(method, path, request_id),
     };
     let turn_query = json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner});
@@ -142,8 +147,8 @@ pub(super) async fn answer(
     }
 
     let attempt_query =
-        json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":false});
-    let attempt = match routes
+        json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":tenant.is_none()});
+    let mut attempt = match routes
         .query(
             "turn.attempt.get",
             attempt_query.as_object().unwrap().clone(),
@@ -161,6 +166,18 @@ pub(super) async fn answer(
         Ok(_) => return missing(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
+    if tenant.is_none() {
+        let private_config = attempt.as_object_mut().and_then(|attempt| attempt.remove("config"));
+        let Some(scope) = private_config.as_ref()
+            .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+            .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
+        else {
+            return unavailable();
+        };
+        if u64::try_from(owner).ok() != Some(scope.owner) || scope.coordinator_id != conversation_id {
+            return missing();
+        }
+    }
 
     let (receipt, latest_turn) = if replay {
         let Some(revision) = replay_revision(routes, owner, conversation_id).await else {

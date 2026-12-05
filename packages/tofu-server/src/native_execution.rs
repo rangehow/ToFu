@@ -1932,6 +1932,8 @@ mod tests {
         use http_body_util::BodyExt;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
+        // This canary launches the installed compiler and waits for durable
+        // settlement, including a cold toolchain and filesystem reads.
         let settlements = routes.paper_build_settlements();
         loop {
             // Register before reading so a settlement between the read and the
@@ -1949,8 +1951,10 @@ mod tests {
                 )
                 .await
                 .expect("status route must be handled");
+            let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, http::StatusCode::OK, "paper task {task_id}: {body}");
             if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
                 return body["data"].clone();
             }
@@ -1960,7 +1964,7 @@ mod tests {
                 .await
                 .is_err()
             {
-                panic!("paper task {task_id} produced no settlement signal");
+                panic!("paper task {task_id} produced no settlement signal: {body}");
             }
         }
     }

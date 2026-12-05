@@ -2,6 +2,7 @@
 //! Only operations with verified owner scope and replay semantics are sent.
 
 mod automation;
+mod environments;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -11,6 +12,8 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report;
+use tofu_db::router_report_notice;
+use tofu_db::live_guidance::{SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -95,6 +98,8 @@ impl SessionConnector for SqlConnector {
             project_integration: false,
             assignment_publication: false,
             coordinator_report_publication: false,
+            coordinator_live_guidance: false,
+            router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -104,6 +109,7 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             billing_read: false,
+            wallet_ledger_read: false,
             admin_user_read: false,
             admin_user_patch: false,
             desktop_pairing: false,
@@ -164,6 +170,10 @@ impl SessionConnector for SqlConnector {
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.coordinator_report_publication = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
+        session.coordinator_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
+            && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
+        session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
+            && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -180,6 +190,8 @@ impl SessionConnector for SqlConnector {
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
+        session.wallet_ledger_read = self.backend == "sqlite"
+            && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
@@ -240,6 +252,8 @@ struct SqlSession {
     project_integration: bool,
     assignment_publication: bool,
     coordinator_report_publication: bool,
+    coordinator_live_guidance: bool,
+    router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -249,6 +263,7 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     billing_read: bool,
+    wallet_ledger_read: bool,
     admin_user_read: bool,
     admin_user_patch: bool,
     desktop_pairing: bool,
@@ -417,6 +432,69 @@ fn supported_kind(
     }
 }
 
+fn ordinary_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool {
+    let (Some(config), Some(principal)) = (payload.get("config"), payload.get("dispatch_principal")) else {
+        return false;
+    };
+    let identity = &config["_conversationExecutionIdentity"];
+    let workspace = &config["_conversationWorkspace"];
+    let Some(path) = workspace["path"].as_str().filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let Some(conversation) = payload.get("conversation_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && payload.get("dispatch_mode").and_then(Value::as_str) == Some("conversation_executor")
+        && payload.get("resume_anchor").is_some_and(Value::is_object)
+        && identity["version"] == 1
+        && identity["attended"] == true
+        && identity["principal"] == *principal
+        && principal["kind"] == "user"
+        && principal["owner_user_id"].as_u64() == Some(owner)
+        && principal["tenant_id"].is_null()
+        && *workspace == json!({
+            "version":1, "kind":"managed", "ownerUserId":owner, "conversationId":conversation, "path":path,
+        })
+        && config["projectPath"] == path
+        && config["projectPaths"] == json!([path])
+        && config["readOnlyPaths"] == json!([])
+        && [
+            coordinator_report::ATTEMPT_SCOPE, "_projectDispatchAdmission", "tools",
+            "_explicitToolSchemas", "providerRoute", "externalRuntime", "workspace",
+            "workingDir", "working_dir",
+        ].iter().all(|key| config.get(*key).is_none())
+}
+
+fn coordinator_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool {
+    payload.get("config")
+        .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+        .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
+        .is_some_and(|scope| {
+            scope.owner == owner
+                && scope.binding_revision > 0
+                && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
+        })
+}
+
+fn coordinator_live_guidance(owner: u64, payload: &Map<String, Value>) -> bool {
+    let Some(answer) = payload.get("human_guidance_answer").and_then(Value::as_object) else {
+        return false;
+    };
+    payload.len() == 5
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && ["conversation_id", "turn_id"].into_iter().all(|key| {
+            payload.get(key).and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        })
+        && answer.len() == 5
+        && ["guidanceId", "response", "commandId", "expectedAttemptId"].into_iter().all(|key| {
+            answer.get(key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+        })
+        && payload.get("expected_projection_revision").and_then(Value::as_u64).is_some_and(|revision| {
+            answer.get("expectedProjectionRevision").and_then(Value::as_u64) == Some(revision)
+        })
+}
+
 fn background_receipt_kind(
     owner: u64, operation: &str, payload: &Map<String, Value>, command_id: Option<&str>,
 ) -> Option<&'static str> {
@@ -557,6 +635,34 @@ fn owned_swarm_run_result(owner: u64, payload: &Map<String, Value>) -> bool {
             byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
         })
     })
+}
+
+fn paper_build_task_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+    let prefix = format!("{owner}:");
+    let task_id = payload.get("key")?.as_str()?.strip_prefix(&prefix)?;
+    if task_id.is_empty() {
+        return None;
+    }
+    match operation {
+        "record.get" => Some("query"),
+        "record.put" => {
+            let value = payload.get("value")?;
+            (value["task_id"].as_str() == Some(task_id)
+                && value["owner_user_id"].as_u64() == Some(owner)
+                && payload.get("expected_version").and_then(Value::as_u64).is_some())
+                .then_some("command")
+        }
+        _ => None,
+    }
 }
 
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
@@ -988,17 +1094,20 @@ impl SessionTransport for SqlSession {
         };
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
-            PAYMENT_LIST, REDEEM_CODE_LIST,
+            LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
         let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
         let admin_user_read = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
-        let scoped_read = billing_read || admin_user_read;
-        let account_selector_read = operation == PAYMENT_LIST || admin_user_read;
+        let wallet_ledger_read = matches!(operation, WALLET_GET | LEDGER_LIST)
+            && payload.contains_key(BILLING_SCOPE_FIELD);
+        let scoped_read = billing_read || wallet_ledger_read || admin_user_read;
+        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_read;
         if scoped_read {
             let (available, scope_field) = if admin_user_read {
                 (self.admin_user_read, ADMIN_USER_SCOPE_FIELD)
             } else {
-                (self.billing_read, BILLING_SCOPE_FIELD)
+                let available = if wallet_ledger_read { self.wallet_ledger_read } else { self.billing_read };
+                (available, BILLING_SCOPE_FIELD)
             };
             if !available {
                 return Ok(refusal("database_unsupported", "SQL Sidecar account read is unavailable"));
@@ -1009,6 +1118,8 @@ impl SessionTransport for SqlSession {
                 scope.owner_user_id == self.owner && scope.permits(operation)
             });
             let allowed_fields: &[&str] = match operation {
+                WALLET_GET => &["user_id", BILLING_SCOPE_FIELD],
+                LEDGER_LIST => &["user_id", "limit", "offset", "kinds", BILLING_SCOPE_FIELD],
                 PAYMENT_LIST => &["user_id", "provider", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 REDEEM_CODE_LIST => &["user_id", "batch", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 _ => &["user_id", ADMIN_USER_SCOPE_FIELD],
@@ -1269,6 +1380,16 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
         }
+        let paper_build_task = if matches!(operation, "record.get" | "record.put" | "record.list" | "record.delete")
+            && payload.get("namespace").and_then(Value::as_str) == Some(crate::contract::PAPER_BUILD_TASK_NAMESPACE)
+        {
+            let Some(kind) = paper_build_task_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Paper build task escaped the configured owner or record operation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put" | "record.delete")
             && ["config", "native_manifest", "ssh_observation", "workspace_write"].iter()
@@ -1365,10 +1486,23 @@ impl SessionTransport for SqlSession {
         if research_index && !research_index_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
         }
+        let publication_contract = crate::contract::research_publication();
+        let publication_pair = payload.get("publication_pair");
         let discovery_publication = operation == "record.put"
-            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
-            && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
-            && payload.get("publication_pair").is_some_and(Value::is_array)
+            && payload.get("namespace") == Some(&publication_contract["runs"])
+            && match payload.get("expected_version") {
+                Some(protocol) if protocol == &publication_contract["acknowledged_protocol"] => {
+                    publication_pair.is_none()
+                }
+                Some(protocol)
+                    if protocol == &publication_contract["legacy_protocol"]
+                        || protocol == &publication_contract["protocol"] =>
+                {
+                    publication_pair.is_some_and(Value::is_array)
+                }
+                _ => false,
+            }
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
             && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
             && research_keyed_record(self.owner, payload);
@@ -1574,6 +1708,8 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
+        let live_guidance = operation == "turn.projection.update" && self.coordinator_live_guidance
+            && coordinator_live_guidance(self.owner, payload);
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1582,6 +1718,16 @@ impl SessionTransport for SqlSession {
             let report = serde_json::from_value::<coordinator_report::Publication>(Value::Object(payload.clone()));
             if !report.is_ok_and(|report| report.scope.owner == self.owner && report.valid()) {
                 return Ok(refusal("database_forbidden", "Coordinator report request escaped the configured owner"));
+            }
+        }
+        let router_report_delivery = operation == router_report_notice::DELIVER_OPERATION;
+        if router_report_delivery {
+            if !self.router_report_notice {
+                return Ok(refusal("database_unsupported", "Router report delivery requires the scoped Worker authority"));
+            }
+            let delivery = serde_json::from_value::<router_report_notice::Delivery>(Value::Object(payload.clone()));
+            if !delivery.is_ok_and(|delivery| delivery.user_id == self.owner && delivery.valid()) {
+                return Ok(refusal("database_forbidden", "Router report delivery escaped the configured owner"));
             }
         }
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
@@ -1621,14 +1767,16 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication || coordinator_report_publication
-            || account_patch.is_some() || report_read_update || report_link_create {
+        } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
+            || account_patch.is_some() || report_read_update || report_link_create || live_guidance {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
+        } else if paper_build_task.is_some() {
+            paper_build_task
         } else if resource_kind.is_some() {
             resource_kind
         } else if desktop_policy || desktop_replacement || desktop_defaults {
@@ -1649,8 +1797,18 @@ impl SessionTransport for SqlSession {
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
-            && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
+            && match payload.get("operation").and_then(Value::as_str) {
+                Some("regenerate") => true,
+                Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
+                    || coordinator_checkpoint_attempt(self.owner, payload),
+                Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
+                    && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
+                    && payload.get("config")
+                        .and_then(|config| config.get("_humanGuidanceAnswer"))
+                        .is_some_and(Value::is_object),
+                _ => false,
+            }
         {
             Some("command")
         } else if operation == "knowledge.settings.patch"
@@ -1699,6 +1857,12 @@ impl SessionTransport for SqlSession {
                 self.manual_compaction,
             )
         };
+        let kind = match environments::operation_kind(self.owner, operation, payload) {
+            Ok(environment) => environment.or(kind),
+            Err(()) => {
+                return Ok(refusal("database_forbidden", "Environment storage request escaped its configured scope"));
+            }
+        };
         let swarm_session_read = matches!(operation, "swarm.session.get" | "swarm.agents.page");
         let swarm_archive_read =
             operation == "record.get" && owned_swarm_run_result(self.owner, payload);
@@ -1738,7 +1902,7 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation kind mismatch",
             ));
         }
-        let wallet = !admin_user_read && matches!(
+        let wallet = !scoped_read && matches!(
             operation,
             "tenant.user.get"
                 | "billing.wallet.get"
@@ -1772,7 +1936,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1818,6 +1982,7 @@ impl SessionTransport for SqlSession {
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
+                && paper_build_task.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
                 && !desktop_record
@@ -1859,6 +2024,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if live_guidance {
+            body.insert(SQLITE_COORDINATOR_SCOPE.into(), Value::Bool(true));
+        }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);
         }

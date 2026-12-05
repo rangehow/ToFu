@@ -1,0 +1,18 @@
+{
+  "namespace": "tofu.environments",
+  "version": 1,
+  "tables": [
+    {
+      "name": "operations",
+      "columns": [
+        {"name": "key", "type": "string", "required": true},
+        {"name": "value", "type": "json", "required": true}
+      ],
+      "primary_key": ["key"]
+    }
+  ],
+  "operations": [
+    {"name": "get", "kind": "query", "action": "get", "table": "operations"},
+    {"name": "put", "kind": "command", "action": "put", "table": "operations"}
+  ]
+}

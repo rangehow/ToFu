@@ -677,6 +677,34 @@ toolchains before reserving a command. For a Home workspace, the resident
 checks the actual command's executable search path before starting it.
 Read-only placement uses Home's own search path for local toolchain advice.
 
+**Problem.** Flexible jobs needed a placement tool call followed by a
+second call that copied the selected workspace and its command inputs.
+
+**Decision.** Pass `workspace_candidates` directly to `run_command` when
+the command can use any of the listed workspaces. The same selector as
+read-only placement accepts registered names, IDs, or exact binding
+addresses in order. The `"registered"` form considers execution grants
+already in effect. A direct request checks toolchains, the workspace
+transport, and declared services before dispatch. A request with custom
+environment variables or background execution searches the Home candidates.
+Only an explicitly ordered candidate list can surface a missing grant
+review when no candidate is ready.
+
+Home holds a shared migration lease while admitting each candidate and
+checks the owner configuration revision after acquiring it. A busy,
+unavailable, or ineligible binding releases its lease before the next
+check. The first admitted command continues with its binding and lease
+through completion or cancellation. A completed result names the selected node and
+logical workspace address. Once dispatched, a command has the normal
+completion and reconciliation rules even when it returns an error. Skipped
+candidates create no draft or command record. They use the existing
+zero-byte migration lease file for their binding.
+
+**Alternatives considered.** Dispatching to a preferred node before
+checking its dependencies could start a command on a workspace that cannot
+complete it. Trying another workspace after losing a completion receipt
+could repeat an effect in a different directory.
+
 `run_command.services` accepts `tofu://service/<id>` and approved public
 HTTP(S) URLs on a Linux Home and on paired Linux workspaces. Home selects the
 protocol from the approvals that cover the command's node. For example, map
@@ -875,6 +903,54 @@ compact JSON bytes to the saved request when it selects a node and protocol.
 `resource_query` uses the same registration projection and omits live route
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
+
+### Reading node observations
+
+**Problem.** Registered resources could be found by name or address, but a
+conversation still needed separate calls or shell probes to inspect the
+compute, storage, runtime, and reachability reports behind them.
+
+**Decision.** Ask for node observations with `resource_query.observations`.
+Use a registered node ID or name, or a workspace name, ID, or binding
+address to follow its current node. Omit the selector for the cluster view.
+Request any combination of `compute`, `storage`, `runtime`, and `network`
+to keep the response to the evidence needed for the task.
+
+The resource center opens the same view for a registered workspace binding,
+an accelerator’s node, or a node in Topology. Reading the inventory or
+expanding an entry does not sample hardware. Selecting **View observations**
+calls the owner-scoped GET `/api/v4/resources/observations` with one
+`node` or `workspace` selector. The view displays the resolved node,
+connection state, report time, and staleness independently. Workspaces with
+several bindings let the user inspect each exact address. Available storage
+is labeled with its volume or node scope. The view closes and cancels its
+browser request when the user leaves the resource center.
+
+Paired and SSH nodes return Home's latest accepted reports with their
+sample time, source, freshness, and separate connection state. Home
+samples only requested dimensions. Its compute report includes visible
+CPU, the memory source, and any GPUs returned by the shared NVIDIA probe.
+Its storage report describes the Home data volume. Its toolchain report
+looks up executable names in the Home server's search path. Paired storage
+reports retain the node's reported scope.
+
+Network observations summarize reported states or match a requested public
+URL or named `tofu://service` address. A page and its origin remain separate
+observations. The reply contains observed state and time with the source
+classification. It omits private destinations, absolute paths, and probe
+error details. Use placement to check current permission and a usable
+route. The observation query creates no durable records. Hardware data
+remains descriptive under the existing resource control policy.
+
+**Alternatives considered.** Probing every node on every question would
+repeat the node agents' work and hide the distinction between a fresh
+measurement and a last-known report. Returning entire manifests would
+expose endpoint and filesystem details and spend model context on fields
+the question does not need. Home's NVIDIA query uses the documented
+[selective CSV format](https://docs.nvidia.com/deploy/nvidia-smi/#selective-query-options).
+
+### Planning resource placement
+
 The optional `placement` request resolves a workspace, execution
 requirements, model service, dependency service, and an observed network
 target. The private Home resource socket handles the request for the
@@ -978,6 +1054,29 @@ An admitted plan returns the exact `cwd` and optional `services` in
 address follows a migration. Actual execution checks current access and the use of a service
 can still encounter a connection failure. The query uses reported evidence
 and does not start probes, reserve service ports, or launch commands.
+
+**Problem.** A model that could run a job in several workspaces had to
+repeat placement for each one. An initially writable workspace could
+require approval while another already met every requirement.
+
+**Decision.** When the task may run in different workspaces, pass
+`workspace_candidates` with `execute: true`. An array of registered names,
+IDs or binding addresses preserves caller preference. Home resolves the
+references once and checks each distinct logical binding against the same
+inventory, required toolchains, and current service and network access.
+It stops at the first fully admitted plan. If the requested alternatives
+only offer pending approvals, the first otherwise eligible plan keeps the
+existing review actions. Pass `workspace_candidates: "registered"` when
+any already-authorized workspace is acceptable. That mode prefers Home,
+then primary bindings, then logical address, and returns a runnable plan
+only when all requirements already hold. It creates no review. A refusal
+identifies the evaluated binding and its missing requirement.
+
+**Alternatives considered.** Changing the default workspace would move a
+data-bound command implicitly. Ranking by machine capacity would make
+availability depend on host size. A separate search would leave the model
+reconciling candidate identifiers and permission evidence before it could
+run a command.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.

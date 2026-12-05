@@ -4994,6 +4994,15 @@ pub(crate) fn append_settled_with_receipt_proof(
     transaction: &mut AuthorityTransaction,
     request: &AppendSettledRequest,
 ) -> io::Result<SettledAppendResponse> {
+    append_settled_with_config(database, transaction, request, None)
+}
+
+pub(crate) fn append_settled_with_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &AppendSettledRequest,
+    execution_config: Option<Value>,
+) -> io::Result<SettledAppendResponse> {
     let _semantic_timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_SEMANTIC);
     let _ta_claims = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TA_CLAIMS);
     let turn_claim_key =
@@ -5229,6 +5238,9 @@ pub(crate) fn append_settled_with_receipt_proof(
                     "supersededAt".to_owned(),
                     Value::from(request.created_at_ms),
                 );
+        }
+        if let Some(config) = execution_config {
+            document["_config"] = config;
         }
         document
     });
@@ -13807,7 +13819,7 @@ fn tombstones_at(
         .collect()
 }
 
-type AttemptSource = (Option<String>, Option<Value>);
+type AttemptSource = (Option<String>, Option<Value>, Option<Value>);
 
 fn attempt_source(
     database: &AuthorityDatabase,
@@ -13833,11 +13845,10 @@ fn attempt_source(
                 attempt.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
                     && attempt.get("conversationId") == public.get("conversationId")
                     && attempt.get("turnId") == public.get("turnId")
-            })
-            .as_ref()
-            .map(public_attempt)
-            .transpose()?,
+            }),
     };
+    let source_config = current_attempt.as_ref().and_then(|attempt| attempt.get("_config")).cloned();
+    let current_attempt = current_attempt.as_ref().map(public_attempt).transpose()?;
     if current_attempt.as_ref().is_some_and(|attempt| {
         matches!(
             attempt.get("status").and_then(Value::as_str),
@@ -13846,7 +13857,7 @@ fn attempt_source(
     }) {
         return Err(conflict("this turn already has a live attempt"));
     }
-    Ok((current_attempt_id, current_attempt))
+    Ok((current_attempt_id, current_attempt, source_config))
 }
 
 fn attempt_resume_anchor(
@@ -14260,8 +14271,18 @@ pub(crate) fn attempt_create(
         }
     }
     let current_revision = request.expected_projection_revision;
-    let (current_attempt_id, current_attempt) =
+    let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
+    if let Some(scope) = tofu_contracts::coordinator_report::successor_scope(
+        source_config.as_ref(),
+        &request.config,
+        transaction.owner_user_id(),
+        &request.conversation_id,
+        public["laneId"].as_str().unwrap_or(""),
+        request.attended_dispatch.is_some(),
+    ).map_err(conflict)? {
+        crate::coordinator_report_publication::require_scope(database, transaction, &scope)?;
+    }
     let mut anchor =
         attempt_resume_anchor(&public, &request.operation, request.resume_anchor.as_ref())?;
     let checkpoint = if request.attended_dispatch.is_some() && request.operation != "regenerate" {

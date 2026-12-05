@@ -99,6 +99,7 @@ enum DevicesRoute {
     DesktopDownload(String),
     ClientDiag,
     Fabric,
+    FabricObservations,
     FabricConfig,
     FabricPeerPublicPage,
     #[cfg(unix)]
@@ -115,6 +116,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/defaults" => Some(DevicesRoute::Defaults),
         "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
         "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
+        "/api/v4/resources/observations" => Some(DevicesRoute::FabricObservations),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
         PEER_PAGE_PATH => Some(DevicesRoute::FabricPeerPublicPage),
         #[cfg(unix)]
@@ -278,6 +280,10 @@ pub(crate) async fn handle(
             }
             Some(fabric::get(routes, method, path, headers, principal, request_id).await)
         }
+        DevicesRoute::FabricObservations if matches!(method, &Method::GET | &Method::HEAD) => {
+            Some(fabric::get_observations(routes, method, path, query, principal, request_id).await)
+        }
+        DevicesRoute::FabricObservations => None,
         DevicesRoute::FabricConfig => {
             if *method != Method::PUT {
                 return None;

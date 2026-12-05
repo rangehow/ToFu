@@ -1402,7 +1402,7 @@ pub(super) fn attempt_source(
     let current_id = public["currentAttemptId"].clone();
     let current = if truthy(&current_id) {
         session.fetch_one(
-            "SELECT status, task_id, operation FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
+            "SELECT status, task_id, operation, config_json FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
             &params![json_param(&current_id)?, turn.get("conversation_id"), turn.get("turn_id")],
         )?
     } else {
@@ -1878,6 +1878,32 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
+    let source_config = current.as_ref()
+        .map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    let scope = tofu_contracts::coordinator_report::successor_scope(
+        source_config.as_ref(),
+        raw_config,
+        user_id as u64,
+        &conv_id,
+        public["laneId"].as_str().unwrap_or(""),
+        dispatch_principal.is_some(),
+    ).map_err(|error| crate::error::StorageError::new("database_conflict", error))?;
+    if let Some(scope) = scope {
+        super::coordinator_report::require_scope(session, &scope)?;
+    } else if dispatch_principal.is_some()
+        && matches!(operation.as_str(), "continue" | "checkpoint_resume")
+    {
+        if let Some(workspace) = raw_config.get("_conversationWorkspace") {
+            let same_source = source_config.as_ref().is_some_and(|source| {
+                source.get("_conversationWorkspace") == Some(workspace)
+                    && source["projectPath"] == raw_config["projectPath"]
+                    && source["projectPaths"] == raw_config["projectPaths"]
+            });
+            if !same_source {
+                return fail("database_conflict", "Checkpoint workspace differs from the source Attempt.");
+            }
+        }
+    }
     let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
     let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {
         Some(attended_recovery_checkpoint(session, &turn, &public, &mut anchor, &current_id,
@@ -2377,6 +2403,10 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
         return fail("database_not_found", "Turn not found");
     };
     let answer = get(payload, "human_guidance_answer");
+    let coordinator_live = get(payload, tofu_contracts::live_guidance::SQLITE_COORDINATOR_SCOPE) == &Value::Bool(true);
+    if coordinator_live && (session.sqlite_connection().is_none() || answer.is_null()) {
+        return fail("database_protocol_error", "Coordinator guidance requires a scoped SQLite answer");
+    }
     let retirement = get(payload, "background_command_retirement");
     if !retirement.is_null() && !answer.is_null() {
         return fail("database_protocol_error", "A guidance answer cannot retire background receipts");
@@ -2404,6 +2434,32 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
         };
         if scope.is_some_and(|(attempt, _)| row.text("current_attempt_id") != attempt) {
             return fail("turn_projection_stale", "The active guidance Attempt changed.");
+        }
+        if coordinator_live {
+            let Some((attempt_id, _)) = scope.filter(|(_, revision)| *revision == expected) else {
+                return fail("database_invalid_payload", "Coordinator guidance requires the current Attempt fence");
+            };
+            let Some(attempt) = fetch_attempt(session, &SqlValue::Text(attempt_id.into()))? else {
+                return fail("database_not_found", "Coordinator guidance Attempt not found");
+            };
+            let config = load(attempt.get("config_json"))?;
+            let owner = u64::try_from(user_id).unwrap_or(0);
+            let identity = &config["_conversationExecutionIdentity"];
+            let owner_only = identity["attended"] == true && identity["version"] == 1
+                && identity["principal"]["kind"] == "user"
+                && identity["principal"]["owner_user_id"] == owner
+                && identity["principal"].get("tenant_id") == Some(&Value::Null);
+            let saved = tofu_contracts::coordinator_report::successor_scope(
+                Some(&config), &config, owner, &conv_id, &row.text("lane_id"), owner_only,
+            ).ok().flatten();
+            let Some(saved) = saved.filter(|_| attempt.text("conversation_id") == conv_id
+                && attempt.text("turn_id") == turn_id && attempt.text("status") == "running"
+                && attempt.text("task_id") == format!("conversation-attempt:{attempt_id}")) else {
+                return fail("database_not_found", "Coordinator guidance Attempt not found");
+            };
+            if !super::coordinator_report::scope_is_current(session, &saved)? {
+                return fail("database_conflict", "Coordinator guidance binding changed.");
+            }
         }
         let previous = projection_map(session, &row)?;
         let rounds: Vec<Value> = match previous.get("toolRounds") {

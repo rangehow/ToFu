@@ -267,6 +267,13 @@ impl PushHub {
         clients.len()
     }
 
+    pub fn has_subscriber(&self, channel: &str, task_id: &str, owner: &str) -> bool {
+        let state = self.state();
+        !state.draining && [task_id, "*"].into_iter().any(|task| {
+            state.mirror.contains_key(&(channel.to_owned(), task.to_owned(), owner.to_owned()))
+        })
+    }
+
     pub fn subscription_buckets(&self) -> usize {
         self.state().subscriptions.values().map(HashMap::len).sum()
     }

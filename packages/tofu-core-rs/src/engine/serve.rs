@@ -1455,6 +1455,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    coordinator_report_files_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
     worker_id: String,
@@ -2391,6 +2392,32 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         assignment_delivery::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
+        let quiet_until_ms = match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("tofu-engine serve: could not establish local Router quiet hours");
+                return;
+            }
+        };
+        let delivery = tofu_contracts::router_report_notice::Delivery {
+            user_id: ctx.owner_user_id,
+            task_id: task_id.to_owned(),
+            worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                worker_id: claim.worker_id.clone(),
+                fencing_token: claim.fencing_token,
+            },
+            quiet_until_ms,
+        };
+        let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
+        let command_id = format!("{task_id}:delivery:{}", claim.fencing_token);
+        if let Err(error) = ctx.client.command(
+            tofu_contracts::router_report_notice::DELIVER_OPERATION, payload.as_object(), Some(&command_id), None,
+        ) {
+            eprintln!("tofu-engine serve: Router report delivery failed: {}", error.code);
+        }
+        return;
+    }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
@@ -2818,7 +2845,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = !restricted_project
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
-    let coordinator_report = if ctx.coordinator_report_available
+    let mut coordinator_report = if ctx.coordinator_report_available
         && conversation_input_allowed
         && !attended_checkpoint
     {
@@ -2826,6 +2853,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             .and_then(|scope| serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone()).ok())
             .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
             .map(|scope| super::tools::coordinator_report::Binding {
+                accepts_files: false,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -2867,12 +2895,6 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         specs.retain(|spec| spec["function"]["name"] != super::tools::coordinator_report::NAME);
     }
-    if coordinator_report.is_some() {
-        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
-            specs.push(super::tools::coordinator_report::specification().clone());
-        }
-    }
-
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
     let background_poll_allowed = conversation_input_allowed && !conversation_id.is_empty()
@@ -2961,6 +2983,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             attempt["createdAt"].as_u64(),
         ))
         .flatten();
+    if let Some(binding) = coordinator_report.as_mut() {
+        binding.accepts_files = ctx.coordinator_report_files_available && response_publication.is_some();
+        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
+            specs.push(super::tools::coordinator_report::specification(binding.accepts_files).clone());
+        }
+    }
     if response_publication.is_some() {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
@@ -3053,6 +3081,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification(), super::tools::swarm_archive::specification()]));
     }
 
+    let automation_mcp = match automation_budget {
+        Some(budget) => match automation::McpReadScope::load(ctx, &job, &attempt["config"], budget, &cancel) {
+            Ok(scope) => scope,
+            Err(detail) => {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "automation_agent_mcp_unavailable", &detail);
+                return;
+            }
+        },
+        None => None,
+    };
+    if let Some(scope) = &automation_mcp {
+        attempt_config.insert("tools".into(), json!(scope.specs()));
+    }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
         &attempt_config,
@@ -3095,7 +3136,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         data_root: &ctx.data_root,
     };
     let file_provider = file_worker.as_ref().map(|worker| project_file_worker::FileProvider::new(&provider, worker));
-    let agent_provider = automation_budget.map(|budget| automation::AgentProvider::new(&provider, budget));
+    let agent_provider = automation_budget
+        .map(|budget| automation::AgentProvider::new(&provider, budget, automation_mcp.as_ref()));
     let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider, &agent_provider) {
         (Some(provider), _, _) => provider,
         (_, Some(provider), _) => provider,
@@ -3226,10 +3268,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;
-    let tool_port: &dyn ToolPort = match &file_worker {
-        Some(worker) => worker,
-        None if consultation.is_some() || staged_automation_agent => &no_tools,
-        None => &tools,
+    let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        (Some(worker), _) => worker,
+        (None, Some(scope)) => scope,
+        (None, None) if consultation.is_some() || staged_automation_agent => &no_tools,
+        (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
         worker.specs().into_iter().map(|spec| {
@@ -3935,6 +3978,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedAssignmentPublication"] == 1 {
         kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
     }
+    if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
+    }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
         kinds.push(orchestration_text_role::CHAIN_KIND);
@@ -4176,6 +4222,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         native_swarm,
         automation_execution,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
+        coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),

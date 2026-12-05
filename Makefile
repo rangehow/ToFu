@@ -62,7 +62,12 @@ check-rust-locks: ## Verify every tracked Rust lockfile for the local host witho
 
 test-full: check-rust-locks test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
+
+.PHONY: test-environment-runner
+
+test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
+	$(RUST_TEST) --manifest-path packages/tofu-environments/Cargo.toml
 
 test-unit: test ## Run the root workspace tests
 
@@ -132,6 +137,12 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 
 test-all: test-full contracts-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
+
+.PHONY: test-source-bound
+
+test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof engine-wire
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof sql-wire
 
 build-frontend-tools:
 	$(CARGO) build --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli

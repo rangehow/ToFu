@@ -40,3 +40,7 @@ Verify with the Cargo from `serverctl_pkg.native_engine.resolve_cargo`, under
 `nice -n 19 ionice -c3` on a loaded host: `cargo test --release`,
 `cargo clippy --release --all-targets -- -D warnings`, `cargo fmt --check`
 here, then `make contracts-check` from the repository root.
+
+`src/native_proof.rs` owns `make test-source-bound`. It exports a clean
+committed source tree, builds the declared native test targets offline, and
+records the source archive and executable hashes. See `docs/RUST_BUILDS.md`.

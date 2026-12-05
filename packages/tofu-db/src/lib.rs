@@ -56,6 +56,8 @@ pub mod control;
 pub mod control_ops;
 mod conversation_header;
 mod coordinator_report_publication;
+#[path = "router_report_notice.rs"]
+mod router_report_delivery;
 mod credential;
 pub mod daemon;
 mod desktop_pairing;
@@ -63,6 +65,8 @@ mod desktop_wait_registration;
 pub use tofu_contracts::{acceptance_records, account_patch, account_read};
 pub use tofu_contracts::conversation_task_read;
 pub use tofu_contracts::coordinator_report;
+pub use tofu_contracts::live_guidance;
+pub use tofu_contracts::router_report_notice;
 pub use tofu_contracts::automation_flow;
 pub use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 pub use tofu_contracts::desktop_device_waits;

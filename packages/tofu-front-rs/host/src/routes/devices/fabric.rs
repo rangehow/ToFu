@@ -500,6 +500,36 @@ async fn build_inventory(
     }))
 }
 
+impl NativeRoutes {
+    pub(crate) async fn observe_resources(
+        &self,
+        owner: i64,
+        request: tofu_resource_fabric::observations::ObservationRequest,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] sample_home: bool,
+    ) -> tofu_resource_fabric::error::Result<Value> {
+        use tofu_resource_fabric::error::{codes, FabricError};
+        #[cfg(target_os = "linux")]
+        use tofu_resource_fabric::observations::Dimension;
+
+        let unavailable = || FabricError::new(codes::NO_CANDIDATE, "The Home resource inventory is unavailable.");
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let inventory = build_inventory(self, owner, &config).await
+            .map_err(|_| unavailable())?.map_err(|detail| unavailable().with_reason(detail))?;
+        let selected = request.select(&inventory)?;
+        #[cfg(target_os = "linux")]
+        let local = if sample_home && selected.includes_node(&inventory.home.node_id)
+            && [Dimension::Compute, Dimension::Storage, Dimension::Runtime].into_iter().any(|dimension| selected.wants(dimension))
+        {
+            Some(crate::routes::local_serve::observe_home_resources(&selected, &self.data_dir()).await)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let local = None;
+        selected.project(&inventory, now_millis() as f64 / 1000.0, local)
+    }
+}
+
 fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Result<Value, String> {
     let now = now_millis() as f64 / 1000.0;
     let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;
@@ -543,6 +573,55 @@ pub(super) async fn get(
         }
         Err(message) => {
             v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+        }
+    }
+}
+
+pub(super) async fn get_observations(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use tofu_resource_fabric::{error::codes, observations::ObservationRequest};
+
+    let Some(owner) =
+        require_owner_id(principal.filter(|principal| principal.has_scope("capabilities")))
+    else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let mut pairs = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes());
+    let request = match (pairs.next(), pairs.next()) {
+        (Some((selector, value)), None) if !value.trim().is_empty() => match selector.as_ref() {
+            "node" => Some(ObservationRequest::for_node(value.into_owned())),
+            "workspace" => Some(ObservationRequest::for_workspace(value.into_owned())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(request) = request else {
+        return v4_bad_request(method, "Choose one node or workspace.", path, request_id);
+    };
+    match routes.observe_resources(owner, request, *method == Method::GET).await {
+        Ok(value) => crate::routes::v4_json_response_with_headers(
+            method,
+            StatusCode::OK,
+            &value,
+            request_id,
+            Some("no-store"),
+            &[],
+        ),
+        Err(error) => {
+            let status = match error.code.as_str() {
+                codes::UNKNOWN_NODE | codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS => {
+                    StatusCode::NOT_FOUND
+                }
+                codes::NO_CANDIDATE | codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            v4_problem_with_code(method, status, &error.code, &error.message, path, request_id)
         }
     }
 }

@@ -118,6 +118,35 @@ export interface FabricComputeFacts {
 export type FabricReachabilityState =
   | 'unknown' | 'reachable' | 'auth_required' | 'unavailable' | 'policy_denied' | 'degraded' | 'stale';
 
+export type ResourceObservationScope =
+  | { node: string; workspace?: never }
+  | { workspace: string; node?: never };
+
+export interface ResourceObservation {
+  node_id: string;
+  name: string;
+  online: boolean;
+  report?: {
+    source: 'local' | 'native' | 'ssh' | 'service';
+    observed_at: number;
+    stale: boolean;
+  };
+  compute?: FabricComputeFacts;
+  storage?: {
+    scope: 'node_report' | 'home_data_volume';
+    disk_total_gib?: number;
+    disk_free_gib?: number;
+  };
+  runtimes?: Record<string, { available: boolean; version?: string }>;
+  network?: { states: Partial<Record<FabricReachabilityState, number>> };
+}
+
+export interface ResourceObservations {
+  evidence: 'resource_observations';
+  workspace?: string;
+  nodes: ResourceObservation[];
+}
+
 export interface FabricReachabilityCell {
   target: string;
   state: FabricReachabilityState;

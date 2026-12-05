@@ -11,8 +11,8 @@ use bytes::Bytes;
 use http::header::{HeaderValue, CONTENT_TYPE};
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
-use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
@@ -41,7 +41,10 @@ impl ApiStoragePort for Store {
             }));
         }
         if operation == "record.get" {
-            let namespace = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let namespace = payload
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
             return Ok(self
                 .records
@@ -61,9 +64,15 @@ impl ApiStoragePort for Store {
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
         if operation == "record.put" {
-            let namespace = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let namespace = payload
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
-            let expected = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
+            let expected = payload
+                .get("expected_version")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let mut records = self.records.lock().unwrap();
             let current = records
                 .get(&(namespace.to_owned(), key.to_owned()))
@@ -87,7 +96,10 @@ impl ApiStoragePort for Store {
     }
 }
 
-struct FakeExecution;
+#[derive(Default)]
+struct FakeExecution {
+    release_build: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
 
 struct MockMcp;
 
@@ -178,7 +190,9 @@ impl TaskExecutionPort for FakeExecution {
         assert_eq!(request.conversation_id, "conv-paper");
         assert_eq!(request.main_file, "main.tex");
         assert_eq!(request.engine, "auto");
-        assert!(std::path::Path::new(&request.project_root).join("main.tex").is_file());
+        assert!(std::path::Path::new(&request.project_root)
+            .join("main.tex")
+            .is_file());
         Ok(json!({
             "receipt": {
                 "schema_version": 1,
@@ -202,6 +216,9 @@ impl TaskExecutionPort for FakeExecution {
         &self,
         request: &PaperBuildExecutionRequest,
     ) -> Result<Value, TaskExecutionFailure> {
+        if let Some(release) = &self.release_build {
+            release.lock().unwrap().recv().unwrap();
+        }
         let build = OverleafPaperBuildRequest {
             owner_user_id: request.owner_user_id as u64,
             conversation_id: request.conversation_id.clone(),
@@ -227,7 +244,10 @@ fn principal() -> AuthContext {
     AuthContext {
         key_id: "fixture".into(),
         name: "fixture".into(),
-        scopes: ["tasks"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(),
+        scopes: ["tasks"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>(),
         rate_limit_rpm: 0,
         rate_limit_tpd: 0,
         via_open_mode: false,
@@ -309,7 +329,7 @@ fn store_with_root(root: &std::path::Path) -> Arc<Store> {
 async fn post_paper_builds_delegates_and_returns_the_retained_receipt() {
     let root = tempfile::tempdir().unwrap();
     let routes = NativeRoutes::with_store(store_with_root(root.path()))
-        .with_task_execution(Arc::new(FakeExecution));
+        .with_task_execution(Arc::new(FakeExecution::default()));
     let (status, body) = post(&routes).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let task_id = body["data"]["task_id"].as_str().unwrap();
@@ -335,7 +355,7 @@ async fn post_paper_builds_fails_closed_without_the_execution_owner() {
 async fn post_paper_builds_rejects_local_without_owned_project() {
     let root = tempfile::tempdir().unwrap();
     let routes = NativeRoutes::with_store(store_with_root(root.path()))
-        .with_task_execution(Arc::new(FakeExecution));
+        .with_task_execution(Arc::new(FakeExecution::default()));
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let response = routes
@@ -365,7 +385,7 @@ async fn post_paper_builds_rejects_local_without_owned_project() {
 async fn post_paper_builds_compiles_an_owned_local_project() {
     let root = tempfile::tempdir().unwrap();
     let routes = NativeRoutes::with_store(store_with_root(root.path()))
-        .with_task_execution(Arc::new(FakeExecution));
+        .with_task_execution(Arc::new(FakeExecution::default()));
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let response = routes
@@ -423,12 +443,24 @@ async fn post_json(routes: &NativeRoutes, path: &str, body: Value) -> (StatusCod
 async fn paper_tasks_detach_renew_and_recover_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let store = store_with_root(root.path());
+    let (release, proceed) = std::sync::mpsc::channel();
+    let execution = FakeExecution {
+        release_build: Some(Mutex::new(proceed)),
+    };
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
-        .with_task_execution(Arc::new(FakeExecution));
+        .with_task_execution(Arc::new(execution));
     let (status, body) = post(&routes).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let task_id = body["data"]["task_id"].as_str().unwrap().to_owned();
-    let _ = wait_task(&routes, &task_id).await;
+    let (status, renewed) = post_json(
+        &routes,
+        &format!("/api/v4/paper/builds/tasks/{task_id}/renew"),
+        json!({"subscriber_id":"sub-paper"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(renewed["data"]["renewed"], true);
+    let expires = renewed["data"]["expires_at_ms"].clone();
 
     let (status, detached) = post_json(
         &routes,
@@ -446,7 +478,12 @@ async fn paper_tasks_detach_renew_and_recover_after_restart() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{renewed}");
-    assert_eq!(renewed["data"]["renewed"], true);
+    assert_eq!(renewed["data"]["renewed"], false);
+
+    release.send(()).unwrap();
+    let completed = wait_task(&routes, &task_id).await;
+    assert_eq!(completed["detached"], true);
+    assert_eq!(completed["expires_at_ms"], expires);
 
     let old = json!({
         "task_id": "pb-restart", "owner_user_id": 7, "conversation_id": "conv-paper",
@@ -481,7 +518,12 @@ async fn paper_tasks_detach_renew_and_recover_after_restart() {
         )
         .await
         .unwrap();
-    let bytes = status_response.into_body().collect().await.unwrap().to_bytes();
+    let bytes = status_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["data"]["status"], "error");
     assert_eq!(body["data"]["error"], "interrupted by restart");

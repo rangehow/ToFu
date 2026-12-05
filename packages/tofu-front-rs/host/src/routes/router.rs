@@ -7,6 +7,7 @@
 //!   updates native; non-null model names fall through for model-catalog admission)
 //! - `POST` `/api/v4/router/session-model` (null clears & set-to-value replays
 //!   native; new non-null model names fall through for route admission)
+//! - `GET` / `HEAD` `/api/v4/router/office` (Coordinator report baseline)
 //! - `GET` / `HEAD` `/api/v4/router/instructions`
 //! - `POST` `/api/v4/router/instructions/cancel`
 //! - `POST` `/api/v4/router/instructions/pause`
@@ -24,7 +25,7 @@
 //! Intentionally kept proxied to Python:
 //! - `POST /api/v4/router`, `POST /api/v4/router/watchdog` (provisions git home,
 //!   conversations, and scheduler tasks).
-//! - `GET /api/v4/router/office`, `POST /api/v4/router/owner-delegation`.
+//! - `POST /api/v4/router/owner-delegation`.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -37,8 +38,11 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+
+mod office_reports;
+pub(super) use office_reports::OfficeReports;
 
 const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
@@ -528,6 +532,27 @@ pub(crate) async fn global_router_conversation_id(
         .ok()?;
     (binding.availability == "available" && !binding.conversation_id.is_empty())
         .then_some(binding.conversation_id)
+}
+
+pub(crate) async fn coordinator_report_destination(
+    routes: &NativeRoutes,
+    owner: i64,
+    source: &Value,
+) -> Option<tofu_contracts::coordinator_report::ReportScope> {
+    let home = router_home_location(routes, owner);
+    if source["projectPath"] == home || source["projectPath"] == watchdog_location(routes, owner) {
+        return None;
+    }
+    let binding = read_coordination_binding(routes, owner, &home).await.ok()?;
+    if binding.availability != "available" || source["coordinatorId"] == binding.conversation_id {
+        return None;
+    }
+    Some(tofu_contracts::coordinator_report::ReportScope {
+        owner: u64::try_from(owner).ok()?,
+        project_path: home,
+        coordinator_id: binding.conversation_id,
+        binding_revision: u64::try_from(binding.revision).ok()?,
+    })
 }
 
 fn parse_unique_query(
@@ -3124,6 +3149,44 @@ async fn project_execution_health(
     (!has_more).then(|| json!({"state":"no_bound_attempt"}))
 }
 
+async fn coordination_binding_page(
+    routes: &NativeRoutes,
+    owner: i64,
+    after_key: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let prefix = format!("{owner}:");
+    let query = Map::from_iter([
+        ("namespace".into(), json!(COORDINATION_BINDING_NAMESPACE)),
+        ("prefix".into(), json!(prefix)),
+        ("after_key".into(), json!(after_key)),
+        ("limit".into(), json!(PAGE_ROWS + 1)),
+        ("user_id".into(), json!(owner)),
+    ]);
+    let records = routes.query("record.list", query).await?;
+    let invalid_page = || RouteStorageError::new(
+        "database_integrity", "Invalid coordination binding page", false, None, None,
+    );
+    let Value::Array(rows) = records else {
+        return Err(invalid_page());
+    };
+    if rows.len() > PAGE_ROWS + 1 {
+        return Err(invalid_page());
+    }
+    let mut previous = after_key;
+    for row in &rows {
+        let key = row["key"].as_str().ok_or_else(invalid_page)?;
+        if key <= previous
+            || !key.starts_with(&prefix)
+            || row["value"]["user_id"].as_i64() != Some(owner)
+            || row["value"]["projectPath"].as_str().is_none()
+        {
+            return Err(invalid_page());
+        }
+        previous = key;
+    }
+    Ok(rows)
+}
+
 async fn handle_router_projects(
     routes: &NativeRoutes,
     method: &Method,
@@ -3154,83 +3217,22 @@ async fn handle_router_projects(
     };
 
     let prefix = format!("{owner_id}:");
-    let mut payload = Map::new();
-    payload.insert(
-        "namespace".to_owned(),
-        Value::String(COORDINATION_BINDING_NAMESPACE.to_owned()),
-    );
-    payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
-    payload.insert(
-        "after_key".to_owned(),
-        Value::String(if cursor.is_empty() {
-            String::new()
-        } else {
-            format!("{prefix}{cursor}")
-        }),
-    );
-    payload.insert("limit".to_owned(), Value::from((PAGE_ROWS + 1) as i64));
-    let rows = match routes.query("record.list", payload).await {
-        Ok(Value::Array(items)) => items,
-        Ok(_) => {
-            let err = RouteStorageError::new(
-                "database_integrity",
-                "Invalid coordination binding page",
-                false,
-                None,
-                None,
-            );
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    let after_key = if cursor.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{cursor}")
     };
-    if rows.len() > PAGE_ROWS + 1 {
-        let err = RouteStorageError::new(
-            "database_integrity",
-            "Invalid coordination binding page",
-            false,
-            None,
-            None,
-        );
-        return Some(v4_storage_problem(method, &err, path, request_id, false));
-    }
+    let rows = match coordination_binding_page(routes, owner_id, &after_key).await {
+        Ok(rows) => rows,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
 
     let home = router_home_location(routes, owner_id);
     let watchdog = watchdog_location(routes, owner_id);
     let visible = &rows[..rows.len().min(PAGE_ROWS)];
     let mut projects = Vec::new();
     for row in visible {
-        let key = row.get("key").and_then(Value::as_str);
-        let val = row.get("value").and_then(Value::as_object);
-        let Some((k, v)) = key.zip(val) else {
-            let err = RouteStorageError::new(
-                "database_integrity",
-                "Coordination binding page escaped its owner",
-                false,
-                None,
-                None,
-            );
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        };
-        let Some(proj_path) = v.get("projectPath").and_then(Value::as_str) else {
-            let err = RouteStorageError::new(
-                "database_integrity",
-                "Coordination binding page escaped its owner",
-                false,
-                None,
-                None,
-            );
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        };
-        if !k.starts_with(&prefix) || v.get("user_id").and_then(is_strict_int) != Some(owner_id) {
-            let err = RouteStorageError::new(
-                "database_integrity",
-                "Coordination binding page escaped its owner",
-                false,
-                None,
-                None,
-            );
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
+        let proj_path = row["value"]["projectPath"].as_str().expect("validated binding path");
         let norm = normalize_project_path(proj_path);
         if norm != home && norm != watchdog {
             let binding = match read_coordination_binding(routes, owner_id, &norm).await {
@@ -3766,64 +3768,81 @@ async fn handle_router_office(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    // Check if owner has any coordination leads, open fault signals, or active worker jobs.
-    let mut leads_payload = Map::new();
-    leads_payload.insert(
-        "namespace".to_owned(),
-        Value::String(COORDINATION_BINDING_NAMESPACE.to_owned()),
-    );
-    leads_payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
-    leads_payload.insert("limit".to_owned(), json!(1));
-    match routes.query("record.list", leads_payload).await {
-        Ok(Value::Array(rows)) if rows.is_empty() => {}
-        Ok(Value::Object(obj))
-            if obj
-                .get("items")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty) => {}
-        Ok(_) => return None,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
-    let mut sig_payload = Map::new();
-    sig_payload.insert(
-        "namespace".to_owned(),
-        Value::String("router.watchdog.signal.v1".to_owned()),
-    );
-    sig_payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
-    sig_payload.insert("limit".to_owned(), json!(1));
-    match routes.query("record.list", sig_payload).await {
-        Ok(Value::Array(rows)) if rows.is_empty() => {}
-        Ok(Value::Object(obj))
-            if obj
-                .get("items")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty) => {}
-        Ok(_) => return None,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
-    if routes.has_execution_activity() {
-        return None;
-    }
-    let stream_id = random_hex(16).unwrap_or_else(|_| "0000000000000000".to_owned());
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "contract": "tofu.office-facts/v1",
-            "streamId": stream_id,
-            "seq": 0,
-            "facts": [],
-            "coverage": {
-                "busy": "complete",
-                "reports": "complete",
-                "decisions": "complete",
-                "documents": "complete",
-                "boards": "complete",
-                "alarms": "complete",
+    let snapshot = match routes.office_reports.snapshot(routes, owner_id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    Some(v4_conditional_read_response(method, headers, &snapshot, request_id))
+}
+
+struct OfficeReportProjection {
+    facts: BTreeMap<String, Value>,
+    coverage: &'static str,
+}
+
+async fn read_office_reports(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<OfficeReportProjection, RouteStorageError> {
+    let watchdog = watchdog_location(routes, owner_id);
+    let mut facts = BTreeMap::new();
+    let mut coverage = "unsupported";
+    let mut after_key = String::new();
+    loop {
+        let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
+        for row in rows.iter().take(PAGE_ROWS) {
+            let project = row["value"]["projectPath"].as_str().expect("validated binding path");
+            let project = normalize_project_path(project);
+            if project == watchdog {
+                continue;
             }
-        }),
-        request_id,
-    ))
+            let binding = match read_coordination_binding(routes, owner_id, &project).await {
+                Ok(binding) if binding.availability == "available" => binding,
+                Ok(_) => continue,
+                Err(_) => {
+                    coverage = "unavailable";
+                    continue;
+                }
+            };
+            let report = match super::projects::coordinator_report_metadata(routes, owner_id, &binding)
+                .await
+            {
+                Ok(report) => report,
+                Err(_) => {
+                    coverage = "unavailable";
+                    continue;
+                }
+            };
+            let mut pointer = report["latest"].clone();
+            if pointer.is_null() {
+                continue;
+            }
+            pointer["unread"] = report["unread"].clone();
+            let wire = json!({
+                "lead":{"conversationId":binding.conversation_id,"projectPath":binding.project_path},
+                "pointer":pointer,
+            });
+            match tofu_channels_router::router::dispatch("office_facts.report_fact", &wire) {
+Ok(wire) => {
+                    let fact = &wire["fact"];
+                    if let Some(key) = fact["key"].as_str() {
+                        facts.insert(key.to_owned(), fact.clone());
+                    } else {
+                        coverage = "unavailable";
+                    }
+                }
+                Err(_) => coverage = "unavailable",
+            }
+        }
+        if rows.len() <= PAGE_ROWS {
+            break;
+        }
+        after_key = rows[PAGE_ROWS - 1]["key"]
+            .as_str()
+            .expect("validated binding key")
+            .to_owned();
+    }
+    Ok(OfficeReportProjection { facts, coverage })
 }
 
 #[cfg(test)]

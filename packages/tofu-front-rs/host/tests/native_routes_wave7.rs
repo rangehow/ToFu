@@ -93,6 +93,15 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
+                if ns == "project.coordination.binding.v1" {
+                    let after_key = payload["after_key"].as_str().unwrap_or_default();
+                    items.retain(|item| item["key"].as_str().is_some_and(|key| key > after_key));
+                    items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+                    if let Some(limit) = payload["limit"].as_u64().and_then(|value| usize::try_from(value).ok()) {
+                        items.truncate(limit);
+                    }
+                    return Ok(json!(items));
+                }
                 if matches!(
                     ns,
                     "desktop.node.v1"
@@ -619,6 +628,27 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
 }
 
 #[tokio::test]
+async fn audit_mock_lists_coordination_bindings_in_the_native_array_shape() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    for path in ["/api/v4/router/projects", "/api/v4/router/office"] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                path,
+                None,
+                &HeaderMap::new(),
+                bytes::Bytes::new(),
+                Some(&admin),
+                "router-binding-audit",
+            )
+            .await
+            .expect("native Router read");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn audit_mock_lists_automation_records_in_the_native_array_shape() {
     let routes = NativeRoutes::with_store(Wave7MockStore::new());
     let admin = make_principal(1, "audit-key", &["admin"], false);
@@ -662,12 +692,15 @@ async fn audit_endpoint_coverage_inventory() {
     let endpoints = idx["endpoints"].as_array().unwrap();
 
     let tmp = new_temp_dir("audit");
+    // Mutation probes, including update/start, must stay in the fixture.
+    let project_root = tmp.0.join("project");
+    std::fs::create_dir(&project_root).unwrap();
     let audit_store = Wave7MockStore::new();
     let routes = NativeRoutes::with_store(audit_store.clone())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root);
+        .with_project_root(project_root);
 
     let admin = make_principal(1, "audit-key", &["admin"], false);
     let mut headers = HeaderMap::new();
@@ -1509,6 +1542,96 @@ async fn resource_routes_publish_owner_scoped_graph_and_reject_stale_configurati
 }
 
 #[tokio::test]
+async fn scoped_resource_observations_preserve_owner_and_selector() {
+    use http_body_util::BodyExt;
+
+    let store = Wave7MockStore::new();
+    store.records.lock().unwrap().insert(
+        ("resource_fabric_config".into(), "1".into()),
+        (json!({
+            "home_roots": [{
+                "resource_id": "project-files", "name": "Project files", "path": "/srv/work",
+                "filesystem_id": "persistent-volume"
+            }],
+            "grants": [{"id": "read", "node_id": "home", "resource_id": "project-files", "capabilities": ["workspace.read"]}],
+            "workspaces": [{
+                "id": "project", "name": "Example", "bindings": [{
+                    "alias": "files", "node_id": "home", "resource_id": "project-files",
+                    "mode": "read_only", "primary": true
+                }]
+            }]
+        }), 1),
+    );
+    let routes = NativeRoutes::with_store(store);
+    let owner = make_principal(1, "owner-1", &["capabilities"], false);
+    let another = make_principal(2, "owner-2", &["capabilities"], false);
+    let bridge = make_principal(1, "bridge-1", &["agents:bridge"], false);
+    let headers = HeaderMap::new();
+    let list = routes.handle(
+        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
+        Some(&owner), "list",
+    ).await.unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let bytes = list.into_body().collect().await.unwrap().to_bytes();
+    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    let home = snapshot["data"]["resource_center"]["nodes"][0]["id"].as_str().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("node", home).finish();
+    let get = async |method: &Method, query: Option<&str>, principal: &AuthContext| {
+        routes
+            .handle(
+                method,
+                "/api/v4/resources/observations",
+                query,
+                &headers,
+                bytes::Bytes::new(),
+                Some(principal),
+                "observe",
+            )
+            .await
+            .unwrap()
+    };
+
+    let response = get(&Method::GET, Some(&query), &owner).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["data"]["evidence"], "resource_observations");
+    let nodes = result["data"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["node_id"], home);
+    assert_eq!(nodes[0]["online"], true);
+    assert!(nodes[0].get("resources").is_none());
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(nodes[0]["report"]["source"], "local");
+        assert_eq!(nodes[0]["report"]["stale"], false);
+    }
+
+    let head = get(&Method::HEAD, Some(&query), &owner).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert_eq!(get(&Method::GET, Some(&query), &bridge).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&Method::GET, Some("workspace=never-registered"), &owner).await.status(), StatusCode::NOT_FOUND);
+    for invalid in [None, Some("node="), Some("node=a&node=b"), Some("node=a&workspace=b")] {
+        assert_eq!(get(&Method::GET, invalid, &owner).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let workspace = snapshot["data"]["resource_center"]["workspaces"][0]["bindings"][0]["uri"]
+        .as_str().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("workspace", workspace).finish();
+    let binding = get(&Method::GET, Some(&query), &owner).await;
+    assert_eq!(binding.status(), StatusCode::OK);
+    let bytes = binding.into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["data"]["workspace"], workspace);
+    assert_eq!(result["data"]["nodes"][0]["node_id"], home);
+    assert_eq!(get(&Method::GET, Some(&query), &another).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence() {
     use http_body_util::BodyExt;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1842,6 +1965,27 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
             pid == std::process::id()
         }).unwrap();
+        let observation_data = data.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::network::relay_socket;
+            let request = serde_json::from_value(json!({
+                "workspace":"Project", "dimensions":["compute","storage","runtime"],
+            })).unwrap();
+            let stream = relay_socket::connect(&observation_data, std::time::Duration::from_secs(5)).unwrap();
+            relay_socket::request_resource_observations(stream, 1, &request).unwrap().unwrap()
+        }).await.unwrap();
+        assert_eq!(profile["workspace"], preview["address"]);
+        let home = &profile["nodes"][0];
+        assert_eq!(home["node_id"], "home");
+        assert_eq!(home["report"]["source"], "local");
+        assert_eq!(home["report"]["stale"], false);
+        assert_eq!(home["storage"]["scope"], "home_data_volume");
+        assert!(home["storage"]["disk_total_gib"].as_f64().unwrap() > 0.0);
+        assert_eq!(home["runtimes"]["git"]["available"], true);
+        assert!(home["compute"].is_object());
+        assert!(home.get("network").is_none());
+        eprintln!("Home accelerator observations: {}", home["compute"]["accelerators"]);
+        assert!(!profile.to_string().contains(root.to_str().unwrap()));
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
@@ -1912,6 +2056,39 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         assert_eq!(plan["execution"]["node"], "home");
         assert_eq!(plan["execution"]["run_command"]["cwd"], preview["address"]);
         assert_eq!(plan["execution"]["run_command"]["runtimes"], json!(["git"]));
+        let custom_bin = root.join("fixture-bin");
+        std::fs::create_dir(&custom_bin).unwrap();
+        let git = custom_bin.join("git");
+        std::fs::File::create(&git).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let local_data = data.clone();
+        let approved_address = preview["address"].as_str().unwrap().to_owned();
+        let bad_address = format!("{approved_address}link");
+        let chosen = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::{network::relay_socket, placement_advice::WorkspaceCandidates,
+                workspace_execution::WorkspaceExecRequest};
+            let request = WorkspaceExecRequest {
+                uri: String::new(),
+                selection: None,
+                workspace_candidates: Some(WorkspaceCandidates::Explicit(vec![bad_address, "Project".into()])),
+                home_runtime_path: Some("./fixture-bin".into()),
+                runtimes: ["git".into()].into(),
+                command: "pwd".into(),
+                timeout_seconds: Some(15.0),
+                home_only: true,
+                services: Default::default(),
+            };
+            let mut socket = relay_socket::connect(&local_data, std::time::Duration::from_secs(10)).unwrap();
+            relay_socket::send_workspace_exec(&mut socket, 1, &request).unwrap();
+            relay_socket::receive_workspace_dispatch(socket).unwrap()
+        }).await.unwrap();
+        let WorkspaceDispatch::Local(chosen) = chosen else {
+            panic!("The Home did not return the selected directory");
+        };
+        assert_eq!(chosen.workspace_address(), Some(approved_address.as_str()));
+        assert_eq!(chosen.directory_path().canonicalize().unwrap(), root);
+        drop(chosen);
         let unavailable = tcp_forward::workspace_placement(&data, json!({
             "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
         })).await.unwrap_err();
@@ -1943,6 +2120,8 @@ async fn request_home_workspace_fixture(
     let request = WorkspaceExecRequest {
         uri: String::new(),
         selection: Some(WorkspaceSelector { workspace: workspace.into(), path: cwd.map(str::to_owned) }),
+        workspace_candidates: None,
+        home_runtime_path: None,
         runtimes: Default::default(),
         command: "pwd".into(),
         timeout_seconds: Some(15.0),

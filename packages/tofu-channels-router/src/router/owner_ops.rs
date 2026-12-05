@@ -10,6 +10,26 @@ use crate::router::scoped_directive::guard_legacy_broadcast_disabled;
 use serde_json::{json, Map, Value};
 
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
+
+/// A local-calendar hold of the original Router report quiet-hours policy.
+pub fn report_quiet_end_ms(now_ms: u64) -> Result<Option<u64>, RpcError> {
+    use chrono::{Local, TimeZone, Timelike};
+    let invalid_time = || RpcError::value("Invalid local Router quiet-hours time");
+    let now = i64::try_from(now_ms).ok()
+        .and_then(|millis| Local.timestamp_millis_opt(millis).single()).ok_or_else(invalid_time)?;
+    let quiet = dispatch_projects_misc("held.quiet_hours_active", &json!({
+        "hour": now.hour(), "minute": now.minute(),
+    }))?;
+    if quiet["active"] != true {
+        return Ok(None);
+    }
+    let end = now.date_naive().and_hms_opt(REPORT_QUIET_END_HOUR, 0, 0).ok_or_else(invalid_time)?;
+    let end = Local.from_local_datetime(&end).latest().ok_or_else(invalid_time)?;
+    u64::try_from(end.timestamp_millis()).ok().filter(|end| *end > now_ms)
+        .map(Some).ok_or_else(invalid_time)
+}
+
+const REPORT_QUIET_END_HOUR: u32 = 8;
 use crate::rpc::RpcError;
 use crate::util::{compact_json, py_int_or_zero, py_str, sha256_hex};
 
@@ -1143,7 +1163,8 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
             let end = payload
                 .get("end")
                 .and_then(Value::as_str)
-                .unwrap_or("08:00");
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{REPORT_QUIET_END_HOUR:02}:00"));
             let parse_hm = |s: &str| -> Result<i64, RpcError> {
                 let (h, m) = s
                     .split_once(':')
@@ -1154,7 +1175,7 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
             };
             let current = hour * 60 + minute;
             let start_min = parse_hm(start)?;
-            let end_min = parse_hm(end)?;
+            let end_min = parse_hm(&end)?;
             let active = if start_min <= end_min {
                 start_min <= current && current < end_min
             } else {

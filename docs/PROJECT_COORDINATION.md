@@ -111,6 +111,26 @@ chat (no judgment, violates low-disturbance norms and R3's decision).
 Verification: `test_report_tool_states_the_delivery_boundary` in
 `tests/project_mod/test_coordinator_reports.py` pins the tool text.
 
+Bound Coordinator replies use the ordinary native Attempt commands for Continue,
+checkpoint rewind, and Regenerate. Attempt creation checks the saved source
+owner, tenant, and Coordinator scope against the current binding in the same transaction that
+queues the successor Worker. A binding revision change refuses the successor.
+Continue uses the existing checkpoint and retained tool receipts, with the
+checkpoint recovery tool policy. Regenerate starts from the original human
+input and can use the bound Coordinator report tool.
+Checkpoint rewind retains the confirmed tool rounds and records the discarded
+draft in the Turn's rollback history without sending it to the next model call.
+After a resident restarts, a late human answer can start the verified successor
+on SQLite and TofuDB. This reuses the saved question and paid-round receipt
+without asking or billing for that round again. An omitted resume anchor resolves
+to the current durable question. A changed binding or stale projection prevents
+admission.
+
+A live answer updates the current Attempt before waking the waiting tool. The
+local SQLite authority accepts this command only for the same owner and saved
+Coordinator binding, with an exact Attempt and projection revision. Duplicate
+delivery returns the stored answer receipt without reopening the question.
+
 ## Interactive Coordinator and workers
 
 Problem: executing work in the Coordinator or its temporary children hides the
@@ -4506,7 +4526,11 @@ The deliverables projection gives each report its `tasks`; a page filters by
 latest title, count, newest time) and `otherCount`. Only a task of the lead's
 own project counts as a task: reports the Global Router relays from projects
 keep their `tasks` for display but read under `other`. `progressState.taskKeys`
-gives the browser each board task's key.
+gives the browser each board task's key. The Rust resident resolves these
+titles against the committed board and history for its bound Coordinator
+revision using the same matching rules as the manual report-link route. The
+source Turn's tool receipt retains the stable task keys and any unmatched
+titles. Deliverables reads those receipts for task filtering after restart.
 
 #### Automatic work reports and report links (owner request 2026-11-17)
 
@@ -4610,6 +4634,14 @@ these reached a browser as a push:
   their coverage is complete; it starts one full conversation snapshot per
   lead only as the fallback for a server that does not publish that coverage.
   A question's card reads its own Turn on demand.
+
+The Rust Office snapshot and live report facts use the same binding and report
+witness checks as the project directory. The API host reuses the conversation
+commit watch for the authenticated owner's published reports and read
+acknowledgements. It refreshes live report facts only for subscribed owners,
+serializes each snapshot with its stream's ordered deltas, and keeps the previous
+facts when the authority is unavailable. The browser keeps its existing reads
+for other report sources under the snapshot's `unsupported` coverage.
 
 The only change signal that crosses processes is the conversation commit watch.
 
@@ -4794,8 +4826,10 @@ The browser submits a human main-lane Turn through the owned conversation
 endpoint. For a bound Coordinator it records the project path, owner,
 conversation and binding version in private execution config. The storage
 transaction rechecks the current binding before it admits the Turn. The
-resident uses the managed conversation workspace and exposes text reporting
-when the selected authority supports publication.
+resident uses the managed conversation workspace and exposes reporting when
+the selected authority supports publication. It offers the `files` argument
+when that workspace passes verification and the authority supports atomic
+report attachments.
 
 `project.coordinator.report.publish` verifies that private scope, the live
 main-lane Attempt, the Worker claim and the current project binding. SQLite
@@ -4804,7 +4838,10 @@ pointer in one transaction. The report identity survives duplicate delivery
 and Worker replacement. Changed content under the same identity conflicts.
 Older reports preserve newer attention and an acknowledged read watermark.
 Publication leaves the invoking Attempt in place so it can settle normally.
-Report file and task arguments remain pending migration.
+The tool resolves task titles against the active board and its scoped history.
+It snapshots attachments through the response-file publisher and stores them
+in the report transaction. A retry returns the original attachment receipt.
+Changing the attachment set under the same report identity conflicts.
 
 The attention head is a projection, not an independent transcript. If its Turn
 has been deleted, reads return empty attention after rechecking the binding;
@@ -4901,9 +4938,9 @@ deliverables. Decision:
   and a report.
 - A `delivery`, `decision` or `blocked` card is created open, a `progress`
   card folded; afterwards the open state stays the reader's.
-- `report_to_user` takes `files` (project paths). The tool publishes each one
-  through the `publish_response_file` publisher (verified roots, supported
-  types) before the report, all or none, and its receipt names them as
+- `report_to_user` takes `files` from its verified conversation workspace. It
+  uses the response-file publisher's checked snapshots and supported types.
+  Files and report commit together, and the receipt names the files as
   `reportFile`s (`project_coordination_v1.schema.json`). The report card reads
   them from its publishing call's receipt and shows them as chips below its
   head, outside the fold, each opening the file in the artifact panel

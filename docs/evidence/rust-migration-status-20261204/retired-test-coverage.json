@@ -101,7 +101,7 @@
       "functions": 108,
       "decision": "gap",
       "suites": [],
-      "note": "Python environment SDK was deleted; only JSON schemas remain. The documented pip/MCP install no longer exists and needs a Rust replacement or explicit retirement."
+      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers process supervision, and JobService drives batch submission, status, cancellation, and sealed output collection. Native ZIP staging verifies owned source archives. The native MCP embedding serves actor-bound SDK tools and joins in-flight work. Provider implementations and deployment/tool registration remain open."
     },
     {
       "owner": "packages/tofu-harness-py",

@@ -1408,6 +1408,56 @@ async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
 }
 
 #[tokio::test]
+async fn direct_chat_uses_the_wire_model_of_a_free_structured_selection() {
+    use http_body_util::BodyExt;
+
+    let tmp = new_temp_dir("direct-canonical-selection");
+    let exchange = Arc::new(ChatExchange::default());
+    exchange.release.notify_one();
+    let provider = spawn_mock_external_http_server("unused", Some(exchange.clone())).await;
+    let store = Wave8MockStore::new();
+    *store.model_routing_doc.lock().unwrap() = Some(json!({
+        "contract_version":"tofu.model-routing/v2", "revision":1,
+        "creators":[{"creator_id":"local","name":"Local"}],
+        "models":[{"creator_id":"local","model_id":"mock-gpt","display_name":"Mock","capabilities":["text"],"context_window":8192}],
+        "providers":[{"provider_id":"mock-openai","name":"Mock","scope":"local"}],
+        "provider_accesses":[{"provider_access_id":"local-access","provider_id":"mock-openai","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"local-connection","provider_access_id":"local-access","base_url":format!("http://{provider}"),"protocol":"openai","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"local-key","provider_access_id":"local-access","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local-connection"],"models":[{"creator_id":"local","model_id":"mock-gpt"}]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"local-offering","provider_access_id":"local-access","identity_state":"confirmed","model":{"creator_id":"local","model_id":"mock-gpt"},"capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":0}}],
+        "deployments":[{"deployment_id":"local-deployment","offering_id":"local-offering","connection_id":"local-connection","wire_model_id":"wire-mock-gpt","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[]
+    }));
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_data_dir(tmp.0.join("data"));
+    let owner = make_principal(1, "direct-structured-key", &["chat"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let request = Bytes::from_static(br#"{"model":{"creator_id":"local","model_id":"mock-gpt"},"messages":[{"role":"user","content":"stream"}]}"#);
+    let reply = routes.handle(
+        &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
+        Some(&owner), "direct-free-structured",
+    ).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(!reply.headers().contains_key("x-tofu-task-id"));
+    let wire = tokio::time::timeout(std::time::Duration::from_secs(5), reply.into_body().collect())
+        .await.unwrap().unwrap().to_bytes();
+    let stream = String::from_utf8_lossy(&wire);
+    assert_eq!(exchange.request.lock().unwrap().as_ref().unwrap()["model"], "wire-mock-gpt");
+    assert!(stream.contains("Wave8!"), "{stream}");
+    assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
+
+    store.model_routing_doc.lock().unwrap().as_mut().unwrap()["offerings"][0]["actual_pricing"]["input"] = json!(1);
+    let refused = routes.handle(
+        &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request,
+        Some(&owner), "direct-paid-structured",
+    ).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let tmp = new_temp_dir("llm");
     let mock_provider_addr = spawn_mock_external_http_server("Hello from mock provider!", None).await;

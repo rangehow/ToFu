@@ -13,16 +13,27 @@ const CALL: &str = "publish-report-fixture";
 
 #[test]
 fn sqlite_coordinator_tool_publishes_a_visible_report() {
-    verify(true);
+    verify(true, true);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_tool_publishes_a_visible_report() {
-    verify(false);
+    verify(false, true);
 }
 
-fn verify(sqlite: bool) {
+#[test]
+fn sqlite_coordinator_turn_reaches_the_model() {
+    verify(true, false);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_turn_reaches_the_model() {
+    verify(false, false);
+}
+
+fn verify(sqlite: bool, publish: bool) {
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -94,10 +105,19 @@ fn verify(sqlite: bool) {
         &json!({"commandId":"report-unrelated-project","message":"Attempt to change the workspace.",
             "config":{"model":MODEL,"projectPath":unrelated,"projectPaths":[unrelated]}}).to_string(),
     );
-    assert!(
-        escaped.starts_with("HTTP/1.1 403 ") || escaped.starts_with("HTTP/1.1 501 "),
-        "{escaped}",
+    assert!(escaped.starts_with("HTTP/1.1 403 "), "{escaped}");
+    let forged = request_with_body(
+        initial.address,
+        "POST",
+        &path,
+        None,
+        &json!({"commandId":"report-forged-binding","message":"Attempt to claim another binding.",
+        "config":{"model":MODEL,"projectPath":project,"_coordinatorReportScope":{
+            "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":2,
+        }}})
+        .to_string(),
     );
+    assert!(forged.starts_with("HTTP/1.1 403 "), "{forged}");
     let submitted = json_response(&request_with_body(
         initial.address, "POST", &path, None,
         &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
@@ -140,7 +160,27 @@ fn verify(sqlite: bool) {
             let request = read_request(&mut wire);
             (wire, request)
         };
-        let (mut wire, _) = receive();
+        let (mut wire, request) = receive();
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"] == "Publish the verified checkpoint."
+                }),
+            "{request}"
+        );
+        if !publish {
+            send(
+                &mut wire,
+                json!({"content":"Project checkpoint verified.\n[END_TURN: done]"}),
+                "stop",
+            );
+            offer.send(None).unwrap();
+            return;
+        }
         let arguments = json!({"title":TITLE,"message":MESSAGE,"kind":"progress"});
         send(
             &mut wire,
@@ -166,6 +206,16 @@ fn verify(sqlite: bool) {
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
     responder.join().unwrap();
+    let settled = wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+    assert_eq!(
+        settled["config"]["_coordinatorReportScope"],
+        json!({
+            "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
+        })
+    );
+    if !publish {
+        return;
+    }
     let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
     let reports = json_response(
         &get(
@@ -183,5 +233,4 @@ fn verify(sqlite: bool) {
         format!("{TITLE}\n\n{MESSAGE}")
     );
     assert_eq!(reports["data"]["unread"], true);
-    wait_for_resident_attempt(&client, attempt, &mut resident, &log);
 }

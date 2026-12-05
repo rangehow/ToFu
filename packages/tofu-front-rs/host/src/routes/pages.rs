@@ -544,6 +544,31 @@ fn frontend_unavailable_response(method: &Method) -> Response<BoxBody> {
     resp
 }
 
+/// Verify the application shell that `/` serves: the index carries exactly one
+/// asset marker, the Vite manifest resolves the main entry, and the referenced
+/// JavaScript file exists. A live process with an incomplete shell is not a
+/// usable application, so readiness must fail before the manager marks it
+/// ready.
+pub(crate) fn application_shell_health(project_root: &Path) -> Result<(), String> {
+    let index = std::fs::read_to_string(project_root.join("index.html"))
+        .map_err(|error| format!("index.html: {error}"))?;
+    if index.matches(APP_ASSET_MARKER).count() != 1 {
+        return Err("index.html must contain exactly one app asset marker".to_owned());
+    }
+    let tags = build_vite_asset_tags(project_root, "main")?;
+    let source = tags
+        .split("src=\"static/vite/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .filter(|source| !source.is_empty())
+        .ok_or_else(|| "Vite entry has no script source".to_owned())?;
+    let asset = project_root.join("static").join("vite").join(source);
+    if !asset.is_file() {
+        return Err(format!("Vite entry asset missing: {}", asset.display()));
+    }
+    Ok(())
+}
+
 fn render_index_html_sync(
     project_root: &Path,
     ui_lang: &str,
@@ -639,7 +664,7 @@ fn html_page_response(
     resp
 }
 
-fn resolve_checkout_root(routes: &NativeRoutes) -> PathBuf {
+pub(crate) fn resolve_checkout_root(routes: &NativeRoutes) -> PathBuf {
     let root = routes.project_root();
     if root.join("index.html").is_file() || root.join("static").is_dir() {
         return root;

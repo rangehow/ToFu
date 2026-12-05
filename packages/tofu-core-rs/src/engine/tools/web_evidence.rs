@@ -16,7 +16,7 @@ use std::thread;
 use serde_json::Value;
 use tofu_search_native::chars;
 use tofu_search_native::evidence::{
-    build_dossier, build_facets, format_dossier, EvidencePage, FacetKind,
+    build_dossier, build_facets, format_dossier_bounded, EvidencePage, FacetKind,
 };
 use tofu_search_native::lexical;
 use tofu_search_native::quality::{harvest_links, score_deepen_candidate};
@@ -33,10 +33,22 @@ pub(super) struct SearchHit {
     pub title: String,
     pub url: String,
     pub published: String,
+    /// True for an established search result; false for a discovery hint the
+    /// lexical classifier could not establish. Both are read, but the dossier
+    /// keeps the distinction in its `Source:` label.
+    pub verified: bool,
 }
 
 impl SearchHit {
     pub(super) fn from_json(value: &Value) -> Option<Self> {
+        Self::from_json_with_status(value, true)
+    }
+
+    pub(super) fn from_unverified_json(value: &Value) -> Option<Self> {
+        Self::from_json_with_status(value, false)
+    }
+
+    fn from_json_with_status(value: &Value, verified: bool) -> Option<Self> {
         let url = value
             .get("url")
             .or_else(|| value.get("link"))?
@@ -58,6 +70,7 @@ impl SearchHit {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            verified,
         })
     }
 }
@@ -85,7 +98,12 @@ pub(super) fn augment_search(
             title: hit.title.clone(),
             published: hit.published.clone(),
             via: None,
-            source: "search".into(),
+            source: if hit.verified {
+                "search"
+            } else {
+                "search candidate"
+            }
+            .into(),
         })
         .collect();
     let (mut pages, official_pages) = if depth == "deep" {
@@ -102,9 +120,19 @@ pub(super) fn augment_search(
         )
     };
     for page in official_pages {
-        if seen.insert(page.url.clone()) {
-            pages.push(page);
+        // An official-source read is more specific than a search hit that
+        // resolves to the same document URL. Keep the official provenance,
+        // but never replace a readable page with a failed official attempt.
+        if page.text.is_none()
+            && pages
+                .iter()
+                .any(|existing| existing.url == page.url && existing.text.is_some())
+        {
+            continue;
         }
+        pages.retain(|existing| existing.url != page.url);
+        seen.insert(page.url.clone());
+        pages.push(page);
     }
 
     if let Some(archive) = archive.as_ref() {
@@ -132,12 +160,15 @@ pub(super) fn augment_search(
         return None;
     }
     let dossier = build_dossier(query, &pages, max_chars);
-    let mut output = format_dossier(&dossier);
+    let mut output = format_dossier_bounded(&dossier, max_chars);
     if !base_output.trim().is_empty() {
-        let remaining = max_chars.saturating_sub(output.chars().count());
+        let header = "\n---\n\n## Search receipt\n\n";
+        let remaining = max_chars
+            .saturating_sub(output.chars().count())
+            .saturating_sub(header.chars().count());
         if remaining > 0 {
-            output.push_str("\n---\n\n## Search receipt\n\n");
-            let (receipt, _) = truncate_chars(base_output.trim(), remaining.saturating_sub(24));
+            output.push_str(header);
+            let (receipt, _) = truncate_chars(base_output.trim(), remaining);
             output.push_str(&receipt);
         }
     }
@@ -356,6 +387,71 @@ fn browser_page(
     })
 }
 
+/// Resolve the closest readable Wayback capture. The availability endpoint's
+/// "closest" capture is often a 202 anti-bot page, so a CDX query filtered to
+/// `statuscode:200` supplies a readable snapshot instead.
+fn wayback_snapshot(
+    config: &WebToolConfig,
+    url: &str,
+    cancel: &CancelToken,
+) -> Option<(String, String)> {
+    if !config.wayback_endpoint.trim().is_empty() {
+        if let Ok(mut endpoint) = url::Url::parse(&config.wayback_endpoint) {
+            endpoint.query_pairs_mut().append_pair("url", url);
+            if let Ok(availability) =
+                http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel)
+            {
+                if availability.status == 200 {
+                    if let Ok(json) = serde_json::from_slice::<Value>(&availability.body) {
+                        let closest = &json["archived_snapshots"]["closest"];
+                        if closest["available"].as_bool() == Some(true)
+                            && closest["status"].as_str() == Some("200")
+                        {
+                            if let Some(snapshot) = closest["url"].as_str().map(str::trim) {
+                                if !snapshot.is_empty() {
+                                    return Some((
+                                        snapshot.to_string(),
+                                        closest["timestamp"].as_str().unwrap_or("").to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if config.wayback_cdx_endpoint.trim().is_empty() {
+        return None;
+    }
+    let mut endpoint = url::Url::parse(&config.wayback_cdx_endpoint).ok()?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("url", url)
+        .append_pair("output", "json")
+        .append_pair("filter", "statuscode:200")
+        .append_pair("limit", "1")
+        .append_pair("sort", "reverse");
+    let response = http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let rows: Value = serde_json::from_slice(&response.body).ok()?;
+    let row = rows.as_array()?.get(1)?;
+    let timestamp = row.get(1)?.as_str()?;
+    let original = row.get(2)?.as_str()?;
+    if timestamp.is_empty() || original.is_empty() {
+        return None;
+    }
+    Some((
+        format!(
+            "{}/{timestamp}id_/{original}",
+            config.wayback_web_base.trim_end_matches('/')
+        ),
+        timestamp.to_string(),
+    ))
+}
+
 /// Fetch the closest public Internet Archive snapshot when the live source is
 /// blocked or unreadable. The snapshot URL is read through the same public
 /// page authority, and `Refused` targets never reach this fallback.
@@ -365,27 +461,8 @@ fn wayback_page(
     archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
 ) -> Option<EvidencePage> {
-    if config.wayback_endpoint.trim().is_empty() {
-        return None;
-    }
-    let mut endpoint = url::Url::parse(&config.wayback_endpoint).ok()?;
-    endpoint.query_pairs_mut().append_pair("url", &target.url);
-    let availability =
-        http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel).ok()?;
-    if availability.status != 200 {
-        return None;
-    }
-    let json: Value = serde_json::from_slice(&availability.body).ok()?;
-    let closest = &json["archived_snapshots"]["closest"];
-    if closest["available"].as_bool() != Some(true) || closest["status"].as_str() != Some("200") {
-        return None;
-    }
-    let snapshot = closest["url"].as_str()?.trim();
-    if snapshot.is_empty() {
-        return None;
-    }
-    let timestamp = closest["timestamp"].as_str().unwrap_or("").to_string();
-    let response = http_fetch(config, "GET", snapshot, &[], None, false, cancel).ok()?;
+    let (snapshot, timestamp) = wayback_snapshot(config, &target.url, cancel)?;
+    let response = http_fetch(config, "GET", &snapshot, &[], None, false, cancel).ok()?;
     let page = readable_page(&response, cancel).ok()?;
     let title = page
         .title
@@ -440,6 +517,15 @@ fn official_pages_for_query(
     if cancel.is_cancelled() {
         return Vec::new();
     }
+    if let Some(target) = eu_eli_target(config, query) {
+        let pages: Vec<_> = fetch_targets(config, &[target], archive, cancel)
+            .into_iter()
+            .filter(|page| page.text.is_some())
+            .collect();
+        if !pages.is_empty() {
+            return pages;
+        }
+    }
     let language = if query.chars().any(lexical::is_cjk) {
         "zh"
     } else {
@@ -450,13 +536,56 @@ fn official_pages_for_query(
             continue;
         };
         if let Some(targets) = official_targets(config, &entity, query, cancel) {
-            let pages = fetch_targets(config, &targets, archive, cancel);
+            let pages: Vec<_> = fetch_targets(config, &targets, archive, cancel)
+                .into_iter()
+                .filter(|page| page.text.is_some())
+                .collect();
             if !pages.is_empty() {
                 return pages;
             }
         }
     }
     Vec::new()
+}
+
+/// Deterministic route for an EU act number such as `(EU) 2023/2854`. The ELI
+/// address is published by EUR-Lex and needs no entity-search guess.
+fn eu_eli_target(config: &WebToolConfig, query: &str) -> Option<Target> {
+    let lower = chars::lower(query);
+    if !lower.contains("eu") {
+        return None;
+    }
+    let act = if lower.contains("directive") {
+        "dir"
+    } else if lower.contains("decision") {
+        "dec"
+    } else if lower.contains("regulation") {
+        "reg"
+    } else {
+        return None;
+    };
+    for raw in query.split_whitespace() {
+        let token = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '-');
+        let Some((year, number)) = token.split_once('/') else {
+            continue;
+        };
+        if year.len() != 4
+            || !year.chars().all(|c| c.is_ascii_digit())
+            || number.is_empty()
+            || !number.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let base = config.eurlex_eli_base.trim_end_matches('/');
+        return Some(Target {
+            url: format!("{base}/{act}/{year}/{number}/oj/eng"),
+            title: format!("EUR-Lex {year}/{number}"),
+            published: String::new(),
+            via: None,
+            source: "official ELI".into(),
+        });
+    }
+    None
 }
 
 fn entity_candidates(query: &str) -> Vec<String> {
@@ -858,6 +987,13 @@ mod tests {
         let hit = SearchHit::from_json(&managed).unwrap();
         assert_eq!(hit.url, "https://example.test/a");
         assert_eq!(hit.published, "2026-01-02");
+        assert!(hit.verified);
+        let hint = SearchHit::from_unverified_json(&serde_json::json!({
+            "title": "Hint",
+            "url": "https://example.test/b"
+        }))
+        .unwrap();
+        assert!(!hint.verified);
         assert!(SearchHit::from_json(&serde_json::json!({"title": "no url"})).is_none());
     }
 }

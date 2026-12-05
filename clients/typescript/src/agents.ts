@@ -1,12 +1,12 @@
 /** Native agent submission and feature convenience routes; reuses task replay and transport policies. */
 import type { Tofu } from './client.js';
-import type { AgentRunRequest, AgentRunResult } from './types.js';
+import type { AgentRunRequest, AgentRunResult, AgentTaskAccepted } from './types.js';
 import { TofuError, nativeRequest, newIdempotencyKey } from './protocol.js';
 
 export class AgentsAPI {
   constructor(private c: Tofu) {}
 
-  /** Run the complete Tofu agent loop. Server-managed model is the default. */
+  /** Run a blocking Agent request using the selected or server-configured model. */
   run(
     request: AgentRunRequest,
     opts: { idempotencyKey?: string; maxRetries?: number } = {},
@@ -19,14 +19,14 @@ export class AgentsAPI {
           stream: false,
         },
         headers: { 'Idempotency-Key': key },
-      }, opts.maxRetries ?? 3);
+      }, opts.maxRetries ?? 0);
   }
 
   /** Submit the run and return a task handle immediately (HTTP 202). */
   start(
     request: AgentRunRequest,
     opts: { idempotencyKey?: string; maxRetries?: number } = {},
-  ): Promise<{ ok: boolean; id: string; task_id: string; status: string; model: string }> {
+  ): Promise<AgentTaskAccepted> {
     const key = opts.idempotencyKey || newIdempotencyKey();
     return this.c._jsonWithRetry(
       'POST', '/api/v1/agent/run', {
@@ -38,7 +38,7 @@ export class AgentsAPI {
           'Idempotency-Key': key,
           Prefer: 'respond-async',
         },
-      }, opts.maxRetries ?? 3);
+      }, opts.maxRetries ?? 0);
   }
 
   /** Start once, then resume the task SSE stream after transport drops. */
@@ -53,7 +53,6 @@ export class AgentsAPI {
   ): AsyncIterable<Record<string, unknown>> {
     const started = await this.start(request, {
       idempotencyKey: opts.idempotencyKey,
-      maxRetries: opts.maxReconnects,
     });
     if (!started.task_id) {
       throw new Error(`agent.run did not return task_id: ${JSON.stringify(started)}`);

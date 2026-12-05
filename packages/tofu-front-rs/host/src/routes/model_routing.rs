@@ -80,6 +80,13 @@ fn match_route(path: &str) -> Option<ModelRoutingRoute> {
     None
 }
 
+/// Whether this module owns the read route. Readiness uses this instead of the
+/// generated operation table: a contract entry alone does not prove that the
+/// serving binary wired a handler.
+pub(crate) fn claims_read(method: &Method, path: &str) -> bool {
+    matches!(method, &Method::GET | &Method::HEAD) && match_route(path).is_some()
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

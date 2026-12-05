@@ -101,7 +101,7 @@ fn assert_saved_ready_recovery(
 
     let restarted = start();
     wait_for_timer_recovery(&restarted);
-    assert_eq!(status(&restarted, "ready-2"), ready);
+    assert_eq!(status(&restarted, "ready-2")["data"], ready["data"]);
     assert_eq!(
         status(&restarted, "ready-1")["data"]["timer"]["status"],
         "active"

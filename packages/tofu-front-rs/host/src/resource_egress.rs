@@ -9,6 +9,7 @@ use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::socket_address;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
+use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -54,6 +55,7 @@ impl Drop for Listener {
 enum Request {
     PublicPage(PublicPage),
     Workspace(WorkspaceReadRequest),
+    Mutation(WorkspaceMutationRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -61,6 +63,13 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     let size = usize::from(stream.read_u16().await?);
     if requested_owner != owner as u64 {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if size == 0 {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        return serde_json::from_slice(&bytes)
+            .map(Request::Mutation)
+            .map_err(io::Error::other);
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
@@ -121,6 +130,18 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                     .await
                 }
             };
+        }
+        Request::Mutation(request) => {
+            // Once admitted, keep the binding lease through the commit even
+            // if the caller disconnects while waiting for the result.
+            let result = routes.mutate_home_workspace(owner, request).await;
+            let (status, message) = match result {
+                Ok(receipt) => (0, receipt),
+                Err(error) => (1, error.to_string()),
+            };
+            if stream.write_u8(status).await.is_ok() {
+                let _ = stream.write_all(message.as_bytes()).await;
+            }
         }
     }
 }

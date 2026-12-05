@@ -7,6 +7,8 @@ use crate::workspace_directory::{ignored_directory, DirectoryEntry, DirectoryLis
 use crate::workspace_file::{validate_limit, FilePrefix, FileRead, HARD_READ_MAX_BYTES};
 
 mod stream;
+mod mutation;
+pub use mutation::mutate_file;
 use rustix::fs::{
     fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, AtFlags, Dir,
     FileType, Mode, OFlags,

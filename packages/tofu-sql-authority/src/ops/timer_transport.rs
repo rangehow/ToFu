@@ -123,7 +123,7 @@ fn execute_transport(
         if request.action == ModelTransportAction::PublishObservation {
             let row = session.fetch_one_for_update(
                 "SELECT status FROM storage_timers WHERE id=? AND user_id=?",
-                &params![&timer_id, owner],
+                &params![timer_id, owner],
             )?;
             let Some(row) = row else {
                 return fail("database_conflict", "Timer model publication target is missing");
@@ -151,7 +151,7 @@ fn execute_transport(
     }
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
-        &params![&timer_id, owner],
+        &params![timer_id, owner],
     )?;
     let Some(row) = row else {
         return fail("database_conflict", "Timer model transport target is missing");

@@ -25,8 +25,8 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   const label = options.rawId
     ? model.model_id
     : (declared || ports.shortName(model.model_id));
-  const selectable = !(model.external_runtime && model.availability === 'no_route');
-  const choose = createButton({ label: '', variant: 'ghost', size: 'sm', disabled: !selectable }, document);
+  const disabled = Boolean(model.external_runtime) && model.availability === 'no_route';
+  const choose = createButton({ label: '', variant: 'ghost', size: 'sm', disabled }, document);
   choose.classList.add('ps-dd-model-choice'); choose.removeAttribute('role'); choose.tabIndex = 0;
   const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';
   const name = document.createElement('span'); name.className = 'ps-dd-label'; name.textContent = label; name.title = model.model_id;
@@ -38,7 +38,7 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     choose.append(notice);
   }
   row.append(choose);
-  if (selectable) row.onclick = () => select(model);
+  if (!disabled) row.onclick = () => select(model);
   const haystack = [label, model.model_id, model.creator_name || '',
     model.provider_name || '', model.external_runtime?.subscription || '',
     ...(model.provider_options || []).map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
@@ -69,5 +69,5 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     row.append(tag);
   }
   view.refresh(); views.push(view);
-  const searchRow = { element: row, haystack, section, selectable }; filter.addRow(searchRow); return searchRow;
+  const searchRow = { element: row, haystack, section, disabled }; filter.addRow(searchRow); return searchRow;
 }

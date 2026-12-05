@@ -95,6 +95,17 @@ fn tofudb_office_emits_a_committed_coordinator_board_update() {
     verify(false, ReportExercise::OfficeBoard);
 }
 
+#[test]
+fn sqlite_coordinator_delivers_a_due_board_commitment() {
+    verify(true, ReportExercise::CommitmentDue);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_delivers_a_due_board_commitment() {
+    verify(false, ReportExercise::CommitmentDue);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
@@ -104,6 +115,7 @@ enum ReportExercise {
     OfficeLive,
     BoardWriter,
     OfficeBoard,
+    CommitmentDue,
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
@@ -113,7 +125,8 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let office_board = exercise == ReportExercise::OfficeBoard;
     let office_live = exercise == ReportExercise::OfficeLive || office_board;
     let board_writer = exercise == ReportExercise::BoardWriter;
-    let instruction = if board_writer || office_board {
+    let commitment_due = exercise == ReportExercise::CommitmentDue;
+    let instruction = if board_writer || office_board || commitment_due {
         "Update the project task board."
     } else {
         "Publish the verified checkpoint."
@@ -313,6 +326,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
     ));
     let (offer, observed) = mpsc::channel();
+    let (notice_seen, observe_notice) = mpsc::channel();
     let (ready_to_replace_binding, replace_binding) = mpsc::channel();
     let (binding_replaced, wait_for_binding) = mpsc::channel();
     let responder = thread::spawn(move || {
@@ -337,6 +351,40 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 }),
             "{request}"
         );
+        if commitment_due {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            // Give the real Worker time to settle before the scheduler's next due minute.
+            let due = (now + 12).div_ceil(60) * 60;
+            let text = tofu_contracts::utc::format_utc_iso8601(due as i64);
+            let arguments = json!({"summary":"A deadline the Coordinator promised",
+                "tasks":[{"title":"Deliver the verified findings","status":"in_progress","due":text}]});
+            let id = "commit-board-deadline-fixture";
+            send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":"update_task_progress",
+                    "arguments":arguments.to_string()}}]}), "tool_calls");
+            let (mut wire, followup) = receive();
+            let receipt = followup["messages"].as_array().unwrap().iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                .and_then(|row| row["content"].as_str()).expect("deadline board receipt");
+            let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+            send(&mut wire, json!({"content":"The promise is recorded.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(json!({"receipt":receipt,"due":due}))).unwrap();
+            if receipt["changed"] != true {
+                return;
+            }
+            let (mut wire, wake) = receive();
+            let notification = wake["messages"].as_array().unwrap().iter()
+                .filter_map(|message| message["content"].as_str())
+                .find(|text| text.starts_with("[Commitment due: nonhuman notice"));
+            assert!(notification.is_some_and(|text| text.contains("Deliver the verified findings")), "{wake}");
+            assert!(wake["tools"].as_array().into_iter().flatten().all(|tool| {
+                !matches!(tool["function"]["name"].as_str(),
+                    Some("delegate_project_work" | "dispatch_project_assignment" | "spawn_agents"))
+            }), "{wake}");
+            send(&mut wire, json!({"content":"Checking the verified findings.\n[END_TURN: done]"}), "stop");
+            notice_seen.send(()).unwrap();
+            return;
+        }
         if office_board {
             let tools = request["tools"].as_array().unwrap();
             let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
@@ -563,6 +611,31 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
         })
     );
+    if commitment_due {
+        let submission = receipt.unwrap();
+        assert_eq!(submission["receipt"]["changed"], true,
+            "The model's dated commitment was not persisted: {submission}");
+        let due = submission["due"].as_u64().unwrap();
+        let owner_tasks = json!({"user_id":1,"include_disabled":true});
+        let scheduled = client.query("scheduler.task.list", owner_tasks.as_object(), None, None).unwrap();
+        assert!(scheduled.as_array().unwrap().iter().any(|task| {
+            task["task_type"] == "coordinator_commitment_due" && task["target_conv_id"] == CONVERSATION
+        }), "The committed deadline did not arm its owned schedule: {scheduled}");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        observe_notice.recv_timeout(Duration::from_secs(due.saturating_sub(now)) + FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| panic!("The due wake did not reach the Coordinator model: {error}\n{}",
+                std::fs::read_to_string(&log).unwrap()));
+        let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let saved = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        let commitment = &saved["data"]["commitments"][0];
+        assert_eq!(commitment["dueAt"], due * 1000, "{saved}");
+        assert_eq!(commitment["wake"]["disposition"], "started", "{saved}");
+        assert_eq!(commitment["wake"]["via"], "notice", "{saved}");
+        assert!(commitment["wake"]["commandId"].as_str().is_some_and(|id| id.starts_with("commitment-due:")), "{saved}");
+        responder.join().unwrap();
+        return;
+    }
     if office_board {
         let mut probe = office.expect("Office subscription");
         let receipt = receipt.unwrap();

@@ -568,27 +568,13 @@ impl ApiStoragePort for Wave3MockStore {
                 let namespace = "channels.v1".to_owned();
                 let item_key = (namespace.clone(), format!("u{owner}/outbox/{item_id}"));
                 let thread_key = (namespace.clone(), format!("u{owner}/thread/{thread_id}"));
-                let index_key = |position| {
-                    (
-                        namespace.clone(),
-                        format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"),
-                    )
-                };
+                let index_key = |position| (namespace.clone(), format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"));
                 let mut records = self.records.lock().unwrap();
                 let item_version = records[&item_key].1;
                 let thread_version = records.get(&thread_key).map_or(0, |(_, version)| *version);
                 let current = index_key(item["queueSeq"].as_u64().unwrap());
-                if approval["item_version"] != item_version
-                    || approval["thread_version"] != thread_version
-                    || records.contains_key(&current)
-                {
-                    return Err(RouteStorageError::new(
-                        "database_conflict",
-                        "version mismatch",
-                        false,
-                        None,
-                        None,
-                    ));
+                if approval["item_version"] != item_version || approval["thread_version"] != thread_version || records.contains_key(&current) {
+                    return Err(RouteStorageError::new("database_conflict", "version mismatch", false, None, None));
                 }
                 let version = item_version + 1;
                 let receipt = json!({"key":item_key.1,"version":version});
@@ -616,15 +602,9 @@ impl ApiStoragePort for Wave3MockStore {
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 if ns == "channels.v1" && key == "u1/account/qq" {
                     match *self.bot_account_write_fault.lock().unwrap() {
-                        Some(BotAccountWriteFault::Conflict) => {
-                            return Err(RouteStorageError::new(
-                                "database_conflict",
-                                "version mismatch",
-                                false,
-                                None,
-                                None,
-                            ))
-                        }
+                        Some(BotAccountWriteFault::Conflict) => return Err(RouteStorageError::new(
+                            "database_conflict", "version mismatch", false, None, None,
+                        )),
                         Some(BotAccountWriteFault::MissingReceipt) => return Ok(Value::Null),
                         None => {}
                     }
@@ -2138,18 +2118,10 @@ async fn bot_disable_requires_a_committed_account() {
     ] {
         *store.bot_account_write_fault.lock().unwrap() = Some(fault);
         let response = send_req(
-            server.addr,
-            "PUT",
-            "/api/v4/channels/qq",
-            auth,
-            br#"{"enabled":false}"#,
-        )
-        .await;
+            server.addr, "PUT", "/api/v4/channels/qq", auth, br#"{"enabled":false}"#,
+        ).await;
         assert_eq!(response.status, status, "{}", response.json());
-        assert_eq!(
-            store.get_record("channels.v1", "u1/account/qq"),
-            Some((account.clone(), 1))
-        );
+        assert_eq!(store.get_record("channels.v1", "u1/account/qq"), Some((account.clone(), 1)));
     }
 }
 
@@ -3362,30 +3334,17 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
         5,
     );
     store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
-    let (server, _, _) =
-        start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
+    let (server, _, _) = start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
     let path = "/api/v4/channels/outbox/ob123/approve";
     store.seed_record(ns, new, json!({"itemId":"ob123"}), 1);
     let blocked = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        send_req(
-            server.addr,
-            "POST",
-            path,
-            &[("Authorization", "Bearer tofu_live_owner1")],
-            b"",
-        ),
-    )
-    .await
-    .unwrap();
+        send_req(server.addr, "POST", path, &[("Authorization","Bearer tofu_live_owner1")], b""),
+    ).await.unwrap();
     assert_eq!(blocked.status, 409);
     assert_eq!(store.get_record(ns, item).unwrap().0["state"], "draft");
     assert_eq!(store.get_record(ns, thread).unwrap().0["outboxSeq"], 8);
-    store
-        .records
-        .lock()
-        .unwrap()
-        .remove(&(ns.to_owned(), new.to_owned()));
+    store.records.lock().unwrap().remove(&(ns.to_owned(), new.to_owned()));
     for (token, code) in [
         ("Bearer tofu_live_noscope", 403),
         ("Bearer tofu_live_owner2", 404),

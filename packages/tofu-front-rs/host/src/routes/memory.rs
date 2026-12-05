@@ -3298,12 +3298,7 @@ fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> 
     if has_pending_legacy_migration(data_dir, project_path) {
         return LocatedMemory::Fallback;
     }
-    locate_flat_memory_on_disk(
-        data_dir,
-        project_path,
-        memory_id,
-        FlatMemoryLookup::Ordinary,
-    )
+    locate_flat_memory_on_disk(data_dir, project_path, memory_id, FlatMemoryLookup::Ordinary)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3794,8 +3789,7 @@ async fn handle_toggle_memory(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let owner_package =
-            skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
+        let owner_package = skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
         let located = if owner_package.join("SKILL.md").is_file() {
             LocatedMemory::Package {
                 directory: owner_package,

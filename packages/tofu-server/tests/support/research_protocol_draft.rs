@@ -140,7 +140,8 @@ fn verify(sqlite: bool) {
             task,
         );
     }
-    let configure = |command: &mut Command, root: &Path| {
+    let configure = |root: &Path, command: &mut Command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("server_config.json"), "{}").unwrap();

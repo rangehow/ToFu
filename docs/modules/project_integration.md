@@ -1091,7 +1091,9 @@ that its checkout still owns the destination branch and is clean. Each
 blocked source waits on its own evidence while later sources can publish.
 A merge advances the branch by compare-and-swap. If a crash interrupts
 queue settlement, the source's ancestry in the current head proves the
-previous publication succeeded.
+previous publication succeeded. The state and driver leases unlock explicitly
+when their scopes end. A file descriptor inherited by a concurrently forked
+Git process does not extend the lease while that process waits to exec.
 
 The server verifies the originating conversation's owner and project,
 then creates a nonhuman operator Turn and its resident job in the same

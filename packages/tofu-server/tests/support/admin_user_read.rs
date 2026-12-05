@@ -25,7 +25,7 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
     );
-    use tofu_db::account_patch::ADMIN_USER_PATCH_PROOF_FIELD;
+    use tofu_db::account_patch::{ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD, ADMIN_USER_PATCH_PROOF_FIELD};
     {
         let dispatched = sidecar.authority.seen.lock().unwrap();
         assert!(!dispatched.iter().any(|(operation, _)| {
@@ -35,6 +35,13 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert!(commands.count() >= 3);
         assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
             .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
+        let issued = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_KEY_MINT)
+            .map(|(_, payload)| payload).collect::<Vec<_>>();
+        assert_eq!(issued.len(), 1);
+        assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
+        assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
+        assert_eq!(issued[0]["credential"]["owner_user_id"], OWNER + 1);
+        assert!(!dispatched.iter().any(|(operation, _)| operation == "credential.create"));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -74,6 +81,31 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             .unwrap_err();
         assert_eq!(denied.code, "database_forbidden");
     }
+    let credential = json!({
+        "owner_user_id":OWNER + 1,"account_user_id":NEIGHBOR,"credential_id":"fixture-not-issued",
+        "name":"Denied fixture key","prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest("not-issued")),
+        "scopes":["conversations"],"rate_limit_rpm":60,"rate_limit_tpd":0,"created_at":100.0,
+    });
+    let mut issuance = json!({
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-member","tenant_id":""},
+        "credential":credential,
+    });
+    let issue = |payload: &Value, command| client.command(ADMIN_USER_KEY_MINT, payload.as_object(), Some(command), None);
+    assert_eq!(
+        issue(&issuance, "admin-key:ordinary-actor").unwrap_err().code,
+        "database_forbidden",
+    );
+    issuance["actor"]["credential_id"] = json!("admin-user-fixture-admin");
+    issuance["credential"]["owner_user_id"] = json!(OWNER);
+    assert_eq!(
+        issue(&issuance, "admin-key:incorrect-target-owner").unwrap_err().code,
+        "database_forbidden",
+    );
+    assert_eq!(
+        client.command("credential.create", issuance["credential"].as_object(), Some("admin-key:generic"), None)
+            .unwrap_err().code,
+        "database_forbidden",
+    );
 }
 
 #[cfg(target_os = "linux")]

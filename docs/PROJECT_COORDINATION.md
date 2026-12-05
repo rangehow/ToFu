@@ -7856,6 +7856,19 @@ or creating a child; a fresh explicit-human responsibility is separate. Current
 cancellation confirmation does not attest automation disable ACK. Alternative
 rejected: natural-language Stop or broad cancellation retains authority or affects unrelated work.
 
+The native HTTP shrink and stop routes use the same scope-change planner on
+TofuDB and the SQLite Sidecar. A head transaction compares the exact coordinator
+binding version, the human source Turn and all selected grant versions, then
+revokes the grants and records the scope receipt together. Retry resumes from
+that receipt. A cancellation names the owned Attempt and its corresponding
+worker job, and the view reports whether a signal was stored or the Attempt
+was observed terminal. A staged Attempt that has never acquired a job gets a
+cancellation-only job with its signal already stored in the same transaction.
+The resident settles its Turn through the normal worker fence. Each recipient
+gets a passive mailbox original with
+a stable identity. Submission and later input confirmation are read back
+from the mailbox.
+
 Problem: responsibility must not silently renew a grant. Decision:
 `responsibilities.py` / `responsibilities_adapter.py` and
 `project_responsibility_v1.schema.json` freeze the original authenticated human,

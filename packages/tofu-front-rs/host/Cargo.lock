@@ -1738,6 +1738,7 @@ dependencies = [
  "tofu-server-platform",
  "tofu-storage-client",
  "tofu-tasks-handlers",
+ "tofu-turn-lifecycle",
  "tokio",
  "url",
 ]
@@ -2016,6 +2017,20 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-turn-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
  "uuid",
 ]
 

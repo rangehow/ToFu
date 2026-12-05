@@ -153,6 +153,7 @@
             "execution_receipt": {"type": "integer", "minimum": 0},
             "workspace_transfer": {"type": "integer", "minimum": 0},
             "workspace_read": {"type": "integer", "minimum": 0},
+            "workspace_list": {"type": "integer", "minimum": 0},
             "fabric_public_page": {"type": "integer", "minimum": 0},
             "fabric_public_site": {"type": "integer", "minimum": 0}
           },

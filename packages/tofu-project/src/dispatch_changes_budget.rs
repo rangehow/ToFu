@@ -515,6 +515,8 @@ pub fn sc_append_plan(
     notif_recipients.insert(coordinator_id.to_owned());
     for row in selected {
         let rev = row["grant"]["revision"].as_i64().unwrap_or(0);
+        let revoked_revision = rev.checked_add(1)
+            .ok_or_else(|| ProjectError::project_dispatch("Scope change grant revision is exhausted"))?;
         let rec = row["request"]["recipientId"]
             .as_str()
             .unwrap_or("")
@@ -525,7 +527,7 @@ pub fn sc_append_plan(
         revocations.push(json!({
             "assignmentId": row["id"],
             "grantRevision": rev,
-            "revokedRevision": rev + 1,
+            "revokedRevision": revoked_revision,
             "recipientId": rec,
             "execution": exec,
             "cancellation": {"state": cancel_state, "status": "", "error": ""},

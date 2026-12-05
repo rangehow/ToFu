@@ -2,10 +2,13 @@
 
 use serde_json::{json, Value};
 use tofu_contracts::timer_management::{
-    evaluation_job_id, evaluation_refusal, ModelTransportAction, ModelTransportRequest, MODEL_TRANSPORT_NAMESPACE,
+    evaluation_job_id, evaluation_refusal, ModelTransportAction, ModelTransportRequest, PaidTimerRecovery,
+    MODEL_TRANSPORT_NAMESPACE,
 };
 
-use super::{columns, fail, params, timer_document, timer_id, timer_owner, OpResult, Payload, Session};
+use super::{
+    columns, fail, params, timer_document, timer_id, timer_owner, ModelPollAuthority, OpResult, Payload, Session,
+};
 use crate::ops::{billing, core::records, worker_jobs};
 
 fn parse(payload: &Payload, transport: &Value) -> OpResult<(i64, String, ModelTransportRequest)> {
@@ -50,6 +53,55 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     if request.action == ModelTransportAction::RecoverObservation {
         return fail("database_protocol_error", "Timer model observation recovery requires a query");
     }
+    execute_transport(session, owner, &timer_id, &request, ModelPollAuthority::Live)
+}
+
+pub(super) fn recover_paid_check(session: &Session<'_>, payload: &Payload, value: &Value) -> OpResult<Value> {
+    let owner = timer_owner(payload)?;
+    let timer_id = timer_id(payload)?;
+    let recovery = serde_json::from_value::<PaidTimerRecovery>(value.clone()).ok();
+    let Some(recovery) = recovery.filter(PaidTimerRecovery::valid) else {
+        return fail("database_protocol_error", "Invalid paid timer recovery");
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_recover")) {
+        return fail("database_protocol_error", "Conflicting paid timer recovery fields");
+    }
+    session.lock_key("timer", &timer_id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&timer_id, owner],
+    )?;
+    let Some(row) = row else {
+        return Ok(json!({"outcome":"missing"}));
+    };
+    let timer = timer_document(&row)?;
+    if timer["status"] == "active" {
+        if let Some(outcome) = evaluation_refusal(&timer, recovery.poll_count) {
+            return Ok(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
+        }
+    } else if timer["status"] != "cancelled" || timer["poll_count"] != recovery.poll_count {
+        return Ok(json!({"outcome":"inactive"}));
+    }
+    crate::ops::identity::require_active_wallet_owner(session, &recovery.wallet, owner)?;
+    let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,
+        "key":format!("{owner}:{}", recovery.observation_key(owner as u64, &timer_id))});
+    let record = records::record_get_owned(session, read.as_object().unwrap())?;
+    if record.is_null() {
+        return Ok(json!({"outcome":"no_observation"}));
+    }
+    let Some(request) = recovery.publication(owner as u64, &timer_id, &record["value"]) else {
+        return fail("database_conflict", "Timer model observation is owned by a different payer or Worker");
+    };
+    execute_transport(session, owner, &timer_id, &request, ModelPollAuthority::Recovered)
+}
+
+fn execute_transport(
+    session: &Session<'_>,
+    owner: i64,
+    timer_id: &str,
+    request: &ModelTransportRequest,
+    authority: ModelPollAuthority,
+) -> OpResult<Value> {
     let evaluation = &request.evaluation;
     let payer = evaluation.payer.as_ref().unwrap();
     session.lock_key("timer", &timer_id);
@@ -71,12 +123,15 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         if request.action == ModelTransportAction::PublishObservation {
             let row = session.fetch_one_for_update(
                 "SELECT status FROM storage_timers WHERE id=? AND user_id=?",
-                &params![&timer_id, owner],
+                &params![timer_id, owner],
             )?;
             let Some(row) = row else {
                 return fail("database_conflict", "Timer model publication target is missing");
             };
             if row.text("status") != "active" {
+                if row.text("status") == "cancelled" && matches!(authority, ModelPollAuthority::Recovered) {
+                    worker_jobs::retire_recovered_timer(session, owner, timer_id, evaluation, None)?;
+                }
                 return Ok(json!({"outcome":"inactive"}));
             }
             let now = tofu_contracts::utc::format_timestamp_millis(super::super::core::records::now_ms() as u64);
@@ -87,7 +142,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
             };
             fields["user_id"] = json!(owner);
             fields["evaluation"] = json!(evaluation);
-            super::timer_poll_commit_inner(session, fields.as_object().unwrap(), true)?;
+            super::timer_poll_commit_inner(session, fields.as_object().unwrap(), Some(authority))?;
             return Ok(json!({
                 "outcome":fields["decision"],"reason":fields["reason"],"poll_count":evaluation.poll_count + 1,
             }));
@@ -96,7 +151,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     }
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
-        &params![&timer_id, owner],
+        &params![timer_id, owner],
     )?;
     let Some(row) = row else {
         return fail("database_conflict", "Timer model transport target is missing");

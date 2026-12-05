@@ -1266,17 +1266,13 @@ fn timer_evaluation_job(
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
     cancelled: bool,
 ) -> io::Result<Job> {
-    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    use tofu_contracts::timer_management::evaluation_job_id;
 
     let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot evaluate this timer");
     let owner = transaction.owner_user_id();
     let id = evaluation_job_id(owner, timer, admission.poll_count);
     let job = read_job(database, transaction, &id)?.ok_or_else(refused)?;
-    if job.user_id != owner
-        || job.task_kind != EVALUATION_JOB_KIND
-        || job.payload["timerId"] != timer
-        || job.payload["pollCount"] != admission.poll_count
-        || job.payload["payer"] != json!(&admission.payer)
+    if !timer_evaluation_identity(&job, owner, timer, admission)
         || (job.cancel_requested_at_ms > 0) != cancelled
         || !live_claim_matches(
             database,
@@ -1289,6 +1285,57 @@ fn timer_evaluation_job(
         return Err(refused());
     }
     Ok(job)
+}
+
+fn timer_evaluation_identity(
+    job: &Job,
+    owner: u64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> bool {
+    job.user_id == owner
+        && job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && job.payload["timerId"] == timer
+        && job.payload["pollCount"] == admission.poll_count
+        && job.payload["payer"] == json!(&admission.payer)
+}
+
+/// Retire the exact original Worker after its durable observation was verified.
+/// The observation authorizes finalization, never another lease or provider call.
+pub(crate) fn retire_recovered_timer(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    poll_id: Option<&str>,
+    now_ms: u64,
+) -> io::Result<()> {
+    let refused = || crate::semantic_executor::conflict_fence("Recovered timer Worker claim changed");
+    let owner = transaction.owner_user_id();
+    let task = tofu_contracts::timer_management::evaluation_job_id(owner, timer, admission.poll_count);
+    let mut job = read_job(database, transaction, &task)?.ok_or_else(refused)?;
+    let claim = &admission.worker_claim;
+    if admission.payer.is_none()
+        || !timer_evaluation_identity(&job, owner, timer, admission)
+        || job.claim_owner != claim.worker_id
+        || job.fencing_token != claim.fencing_token
+        || job.replay_cursor != claim.fencing_token
+        || (job.cancel_requested_at_ms > 0) != poll_id.is_none()
+    {
+        return Err(refused());
+    }
+    if job.status == "cancelled" && poll_id.is_none() {
+        return Ok(());
+    }
+    if job.status != "running" {
+        return Err(refused());
+    }
+    finish_job(database, transaction, &mut job, CompleteRequest {
+        task_id: &task, worker_id: &claim.worker_id, fence: claim.fencing_token, now_ms,
+        terminal_status: if poll_id.is_some() { "succeeded" } else { "cancelled" },
+        result_ref: poll_id.unwrap_or_default(), replay_cursor: claim.fencing_token, error: json!({}),
+    })?;
+    Ok(())
 }
 
 pub(crate) fn admit_timer_evaluation(
@@ -1867,7 +1914,16 @@ pub(crate) fn complete_job(
     {
         return Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
     }
-    database.entity_delete(transaction, lease_key(transaction, &job)?)?;
+    finish_job(database, transaction, &mut job, request)
+}
+
+fn finish_job(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    job: &mut Job,
+    request: CompleteRequest<'_>,
+) -> io::Result<Vec<u8>> {
+    database.entity_delete(transaction, lease_key(transaction, job)?)?;
     job.status = request.terminal_status.to_owned();
     job.result_ref = request.result_ref.to_owned();
     job.error = request.error;
@@ -1875,7 +1931,7 @@ pub(crate) fn complete_job(
     job.lease_deadline_ms = 0;
     job.updated_at_ms = request.now_ms;
     job.terminal_at_ms = request.now_ms;
-    put_job(database, transaction, &job)?;
+    put_job(database, transaction, job)?;
     if owns_conversation_task(&job.task_id) && job.user_id == transaction.owner_user_id() {
         let status = if request.terminal_status == "succeeded" { "ok" } else { "error" };
         crate::scheduler::settle_current_execution(

@@ -875,12 +875,20 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         worker.child.wait().unwrap();
         verify_process_dead(pid).unwrap();
         let task_id = format!("conversation-attempt:{attempt_id}");
+        let source_events = read_all_task_events(&client, &task_id).unwrap();
+        let archive = read_checkpoint_archive(&client, 1, conversation, &format!("ckpt-{attempt_id}")).unwrap();
+        let witness = tofu_db::pending_guidance::PendingGuidanceWitness::from_checkpoint(&archive["archive"]["receipt"])
+            .expect("checkpoint from the model's actual ask_human call");
+        assert_eq!(witness.guidance_id, guidance_id);
+        let paid_round = witness.paid_round(&source_events)
+            .expect("the original tool call has one completed provider usage receipt");
+        assert_eq!(paid_round["tokensIn"], 10);
+        assert_eq!(paid_round["tokensOut"], 5);
         let query = json!({"task_id":task_id,"user_id":1});
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
         if sqlite {
-            let next_sequence = read_all_task_events(&client, &task_id)
-                .unwrap().last().unwrap()["sequence"].as_u64().unwrap() + 1;
+            let next_sequence = source_events.last().unwrap()["sequence"].as_u64().unwrap() + 1;
             let identity = StorageIdentity {
                 owner_user_id: 1, conversation_id: conversation.into(), turn_id: turn_id.into(),
                 attempt_id: attempt_id.into(), task_id: task_id.clone(),
@@ -929,6 +937,30 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
             assert!(received.try_recv().is_err());
             return;
+        }
+        if sqlite && !coordinator {
+            let metadata = client.query("conversation.get", json!({
+                "user_id":1,"conv_id":conversation,"derive_messages":false,
+            }).as_object(), None, None).unwrap();
+            let mut config = stored["config"].clone();
+            let other = root.join("different-managed-workspace");
+            config["_conversationWorkspace"]["path"] = json!(other);
+            config["projectPath"] = json!(other);
+            config["projectPaths"] = json!([other]);
+            config["_humanGuidanceAnswer"] = json!({"response":"Moved workspace"});
+            config["_dispatchRequestStartedAtMs"] = json!(now());
+            let command = "late-guidance-different-workspace";
+            let payload = json!({
+                "user_id":1,"conversation_id":conversation,"turn_id":turn_id,
+                "command_id":command,"operation":"answer_guidance","dispatch_mode":"conversation_executor",
+                "expected_conversation_revision":metadata["metadata"]["rev"],
+                "expected_projection_revision":revision,"resume_anchor":offer["anchor"],
+                "dispatch_principal":config["_conversationExecutionIdentity"]["principal"],"config":config,
+            });
+            let error = client.command("turn.attempt.create", payload.as_object(), Some(command), None).unwrap_err();
+            assert_eq!(error.code, "database_conflict", "{error:?}");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
+            assert!(received.try_recv().is_err());
         }
         if sqlite {
             request.as_object_mut().unwrap().remove("resumeAnchor");

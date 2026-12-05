@@ -335,7 +335,7 @@ papers and media libraries, scheduling, and operational controls.
 |---|---|
 | Windows | Download `Tofu-Setup-*-win64.exe` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
 | macOS | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
-| Linux | Use the source checkout with Docker Compose below. |
+| Linux | Run `bash install.sh` in a source checkout. |
 | Android | Install [tofu-android.apk](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk). |
 | Source / full Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
 
@@ -353,10 +353,9 @@ mv ../ToFu.old/data ./data   # keeps conversations and settings
 After that, updates are the usual `git pull --ff-only` (or the in-app updater);
 fetch release tags with `git fetch --tags`.
 
-The `install.sh` bootstrap still depends on retired Python files and cannot
-install this revision. See the [Docker Compose setup](docs/INSTALL.md#docker)
-for the source checkout. You can start the workspace before configuring a
-provider key.
+On Linux and macOS, `bash install.sh --no-update` builds and starts the native
+application from an existing checkout. The [source installation guide](docs/INSTALL.md)
+lists the build prerequisites. You can start before configuring a provider key.
 
 Open <http://localhost:15000> and configure a provider under **Settings →
 Providers**, or use the existing `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL`

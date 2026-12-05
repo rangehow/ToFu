@@ -273,12 +273,12 @@ handle；`agents.stream` 只提交一次，网络断开后从最后一个绝对�
 |---|---|
 | Windows | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-Setup-*-win64.exe`。 |
 | macOS | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-<ver>-macos-arm64.dmg` 或 `Tofu-<ver>-macos-x86_64.dmg`。 |
-| Linux | 使用下方的源码 Docker Compose 方式。 |
+| Linux | 在源码目录运行 `bash install.sh`。 |
 | Android | 从 [Android Releases](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk) 安装 `tofu-android.apk`。 |
 | 源码 / 完整 Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
 
-`install.sh` 仍依赖已移除的 Python 文件，无法安装当前版本。源码安装请参阅
-[Docker Compose 指南](docs/INSTALL.md#docker)。
+在 Linux 或 macOS 的现有源码目录运行 `bash install.sh --no-update`，即可本地
+构建并启动 Rust 应用。所需工具请参阅[源码安装指南](docs/INSTALL.md)。
 
 **历史重置（v0.19.2）。** `main` 以全新的根提交重新发布，旧的 `master` 分支和旧版本标签
 已删除。v0.19.2 之前的 checkout 无法快进（`git pull --ff-only` 和应用内更新会报告历史分叉）。

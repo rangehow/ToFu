@@ -1197,6 +1197,42 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
+pub(crate) fn admit_timer_evaluation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> io::Result<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+
+    let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot evaluate this timer");
+    let owner = transaction.owner_user_id();
+    let id = evaluation_job_id(owner, timer, admission.poll_count);
+    let mut job = read_job(database, transaction, &id)?.ok_or_else(refused)?;
+    if job.user_id != owner
+        || job.task_kind != EVALUATION_JOB_KIND
+        || job.payload["timerId"] != timer
+        || job.payload["pollCount"] != admission.poll_count
+        || job.cancel_requested_at_ms > 0
+        || !live_claim_matches(
+            database,
+            &job,
+            &admission.worker_claim.worker_id,
+            admission.worker_claim.fencing_token,
+            database.worker_lease_now_ms()?,
+        )
+    {
+        return Err(refused());
+    }
+    // The one-stage poll worker records that its physical evaluation may have started.
+    if job.replay_cursor != 0 {
+        return Ok(false);
+    }
+    job.replay_cursor = 1;
+    put_job(database, transaction, &job)?;
+    Ok(true)
+}
+
 pub(crate) fn require_research_harvest_claim(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

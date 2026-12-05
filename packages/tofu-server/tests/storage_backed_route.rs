@@ -83,6 +83,8 @@ mod timer_sqlite;
 mod scheduler_owner_control;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
+#[path = "support/timer_evaluation.rs"]
+mod timer_evaluation;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

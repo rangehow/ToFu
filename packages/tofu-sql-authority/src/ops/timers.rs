@@ -353,6 +353,35 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 }
 
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(evaluation) = payload.get("evaluation") {
+        if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
+            return fail("database_protocol_error", "Conflicting timer evaluation fields");
+        }
+        let Ok(admission) = serde_json::from_value::<tofu_contracts::timer_management::EvaluationAdmission>(
+            evaluation.clone(),
+        ) else {
+            return fail("database_protocol_error", "Invalid timer evaluation admission");
+        };
+        if !admission.valid() {
+            return fail("database_protocol_error", "Invalid timer evaluation admission");
+        }
+        let timer_id = timer_id(payload)?;
+        let owner = timer_owner(payload)?;
+        session.lock_key("timer", &timer_id);
+        let row = session.fetch_one_for_update(
+            &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+            &params![&timer_id, owner],
+        )?;
+        let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
+        let timer = timer_document(&row)?;
+        if let Some(outcome) =
+            tofu_contracts::timer_management::evaluation_refusal(&timer, admission.poll_count)
+        {
+            return Ok(json!({"outcome":outcome}));
+        }
+        let admitted = super::worker_jobs::admit_timer_evaluation(session, owner, &timer_id, &admission)?;
+        return Ok(json!({"outcome":if admitted {"admitted"} else {"already_admitted"}}));
+    }
     if payload.contains_key("delivery") {
         return deliver_timer(session, payload);
     }

@@ -7800,6 +7800,18 @@ fn compile_timer(
             },
             updated_at_ms: now_unix_ms.max(1),
         },
+        "timer.update" if payload.contains_key("evaluation") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let admission: tofu_contracts::timer_management::EvaluationAdmission =
+                serde_json::from_value(payload["evaluation"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !admission.valid() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            crate::timer::Request::AdmitEvaluation { timer_id: timer_id(&payload)?, admission }
+        }
         "timer.update" if payload.contains_key("delivery") => {
             if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery")) {
                 return Err(SemanticExecutionError::InvalidPayload);

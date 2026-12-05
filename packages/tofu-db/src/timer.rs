@@ -572,6 +572,10 @@ pub enum Request {
         limit: usize,
         before: Option<(String, String)>,
     },
+    AdmitEvaluation {
+        timer_id: String,
+        admission: tofu_contracts::timer_management::EvaluationAdmission,
+    },
     History,
     ActiveListAll {
         limit: usize,
@@ -626,6 +630,7 @@ impl Request {
                 | Self::Cancel { .. }
                 | Self::Update { .. }
                 | Self::Deliver { .. }
+                | Self::AdmitEvaluation { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -646,6 +651,9 @@ impl Request {
                 timer_id.len() + serde_json::to_vec(document).map_or(0, |raw| raw.len())
             }
             Self::Get { timer_id } => timer_id.len(),
+            Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
+                timer_id.len() + admission.worker_claim.worker_id.len()
+            }
             Self::Cancel {
                 timer_id,
                 now,
@@ -725,6 +733,7 @@ impl Request {
             | Self::Cancel { timer_id, .. }
             | Self::Update { timer_id, .. }
             | Self::Deliver { timer_id, .. }
+            | Self::AdmitEvaluation { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -894,6 +903,22 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("timer get response cannot be encoded"))
             })
             .transpose(),
+        Request::AdmitEvaluation { timer_id, admission } => {
+            let outcome = match read_document(database, tx, timer_id)? {
+                None => "missing",
+                Some(timer) => {
+                    let refusal = tofu_contracts::timer_management::evaluation_refusal(
+                        &Value::Object(timer), admission.poll_count,
+                    );
+                    match refusal {
+                        Some(outcome) => outcome,
+                        None if crate::worker_job::admit_timer_evaluation(database, tx, timer_id, admission)? => "admitted",
+                        None => "already_admitted",
+                    }
+                }
+            };
+            Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
+        }
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;
             let rows = database.entity_scan(tx, &start, &end, *limit)?;

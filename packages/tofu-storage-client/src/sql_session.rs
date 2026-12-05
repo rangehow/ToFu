@@ -643,6 +643,8 @@ impl SessionTransport for SqlSession {
                 Some("query")
             }
             "timer.cancel" => Some("command"),
+            "timer.update" if self.worker_owner_scope
+                && payload.get("evaluation").is_some_and(Value::is_object) => Some("command"),
             "timer.update" if payload.get("delivery").is_some_and(Value::is_object) => Some("command"),
             "timer.update" => {
                 return Ok(refusal("database_forbidden", "SQLite timer updates require owned delivery"));

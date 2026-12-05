@@ -21,6 +21,26 @@ pub struct ReportScope {
     pub binding_revision: u64,
 }
 
+impl ReportScope {
+    pub fn matches_binding(&self, binding: &Value, version: u64) -> bool {
+        version != 0
+            && version == self.binding_revision
+            && binding["user_id"] == self.owner
+            && binding["projectPath"] == self.project_path
+            && binding["conversationId"] == self.coordinator_id
+            && binding
+                .get("availability")
+                .is_none_or(|availability| availability == "available")
+    }
+
+    pub fn matches_conversation_settings(&self, settings: &Value) -> bool {
+        settings["projectPath"] == self.project_path
+            && ["archived", "readOnly"]
+                .iter()
+                .all(|field| settings.get(*field).is_none_or(|value| value == false))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportRequest {

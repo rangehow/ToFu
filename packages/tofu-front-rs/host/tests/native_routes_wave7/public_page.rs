@@ -746,6 +746,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
     let mut request = if named {
+        let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(status, 200, "{catalog}");
+        let center = &catalog["data"]["resource_center"];
+        assert!(center["network_resources"].is_null());
+        assert_eq!(center["discovered"]["services"], json!([{
+            "id":"files", "address":url, "providers":[{"node_id":"file-provider","protocol":"http"}]
+        }]));
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);

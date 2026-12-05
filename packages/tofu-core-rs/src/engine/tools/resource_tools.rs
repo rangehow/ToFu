@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Set discoveries to find advertised directories and named services before approval. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -52,6 +52,7 @@ fn query_schema() -> Value {
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
             "placement": placement_advice::schema(),
+            "discoveries": {"type":"boolean","description":"Find directories and named services advertised by paired nodes. Returns registration identities and protocols without requiring an endpoint or granting access."},
             "service_offers": {"type":"boolean","description":"List exact HTTP and TCP endpoints offered by paired nodes, for review before sharing."},
             "http_offers": {"type":"boolean","description":"List only HTTP endpoints offered by paired nodes."},
             "shared_roots_on": {"type":"string","description":"List the current workspace shares advertised by one paired node ID."},
@@ -317,7 +318,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Include its name or exact path only if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -454,7 +455,7 @@ pub(super) fn query(
         return error;
     }
     if let Some(input) = args.get("placement").filter(|_| {
-        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true
+        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true && args["discoveries"] != true
     }) {
         return live_placement(ctx.owner_user_id, input, web, cancel);
     }
@@ -490,6 +491,25 @@ pub(super) fn query(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64());
+    if args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true {
+        let manifests = match native_manifest_evidence(ctx, "resource_query", &native_credentials, now) {
+            Ok(manifests) => manifests,
+            Err(error) => return error,
+        };
+        let query = args["query"].as_str().unwrap_or_default();
+        if args["service_offers"] == true || args["http_offers"] == true {
+            return named_service_offers(&manifests, query, args["service_offers"] == true);
+        }
+        let Ok(inventory) = registered::project(config, native_nodes, manifests, now) else {
+            return invalid_registration();
+        };
+        let mut discovered = tofu_resource_fabric::summary::discovered_resources(&inventory, now);
+        discovered.filter(&inventory, query);
+        return ToolRun::Finished {
+            output: json!({"evidence":"paired_node_declarations","discovered":discovered}).to_string(),
+            is_error: false,
+        };
+    }
     let mut ssh_observations = Vec::new();
     if config.get("ssh_hosts").and_then(Value::as_array).is_some_and(|hosts| !hosts.is_empty()) {
         let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
@@ -516,12 +536,6 @@ pub(super) fn query(
                 break;
             }
         }
-    }
-    if args["service_offers"] == true || args["http_offers"] == true {
-        return match native_manifest_evidence(ctx, "resource_query", &native_credentials, now) {
-            Ok(manifests) => named_service_offers(&manifests, args["query"].as_str().unwrap_or_default(), args["service_offers"] == true),
-            Err(error) => error,
-        };
     }
     let inventory = match registered::project_with_ssh_observations(config, native_nodes, Vec::new(), ssh_observations, now) {
         Ok(inventory) => inventory,
@@ -760,6 +774,7 @@ fn change_schema() -> Value {
                 "properties":{
                     "node":{"type":"string","description":"Active paired node name or ID."},
                     "directory":{"type":"string","description":"Advertised directory name or its exact absolute path. Omit when the node has one advertised directory."},
+                    "directory_id":{"type":"string","description":"Advertised directory ID from the resource center or resource_query discoveries. Use this or directory."},
                     "name":{"type":"string","description":"Optional workspace display name. Defaults to the directory name."},
                     "workspace_write":{"type":"boolean","description":"Grant write access only when the owner explicitly requests it for this directory."},
                     "workspace_exec":{"type":"boolean","description":"Request command execution only when explicitly requested. Requires workspace_write."}

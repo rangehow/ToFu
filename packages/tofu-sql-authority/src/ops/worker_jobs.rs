@@ -552,21 +552,27 @@ fn claim_job(session: &Session<'_>, row: &Row, worker_id: &str, lease_ms: i64) -
     job_document(&claimed)
 }
 
-pub(crate) fn start_literal_timer_check(
+pub(crate) fn start_timer_check(
     session: &Session<'_>,
     owner: i64,
     timer: &str,
-    request: &tofu_contracts::timer_management::LiteralCheck,
+    poll_count: i64,
+    worker_id: &str,
+    payer: Option<tofu_contracts::timer_management::ModelCheckPayer>,
 ) -> OpResult<tofu_contracts::timer_management::EvaluationAdmission> {
     use tofu_contracts::timer_management::{
         evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND,
         EVALUATION_WORKER_LEASE_MS,
     };
-    let task_id = evaluation_job_id(owner as u64, timer, request.poll_count);
+    let task_id = evaluation_job_id(owner as u64, timer, poll_count);
+    let mut payload = json!({"timerId":timer,"pollCount":poll_count});
+    if let Some(payer) = &payer {
+        payload["payer"] = json!(payer);
+    }
     let body = json!({
         "task_id":task_id, "user_id":owner, "task_kind":EVALUATION_JOB_KIND,
         "idempotency_key":task_id, "now_ms":wall_ms(),
-        "payload":{"timerId":timer,"pollCount":request.poll_count},
+        "payload":payload,
     });
     if worker_job_enqueue_owned(session, body.as_object().unwrap())?["created"] != true {
         return fail("database_conflict", "Timer evaluation Worker already exists");
@@ -575,16 +581,16 @@ pub(crate) fn start_literal_timer_check(
     let Some(row) = scoped_job_row(session, &task_id, Some(owner), true)? else {
         return fail("database_internal", "Timer evaluation Worker disappeared");
     };
-    let job = claim_job(session, &row, &request.worker_id, EVALUATION_WORKER_LEASE_MS as i64)?;
+    let job = claim_job(session, &row, worker_id, EVALUATION_WORKER_LEASE_MS as i64)?;
     let Some(fencing_token) = job["fencingToken"].as_u64() else {
         return fail("database_internal", "Timer evaluation Worker lost its fence");
     };
     let admission = EvaluationAdmission {
-        poll_count: request.poll_count,
-        worker_claim: EvaluationClaim { worker_id: request.worker_id.clone(), fencing_token },
-        payer: None,
+        poll_count,
+        worker_claim: EvaluationClaim { worker_id: worker_id.to_owned(), fencing_token },
+        payer,
     };
-    if !admit_timer_evaluation(session, owner, timer, &admission)? {
+    if admission.payer.is_none() && !admit_timer_evaluation(session, owner, timer, &admission)? {
         return fail("database_conflict", "Timer evaluation was already admitted");
     }
     Ok(admission)

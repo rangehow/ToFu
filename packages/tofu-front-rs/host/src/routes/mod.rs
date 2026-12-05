@@ -350,6 +350,7 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     paper_build_instance: String,
+    local_paper_builds: paper_builds_ext::ActiveLocalBuilds,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
@@ -472,6 +473,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             paper_build_instance: paper_build_instance(),
+            local_paper_builds: paper_builds_ext::ActiveLocalBuilds::default(),
             dispatch_effects: None,
             license_store: OnceLock::new(),
         })

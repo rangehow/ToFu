@@ -221,6 +221,53 @@ pub struct LocalPaperBuildExecutionRequest {
     pub label: String,
 }
 
+/// The local compiler's viewer lifetime and final durable publication fence.
+pub struct LocalPaperBuildControl {
+    pub task_id: String,
+    pub(crate) state: std::sync::Mutex<LocalPaperBuildLease>,
+}
+
+pub(crate) struct LocalPaperBuildLease {
+    pub expires_at_ms: i64,
+    pub detached: bool,
+    finished: bool,
+}
+
+impl LocalPaperBuildControl {
+    pub(crate) fn new(task_id: String, expires_at_ms: i64) -> Self {
+        Self {
+            task_id,
+            state: std::sync::Mutex::new(LocalPaperBuildLease {
+                expires_at_ms,
+                detached: false,
+                finished: false,
+            }),
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.state.lock().unwrap().cancelled()
+    }
+
+    /// Serialize only final publication with an accepted detach or renewal.
+    pub fn finish<T, E>(&self, publish: impl FnOnce() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+        let mut lease = self.state.lock().unwrap();
+        if lease.cancelled() || lease.finished {
+            return Ok(None);
+        }
+        let result = publish()?;
+        lease.finished = result.is_some();
+        lease.detached |= result.is_none();
+        Ok(result)
+    }
+}
+
+impl LocalPaperBuildLease {
+    fn cancelled(&self) -> bool {
+        !self.finished && (self.detached || self.expires_at_ms <= super::now_millis())
+    }
+}
+
 /// Owner-scoped Overleaf build delegated to the resident execution host.
 #[derive(Clone, Debug)]
 pub struct PaperBuildExecutionRequest {
@@ -266,6 +313,7 @@ pub trait TaskExecutionPort: Send + Sync {
     fn run_local_paper_build(
         &self,
         _request: &LocalPaperBuildExecutionRequest,
+        _control: &LocalPaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,

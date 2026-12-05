@@ -11,10 +11,11 @@
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/detach`
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use crate::auth::AuthContext;
-use crate::routes::execution::PaperBuildExecutionRequest;
+use crate::routes::execution::{LocalPaperBuildControl, PaperBuildExecutionRequest};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, require_owner_id,
     v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code,
@@ -82,6 +83,36 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 enum BuildExecution {
     Overleaf(crate::routes::execution::PaperBuildExecutionRequest),
     Local(crate::routes::execution::LocalPaperBuildExecutionRequest),
+}
+
+type LocalBuildKey = (i64, String);
+
+#[derive(Clone, Default)]
+pub(crate) struct ActiveLocalBuilds(Arc<Mutex<BTreeMap<LocalBuildKey, Arc<LocalPaperBuildControl>>>>);
+
+struct RegisteredLocalBuild {
+    registry: ActiveLocalBuilds,
+    key: LocalBuildKey,
+    control: Arc<LocalPaperBuildControl>,
+}
+
+impl Drop for RegisteredLocalBuild {
+    fn drop(&mut self) {
+        self.registry.0.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl ActiveLocalBuilds {
+    fn register(&self, owner: i64, task_id: &str, expiry: i64) -> RegisteredLocalBuild {
+        let key = (owner, task_id.to_owned());
+        let control = Arc::new(LocalPaperBuildControl::new(task_id.to_owned(), expiry));
+        self.0.lock().unwrap().insert(key.clone(), Arc::clone(&control));
+        RegisteredLocalBuild { registry: self.clone(), key, control }
+    }
+
+    fn control(&self, owner: i64, task_id: &str) -> Option<Arc<LocalPaperBuildControl>> {
+        self.0.lock().unwrap().get(&(owner, task_id.to_owned())).cloned()
+    }
 }
 
 fn task_key(owner: i64, task_id: &str) -> String {
@@ -190,6 +221,7 @@ async fn schedule_build(
         TASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let now = now_millis();
+    let expires_at_ms = subscriber_expiry(now);
     let initial = json!({
         "task_id": task_id,
         "owner_user_id": owner,
@@ -199,7 +231,7 @@ async fn schedule_build(
         "instance": routes.paper_build_instance,
         "created_at_ms": now,
         "updated_at_ms": now,
-        "expires_at_ms": subscriber_expiry(now),
+        "expires_at_ms": expires_at_ms,
         "detached": false,
         "receipt": Value::Null,
         "document_id": Value::Null,
@@ -212,10 +244,16 @@ async fn schedule_build(
         .map_err(|_| paper_task_storage_problem(method, path, request_id))?;
     let store = routes.store_arc();
     let task = task_id.clone();
-    std::thread::spawn(move || {
+    let local = matches!(&execution, BuildExecution::Local(_)).then(|| {
+        routes.local_paper_builds.register(owner, &task_id, expires_at_ms)
+    });
+    let worker = std::thread::Builder::new().spawn(move || {
         let result = match execution {
             BuildExecution::Overleaf(request) => port.run_paper_build(&request),
-            BuildExecution::Local(request) => port.run_local_paper_build(&request),
+            BuildExecution::Local(request) => {
+                let control = &local.as_ref().expect("local build registered").control;
+                port.run_local_paper_build(&request, control)
+            }
         };
         if let Err(error) = revise_task(store.as_ref(), owner, &task, |record| {
             if !matches!(record["status"].as_str(), Some("queued" | "running")) {
@@ -230,7 +268,11 @@ async fn schedule_build(
                     record["published"] = value["published"].clone();
                 }
                 Err(failure) => {
-                    record["status"] = json!("error");
+                    record["status"] = if failure.code == "paper_build_cancelled" {
+                        json!("aborted")
+                    } else {
+                        json!("error")
+                    };
                     record["error"] = json!(failure.detail);
                 }
             }
@@ -239,6 +281,25 @@ async fn schedule_build(
             eprintln!("Paper build task {task} could not settle: {}", error.code);
         }
     });
+    if let Err(error) = worker {
+        let store = routes.store_arc();
+        let task = task_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            revise_task(store.as_ref(), owner, &task, |record| {
+                record["status"] = json!("error");
+                record["error"] = json!(error.to_string());
+                true
+            })
+        }).await;
+        return Err(v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paper_runtime_unavailable",
+            "The paper compiler could not start",
+            path,
+            request_id,
+        ));
+    }
     Ok(json!({
         "task_id": task_id,
         "subscriber_id": subscriber_id,
@@ -861,14 +922,19 @@ pub(crate) async fn handle(
             let store = routes.store_arc();
             let instance = routes.paper_build_instance.clone();
             let updated_task = task_id.clone();
+            let local = routes.local_paper_builds.control(owner, &task_id);
             let result = tokio::task::spawn_blocking(move || {
-                revise_task(store.as_ref(), owner, &updated_task, |value| {
+                // Hold the local lease only across this subscriber edit. A
+                // final publication already in progress commits before it.
+                let mut lease = local.as_ref().map(|control| control.state.lock().unwrap());
+                let result = revise_task(store.as_ref(), owner, &updated_task, |value| {
                     if value["subscriber_id"] != subscriber || value["detached"] == true {
                         return false;
                     }
                     if renew {
                         if value["instance"] != instance
                             || !matches!(value["status"].as_str(), Some("queued" | "running"))
+                            || value["expires_at_ms"].as_i64().is_none_or(|expiry| expiry <= now_millis())
                         {
                             return false;
                         }
@@ -877,7 +943,30 @@ pub(crate) async fn handle(
                         value["detached"] = json!(true);
                     }
                     true
-                })
+                });
+                if let Some(lease) = &mut lease {
+                    // A lost write receipt can still leave the subscription
+                    // changed. Confirm it from the same owner-bound record.
+                    let recovered;
+                    let value = match &result {
+                        Ok(Some((value, _))) => Some(value),
+                        Err(_) => {
+                            recovered = store.query("record.get", &record_payload(owner, &updated_task)).ok();
+                            recovered.as_ref().and_then(|record| record.get("value"))
+                        }
+                        Ok(None) => None,
+                    };
+                    if let Some(value) = value.filter(|value| {
+                        value["instance"] == instance && value["owner_user_id"].as_i64() == Some(owner)
+                            && value["task_id"] == updated_task
+                    }) {
+                        if let Some(expiry) = value["expires_at_ms"].as_i64() {
+                            lease.expires_at_ms = expiry;
+                        }
+                        lease.detached |= value["detached"] == true;
+                    }
+                }
+                result
             })
             .await;
             Some(match result {

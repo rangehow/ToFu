@@ -299,6 +299,10 @@ stops calling tools, orphaning the process and its result). Direct relays
 execute no server tool, so they never reach a deferred lane. Specs:
 `tests/api/test_headless_no_saved_conversation.py`.
 
+The native v4 direct relay requires a successful upstream status and a provider
+terminal event. A refusal or truncated stream emits a JSON error event before
+the final `[DONE]` delimiter.
+
 Handoff decision record (owner decision 2026-11-03). Problem: keeping every
 command in the foreground let one command (a server started without
 detaching, an interactive program, a hung build) hold the request until its

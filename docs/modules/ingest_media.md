@@ -130,17 +130,19 @@ upload retention ownership.
 Library write receipts use fixed-width random suffixes so every accepted shelf
 ID fits the separate storage command-ID wire limit.
 
-**Podcast admission — Problem:** the HTTP adapter coordinated report checks,
-cache selection, index registration and worker submission itself; registering
-before task creation let orphan pruning erase the live dedup identity.
-**Decision:** `lib/paper/podcast_engine/service.py::start_podcast` owns that
-domain admission path and claims through `ProductionRuntime.claim_task`.
-Owner, paper, mode, language, effective voice and model identify live work;
-`force` bypasses completed cache only. Submission failure settles through the
-same TaskRuntime and remains retryable. Script/audio validation, publication
-and cancellation retain their existing worker/runtime owners.
-**Alternative rejected:** swapping two route statements leaves concurrent
-check/create races and keeps lifecycle policy in an HTTP adapter.
+**Native Podcast script admission.** A browser start reuses an exact saved
+variant or loads the caller's persisted report. Without an available speech
+route, the native handler can call a canonical loopback language model with
+explicit zero USD input and output prices. The existing task registry
+coalesces live requests for the same owner, tenant, paper, variant and model.
+A different model for the same active variant receives a conflict.
+Completed scripts pass the Rust structure, duration, source and figure
+checks. The selected authority must acknowledge the script-only row before
+polling reports completion. The same transcript is available after restarting
+the API process. With `force`, a model or validation failure leaves the
+existing saved script available. A restart of the API process
+can interrupt work before publication. Paid models and new audio production
+still require their execution and charging owners.
 
 **Podcast tab reads.** Status compiles the authenticated owner's available
 speech routes from the model-routing catalog. Saved podcasts use the exact

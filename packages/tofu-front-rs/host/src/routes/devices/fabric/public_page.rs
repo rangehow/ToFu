@@ -47,6 +47,37 @@ impl NativeRoutes {
         Ok(self.desktop_commands.read_public_page(provider.binding, page, provider.scope).await)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_shared_public_page(&self, owner: i64, page: &PublicPage) -> std::io::Result<Option<BoxBody>> {
+        let Some(provider) = self.select_public_web_provider(owner, "", None, page, true).await
+            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+        else {
+            return Ok(None);
+        };
+        if provider.stream {
+            return self.open_web_stream(owner, String::new(), provider, page).map(Some);
+        }
+        let Some(reply) = self.desktop_commands.read_public_page(provider.binding, page, provider.scope).await else {
+            return Ok(None);
+        };
+        let Some((head, body)) = reply.into_complete_body()? else {
+            return Ok(None);
+        };
+        let mut bytes = head.encode()?;
+        bytes.extend(body);
+        Ok(Some(crate::full_body(bytes::Bytes::from(bytes))))
+    }
+
+    #[cfg(unix)]
+    fn open_web_stream(
+        &self, owner: i64, tenant: String, provider: SelectedWebProvider, page: &PublicPage,
+    ) -> std::io::Result<BoxBody> {
+        let link = crate::routes::desktop_workspace::Link {
+            owner, tenant, node: provider.node.to_string(), credential: provider.credential,
+        };
+        self.workspace_bridge.open_public_page(self.desktop_commands.clone(), link, page, provider.scope)
+    }
+
     async fn select_public_web_provider(
         &self,
         owner: i64,
@@ -228,15 +259,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
     };
     #[cfg(unix)]
     if provider.stream {
-        let link = crate::routes::desktop_workspace::Link {
-            owner,
-            tenant,
-            node: provider.node.to_string(),
-            credential: provider.credential,
-        };
-        return match routes.workspace_bridge.open_public_page(
-            routes.desktop_commands.clone(), link, &page, provider.scope,
-        ) {
+        return match routes.open_web_stream(owner, tenant, provider, &page) {
             Ok(body) => Response::builder()
                 .status(StatusCode::OK)
                 .header(http::header::CACHE_CONTROL, "no-store")

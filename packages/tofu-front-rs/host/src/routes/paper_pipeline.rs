@@ -44,6 +44,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
+pub(super) mod podcast;
+
 const MAX_ARXIV_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PDF_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const ARXIV_API_BASE: &str = "https://export.arxiv.org/api/query";
@@ -58,6 +60,7 @@ pub(crate) struct PaperTaskRecord {
     tenant: String,
     report_language: Option<String>,
     report_stop: Option<PaperReportStopSignal>,
+    podcast_scope: Option<podcast::Scope>,
     pub(crate) paper_hash: String,
     pub(crate) status: String,
     pub(crate) progress: f64,
@@ -185,7 +188,9 @@ pub(crate) fn lookup_paper_report_task(
 pub(crate) fn abort_paper_task(owner_id: i64, task_id: &str) -> bool {
     let mut guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rec) = guard.get_mut(task_id) {
-        if rec.owner_user_id == owner_id {
+        if rec.owner_user_id == owner_id
+            && rec.podcast_scope.is_none()
+        {
             rec.aborted = true;
             rec.status = "aborted".to_owned();
             rec.updated_at = now_seconds();
@@ -197,9 +202,14 @@ pub(crate) fn abort_paper_task(owner_id: i64, task_id: &str) -> bool {
 
 fn register_task(rec: PaperTaskRecord) {
     let mut guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
+    insert_paper_task(&mut guard, rec);
+}
+
+fn insert_paper_task(guard: &mut HashMap<String, PaperTaskRecord>, rec: PaperTaskRecord) {
     if guard.len() > 512 {
         let mut keys: Vec<(String, f64)> = guard
             .iter()
+            .filter(|(_, task)| task.podcast_scope.is_none() || !task.is_live())
             .map(|(k, v)| (k.clone(), v.updated_at))
             .collect();
         keys.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -876,6 +886,7 @@ fn spawn_paper_background_task(
             .filter(|_| kind == "report")
             .map(str::to_owned),
         report_stop: stop.clone(),
+        podcast_scope: None,
         paper_hash: paper_hash.clone(),
         status: "running".to_owned(),
         progress: 0.05,
@@ -1931,66 +1942,9 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
-        "/api/v4/paper/podcast/start" => {
-            let Some(ctx) = principal else {
-                return Some(v4_unauthorized(method, path, request_id));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(v4_unauthorized(method, path, request_id));
-            };
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-            };
-            let paper_hash = obj
-                .get("paper_hash")
-                .or_else(|| obj.get("paper_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if paper_hash.is_empty() && text.is_empty() {
-                return Some(v4_bad_request(
-                    method,
-                    "paper_hash or text is required",
-                    path,
-                    request_id,
-                ));
-            }
-            let mode = obj
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("dialogue")
-                .to_owned();
-            let lang = obj
-                .get("lang")
-                .and_then(Value::as_str)
-                .unwrap_or("zh")
-                .to_owned();
-            let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
-            let task_id = spawn_paper_background_task(
-                routes,
-                owner_id,
-                tenant_id_str(Some(ctx)),
-                "podcast",
-                "paper_podcast",
-                paper_hash,
-                model,
-                "Write an engaging technical podcast script discussing the paper's key ideas.",
-                format!(
-                    "Mode: {mode}, Language: {lang}\n\nPaper:\n{}",
-                    text.chars().take(12_000).collect::<String>()
-                ),
-                json!({"mode": mode, "lang": lang}),
-            );
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({ "task_id": task_id, "status": "running" }),
-                request_id,
-            ))
-        }
+        "/api/v4/paper/podcast/start" => Some(
+            podcast::start(routes, method, path, headers, body, principal, request_id).await,
+        ),
         "/api/v4/paper/video/start" => {
             let Some(ctx) = principal else {
                 return Some(v4_unauthorized(method, path, request_id));

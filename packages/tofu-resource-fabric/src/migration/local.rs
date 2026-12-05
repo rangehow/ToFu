@@ -8,7 +8,7 @@ use crate::workspace_file::{validate_limit, FilePrefix, FileRead, HARD_READ_MAX_
 
 mod stream;
 mod mutation;
-pub use mutation::mutate_file;
+pub use mutation::{mutate_file, upload_file};
 use rustix::fs::{
     fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, AtFlags, Dir,
     FileType, Mode, OFlags,

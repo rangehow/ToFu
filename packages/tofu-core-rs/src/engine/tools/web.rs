@@ -597,12 +597,12 @@ fn decompress_body(
     Ok((raw, false))
 }
 
-fn single_http_roundtrip<S: Read + Write>(
+fn single_http_roundtrip<S: Read + Write, T>(
     mut stream: S,
     wire_request: &[u8],
-    max_body_bytes: usize,
     cancel: &CancelToken,
-) -> Result<(ResponseHeaders, Vec<u8>, bool), HttpFetchError> {
+    receive: &mut impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
+) -> Result<(ResponseHeaders, Option<T>), HttpFetchError> {
     if let Err(err) = stream.write_all(wire_request).and_then(|()| stream.flush()) {
         return Err(if cancel.is_cancelled() {
             HttpFetchError::Cancelled
@@ -618,8 +618,8 @@ fn single_http_roundtrip<S: Read + Write>(
             HttpFetchError::Network(format!("response header read failed: {err}"))
         }
     })?;
-    if matches!(headers.status, 301 | 302 | 303 | 307 | 308) && headers.location.is_some() {
-        return Ok((headers, Vec::new(), false));
+    if redirects(&headers) {
+        return Ok((headers, None));
     }
     let head = crate::engine::provider_wire::Http1ResponseHead {
         status: headers.status,
@@ -627,14 +627,13 @@ fn single_http_roundtrip<S: Read + Write>(
         content_length: headers.content_length,
         retry_after_secs: None,
     };
-    let body_reader = Http1BodyReader::new(reader, &head);
-    let (raw, body_trunc) = read_bounded_body(body_reader, max_body_bytes, cancel)?;
-    let (decoded, dec_trunc) = decompress_body(
-        raw,
-        &headers.content_encoding,
-        max_body_bytes.saturating_mul(4).max(max_body_bytes),
-    )?;
-    Ok((headers, decoded, body_trunc || dec_trunc))
+    let mut body = Http1BodyReader::new(reader, &head);
+    let result = receive(&headers, &mut body, false)?;
+    Ok((headers, Some(result)))
+}
+
+fn redirects(headers: &ResponseHeaders) -> bool {
+    matches!(headers.status, 301 | 302 | 303 | 307 | 308) && headers.location.is_some()
 }
 
 fn read_shared_public_page(
@@ -711,6 +710,43 @@ pub fn http_fetch(
     allow_private_override: bool,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, HttpFetchError> {
+    let (final_url, headers, (body, truncated)) = fetch_body(
+        config,
+        FetchRequest { method, url, extra_headers, body, allow_private_override, download: false },
+        cancel,
+        |headers, body, relay_truncated| {
+            if relay_truncated || headers.content_encoding.is_empty() {
+                let (bytes, truncated) = read_bounded_body(body, config.max_body_bytes, cancel)?;
+                return Ok((bytes, truncated || relay_truncated));
+            }
+            let (raw, body_truncated) = read_bounded_body(body, config.max_body_bytes, cancel)?;
+            let (decoded, decode_truncated) = decompress_body(
+                raw,
+                &headers.content_encoding,
+                config.max_body_bytes.saturating_mul(4).max(config.max_body_bytes),
+            )?;
+            Ok((decoded, body_truncated || decode_truncated))
+        },
+    )?;
+    Ok(HttpResponse { final_url, status: headers.status, content_type: headers.content_type, body, truncated })
+}
+
+struct FetchRequest<'a> {
+    method: &'a str,
+    url: &'a str,
+    extra_headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
+    allow_private_override: bool,
+    download: bool,
+}
+
+fn fetch_body<T>(
+    config: &WebToolConfig,
+    request: FetchRequest<'_>,
+    cancel: &CancelToken,
+    mut receive: impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
+) -> Result<(String, ResponseHeaders, T), HttpFetchError> {
+    let FetchRequest { method, url, extra_headers, body, allow_private_override, download } = request;
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
     }
@@ -746,7 +782,7 @@ pub fn http_fetch(
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
         let connection = connect_http_hop(&parsed, proxy.as_ref(), allow_private, config.timeout);
-        let (headers, resp_body, truncated) = match connection {
+        let (headers, response) = match connection {
             Ok(mut tcp) => {
                 let _ = tcp.set_read_timeout(Some(config.timeout));
                 let _ = tcp.set_write_timeout(Some(config.timeout));
@@ -767,10 +803,11 @@ pub fn http_fetch(
                 } else {
                     parsed.path.as_str()
                 };
+                let encoding = if download { "identity" } else { "gzip, deflate" };
                 let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
                 let _ = write!(
                     wire,
-                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n",
                     parsed.host_header()
                 );
                 for (k, v) in extra_headers {
@@ -799,7 +836,7 @@ pub fn http_fetch(
 
                 match parsed.scheme {
                     HttpScheme::Http => {
-                        single_http_roundtrip(tcp, &wire, config.max_body_bytes, cancel)?
+                        single_http_roundtrip(tcp, &wire, cancel, &mut receive)?
                     }
                     HttpScheme::Https => {
                         if proxy.is_some() {
@@ -814,17 +851,26 @@ pub fn http_fetch(
                                 HttpFetchError::Network(format!("TLS init failed: {err}"))
                             })?;
                         let tls_stream = rustls::StreamOwned::new(conn, tcp);
-                        single_http_roundtrip(tls_stream, &wire, config.max_body_bytes, cancel)?
+                        single_http_roundtrip(tls_stream, &wire, cancel, &mut receive)?
                     }
                 }
             }
             Err(failure @ HttpFetchError::Network(_))
                 if method == "GET" && extra_headers.is_empty() && body.is_none() =>
             {
-                let Some(response) = read_shared_public_page(config, &current_url, cancel)? else {
-                    return Err(failure);
-                };
-                response
+                if download {
+                    let Some(response) = receive_shared_download(config, &current_url, cancel, &mut receive)? else {
+                        return Err(failure);
+                    };
+                    response
+                } else {
+                    let Some((headers, body, truncated)) = read_shared_public_page(config, &current_url, cancel)? else {
+                        return Err(failure);
+                    };
+                    let result = if redirects(&headers) { None }
+                        else { Some(receive(&headers, &mut body.as_slice(), truncated)?) };
+                    (headers, result)
+                }
             }
             Err(error) => return Err(error),
         };
@@ -846,16 +892,77 @@ pub fn http_fetch(
             }
         }
 
-        return Ok(HttpResponse {
-            final_url: current_url,
-            status: headers.status,
-            content_type: headers.content_type,
-            body: resp_body,
-            truncated,
-        });
+        let body = response.ok_or_else(|| HttpFetchError::Network("response body missing".into()))?;
+        return Ok((current_url, headers, body));
     }
 
     Err(HttpFetchError::Network("redirect loop terminated".into()))
+}
+
+pub(super) fn download_to(
+    config: &WebToolConfig, url: &str, output: &mut impl Write, cancel: &CancelToken,
+) -> Result<(String, u64), HttpFetchError> {
+    let (url, _, count) = fetch_body(
+        config,
+        FetchRequest { method: "GET", url, extra_headers: &[], body: None, allow_private_override: false, download: true },
+        cancel,
+        |headers, body, truncated| {
+            if !(200..300).contains(&headers.status) || headers.status == 206 {
+                return Err(HttpFetchError::Network(format!("HTTP {} did not return a complete file", headers.status)));
+            }
+            if truncated || (!headers.content_encoding.is_empty() && !headers.content_encoding.eq_ignore_ascii_case("identity")) {
+                return Err(HttpFetchError::Network("The source did not deliver complete unencoded file bytes.".into()));
+            }
+            let count = io::copy(body, output).map_err(|error| {
+                if cancel.is_cancelled() { HttpFetchError::Cancelled }
+                else { HttpFetchError::Network(format!("file transfer failed: {error}")) }
+            })?;
+            if headers.status != 204 && !headers.chunked
+                && headers.content_length.is_some_and(|length| count != length)
+            {
+                return Err(HttpFetchError::Network("The file length did not match the source response.".into()));
+            }
+            Ok(count)
+        },
+    )?;
+    Ok((url, count))
+}
+
+fn receive_shared_download<T>(
+    config: &WebToolConfig,
+    url: &str,
+    cancel: &CancelToken,
+    receive: &mut impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
+) -> Result<Option<(ResponseHeaders, Option<T>)>, HttpFetchError> {
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::network::{public_page::PublicPage, relay_socket};
+        let (Some(endpoint), Some(page)) = (config.home_resources.as_ref(), PublicPage::parse(url)) else {
+            return Ok(None);
+        };
+        let Ok(stream) = relay_socket::connect(&endpoint.data_dir, config.timeout) else {
+            return Ok(None);
+        };
+        let cancel_stream = stream.try_clone().map_err(|e| HttpFetchError::Network(e.to_string()))?;
+        let _cancel = cancel.on_cancel(move || { let _ = cancel_stream.shutdown(Shutdown::Both); });
+        let reply = relay_socket::request_public_stream(stream, endpoint.owner, &page);
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+        let Some((head, mut body)) = reply.map_err(|error| HttpFetchError::Network(format!("shared file stream: {error}")))? else {
+            return Ok(None);
+        };
+        let headers = ResponseHeaders {
+            status: head.status, location: head.location, content_type: head.content_type,
+            content_encoding: String::new(), chunked: false, content_length: head.content_length,
+        };
+        let result = if redirects(&headers) { None } else {
+            Some(receive(&headers, &mut body, false)?)
+        };
+        Ok(Some((headers, result)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (config, url, cancel, receive); Ok(None) }
 }
 
 fn connect_http_hop(

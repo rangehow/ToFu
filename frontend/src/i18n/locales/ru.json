@@ -7149,6 +7149,7 @@
   "devicesPage.change.workspaceSource": "Исходный ресурс",
   "devicesPage.change.workspaceTarget": "Целевой ресурс",
   "devicesPage.change.workspaceBytes": "Объём проверенных данных",
+  "devicesPage.change.workspaceExecutionReview": "Команды можно будет выполнять в пределах существующих прав на запись для этого каталога.",
   "devicesPage.change.workspaceMoveId": "Подтверждение переноса",
   "devicesPage.change.workspaceMoveRegisterDestination": "При переключении привязки целевой каталог будет зарегистрирован с правами чтения и записи.",
   "devicesPage.change.workspaceMoveReview": "Привязка изменится после проверки копии. Исходные файлы сохранятся.",

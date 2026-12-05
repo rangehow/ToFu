@@ -27,11 +27,14 @@ mod draft;
 mod named_service;
 mod named_service_move;
 mod paired_workspace;
+mod workspace_execution;
 
 pub use draft::DraftRequest;
 pub use named_service::{named_service_offers, named_service_protocols, NamedServiceRequest};
 pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
 pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
+pub use workspace_execution::WorkspaceExecutionReview;
+use workspace_execution::enable_workspace_execution;
 
 const REGISTERED_WORKSPACE_ALIAS: &str = "files";
 
@@ -68,6 +71,11 @@ pub enum ChangeIntent {
         workspace_exec: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<NativeShare>,
+    },
+    EnableWorkspaceExecution {
+        workspace: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     MoveWorkspace {
         workspace_id: WorkspaceId,
@@ -175,6 +183,8 @@ pub struct ChangeRecord {
     pub workspace_move_review: Option<WorkspaceMoveReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_workspace_review: Option<PairedWorkspaceReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_execution_review: Option<WorkspaceExecutionReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_service_request: Option<NamedServiceRequest>,
     pub settlement: Settlement,
@@ -415,6 +425,7 @@ impl ChangeIntent {
                 Err("Colab allocations use the provider authority.".into())
             }
             Self::RegisterWorkspace { .. }
+            | Self::EnableWorkspaceExecution { .. }
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. } => {
                 Err("Workspace migration uses the workspace authority.".into())
@@ -629,6 +640,15 @@ impl ChangeIntent {
             Self::RollbackWorkspace { change_id } if valid_change_id(change_id) => {
                 return Ok(json!({"intent": self}));
             }
+            Self::EnableWorkspaceExecution { workspace, alias } => {
+                if workspace.trim().is_empty() {
+                    return Err("Choose a registered workspace.".into());
+                }
+                if let Some(alias) = alias {
+                    crate::ids::validate_alias(alias).map_err(|error| error.message)?;
+                }
+                return Ok(json!({"intent": self}));
+            }
             Self::RegisterWorkspace {
                 name,
                 workspace_root,
@@ -687,6 +707,7 @@ impl ChangeIntent {
             }
             Self::PrepareColab { .. }
             | Self::RegisterWorkspace { .. }
+            | Self::EnableWorkspaceExecution { .. }
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
@@ -1216,6 +1237,11 @@ impl<'a> WorkspaceRegistration<'a> {
         execution: bool,
         create_binding: bool,
     ) -> Result<Map<String, Value>, String> {
+        if execution {
+            if let Some((node, resource)) = self.existing_execution_resource(&config)? {
+                return enable_workspace_execution(config, node.as_str(), resource.as_str(), None);
+            }
+        }
         let mut root = json!({
             "resource_id": self.resource,
             "name": self.name,
@@ -1225,18 +1251,6 @@ impl<'a> WorkspaceRegistration<'a> {
         let (node, grant) = if let Some(share) = self.native {
             let mut roots: Vec<crate::registered::NativeRootRegistration> =
                 crate::registered::config_list(&config, "native_roots")?;
-            if execution
-                && roots.iter().any(|existing| {
-                    existing.node_id == share.node_id
-                        && existing.root.resource_id.as_ref() == Some(&share.root_id)
-                        && existing.root.path == self.root
-                        && existing.root.filesystem_id.as_deref()
-                            == Some(share.filesystem_id.as_str())
-                        && !existing.root.read_only
-                })
-            {
-                return enable_workspace_execution(config, share.node_id.as_str(), share.root_id.as_str());
-            }
             if roots.iter().any(|existing| {
                 existing.root.resource_id.as_ref() == Some(&share.root_id)
                     || (existing.node_id == share.node_id && existing.root.path == self.root)
@@ -1257,12 +1271,6 @@ impl<'a> WorkspaceRegistration<'a> {
             )
         } else {
             let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
-            if execution && roots.iter().any(|existing| {
-                existing["path"] == self.root && existing["resource_id"] == self.resource
-                    && existing.get("read_only").and_then(Value::as_bool) != Some(true)
-            }) {
-                return enable_workspace_execution(config, "home", &self.resource);
-            }
             if roots.iter().any(|existing| {
                 existing["path"] == self.root || existing["resource_id"] == self.resource
             }) {
@@ -1304,28 +1312,6 @@ impl<'a> WorkspaceRegistration<'a> {
         config.insert("grants".into(), json!(grants));
         Ok(config)
     }
-}
-
-fn enable_workspace_execution(
-    mut config: Map<String, Value>, node: &str, resource: &str,
-) -> Result<Map<String, Value>, String> {
-    let mut grants: Vec<crate::domain::Grant> = crate::registered::config_list(&config, "grants")?;
-    let write = crate::capability::capability(WORKSPACE_WRITE);
-    let execute = crate::capability::capability(crate::capability::WORKSPACE_EXEC);
-    let mut found = false;
-    for grant in &mut grants {
-        if grant.node_id.as_str() == node && grant.resource_id.as_str() == resource
-            && !grant.revoked && grant.capabilities.contains(&write)
-        {
-            grant.capabilities.insert(execute.clone());
-            found = true;
-        }
-    }
-    if !found {
-        return Err("Approve workspace write access before adding command execution.".into());
-    }
-    config.insert("grants".into(), json!(grants));
-    Ok(config)
 }
 
 fn verify_workspace_exec(execution: bool, write: bool) -> Result<(), String> {
@@ -1385,6 +1371,9 @@ impl ChangeRecord {
         });
         if let Some(review) = &self.paired_workspace_review {
             response["preview"]["node_name"] = json!(review.node_name);
+        }
+        if let Some(review) = &self.workspace_execution_review {
+            response["workspace_execution_review"] = review.view(&mut response["preview"])?;
         }
         if let Some(review) = &self.workspace_move_review {
             response["workspace_move_review"] = review.view();

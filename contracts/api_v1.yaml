@@ -39769,6 +39769,13 @@ paths:
                       workspace_write: {type: boolean, default: false}
                       workspace_exec: {type: boolean, default: false}
               - type: object
+                required: [operation, workspace]
+                additionalProperties: false
+                properties:
+                  operation: {const: enable_workspace_execution}
+                  workspace: {type: string, description: "Registered writable workspace name, ID, or binding address."}
+                  alias: {type: string, description: Required when the workspace has no unambiguous default binding.}
+              - type: object
                 required: [operation, workspace_id, target_resource_id]
                 additionalProperties: false
                 properties:
@@ -95782,6 +95789,17 @@ components:
         revision: {type: [integer, 'null']}
         preview: {type: object}
         can_confirm: {type: boolean}
+        workspace_execution_review:
+          type: object
+          additionalProperties: false
+          required: [node_id, path, addresses]
+          properties:
+            node_id: {type: string}
+            path: {type: string}
+            addresses:
+              type: array
+              items: {type: string}
+              description: Existing writable logical workspace bindings at the reviewed root.
         workspace_move_review:
           type: object
           additionalProperties: false

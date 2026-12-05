@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const PROCESS_ROLES: [&str; 3] = ["api", "worker", "scheduler"];
+const POSTGRES_DSN_FILE: &str = "/run/secrets/tofu/postgres-dsn";
 
 const FORBIDDEN_ENVIRONMENT: [&str; 12] = [
     "TOFU_DB_BACKEND",
@@ -29,7 +30,7 @@ const FIXED_ENVIRONMENT_VALUES: [(&str, &str); 6] = [
     ("MALLOC_ARENA_MAX", "8"),
     ("TOFU_DEPLOYMENT_MODE", "distributed"),
     ("TOFU_DISTRIBUTED_PREVIEW_MODE", "read-only"),
-    ("TOFU_POSTGRES_DSN_FILE", "/run/secrets/tofu/postgres-dsn"),
+    ("TOFU_POSTGRES_DSN_FILE", POSTGRES_DSN_FILE),
     ("TOFU_REDIS_URL_FILE", "/run/secrets/tofu/redis-url"),
     (
         "TOFU_STORAGE_CONNECTION_FILE",
@@ -170,6 +171,16 @@ fn pod_spec_for_document(document: &Map<String, Value>) -> Option<(String, &Map<
         }
         _ => None,
     }
+}
+
+fn postgres_job_command(document: &Map<String, Value>, action: &str) -> bool {
+    pod_spec_for_document(document).is_some_and(|(_, pod)| {
+        let containers = list(pod.get("containers"));
+        matches!(containers, [container] if command_matches(
+            list(container.get("command")),
+            &["tofu-sql-authority", action, "--dsn-file", POSTGRES_DSN_FILE],
+        ))
+    })
 }
 
 fn validate_deployment(role: &str, deployment: &Map<String, Value>, errors: &mut Vec<String>) {
@@ -508,6 +519,11 @@ pub fn validate_rendered_release(documents: &[Value]) -> Vec<String> {
             "migration Job requires a hard deadline",
             &mut errors,
         );
+        require(
+            postgres_job_command(jobs[0], "pg-migrate"),
+            "migration Job must use the mounted PostgreSQL DSN file",
+            &mut errors,
+        );
     }
 
     let cronjobs = by_kind.get("CronJob").map_or(&[][..], Vec::as_slice);
@@ -527,6 +543,11 @@ pub fn validate_rendered_release(documents: &[Value]) -> Vec<String> {
         require(
             is_int(job_spec.get("activeDeadlineSeconds")),
             "maintenance CronJob requires a hard deadline",
+            &mut errors,
+        );
+        require(
+            postgres_job_command(cronjobs[0], "pg-integrity-check"),
+            "maintenance CronJob must check the configured PostgreSQL authority",
             &mut errors,
         );
     }
@@ -723,7 +744,8 @@ mod tests {
                 "template": {"spec": {
                     "automountServiceAccountToken": false,
                     "securityContext": {"runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 10001},
-                    "containers": [{"name": "migrate", "image": img, "securityContext": rootless_sec()}]
+                    "containers": [{"name": "migrate", "image": img, "securityContext": rootless_sec(),
+                        "command": ["tofu-sql-authority", "pg-migrate", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]}]
                 }}
             }
         }));
@@ -737,7 +759,8 @@ mod tests {
                     "template": {"spec": {
                         "automountServiceAccountToken": false,
                         "securityContext": {"runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 10001},
-                        "containers": [{"name": "maint", "image": img, "securityContext": rootless_sec()}]
+                        "containers": [{"name": "maint", "image": img, "securityContext": rootless_sec(),
+                            "command": ["tofu-sql-authority", "pg-integrity-check", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]}]
                     }}
                 }}
             }
@@ -759,6 +782,24 @@ mod tests {
     fn valid_release_passes_with_zero_errors() {
         let errors = validate_rendered_release(&valid_release());
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn rejects_missing_migration_dsn_and_sqlite_maintenance() {
+        let mut release = valid_release();
+        let migration = release.iter_mut().find(|doc| doc["kind"] == "Job").unwrap();
+        migration["spec"]["template"]["spec"]["containers"][0]["command"] =
+            json!(["tofu-sql-authority", "pg-migrate"]);
+        let maintenance = release
+            .iter_mut()
+            .find(|doc| doc["kind"] == "CronJob")
+            .unwrap();
+        maintenance["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+            ["command"] = json!(["tofu-sql-authority", "integrity-check", "--root", "/app"]);
+        let errors = validate_rendered_release(&release);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("migration Job"), "{errors:?}");
+        assert!(errors[1].contains("maintenance CronJob"), "{errors:?}");
     }
 
     #[test]

@@ -397,6 +397,12 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
 
 ## Owners and entry points
 
+The distributed chart's pre-install and pre-upgrade Job runs
+`tofu-sql-authority pg-migrate` against the mounted PostgreSQL DSN file. Its
+integrity CronJob uses `pg-integrity-check` against the same secret file.
+The integrity command reads the PostgreSQL primary and data checksums status
+through one connection and fails if the server is unreachable or in recovery.
+
 | Concern | Owner |
 |---|---|
 | Client API, deadlines, supervision | `lib/storage/` |

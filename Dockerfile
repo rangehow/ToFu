@@ -6,22 +6,11 @@
 
 FROM rust:1.100.0-bookworm AS rust-builder
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && apt-get install -y --no-install-recommends make pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
-RUN cargo build --release --locked --features embedded-mimalloc \
-      --manifest-path packages/tofu-db/Cargo.toml \
-    && cargo build --release --locked \
-      --manifest-path packages/tofu-server/Cargo.toml \
-    && cargo build --release --locked \
-      --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host \
-    && cargo build --release --locked \
-      --manifest-path packages/tofu-sql-authority/Cargo.toml \
-    && cargo build --release --locked \
-      --manifest-path packages/tofu-tasks-runtime/Cargo.toml \
-      --bin tofu-tasks-runtime-cli \
-    && cargo build --release --locked -p tofu-cli -p tofu-manager
+RUN make build-native
 
 FROM node:22-bookworm AS frontend-builder
 RUN apt-get update \
@@ -59,6 +48,9 @@ COPY --from=rust-builder --chown=tofu:tofu \
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/packages/tofu-server/target/release/tofu-server \
     /app/packages/tofu-server/target/release/tofu-server
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/packages/tofu-core-rs/target/release/tofu-engine \
+    /app/packages/tofu-core-rs/target/release/tofu-engine
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/packages/tofu-mcp/target/release/tofu-mcp-host \
     /usr/local/bin/tofu-mcp-host
@@ -98,3 +90,4 @@ USER tofu:tofu
 # binaries are not bundled by this Rust-only image.
 FROM runtime-base AS worker
 USER tofu:tofu
+CMD ["bash", "/app/deploy/docker/start.sh"]

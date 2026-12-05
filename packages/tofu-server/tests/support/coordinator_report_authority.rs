@@ -294,6 +294,31 @@ fn verify(
         published,
     );
     assert_eq!(head(), second_head);
+    let write_head = |version, value: &Value, id| {
+        seed(
+            "record.put",
+            json!({
+                "namespace":coordinator_report::head_namespace(),"key":head_key,"expected_version":version,
+                "value":value,"user_id":1,
+            }),
+            id,
+        )
+    };
+    let mut impossible = second_head["value"].clone();
+    impossible["scope"]["bindingRevision"] = json!(8);
+    let inconsistent = write_head(3, &impossible, "report-inconsistent-attention");
+    let mut third = report.clone();
+    third.request.idempotency_key = "rolled-back-report".into();
+    assert_eq!(code(&third), "database_integrity");
+    assert_eq!(
+        turn(&third),
+        Value::Null,
+        "an invalid attention witness rolled back the staged append"
+    );
+    assert_eq!(head()["version"], inconsistent["version"]);
+    let restored = write_head(4, &second_head["value"], "report-restore-attention");
+    let second_head = head();
+    assert_eq!(second_head["version"], restored["version"]);
     // The envelope revision is authoritative even if an old projected field
     // still contains the previous value.
     put_binding(1, "report-binding-replaced");

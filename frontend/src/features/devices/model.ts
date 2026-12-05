@@ -525,6 +525,7 @@ export type ResourceChangeIntent =
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }
+  | { operation: 'enable_workspace_execution'; workspace: string; alias?: string }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
@@ -549,6 +550,7 @@ export interface ResourceChange {
     after: { id: string; target: { endpoint: string; readiness: string } };
   };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
+  workspace_execution_review?: { node_id: string; path: string; addresses: string[] };
   workspace_move_review?: {
     workspace_name: string;
     address: string;

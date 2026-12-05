@@ -946,8 +946,35 @@ impl StorageV2DurableStore {
     }
 
     fn record(&self, events: &[Value], terminal: Option<&Value>) -> Result<(), StoreError> {
+        self.record_with_sequences(events, terminal, false).map(|_| ())
+    }
+
+    fn record_structural_events(
+        &self,
+        events: &[Value],
+        include_sequences: bool,
+    ) -> Result<Option<Vec<u64>>, StoreError> {
+        if events.iter().any(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("done" | "error" | "aborted" | "tool_effect")
+            )
+        }) {
+            return Err(refused(
+                "Barrier events require their dedicated commit method",
+            ));
+        }
+        self.record_with_sequences(events, None, include_sequences)
+    }
+
+    fn record_with_sequences(
+        &self,
+        events: &[Value],
+        terminal: Option<&Value>,
+        include_sequences: bool,
+    ) -> Result<Option<Vec<u64>>, StoreError> {
         if events.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let operation = if events.len() == 1 {
             "turn.event.record"
@@ -994,8 +1021,20 @@ impl StorageV2DurableStore {
         if !applied {
             return Err(acknowledgement("Storage did not apply every engine event"));
         }
-        pending.remove(&id);
-        Ok(())
+        let payload = pending.remove(&id).expect("acknowledged prepared event payload");
+        if !include_sequences {
+            return Ok(None);
+        }
+        let sequence = |entry: &Value| {
+            entry["task_event"]["sequence"].as_u64().expect("prepared task sequence")
+        };
+        let applied_sequences = if events.len() == 1 {
+            vec![sequence(&payload)]
+        } else {
+            payload["entries"].as_array().expect("prepared event batch")
+                .iter().map(sequence).collect()
+        };
+        Ok(Some(applied_sequences))
     }
 }
 
@@ -1134,17 +1173,11 @@ impl DurableStore for StorageV2DurableStore {
     }
 
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
-        if events.iter().any(|event| {
-            matches!(
-                event["type"].as_str(),
-                Some("done" | "error" | "aborted" | "tool_effect")
-            )
-        }) {
-            return Err(refused(
-                "Barrier events require their dedicated commit method",
-            ));
-        }
-        self.record(events, None)
+        self.record_structural_events(events, false).map(|_| ())
+    }
+
+    fn record_event_sequences(&self, events: &[Value]) -> Result<Option<Vec<u64>>, StoreError> {
+        self.record_structural_events(events, true)
     }
 
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {

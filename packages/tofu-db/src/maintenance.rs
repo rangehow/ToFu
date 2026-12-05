@@ -3157,14 +3157,24 @@ mod tests {
     }
 
     fn put_overlay_record(database: &mut AuthorityDatabase, index: u32) {
+        put_overlay_records(database, [index]);
+    }
+
+    fn put_overlay_records(database: &mut AuthorityDatabase, indices: impl IntoIterator<Item = u32>) {
         let mut transaction = database.begin(7, 11).unwrap();
-        database
-            .entity_put(
-                &mut transaction,
-                EntityKey::new(7, 11, "records", &index.to_be_bytes()).unwrap(),
-                index.to_be_bytes().to_vec(),
-            )
-            .unwrap();
+        let mut room = database.entity_overlay_delta_room(&transaction);
+        for index in indices {
+            let bytes = index.to_be_bytes();
+            let key = EntityKey::new(7, 11, "records", &bytes).unwrap();
+            let write_bytes = crate::entity::overlay_write_bytes(key.encoded().len(), Some(bytes.len()));
+            if write_bytes > room {
+                database.commit(transaction).unwrap();
+                transaction = database.begin(7, 11).unwrap();
+                room = database.entity_overlay_delta_room(&transaction);
+            }
+            database.entity_put(&mut transaction, key, bytes.to_vec()).unwrap();
+            room -= write_bytes;
+        }
         database.commit(transaction).unwrap();
     }
 
@@ -3406,10 +3416,9 @@ mod tests {
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         database.set_write_overlay_for_test(true);
         // The largest backlog the commit path can hold without firing its
-        // own drain: one entry below the 12,000 scan trigger.
-        for index in 0..11_999_u32 {
-            put_overlay_record(&mut database, index);
-        }
+        // own drain: one entry below the 12,000 scan trigger. The backlog is
+        // the test input, so envelope-sized transactions establish it.
+        put_overlay_records(&mut database, 0..11_999);
         let database = Arc::new(Mutex::new(database));
         assert_eq!(overlay_entries(&database), 11_999);
         let trigger = database.lock().unwrap().entity_overlay_soft_trigger();

@@ -26,6 +26,7 @@ use tofu_resource_fabric::{
 pub(super) struct TaskSources {
     pub(super) tenant: Option<String>,
     pub(super) files: FileSources,
+    pub(super) tools: super::working_fact_tool_sources::ToolSources,
     claim: crate::engine::storage_v2::WorkerClaim,
     turn: String,
     attempt: String,
@@ -38,9 +39,11 @@ impl TaskSources {
         attempt: String,
         claim: crate::engine::storage_v2::WorkerClaim,
     ) -> Self {
+        let capacity = receipt_capacity();
         Self {
             tenant,
-            files: FileSources::new(),
+            files: FileSources::new(capacity),
+            tools: super::working_fact_tool_sources::ToolSources::new(capacity),
             claim,
             turn,
             attempt,
@@ -142,10 +145,10 @@ pub(super) struct FileSources {
 }
 
 impl FileSources {
-    pub(super) fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             bank: Mutex::new(Bank::default()),
-            capacity: receipt_capacity(),
+            capacity,
         }
     }
 

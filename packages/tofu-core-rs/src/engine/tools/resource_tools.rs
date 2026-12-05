@@ -824,7 +824,8 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_named_service", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "enable_workspace_execution", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_named_service", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "workspace":{"type":"string","description":"For enable_workspace_execution, supply the registered writable workspace name, ID, or tofu://workspace binding URI. This follows the current binding without requiring a host or path."},
             "paired_workspace":{
                 "type":"object",
                 "description":"Register a directory advertised by a paired node. Use this or the explicit registration fields.",
@@ -850,7 +851,7 @@ fn change_schema() -> Value {
                 "required":["workspace","destination_node"],"additionalProperties":false
             },
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
-            "alias":{"type":"string","description":"The binding to move when the workspace has several."},
+            "alias":{"type":"string","description":"The binding to move or enable for execution when a workspace has several and the target is not already specified."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
             "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move. share_named_service also accepts its tofu://service address."},
@@ -1071,6 +1072,13 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }
         }
     };
+    let empty_config = serde_json::Map::new();
+    let config = config["value"].as_object().unwrap_or(&empty_config);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    let workspace_execution_review = match intent.review_workspace_execution(config, now) {
+        Ok(review) => review,
+        Err(message) => return draft_error(&message),
+    };
     let record = ChangeRecord {
         owner: ctx.owner_user_id,
         id,
@@ -1079,6 +1087,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         intent,
         workspace_move_review,
         paired_workspace_review,
+        workspace_execution_review,
         named_service_request,
         settlement: Settlement::AwaitingConfirmation,
     };

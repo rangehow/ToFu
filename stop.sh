@@ -22,4 +22,4 @@ esac
 
 project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$project/scripts/native-lifecycle-cli.sh"
-exec_native_lifecycle "$project" stop --source legacy-stop.sh "$@"
+exec_native_lifecycle "$project" stop --ensure --require-approval --source legacy-stop.sh "$@"

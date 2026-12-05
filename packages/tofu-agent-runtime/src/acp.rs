@@ -88,6 +88,8 @@ struct Handshake {
     system_prompt: bool,
 }
 
+type CancelObserver = dyn Fn(CancelHandle) -> Box<dyn Send> + Send;
+
 pub struct AcpRuntime {
     binding: RuntimeBinding,
     process: Option<JsonLineProcess>,
@@ -97,7 +99,7 @@ pub struct AcpRuntime {
     models: Vec<RuntimeModel>,
     current_model: BTreeMap<String, String>,
     sequence: u64,
-    cancel_observer: Option<Box<dyn Fn(CancelHandle) -> Box<dyn Send> + Send>>,
+    cancel_observer: Option<Box<CancelObserver>>,
     cancel_registration: Option<Box<dyn Send>>,
 }
 
@@ -710,10 +712,12 @@ impl AcpRuntime {
         ) {
             Ok(result) => result,
             Err(RuntimeError::Cancelled) => {
-                let _ = process.notify(
-                    "session/cancel",
-                    Some(json!({"sessionId": session.external_session_id})),
-                );
+                if self.request_deadline.is_none() {
+                    let _ = process.notify(
+                        "session/cancel",
+                        Some(json!({"sessionId": session.external_session_id})),
+                    );
+                }
                 return Ok(cancelled_result(session, &turn_id));
             }
             Err(error) => return Err(error),

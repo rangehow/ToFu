@@ -66,7 +66,7 @@ test-native: test-api test-execution-host test-engine test-storage test-project 
 
 .PHONY: test-environment-runner
 
-test-environment-runner: ## Verify the native batch runner, process cleanup and output receipts
+test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
 	$(RUST_TEST) --manifest-path packages/tofu-environments/Cargo.toml
 
 test-unit: test ## Run the root workspace tests

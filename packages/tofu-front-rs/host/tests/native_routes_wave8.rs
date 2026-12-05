@@ -1332,6 +1332,51 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
 }
 
 #[tokio::test]
+async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
+    let tmp = new_temp_dir("direct-provider-errors");
+    let admin = make_principal(1, "direct-chat-key", &["chat"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    for (status, upstream_body, expected) in [
+        (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+            "Provider stream closed before its completion frame.",
+        ),
+        ("503 Service Unavailable", "temporarily unavailable", "Upstream provider returned HTTP 503"),
+    ] {
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = provider.local_addr().unwrap();
+        let response = tokio::spawn(async move {
+            let (mut socket, _) = provider.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let count = socket.read(&mut request).await.unwrap();
+            assert!(request[..count].starts_with(b"POST /chat/completions HTTP/1.1\r\n"));
+            let fixture = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{upstream_body}", upstream_body.len());
+            socket.write_all(fixture.as_bytes()).await.unwrap();
+        });
+        let store = Wave8MockStore::new();
+        store.set_mock_provider(&format!("http://{address}"));
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.0.join("data"));
+        let reply = routes.handle(&Method::POST, "/api/v4/chat/stream-direct", None, &headers,
+            Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}]}"#),
+            Some(&admin), "direct-provider-errors").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key("x-tofu-task-id"));
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(5),
+            http_body_util::BodyExt::collect(reply.into_body()))
+            .await.unwrap().unwrap().to_bytes();
+        let stream = String::from_utf8_lossy(&wire);
+        assert!(stream.contains(expected), "{status}: {stream}");
+        assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
+        assert!(!stream.contains("\"finish_reason\":\"stop\""), "{stream}");
+        response.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let tmp = new_temp_dir("llm");
     let mock_provider_addr = spawn_mock_external_http_server("Hello from mock provider!", None).await;

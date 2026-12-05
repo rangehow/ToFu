@@ -10,6 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod checkpoint;
+pub use checkpoint::prepare_integration_checkpoint;
+
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();
     let canonical = fs::canonicalize(path)

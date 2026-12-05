@@ -2,7 +2,9 @@
 
 use super::*;
 use std::path::Path;
-use tofu_project::git_lanes_engine::{integration_project_root, integration_writer};
+use tofu_project::git_lanes_engine::{
+    integration_project_root, integration_writer, prepare_integration_checkpoint,
+};
 
 pub(in crate::routes::project_workspace) async fn mutate(
     routes: &NativeRoutes,
@@ -18,6 +20,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         Err(response) => return *response,
     };
     let register = path == "/api/v4/project/integration/register";
+    let checkpoint = path == "/api/v4/project/integration/checkpoint";
     let fields: &[&str] = if register {
         &["path", "title", "workId", "workspacePath"]
     } else {
@@ -81,9 +84,14 @@ pub(in crate::routes::project_workspace) async fn mutate(
                 request_id,
             );
         }
+        if checkpoint {
+            return save_checkpoint(routes, context, existing, method, path, command, request_id)
+                .await;
+        }
         if existing["state"] != "discarded" {
             let mut payload = identity();
             payload.insert("now".into(), json!(now_seconds()));
+            payload.insert("workspace_witness".into(), existing);
             if let Err(error) = routes
                 .command("integration.workspace.discard", payload, command)
                 .await
@@ -171,4 +179,120 @@ pub(in crate::routes::project_workspace) async fn mutate(
 fn registration(row: &Value) -> Value {
     json!({"ok":true,"workId":row["task_id"],"workspacePath":row["workspace_path"],"baseSha":row["base_sha"],
         "state":row["state"],"managed":row["managed"] == true || row["managed"] == 1,"origin":row["origin"]})
+}
+
+async fn save_checkpoint(
+    routes: &NativeRoutes,
+    project: PathBuf,
+    row: Value,
+    method: &Method,
+    path: &str,
+    command: Option<String>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, ic_safe_task};
+    use tofu_project::error::ProjectError;
+
+    let work = row["task_id"].as_str().expect("owned work identity");
+    let safe_work = ic_safe_task(work);
+    let evidence = row.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        let scoped = evidence["origin"]
+            .get("_projectDispatchAdmission")
+            .is_some();
+        prepare_integration_checkpoint(&project, &evidence, &safe_work, |paths| {
+            if gcp_forbidden_checkpoint_paths(paths, scoped).is_empty() {
+                Ok(())
+            } else {
+                Err(ProjectError::value(
+                    "Checkpoint contains paths excluded by the integration policy",
+                ))
+            }
+        })
+    })
+    .await;
+    let pin = match capture {
+        Ok(Ok(pin)) => pin,
+        Ok(Err(ProjectError::WorkspaceBusy(detail))) => {
+            return crate::routes::v4_conflict(method, &detail, path, request_id)
+        }
+        Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
+        Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
+    };
+    let checkpoint = pin.checkpoint.clone();
+    let base = pin.base.clone();
+    let view = || {
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"ok":true,"workId":work,"checkpointSha":checkpoint,"baseSha":base,"state":"checkpointed"}),
+            request_id,
+        )
+    };
+    if row["checkpoint_sha"] == checkpoint
+        && row["base_sha"] == base
+        && row["state"] == "checkpointed"
+    {
+        return view();
+    }
+    let key = Map::from_iter([
+        ("user_id".into(), row["user_id"].clone()),
+        ("project_root".into(), row["project_root"].clone()),
+        ("task_id".into(), row["task_id"].clone()),
+    ]);
+    let mut payload = key.clone();
+    payload.extend(Map::from_iter([
+        ("checkpoint_sha".into(), json!(checkpoint)),
+        ("base_sha".into(), json!(base)),
+        ("now".into(), json!(now_seconds())),
+        ("workspace_witness".into(), row.clone()),
+    ]));
+    let saved = routes
+        .command("integration.workspace.save_checkpoint", payload, command)
+        .await;
+    if saved.as_ref().is_ok_and(|receipt| receipt["ok"] == true) {
+        return view();
+    }
+    let reread = routes.query("integration.workspace.get", key).await;
+    if let Ok(observed) = reread {
+        if observed["user_id"] == row["user_id"]
+            && observed["project_root"] == row["project_root"]
+            && observed["task_id"] == work
+            && observed["workspace_path"] == row["workspace_path"]
+        {
+            if observed["checkpoint_sha"] == checkpoint && observed["base_sha"] == base {
+                return view();
+            }
+            if saved
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.code == "database_conflict" && !error.retryable)
+            {
+                let confirmed = observed["checkpoint_sha"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                if !tokio::task::spawn_blocking(move || pin.reconcile(&confirmed))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    return v4_internal_error(
+                        method,
+                        "integration_checkpoint_reconcile_failed",
+                        path,
+                        request_id,
+                    );
+                }
+            }
+        }
+    }
+    match saved {
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        Ok(_) => v4_internal_error(
+            method,
+            "integration_checkpoint_receipt_invalid",
+            path,
+            request_id,
+        ),
+    }
 }

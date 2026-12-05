@@ -105,14 +105,15 @@ pub fn references_document(
                     }
             })
         });
-    document || projection
-        .get("images")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
+    document || [
+        ("images", "image", "imageDigest"),
+        ("videos", "video", "videoDigest"),
+    ].into_iter().any(|(field, kind, digest_field)| {
+        projection.get(field).and_then(Value::as_array).is_some_and(|entries| {
             entries.iter().any(|entry| {
-                entry["kind"] == "image"
-                    && entry["attachmentId"] == document_id
-                    && super::image_attachments::retained_image_digest(entry) == Some(digest)
+                entry["kind"] == kind && entry["attachmentId"] == document_id
+                    && retained_digest(entry, digest_field) == Some(digest)
             })
         })
+    })
 }

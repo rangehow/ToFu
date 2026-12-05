@@ -3,6 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 use tofu_contracts::image_attachments::ImageReference;
+use tofu_contracts::video_attachments::VideoReference;
 
 /// One tool call requested by the model, as the provider stream finished it.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +55,45 @@ impl MessageImage {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum MessageVideo {
+    Reference(VideoReference),
+    Verified(VerifiedVideo),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedVideo {
+    reference: VideoReference,
+    mime: String,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for MessageVideo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageVideo").field("reference", self.reference()).finish()
+    }
+}
+
+impl MessageVideo {
+    pub fn reference(&self) -> &VideoReference {
+        match self {
+            Self::Reference(reference) => reference,
+            Self::Verified(video) => &video.reference,
+        }
+    }
+
+    pub(super) fn verified(reference: VideoReference, mime: String, bytes: Vec<u8>) -> Self {
+        Self::Verified(VerifiedVideo { reference, mime, bytes: bytes.into() })
+    }
+
+    pub(super) fn inline_data(&self) -> Option<(&str, String)> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Verified(video) => Some((&video.mime, STANDARD.encode(&video.bytes))),
+        }
+    }
+}
+
 /// One message of the model-visible history. `content` is the text body;
 /// assistant tool calls and tool results carry their call identities.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +101,7 @@ pub struct Message {
     pub role: Role,
     pub content: String,
     pub images: Vec<MessageImage>,
+    pub videos: Vec<MessageVideo>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -90,6 +131,7 @@ impl Message {
             role,
             content: content.into(),
             images: Vec::new(),
+            videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -100,6 +142,7 @@ impl Message {
             role: Role::Tool,
             content: content.into(),
             images: Vec::new(),
+            videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
         }

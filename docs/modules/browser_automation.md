@@ -54,7 +54,7 @@ the rendered 16, 48 and 128 px PNGs.
 
 The extension bridge accepts one current protocol. Every poll declares a stable device ID, protocol version, capability set, profile, and authenticated owner. Commands, results, streams, leases, and grants are all addressed by owner plus device; “most recently seen globally” is never an authority seam.
 
-Authenticated source settings probe the connected owner's browser with
+Starting with extension 5.9.4, authenticated source settings probe the connected owner's browser with
 `cookie_presence`. The extension sends only matching cookie names and their
 domains, or domain presence when no names are configured. The bridge validates
 the selected device, checks read access before dispatch, and checks the domain

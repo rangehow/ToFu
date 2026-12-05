@@ -10,6 +10,7 @@ enum PaidEndpoint {
     ResearchProtocolDraft,
     DirectChat,
     AgentTools { anthropic: bool },
+    AgentText,
 }
 
 #[test]
@@ -52,9 +53,19 @@ fn tofudb_paid_headless_settles_anthropic_tool_rounds() {
     verify(false, PaidEndpoint::AgentTools { anthropic: true });
 }
 
+#[test]
+fn sqlite_paid_native_async_text_agent() {
+    verify(true, PaidEndpoint::AgentText);
+}
+
+#[test]
+fn tofudb_paid_native_async_text_agent() {
+    verify(false, PaidEndpoint::AgentText);
+}
+
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
-    let anthropic = matches!(endpoint, PaidEndpoint::AgentTools { anthropic: true });
+    let anthropic = matches!(endpoint, PaidEndpoint::AgentText | PaidEndpoint::AgentTools { anthropic: true });
     let directory = scratch(match (sqlite, endpoint) {
         (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
@@ -64,6 +75,8 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         (false, PaidEndpoint::AgentTools { anthropic: false }) => "tofudb-paid-headless-tools",
         (true, PaidEndpoint::AgentTools { anthropic: true }) => "sqlite-paid-anthropic-tools",
         (false, PaidEndpoint::AgentTools { anthropic: true }) => "tofudb-paid-anthropic-tools",
+        (true, PaidEndpoint::AgentText) => "sqlite-paid-anthropic-text",
+        (false, PaidEndpoint::AgentText) => "tofudb-paid-anthropic-text",
     });
     let owner = 2;
     let wallet = "research-protocol-wallet";
@@ -127,7 +140,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "owner_user_id":owner,"tenant_id":"","credential_id":"protocol-test-key","account_user_id":wallet,
             "name":"Protocol fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
             "scopes": match endpoint {
-                PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
+                PaidEndpoint::AgentText | PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
                 PaidEndpoint::DirectChat => json!(["chat"]),
                 PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
             },
@@ -164,6 +177,10 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     );
     if let PaidEndpoint::AgentTools { anthropic } = endpoint {
         verify_paid_headless_tools(directory, connection, provider, owner, wallet, token, &seed, Arc::clone(&client), routing, anthropic);
+        return;
+    }
+    if endpoint == PaidEndpoint::AgentText {
+        verify_paid_headless_text(directory, connection, provider, owner, wallet, token, &seed, &client);
         return;
     }
     if direct_chat {
@@ -938,6 +955,116 @@ fn anthropic_tool_round(round: u32, include_usage: bool) -> String {
         output.push_str(&format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
     }
     output
+}
+
+fn verify_paid_headless_text(
+    directory: PathBuf,
+    connection: Value,
+    provider: TcpListener,
+    owner: u64,
+    wallet: &str,
+    token: &str,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    client: &Arc<StorageV2Client>,
+) {
+    const TOPUP: i64 = 50000;
+    const HOLD: i64 = 16384 + 64 + 1;
+    const COST: i64 = 900 + 49 + 3 + 5;
+    seed("billing.wallet.apply", json!({"user_id":wallet,"kind":"topup","amount_micro":TOPUP,
+        "ref_type":"deposit","ref_id":"paid-headless-text-funds","ledger_id":"paid-headless-text-funds"}),
+        "paid-headless-text-funds");
+    let balance = || client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None)
+        .unwrap()["balance_micro"].as_i64().unwrap();
+    let start = || start_server_at_connection(directory.clone(), connection.clone(), |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api").env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", owner.to_string()).env("TOFU_RELAY_BILLING", "true");
+    });
+    let prefer = client.backend() == tofu_storage_client::StorageBackend::Sqlite;
+    let mut request = json!({"model":{"creator_id":"local","model_id":"protocol"},
+        "messages":[{"role":"user","content":"Write a handoff summary."}],"max_tokens":64});
+    if !prefer {
+        request["async"] = json!(true);
+    }
+    let request = request.to_string();
+    let async_header = if prefer { "Prefer: respond-async\r\n" } else { "" };
+    let send = |address: SocketAddr| {
+        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(socket, "POST /api/v4/agent/run HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: paid-text-async\r\n{async_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let server = start();
+    let start_response = send(server.address);
+    let accepted = json_response(&start_response, 202);
+    let task = accepted["data"]["task_id"].as_str().unwrap();
+
+    provider.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    let (socket, _) = loop {
+        match provider.accept() {
+            Ok(connection) => break connection,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                thread::sleep(Duration::from_millis(25)),
+            Err(error) => panic!("Missing settled model transport: {error}"),
+        }
+    };
+    socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut line = String::new();
+    socket.read_line(&mut line).unwrap();
+    assert!(line.starts_with("POST /v1/messages "), "{line}");
+    let mut length = None;
+    loop {
+        line.clear();
+        assert!(socket.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" { break; }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+    }
+    let mut bytes = vec![0; length.expect("provider request body length")];
+    socket.read_exact(&mut bytes).unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        (body["model"].as_str(), body["stream"].as_bool(), balance()),
+        (Some("protocol-wire"), Some(true), TOPUP - HOLD),
+        "The selected model must use metered transport with a prior hold",
+    );
+    assert!(body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty));
+    assert!(task.starts_with("agent_client_"), "Paid text was not admitted to the scoped Session: {start_response}");
+    let output = anthropic_tool_round(2, true);
+    write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
+    drop(socket);
+
+    let event_route = format!("/api/v4/tasks/{task}/events");
+    let read_events = |address| json_response(&request_with_token(address, "GET", &event_route, Some(token)), 200);
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    let settled = loop {
+        let response = read_events(server.address);
+        if response["data"]["done"] == true {
+            assert_eq!(response["data"]["status"], "done");
+            let event = response["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["type"] == "done").expect("paid text terminal event");
+            assert_eq!(event["taskId"], task);
+            assert_eq!(event["content"], "Handoff complete.");
+            break response;
+        }
+        assert!(Instant::now() < deadline, "Missing paid text terminal event: {response}");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(balance(), TOPUP - COST);
+    drop(server);
+    let reopened = start();
+    assert_eq!(read_events(reopened.address)["data"], settled["data"]);
+    let replay = send(reopened.address);
+    assert!(replay.contains("idempotency-replay: true"), "{replay}");
+    assert_eq!(json_response(&replay, 202)["data"], accepted["data"]);
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert_eq!(balance(), TOPUP - COST);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh" data-theme="tofu">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="topbar.trading">交易</title>
+  <!-- TOFU_TRADING_ASSETS -->
+</head>
+<body class="trading-replay-page">
+  <main class="trading-replay-shell" id="tradingReplay">
+    <a class="trading-replay-back" href="./" data-i18n="topbar.backToChat">返回对话</a>
+    <h1 data-i18n="topbar.trading">交易</h1>
+    <form id="tradingReplayQuery" class="trading-replay-query">
+      <label>
+        <span data-i18n="swarm.messagesRunId">运行 ID</span>
+        <input name="run" type="text" required autocomplete="off" spellcheck="false">
+      </label>
+      <label>
+        <span data-i18n="relayAdmin.colTime">时间</span>
+        <input name="date" type="date">
+      </label>
+      <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+    </form>
+    <p id="tradingReplayStatus" role="status"></p>
+    <section id="tradingReplayResult" class="trading-replay-result" hidden>
+      <h2 data-i18n="orch.ribbon.result">结果</h2>
+      <dl>
+        <dt data-i18n="relayAdmin.colBalance">余额</dt>
+        <dd id="tradingReplayCash"></dd>
+      </dl>
+      <details>
+        <summary class="ui-disclosure" data-i18n="projectCoordination.graph.details">详情</summary>
+        <pre id="tradingReplayReport"></pre>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

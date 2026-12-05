@@ -19,12 +19,12 @@ export function createTradingEndpoints(ports: EndpointPorts) {
   const _TRADING_BASE = '/api/v4/trading';
   const trading = {
     base: () => _resolve(_TRADING_BASE),
-    replayStatus: (runId: string) => request<TradingReplayStatus>(
-      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json'},
+    replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
+      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},
     ),
-    replayDay: (runId: string, date: string) => request<TradingReplayDay>(
+    replayDay: (runId: string, date: string, signal?: AbortSignal) => request<TradingReplayDay>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/days/${encodeURIComponent(date)}`,
-      {method: 'GET', parse: 'json'},
+      {method: 'GET', parse: 'json', signal},
     ),
     call: (path: string, opts: EndpointOptions = {}) => {
       return request<JsonObject>(_TRADING_BASE + path, {

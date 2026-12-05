@@ -2142,19 +2142,14 @@ impl SearchRuntime {
                 else {
                     return Ok((Vec::new(), Vec::new()));
                 };
-                let mut sources = futures_util::stream::FuturesUnordered::<
-                    BoxFuture<'_, Result<EngineRow, String>>,
-                >::new();
-                sources.push(Box::pin(self.search_journal_cellar(&issue)));
-                sources.push(Box::pin(self.search_journal_html(&issue)));
-                let mut errors = Vec::new();
-                while let Some(result) = sources.next().await {
-                    match result {
-                        Ok(row) => return Ok((vec![row], Vec::new())),
-                        Err(error) => errors.push(error),
-                    }
-                }
-                return Err(errors.join("; "));
+                let row = match self.search_journal_cellar(&issue).await {
+                    Ok(row) => row,
+                    Err(cellar) => self
+                        .search_journal_html(&issue)
+                        .await
+                        .map_err(|html| format!("{cellar}; {html}"))?,
+                };
+                return Ok((vec![row], Vec::new()));
             }
             "Wikipedia references" => {
                 return self.search_wikipedia_references(q, limit, freshness).await
@@ -2242,12 +2237,22 @@ impl SearchRuntime {
     }
 
     async fn search_journal_cellar(&self, issue: &JournalIssue) -> Result<EngineRow, String> {
+        let (identities, editions) = tokio::join!(
+            self.fetch_cellar_query(issue.cellar_identity_query()),
+            self.fetch_cellar_query(issue.cellar_editions_query()),
+        );
+        issue
+            .cellar_row(&identities?, &editions.unwrap_or_default())
+            .ok_or("Publications Office Cellar did not confirm the original edition".into())
+    }
+
+    async fn fetch_cellar_query(&self, query: String) -> Result<Vec<u8>, String> {
         let headers = [
             ("User-Agent".into(), DEFAULT_API_UA.into()),
             ("Accept".into(), "application/sparql-results+json".into()),
         ];
         let params = [
-            ("query".into(), issue.cellar_query()),
+            ("query".into(), query),
             ("format".into(), "application/sparql-results+json".into()),
         ];
         let response = self
@@ -2268,9 +2273,7 @@ impl SearchRuntime {
                 response.status
             ));
         }
-        issue
-            .cellar_row(&response.body)
-            .ok_or("Publications Office Cellar did not confirm the original edition".into())
+        Ok(response.body)
     }
 
     async fn search_journal_html(&self, issue: &JournalIssue) -> Result<EngineRow, String> {
@@ -3150,11 +3153,20 @@ mod tests {
                 request: reqwest::Request,
             ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>> {
                 Box::pin(async move {
-                    let path = match request.url().host_str() {
-                        Some("eur-lex.europa.eu") => "/eur-lex",
-                        Some("publications.europa.eu") => "/cellar",
-                        _ => return std::future::pending().await,
-                    };
+                    let path =
+                        match request.url().host_str() {
+                            Some("eur-lex.europa.eu") => "/eur-lex",
+                            Some("publications.europa.eu") => {
+                                if request.url().query_pairs().any(|(key, value)| {
+                                    key == "query" && value.contains("?type ?item")
+                                }) {
+                                    "/editions"
+                                } else {
+                                    "/identities"
+                                }
+                            }
+                            _ => return std::future::pending().await,
+                        };
                     self.client
                         .get(format!("{}{path}", self.endpoint))
                         .send()
@@ -3164,15 +3176,24 @@ mod tests {
             }
         }
 
-        let endpoint = spawn_mock_http(|request| {
+        let html_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let html_calls = html_requests.clone();
+        let endpoint = spawn_mock_http(move |request| {
             if request.starts_with("GET /eur-lex ") {
+                html_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".into();
             }
-            let body = r#"{"results":{"bindings":[{
-                "eli":{"value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"},
-                "title":{"value":"Regulation (EU) 2024/1689"},
-                "item":{"value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
-            }]}}"#;
+            let body = if request.starts_with("GET /editions ") {
+                r#"{"results":{"bindings":[{
+                    "type":{"value":"xhtml"},
+                    "item":{"value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
+                }]}}"#
+            } else {
+                r#"{"results":{"bindings":[{
+                    "work":{"value":"http://publications.europa.eu/resource/cellar/record"},
+                    "eli":{"value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"}
+                }]}}"#
+            };
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -3207,6 +3228,7 @@ mod tests {
         assert!(result
             .formatted
             .contains("https://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"));
+        assert_eq!(html_requests.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

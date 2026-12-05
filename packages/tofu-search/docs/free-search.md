@@ -75,9 +75,10 @@ requested original edition. The result carries the publisher's title and
 canonical link, plus the published HTML URL for the article-level read.
 The EUR-Lex view reads through the end of its HTML head. A verified
 record can finish a single-publisher query while other engines are pending.
-The Publications Office Cellar catalogue can confirm the same original
-record by Official Journal identifier and return its English XHTML item.
-Search can finish with the first confirmed record from either source.
+The Publications Office Cellar catalogue resolves the Official Journal
+identifier and supplies the English XHTML item. The catalogue identity and
+format lookups run in parallel. The XHTML item must belong to the confirmed
+work. Search uses the EUR-Lex view when Cellar cannot confirm the record.
 [Publications Office Cellar](https://op.europa.eu/en/web/cellar/the-official-journal-act-by-act)
 [EUR-Lex permanent links](https://eur-lex.europa.eu/content/help/data-reuse/linking.html)
 

@@ -1413,6 +1413,91 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
+        use std::io::Read;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use tofu_resource_fabric::{
+            migration::open_workspace_directory,
+            network::relay_socket::{socket_address, HomeWorkspaceCommand, WORKSPACE_EXEC_FRAME},
+            workspace_execution::WorkspaceExecRequest,
+        };
+
+        let home = temp_workspace("home-workspace-command");
+        let root = home.join("approved");
+        let held = home.join("opened");
+        let outside = home.join("outside");
+        let default = home.join("default");
+        for directory in [&root, &outside, &default] {
+            fs::create_dir(directory).unwrap();
+        }
+        let lock_path = home.join("binding.lock");
+        fs::File::create(&lock_path).unwrap();
+        let relay = UnixListener::bind_addr(&socket_address(&home).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(default.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: home.clone(), owner: 7 });
+        let cancel = CancelToken::new();
+        let peer_root = root.clone();
+        let peer_held = held.clone();
+        let peer_lock = lock_path.clone();
+        let peer_outside = outside.clone();
+        let peer = thread::spawn(move || {
+            for (runtime, move_directory) in [("absent-fixture-toolchain", false), ("git", true)] {
+                let (stream, _) = relay.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream_ref = &stream;
+                let mut prefix = [0; 10];
+                stream_ref.read_exact(&mut prefix).unwrap();
+                assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+                let mut frame = vec![0; usize::from(u16::from_be_bytes(prefix[8..].try_into().unwrap()))];
+                stream_ref.read_exact(&mut frame).unwrap();
+                assert_eq!(frame[0], WORKSPACE_EXEC_FRAME);
+                let request: WorkspaceExecRequest = serde_json::from_slice(&frame[1..]).unwrap();
+                assert!(request.home_only);
+                assert!(request.runtimes.contains(runtime));
+                assert_eq!(request.selection.unwrap().workspace, "Home project");
+                let directory = open_workspace_directory(&peer_root, "").unwrap();
+                let lease = fs::File::options().read(true).write(true).open(&peer_lock).unwrap();
+                lease.try_lock_shared().unwrap();
+                if move_directory {
+                    fs::rename(&peer_root, &peer_held).unwrap();
+                    symlink(&peer_outside, &peer_root).unwrap();
+                }
+                HomeWorkspaceCommand::new(directory, lease.into()).send(stream).unwrap();
+            }
+        });
+
+        let call = |runtime: &str, command: &str| ToolCall {
+            id: "home-workspace".into(), name: "run_command".into(),
+            arguments: json!({"workspace":"Home project","runtimes":[runtime],"command":command,
+                "env":{"RESOURCE_TEST_VALUE":"bound"},"timeout_seconds":15}).to_string(),
+        };
+        let result = port.run(&call("absent-fixture-toolchain", "touch should-not-run"), &cancel);
+        assert!(matches!(result, ToolRun::RefusedBeforeEntry { reason } if reason.contains("absent-fixture-toolchain")));
+        assert!(!root.join("should-not-run").exists());
+        let runner_cancel = cancel.clone();
+        let runner = thread::spawn(move || port.run(&call("git",
+            "printf '%s' \"$RESOURCE_TEST_VALUE\" > value; ls -l /proc/$$/fd > descriptors; touch ready; while test ! -e release; do sleep 0.02; done; touch expected-stop",
+        ), &runner_cancel));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !held.join("ready").exists() && !runner.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(held.join("value")).unwrap(), b"bound");
+        assert!(fs::read_to_string(held.join("descriptors")).unwrap().contains("binding.lock"));
+        assert!(!outside.join("value").exists());
+        assert!(!default.join("value").exists());
+        let lock = fs::File::options().read(true).write(true).open(lock_path).unwrap();
+        assert!(lock.try_lock().is_err(), "The running command lost its migration lease.");
+        cancel.cancel("user_stop");
+        assert!(matches!(runner.join().unwrap(), ToolRun::Cancelled { entered: true }));
+        lock.try_lock().unwrap();
+        assert!(!held.join("expected-stop").exists());
+        peer.join().unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn stopping_a_registered_command_waits_for_the_nodes_receipt() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;

@@ -1837,6 +1837,67 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
     assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
     let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
     eprintln!("Settled Home workspace registration: {bytes} JSON bytes");
+    drop(records);
+
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::{network::relay_socket::WorkspaceDispatch, workspace_execution::WorkspaceExecReply};
+        let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
+            pid == std::process::id()
+        }).unwrap();
+        assert!(matches!(request_home_workspace_fixture(&data, "Project", None).await,
+            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })));
+        // Reuse the same registered root and owner grant to add execution.
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
+        let (status, upgrade) = resource_change_request(&routes, Method::POST, collection, &author,
+            json!({"operation":"register_workspace","name":"Project","workspace_root":root,
+                "workspace_write":true,"workspace_exec":true})).await;
+        assert_eq!(status, StatusCode::CREATED, "{upgrade}");
+        assert_eq!(upgrade["data"]["preview"]["workspace_id"], preview["workspace_id"]);
+        let confirm = format!("{collection}/{}/confirm", upgrade["data"]["id"].as_str().unwrap());
+        let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let subdirectory = root.join("subdirectory");
+        std::fs::create_dir(&subdirectory).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
+        assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
+            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })));
+        let WorkspaceDispatch::Local(command) =
+            request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
+        else { panic!("The Home did not hand the approved directory to the runner."); };
+        assert_eq!(command.directory_path().canonicalize().unwrap(), subdirectory);
+        let records = store.records.lock().unwrap();
+        let config = &records[&("resource_fabric_config".into(), "1".into())].0;
+        assert_eq!(config["home_roots"].as_array().unwrap().len(), 1);
+        assert_eq!(config["workspaces"].as_array().unwrap().len(), 1);
+        assert!(config["grants"][0]["capabilities"].as_array().unwrap().contains(&json!("workspace.exec")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn request_home_workspace_fixture(
+    data: &std::path::Path, workspace: &str, cwd: Option<&str>,
+) -> tofu_resource_fabric::network::relay_socket::WorkspaceDispatch {
+    use tofu_resource_fabric::{
+        network::relay_socket,
+        workspace::WorkspaceSelector,
+        workspace_execution::WorkspaceExecRequest,
+    };
+    let data = data.to_path_buf();
+    let request = WorkspaceExecRequest {
+        uri: String::new(),
+        selection: Some(WorkspaceSelector { workspace: workspace.into(), path: cwd.map(str::to_owned) }),
+        runtimes: Default::default(),
+        command: "pwd".into(),
+        timeout_seconds: Some(15.0),
+        home_only: true,
+        services: Default::default(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut control = relay_socket::connect(&data, std::time::Duration::from_secs(15)).unwrap();
+        relay_socket::send_workspace_exec(&mut control, 1, &request).unwrap();
+        relay_socket::receive_workspace_dispatch(control).unwrap()
+    }).await.unwrap()
 }
 
 #[tokio::test]
@@ -2274,6 +2335,12 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         ]}]
     });
     let destination_name = if ssh.is_some() { "SSH fixture" } else { "Tofu Home" };
+    #[cfg(target_os = "linux")]
+    if home_target {
+        for grant in config["grants"].as_array_mut().unwrap() {
+            grant["capabilities"].as_array_mut().unwrap().push(json!("workspace.exec"));
+        }
+    }
     if let Some(access) = ssh {
         assert_eq!(access.host, "127.0.0.1");
         let node = tofu_resource_fabric::NodeId::parse("ssh-fixture").unwrap();
@@ -2309,6 +2376,22 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
     let confirm = format!("{collection}/{id}/confirm");
     assert!(!target.join("payload.bin").exists());
     assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    #[cfg(target_os = "linux")]
+    let _workspace_relay = tofu_front_host::resource_egress::Listener::bind(
+        &data, 1, NativeRoutes::with_store(store.clone()).with_data_dir(&data),
+        |pid| pid == std::process::id(),
+    ).unwrap();
+    #[cfg(target_os = "linux")]
+    if home_target {
+        use tofu_resource_fabric::network::relay_socket::WorkspaceDispatch;
+        let WorkspaceDispatch::Local(running) = request_home_workspace_fixture(&data, "Sample project", None).await
+        else { panic!("The Home did not lease the active workspace."); };
+        assert_eq!(running.directory_path().canonicalize().unwrap(), source);
+        let (status, refusal) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert!(!target.join("payload.bin").exists());
+        drop(running);
+    }
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
     let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{receipt}");
@@ -2328,14 +2411,18 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
     assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "target");
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
     #[cfg(target_os = "linux")]
+    if home_target {
+        use tofu_resource_fabric::network::relay_socket::WorkspaceDispatch;
+        let WorkspaceDispatch::Local(moved) = request_home_workspace_fixture(&data, "Sample project", None).await
+        else { panic!("The workspace name stopped resolving after migration."); };
+        assert_eq!(moved.directory_path().canonicalize().unwrap(), target);
+    }
+    #[cfg(target_os = "linux")]
     {
         use tofu_resource_fabric::{
             network::relay_socket,
             workspace_file::WorkspaceFileRequest,
         };
-        let _listener = tofu_front_host::resource_egress::Listener::bind(
-            &data, 1, Arc::clone(&routes), |pid| pid == std::process::id(),
-        ).unwrap();
         let dir = data.clone();
         std::fs::remove_file(source.join("payload.bin")).unwrap();
         assert_eq!(

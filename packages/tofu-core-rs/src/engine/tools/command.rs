@@ -647,10 +647,25 @@ fn execute_prepared_command_with_background(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let workspace_lease = services.as_ref().and_then(|lease| lease.workspace.as_ref())
+            .map(|workspace| workspace.lease_raw_fd());
         // SAFETY: `apply_child_work_process_isolation` performs only
-        // async-signal-safe raw syscalls (`setsid`, `open`/`write`/`close`, `setpriority`).
+        // async-signal-safe syscalls, as does setting the selected flock fd's
+        // flags. The runner owns the descriptor throughout spawn.
         unsafe {
-            cmd.pre_exec(apply_child_work_process_isolation);
+            cmd.pre_exec(move || {
+                apply_child_work_process_isolation()?;
+                #[cfg(target_os = "linux")]
+                if let Some(lease) = workspace_lease {
+                    // The shell can outlive a failed runner. Its inherited
+                    // reference keeps cutover fenced in that interval.
+                    if libc::fcntl(lease, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
     }
 

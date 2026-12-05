@@ -31,6 +31,11 @@ impl HomeWorkspaceCommand {
         format!("/proc/{}/fd/{}", std::process::id(), self.directory.as_raw_fd()).into()
     }
 
+    /// Exposed only to the selected runner so its child can retain the flock.
+    pub fn lease_raw_fd(&self) -> std::os::fd::RawFd {
+        self.lease.as_raw_fd()
+    }
+
     pub fn send(&self, stream: impl AsFd) -> io::Result<()> {
         use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
         use std::{io::IoSlice, mem::MaybeUninit};
@@ -493,4 +498,33 @@ fn send(stream: &mut UnixStream, owner: u64, payload: &[u8]) -> io::Result<()> {
     stream.write_all(&owner.to_be_bytes())?;
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(payload)
+}
+
+#[cfg(test)]
+mod workspace_dispatch_tests {
+    use super::*;
+    use rustix::fs::{flock, FlockOperation};
+
+    #[test]
+    fn a_transferred_workspace_lease_survives_the_home_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lease = file.reopen().unwrap();
+        let competitor = file.reopen().unwrap();
+        flock(&lease, FlockOperation::NonBlockingLockShared).unwrap();
+        let directory = crate::migration::open_workspace_directory(root.path(), "").unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        HomeWorkspaceCommand::new(directory, lease.into()).send(&sender).unwrap();
+        drop(sender);
+        let WorkspaceDispatch::Local(command) = receive_workspace_dispatch(receiver).unwrap() else {
+            panic!("The runner received a remote reply.");
+        };
+        assert_eq!(command.directory_path().canonicalize().unwrap(), root.path());
+        assert_eq!(
+            flock(&competitor, FlockOperation::NonBlockingLockExclusive).unwrap_err(),
+            rustix::io::Errno::WOULDBLOCK,
+        );
+        drop(command);
+        flock(&competitor, FlockOperation::NonBlockingLockExclusive).unwrap();
+    }
 }

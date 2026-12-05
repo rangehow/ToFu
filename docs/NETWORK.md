@@ -87,8 +87,10 @@ On Linux Home, the native public page reader can use the Resource Fabric
 route authority after a DNS or TCP failure. It dispatches one credential-free
 GET to a connected provider with a bidirectionally authorized page or site
 scope. Site scope binds the scheme, host, and port. Each redirect re-enters
-destination admission, and an HTTP response terminates route fallback. The provider uses its existing outbound proxy policy. See
-[Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
+destination admission, and an HTTP response terminates route fallback. The
+provider uses its existing outbound proxy policy. Paired-node clients can also
+borrow an explicitly shared route from their Home after a DNS or TCP failure.
+See [Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers
 and reads SSE incrementally from the owning async runtime. Cancellation drops

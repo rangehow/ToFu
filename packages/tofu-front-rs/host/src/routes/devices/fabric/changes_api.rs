@@ -405,6 +405,7 @@ pub(in crate::routes::devices) async fn confirm(
                     existing,
                     endpoint,
                     scope,
+                    record.intent.shares_with_paired_nodes(),
                 ).await {
                     Ok(result) => result,
                     Err(error) => return storage(error),

@@ -7155,6 +7155,7 @@
   "devicesPage.change.sharePublicSite": "共享公开站点",
   "devicesPage.change.revokePublicSite": "撤销公开站点共享",
   "devicesPage.change.publicSiteUrl": "站点来源",
+  "devicesPage.change.shareWithPairedNodes": "当前和以后与此 Home 配对的节点都可使用这条共享出口。",
   "devicesPage.change.sharePublicSiteReview": "Home 可以通过已共享此站点的在线配对节点读取同一协议、主机和端口下的公开网页。",
   "devicesPage.change.revokePublicSiteReview": "撤销通过配对节点访问此站点来源的授权。",
   "devicesPage.change.sharePublicPage": "共享公开网页",

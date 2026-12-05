@@ -229,6 +229,22 @@ connected eligible nodes that already offer that scope. Reading a page
 then needs only its URL. The resource center shows the site origin and
 current evidence in the network view.
 
+A share can also authorize this Home's paired nodes. In chat, ask to share
+the site or page with the paired network. The confirmation shows that current
+and future pairings may use the route. Existing Home-only shares require a
+new approval to extend their audience. A paired node can then run
+`tofu node fetch <URL>`. It tries its ordinary connection and consults the
+selected Home after a DNS or TCP failure. A single saved pairing is selected
+automatically. With several pairings, use `--home <attachment ID or name>`.
+The command returns redirect responses to its caller for a new destination
+decision. Clients that need the response status, location, and
+truncation state can use `--json`.
+
+The Home accepts the request only from the active pairing's credential.
+The placement check uses the requesting node as consumer and applies current
+reachability denials and the owner grant. The serving node performs one
+outbound request using its own network policy. This completes the single hop.
+
 The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or
 `tofu node config unshare-page <URL>`. Page and site grants settle

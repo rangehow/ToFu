@@ -7155,6 +7155,7 @@
   "devicesPage.change.sharePublicSite": "公開サイトを共有",
   "devicesPage.change.revokePublicSite": "公開サイトへのペアリング経由のアクセスを取り消す",
   "devicesPage.change.publicSiteUrl": "サイトのオリジン",
+  "devicesPage.change.shareWithPairedNodes": "この Home に現在ペアリングされているノードと、今後ペアリングされるノードがこの共有経路を利用できます。",
   "devicesPage.change.sharePublicSiteReview": "Homeは、このサイトを共有する接続済みのペアリングノードを通じて、同じスキーム、ホスト、ポートの公開ページを読み取れます。",
   "devicesPage.change.revokePublicSiteReview": "このサイトのオリジンに対するペアリングノード経由のアクセス許可を取り消します。",
   "devicesPage.change.sharePublicPage": "公開ページを共有",

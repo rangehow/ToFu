@@ -97,17 +97,11 @@ inbound channel binding of its own. The old tool description said "send a
 concise message to the human", so a Coordinator could assume the owner's
 messaging app received reports that stayed in Tofu.
 
-Decision: the tool contract states the boundary explicitly. The report Turn
-and its unread pointer are its only direct delivery; the tool never sends to a
-messaging platform. Publication additionally relays one nonhuman notice to the
-owner's Global Router (`lib/router/relay.py`,
-[ROUTER.md](ROUTER.md) R3); for that notice, the Router alone decides whether
-and where the owner hears about it. A Coordinator puts the owner-facing outcome in the report
-itself and never assumes a chat received it. A lead that must put text in a
-messaging chat uses its existing `channel_send` authority (ROUTER.md R9): it
-admits only the owner's own command chat (`owner_chat_only` otherwise), so
-messages to anyone else stay the Global Router's. That path is explicit per
-call; `report_to_user` never invokes it.
+The Coordinator's report Turn and unread pointer deliver directly in Tofu.
+The relay contract assigns notification decisions to the owner's Global Router.
+Native text reporting currently completes delivery inside Tofu. The Router
+notice relay remains pending migration. An explicit message to the owner's
+command chat uses the channel authority described in R9. [Router policy](ROUTER.md)
 
 Alternatives rejected: binding each Coordinator to its own channel thread
 (doubles channel ownership and approval surfaces and would let a project post
@@ -4794,17 +4788,21 @@ derived "needs your attention" list of review/dependency/delivery items. It
 turned the Coordinator's internal queue into human chores, and it offered no
 action the human could take.
 
-`coordinator_reports.py` first retains an immutable publication intent, then
-uses a stable canonical Turn command, updates one latest-report/read pointer,
-and retires the transient intent. The existing project startup recovery pages
-through pending intents; it never invokes a model or creates a task. Lost
-acknowledgements, concurrent identical sends and restarts reuse the same Turn.
-A changed request under an existing key is rejected without poisoning later
-original retries. Older retries cannot replace newer attention or rearm read
-messages. Owner, project, Coordinator identity and binding revision are checked;
-replacement withdraws pending transport while preserving old conversation history.
-Reports can be ingested during the ordinary Coordinator attempt without replacing
-that attempt or preventing its settlement.
+The browser submits a human main-lane Turn through the owned conversation
+endpoint. For a bound Coordinator it records the project path, owner,
+conversation and binding version in private execution config. The storage
+transaction rechecks the current binding before it admits the Turn. The
+resident uses the managed conversation workspace and exposes text reporting
+when the selected authority supports publication.
+
+`project.coordinator.report.publish` verifies that private scope, the live
+main-lane Attempt, the Worker claim and the current project binding. SQLite
+and TofuDB append the canonical assistant Turn and advance the latest attention
+pointer in one transaction. The report identity survives duplicate delivery
+and Worker replacement. Changed content under the same identity conflicts.
+Older reports preserve newer attention and an acknowledged read watermark.
+Publication leaves the invoking Attempt in place so it can settle normally.
+Report file and task arguments remain pending migration.
 
 The attention head is a projection, not an independent transcript. If its Turn
 has been deleted, reads return empty attention after rechecking the binding;

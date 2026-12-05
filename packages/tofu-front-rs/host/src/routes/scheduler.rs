@@ -26,7 +26,7 @@ use crate::routes::{
     civil_from_unix_secs, local_iso_now, local_now, percent_decode_segment, query_param,
     random_hex, require_owner_id, unix_secs_from_civil, v4_bad_request,
     v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
+    v4_problem, v4_problem_with_code, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
     RouteStorageError,
 };
 use crate::BoxBody;
@@ -1028,10 +1028,19 @@ async fn handle_timer_delivery(
     }
     let mut observed_count = timer["poll_count"].as_u64();
     if only_if_ready && timer["last_poll_decision"] != "ready" {
-        let checked = match timer_check::check_literal(routes, owner, timer_id, &timer, false).await {
+        let mut checked = match timer_check::check_literal(routes, owner, timer_id, &timer, false).await {
             Ok(value) => value,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
+        if checked["outcome"] == "unsupported" {
+            match timer_check::check_paid_model(routes, principal, owner, timer_id, &timer).await {
+                Ok(Some(value)) => checked = value,
+                Ok(None) => {}
+                Err(error) => return v4_problem(
+                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                ),
+            }
+        }
         match checked["outcome"].as_str() {
             Some("ready") => observed_count = checked["poll_count"].as_u64(),
             Some("wait") => return v4_json_response(

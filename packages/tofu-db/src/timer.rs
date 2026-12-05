@@ -615,6 +615,11 @@ pub enum Request {
         request: tofu_contracts::timer_management::LiteralCheck,
         updated_at_ms: u64,
     },
+    PaidCheck {
+        timer_id: String,
+        request: tofu_contracts::timer_management::PaidTimerCheck,
+        updated_at_ms: u64,
+    },
     History,
     ActiveListAll {
         limit: usize,
@@ -647,6 +652,7 @@ pub enum Request {
         timer_id: String,
         poll: Map<String, Value>,
         evaluation: Option<tofu_contracts::timer_management::EvaluationAdmission>,
+        settled_model: bool,
         updated_at_ms: u64,
     },
     Progress {
@@ -674,6 +680,7 @@ impl Request {
                 | Self::AdmitEvaluation { .. }
                 | Self::ModelTransport { .. }
                 | Self::LiteralCheck { .. }
+                | Self::PaidCheck { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -722,6 +729,11 @@ impl Request {
             {
                 timer_id.len() + request.now.len() + request.worker_id.len()
             }
+            Self::PaidCheck { timer_id, request, updated_at_ms }
+                if request.valid(owner, timer_id) && *updated_at_ms != 0 =>
+            {
+                timer_id.len() + request.instruction.len() + request.worker_id.len()
+            }
             Self::Cancel {
                 timer_id,
                 now,
@@ -766,6 +778,7 @@ impl Request {
                 poll,
                 evaluation,
                 updated_at_ms,
+                ..
             } if valid_poll_document(poll, true)
                 && *updated_at_ms > 0
                 && evaluation.as_ref().is_none_or(|admission| {
@@ -815,6 +828,7 @@ impl Request {
             | Self::ModelTransport { timer_id, .. }
             | Self::ReadModelObservation { timer_id, .. }
             | Self::LiteralCheck { timer_id, .. }
+            | Self::PaidCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -1079,6 +1093,8 @@ pub(crate) fn execute(
         }
         Request::ModelTransport { timer_id, request, updated_at_ms } =>
             model_transport::execute(database, tx, timer_id, request, *updated_at_ms),
+        Request::PaidCheck { timer_id, request, updated_at_ms } =>
+            start_paid_check(database, tx, timer_id, request, *updated_at_ms),
         Request::LiteralCheck { timer_id, request, updated_at_ms } => {
             use tofu_contracts::timer_management::{
                 evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,
@@ -1101,8 +1117,8 @@ pub(crate) fn execute(
             if request.due && literal_due_at(&timer).is_none_or(|due| due > *updated_at_ms) {
                 return response("not_due");
             }
-            let evaluation = crate::worker_job::start_literal_timer_check(
-                database, tx, timer_id, request, *updated_at_ms,
+            let evaluation = crate::worker_job::start_timer_check(
+                database, tx, timer_id, request.poll_count, &request.worker_id, None, *updated_at_ms,
             )?;
             let (decision, reason) = literal_result(ready);
             let poll_time = if request.due {
@@ -1118,7 +1134,7 @@ pub(crate) fn execute(
                 .map_err(|_| invalid_input("Invalid literal timer poll"))?;
             execute(database, tx, &Request::PollCommit {
                 timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
-                updated_at_ms: *updated_at_ms,
+                settled_model: false, updated_at_ms: *updated_at_ms,
             })?;
             Ok(Some(serde_json::to_vec(&json!({
                 "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
@@ -1228,12 +1244,13 @@ pub(crate) fn execute(
             timer_id,
             poll,
             evaluation,
+            settled_model,
             updated_at_ms,
         } => {
             let timer = read_document(database, tx, timer_id)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "timer not found"))?;
             if let Some(admission) = evaluation {
-                if admission.payer.is_some() {
+                if admission.payer.is_some() && !settled_model {
                     return Err(invalid_input("Paid timer results require a settled provider receipt"));
                 }
                 if tofu_contracts::timer_management::evaluation_refusal(
@@ -1324,6 +1341,58 @@ pub(crate) fn execute(
     }
 }
 
+fn start_paid_check(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    request: &tofu_contracts::timer_management::PaidTimerCheck,
+    at_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use tofu_contracts::timer_management::{evaluation_refusal, model_check_instruction};
+    let encode = |body: Value| Ok(Some(serde_json::to_vec(&body)?));
+    let Some(timer) = read_document(database, tx, timer_id)?.map(Value::Object) else {
+        return encode(json!({"outcome":"missing"}));
+    };
+    if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+        return encode(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
+    }
+    let owner = tx.owner_user_id();
+    let payer = &request.payer;
+    if model_check_instruction(&timer) != Some(request.instruction.as_str())
+        || !crate::tenant_user::account_is_active_owner(database, tx, &payer.wallet, owner)?
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Timer lost its exact active owner and instruction"));
+    }
+    let price = payer.price.as_ref().ok_or_else(|| invalid_input("Timer check lacks its route witness"))?;
+    let terms = verified_timer_price(database, tx, price)?;
+    let wallet: Value = serde_json::from_slice(&crate::billing::wallet_get(database, tx, &payer.wallet)?)?;
+    if wallet["balance_micro"].as_i64().unwrap_or_default() < terms.held_micro {
+        return encode(json!({"outcome":"insufficient_funds"}));
+    }
+    let admission = crate::worker_job::start_timer_check(
+        database, tx, timer_id, request.poll_count, &request.worker_id, Some(payer.clone()), at_ms,
+    )?;
+    if !reserve_priced_evaluation(database, tx, timer_id, &admission, payer, &terms, at_ms)? {
+        return Err(conflict("Timer wallet changed before Worker admission"));
+    }
+    encode(json!({"outcome":"admitted","evaluation":admission}))
+}
+
+fn verified_timer_price(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    price: &tofu_contracts::direct_model_pricing::DirectModelPriceWitness,
+) -> io::Result<tofu_contracts::direct_model_pricing::DirectModelPriceTerms> {
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "Timer model price changed or is unavailable");
+    let tenant = tx.tenant_id().to_string();
+    if !price.tenant_label.is_empty() && price.tenant_label != tenant {
+        return Err(refused());
+    }
+    let catalog = crate::model_routing::get(database, tx, &price.tenant_label)?.ok_or_else(refused)?;
+    let catalog = serde_json::from_slice(&catalog)?;
+    price.verified_terms(&catalog, tx.owner_user_id()).ok_or_else(refused)
+}
+
 fn admit_priced_evaluation(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -1339,23 +1408,31 @@ fn admit_priced_evaluation(
     if crate::worker_job::timer_evaluation_cursor(database, tx, timer, admission)? != 0 {
         return response(json!({"outcome":"already_admitted"}));
     }
-    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "Timer model price changed or is unavailable");
-    let tenant = tx.tenant_id().to_string();
-    if !price.tenant_label.is_empty() && price.tenant_label != tenant {
-        return Err(refused());
-    }
-    let catalog = crate::model_routing::get(database, tx, &price.tenant_label)?.ok_or_else(refused)?;
-    let catalog = serde_json::from_slice(&catalog)?;
-    let terms = price.verified_terms(&catalog, tx.owner_user_id()).ok_or_else(refused)?;
-    if !crate::billing::apply_model_check_hold(
-        database, tx, payer, &admission.worker_claim, &terms, at_ms / 1000,
-    )? {
+    let terms = verified_timer_price(database, tx, price)?;
+    if !reserve_priced_evaluation(database, tx, timer, admission, payer, &terms, at_ms)? {
         return response(json!({"outcome":"insufficient_funds"}));
+    }
+    response(json!({"outcome":"admitted","held_micro":terms.held_micro}))
+}
+
+fn reserve_priced_evaluation(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
+    at_ms: u64,
+) -> io::Result<bool> {
+    if !crate::billing::apply_model_check_hold(
+        database, tx, payer, &admission.worker_claim, terms, at_ms / 1000,
+    )? {
+        return Ok(false);
     }
     if !crate::worker_job::admit_timer_evaluation(database, tx, timer, admission)? {
         return Err(invalid_data("Timer wallet hold lost its evaluation fence"));
     }
-    response(json!({"outcome":"admitted","held_micro":terms.held_micro}))
+    Ok(true)
 }
 
 fn scan_rows_paged(

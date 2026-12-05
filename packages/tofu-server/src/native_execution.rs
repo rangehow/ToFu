@@ -650,6 +650,19 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn check_paid_timer(
+        &self,
+        request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
+            "Timer readiness unavailable", "The owned model transport is unavailable.",
+        );
+        let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
+        let transport = self.compaction_transport().ok_or_else(unavailable)?;
+        crate::timer_model_check::check(storage, config_dir, request, transport)
+    }
+
     fn refresh_codex_token(
         &self,
         owner: i64,

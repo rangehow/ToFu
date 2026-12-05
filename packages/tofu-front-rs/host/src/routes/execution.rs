@@ -14,6 +14,7 @@ use http::StatusCode;
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 pub use tofu_contracts::direct_model_pricing;
+pub use tofu_contracts::timer_management as timer_contract;
 pub use tofu_contracts::research_protocol_draft as research_draft_contract;
 
 /// A typed refusal from the composed execution owner.
@@ -69,6 +70,16 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 pub struct CompactionBilling {
     pub wallet: String,
     pub margin: f64,
+}
+
+pub struct PaidTimerCheckRequest {
+    pub owner: u64,
+    pub tenant: String,
+    pub timer: String,
+    pub model: String,
+    pub instruction: String,
+    pub poll_count: i64,
+    pub billing: CompactionBilling,
 }
 
 pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
@@ -136,6 +147,13 @@ impl DurableOrchestrationRole {
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn check_paid_timer(&self, _request: PaidTimerCheckRequest) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
+            "Timer readiness unavailable", "The native model executor is unavailable.",
+        ))
+    }
+
     fn mcp_catalog_snapshot(&self, _principal: &AuthContext) -> Option<Vec<Value>> {
         None
     }

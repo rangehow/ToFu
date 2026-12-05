@@ -465,6 +465,9 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 mod model_transport;
 
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(value) = payload.get("paid_check") {
+        return start_paid_check(session, payload, value);
+    }
     if let Some(transport) = payload.get("model_transport") {
         return model_transport::execute(session, payload, transport);
     }
@@ -541,6 +544,61 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(json!({"changed": changed != 0}))
 }
 
+fn start_paid_check(session: &Session<'_>, payload: &Payload, value: &Value) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{evaluation_refusal, model_check_instruction, PaidTimerCheck};
+    let timer_id = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
+    let request = serde_json::from_value::<PaidTimerCheck>(value.clone()).ok();
+    let Some(request) = request.filter(|request| request.valid(owner as u64, &timer_id)) else {
+        return fail("database_protocol_error", "Invalid paid timer check");
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_check")) {
+        return fail("database_protocol_error", "Conflicting paid timer check fields");
+    }
+    session.lock_key("timer", &timer_id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&timer_id, owner],
+    )?;
+    let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
+    let timer = timer_document(&row)?;
+    if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+        return Ok(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
+    }
+    let payer = &request.payer;
+    if model_check_instruction(&timer) != Some(request.instruction.as_str()) {
+        return fail("database_forbidden", "Timer lost its exact active owner and instruction");
+    }
+    super::identity::require_active_wallet_owner(session, &payer.wallet, owner)?;
+    let terms = verified_timer_price(session, owner, payer.price.as_ref().unwrap())?;
+    if !super::billing::timer_check_has_funds(session, &payer.wallet, terms.held_micro)? {
+        return Ok(json!({"outcome":"insufficient_funds"}));
+    }
+    let admission = super::worker_jobs::start_timer_check(
+        session, owner, &timer_id, request.poll_count, &request.worker_id, Some(payer.clone()),
+    )?;
+    if !reserve_priced_evaluation(session, owner, &timer_id, &admission, payer, &terms)? {
+        return fail("database_conflict", "Timer wallet changed before Worker admission");
+    }
+    Ok(json!({"outcome":"admitted","evaluation":admission}))
+}
+
+fn verified_timer_price(
+    session: &Session<'_>,
+    owner: i64,
+    price: &tofu_contracts::direct_model_pricing::DirectModelPriceWitness,
+) -> OpResult<tofu_contracts::direct_model_pricing::DirectModelPriceTerms> {
+    if !price.tenant_label.is_empty() {
+        return fail("database_forbidden", "Timer model price escaped the SQLite owner");
+    }
+    let lookup = json!({"owner_user_id":owner,"tenant_id":""});
+    let catalog = (super::registry()["model_routing.get"].handler)(session, lookup.as_object().unwrap())?;
+    let Some(terms) = price.verified_terms(&catalog, owner as u64) else {
+        return fail("database_forbidden", "Timer model price changed or is unavailable");
+    };
+    Ok(terms)
+}
+
 fn admit_priced_evaluation(
     session: &Session<'_>,
     owner: i64,
@@ -552,21 +610,28 @@ fn admit_priced_evaluation(
     if super::worker_jobs::timer_evaluation_cursor(session, owner, timer, admission)? != 0 {
         return Ok(json!({"outcome":"already_admitted"}));
     }
-    if !price.tenant_label.is_empty() {
-        return fail("database_forbidden", "Timer model price escaped the SQLite owner");
-    }
-    let lookup = json!({"owner_user_id":owner,"tenant_id":""});
-    let catalog = (super::registry()["model_routing.get"].handler)(session, lookup.as_object().unwrap())?;
-    let Some(terms) = price.verified_terms(&catalog, owner as u64) else {
-        return fail("database_forbidden", "Timer model price changed or is unavailable");
-    };
-    if !super::billing::apply_model_check_hold(session, payer, &admission.worker_claim, &terms)? {
+    let terms = verified_timer_price(session, owner, price)?;
+    if !reserve_priced_evaluation(session, owner, timer, admission, payer, &terms)? {
         return Ok(json!({"outcome":"insufficient_funds"}));
+    }
+    Ok(json!({"outcome":"admitted","held_micro":terms.held_micro}))
+}
+
+fn reserve_priced_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
+) -> OpResult<bool> {
+    if !super::billing::apply_model_check_hold(session, payer, &admission.worker_claim, terms)? {
+        return Ok(false);
     }
     if !super::worker_jobs::admit_timer_evaluation(session, owner, timer, admission)? {
         return fail("database_conflict", "Timer wallet hold lost its evaluation fence");
     }
-    Ok(json!({"outcome":"admitted","held_micro":terms.held_micro}))
+    Ok(true)
 }
 
 fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {
@@ -601,7 +666,9 @@ fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) 
     if request.due && literal_due_at(&timer).is_none_or(|due| due > now_ms) {
         return Ok(json!({"outcome":"not_due"}));
     }
-    let evaluation = super::worker_jobs::start_literal_timer_check(session, owner, &id, &request)?;
+    let evaluation = super::worker_jobs::start_timer_check(
+        session, owner, &id, request.poll_count, &request.worker_id, None,
+    )?;
     let (decision, reason) = literal_result(ready);
     let poll_time = if request.due {
         tofu_contracts::utc::format_timestamp_millis(now_ms)
@@ -673,6 +740,10 @@ fn timer_poll_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 }
 
 fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    timer_poll_commit_inner(session, payload, false)
+}
+
+fn timer_poll_commit_inner(session: &Session<'_>, payload: &Payload, settled_model: bool) -> OpResult<Value> {
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
     session.lock_key("timer", &timer_id);
@@ -687,7 +758,7 @@ fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         let Ok(admission) = serde_json::from_value::<EvaluationAdmission>(value.clone()) else {
             return fail("database_protocol_error", "Invalid timer evaluation commitment");
         };
-        if admission.payer.is_some() {
+        if admission.payer.is_some() && !settled_model {
             return fail("database_protocol_error", "Paid timer results require a settled provider receipt");
         }
         let poll_id = required_text(payload, "poll_id", 80)?;

@@ -373,13 +373,12 @@ making local control depend on provider availability.
 its owned project or staging directory, change after hashing, or exhaust storage
 through unbounded expansion.
 
-**Decision:** `tofu_environments.job_sources.extract_job_source` accepts an owned
-local ZIP plus pinned SHA-256 and caller-provided byte/entry limits. It reads a
-private unlinked snapshot and extracts regular files into the caller's empty
-private staging directory. The caller retains ownership of staging cleanup;
-this helper adds no persistent cache, daemon or repository authority. Capacity
-bounds come from the existing host context probe. Snapshot plus expanded inputs
-need transient disk capacity; the caller must reserve it before preparation.
+**Decision:** Rust `job_source::stage_job_source` accepts an owned local ZIP with
+a pinned SHA-256 and caller-approved byte and entry limits. It uses the shared
+Rust ZIP reader for stored and deflate entries, extracts from a private unlinked
+snapshot and opens regular files relative to the pinned staging directory.
+The caller owns a `StagedJobSource` handle with the validated path and file
+receipts. Dropping it removes the stage and failure removes a partial stage.
 
 **Alternatives considered:** direct `extractall` does not enforce this contract;
 reopening a hashed mutable archive leaves a race. A module-owned indefinite

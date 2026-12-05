@@ -1,5 +1,6 @@
 //! Execute an admitted local job with the shared native supervisor, then seal outputs.
 
+use crate::job_files::DIRECTORY_FLAGS;
 use rustix::fs::{open, openat, Mode, OFlags};
 use serde::Serialize;
 use serde_json::Value;
@@ -31,9 +32,6 @@ pub struct OutputReceipt {
     pub sha256: String,
 }
 
-pub(crate) const DIRECTORY_FLAGS: OFlags = OFlags::DIRECTORY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
 // The batch runner observes the exact wall deadline at the retained 100 ms watchdog interval.
 const DEADLINE_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
 

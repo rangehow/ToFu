@@ -34,8 +34,6 @@ mod error;
 mod model_routing_secrets;
 pub mod policy;
 mod pool;
-#[cfg(feature = "python")]
-mod python;
 pub mod redaction;
 pub mod semantics;
 mod session;

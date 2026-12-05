@@ -12731,6 +12731,42 @@
       "handler": "list_tools_v1"
     },
     {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read historical trading replay status",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/days/<date>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read an accepted historical trading day",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
       "method": "POST",
       "path": "/api/v4/translate",
       "transport": "http",

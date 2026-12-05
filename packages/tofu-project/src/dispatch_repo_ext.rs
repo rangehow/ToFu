@@ -7,7 +7,10 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use tofu_contracts::project_responsibility::{schema as responsibility_schema, Allowance as ResponsibilityAllowance};
+use tofu_contracts::project_responsibility::{
+    plan_reservation, reservations, schema as responsibility_schema, Allowance as ResponsibilityAllowance,
+    Reservation,
+};
 pub use tofu_contracts::project_responsibility::definition as resp_build_definition;
 
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
@@ -158,7 +161,8 @@ pub fn resp_check_record(
             ));
         }
         let allowance = responsibility_allowance(&view["request"])?;
-        responsibility_reservations(view, &identity, &allowance)?;
+        reservations(view, &identity, &allowance, sha256_hex)
+            .map_err(ProjectError::value)?;
     }
     Ok(())
 }
@@ -206,110 +210,10 @@ fn responsibility_allowance(request: &Value) -> ProjectResult<ResponsibilityAllo
 }
 
 pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
-    let coordinator = row
-        .get("view")
-        .and_then(|v| v.get("request"))
-        .and_then(|q| q.get("assignment"))
-        .and_then(|a| a.get("coordinatorId"));
-    let tenant = row.get("view").and_then(|v| v.get("tenant"));
-    let created_at = row
-        .get("createdAt")
-        .and_then(Value::as_f64)
-        .unwrap_or(f64::INFINITY);
-    scope_changes.iter().any(|change| {
-        change
-            .get("request")
-            .and_then(|q| q.get("kind"))
-            .and_then(Value::as_str)
-            == Some("stop_project")
-            && change.get("request").and_then(|q| q.get("coordinatorId")) == coordinator
-            && change.get("tenant") == tenant
-            && change
-                .get("createdAt")
-                .and_then(Value::as_f64)
-                .is_some_and(|c| c >= created_at)
-    })
+    scope_changes.iter().any(|change| tofu_contracts::project_responsibility::stopped_by(row, change))
 }
 
-pub fn resp_settlement(child: &Value, execution: &Value, cancelling: bool) -> &'static str {
-    let Some(exec_obj) = execution.as_object() else {
-        return "unknown";
-    };
-    let status = exec_obj
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    if status == "unknown" {
-        return "unknown";
-    }
-    if !matches!(status, "completed" | "failed" | "cancelled" | "aborted") {
-        return if cancelling { "unknown" } else { "active" };
-    }
-    let attempts = child
-        .get("modelAttempts")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let tools = child
-        .get("toolAttempts")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let uncertain = attempts.iter().any(|a| {
-        let p = a.get("phase").and_then(Value::as_str);
-        p == Some("dispatch_intent")
-            || (p == Some("settled") && a.get("usage_complete") != Some(&Value::Bool(true)))
-    }) || tools.iter().any(|t| {
-        !matches!(
-            t.get("phase").and_then(Value::as_str),
-            Some("not_entered" | "executor_returned")
-        )
-    });
-    if uncertain || (attempts.is_empty() && status == "completed") {
-        return "unknown";
-    }
-    if cancelling || matches!(status, "cancelled" | "aborted") {
-        return "cancelled";
-    }
-    if status == "completed" {
-        "completed"
-    } else {
-        "failed"
-    }
-}
-
-fn responsibility_child_command(identity: &str, occurrence: &str) -> String {
-    format!("responsibility-child:{}", resp_digest(&json!([identity, occurrence])))
-}
-
-fn responsibility_reservations<'a>(
-    view: &'a Value,
-    identity: &str,
-    allowance: &ResponsibilityAllowance,
-) -> ProjectResult<(&'a [Value], u64)> {
-    let invalid = || ProjectError::ProjectDispatch("Invalid responsibility reservation evidence".into());
-    let occurrences = view["occurrences"].as_array().ok_or_else(invalid)?;
-    let runs = occurrences.len() as u64;
-    let tokens = allowance.per_run_tokens;
-    let reserved = runs.checked_mul(tokens).ok_or_else(invalid)?;
-    if runs > allowance.max_runs || reserved > allowance.total_tokens
-        || view["runsReserved"] != runs || view["tokensReserved"] != reserved
-    {
-        return Err(invalid());
-    }
-
-    let mut seen = HashSet::new();
-    for occurrence in occurrences {
-        let id = check_bounded_id(&occurrence["occurrenceId"])?;
-        if !seen.insert(id) || occurrence["reservedTokens"] != tokens
-            || occurrence["commandId"] != responsibility_child_command(identity, id)
-            || !occurrence["deadline"].as_f64().is_some_and(|deadline| deadline > 0.0 && deadline <= allowance.deadline)
-        {
-            return Err(invalid());
-        }
-    }
-    Ok((occurrences, reserved))
-}
+pub use tofu_contracts::project_responsibility::child_settlement as resp_settlement;
 
 pub fn resp_reserve_plan(
     view: &Value,
@@ -318,46 +222,16 @@ pub fn resp_reserve_plan(
     stopped: bool,
     now: f64,
 ) -> ProjectResult<Value> {
-    let invalid = || ProjectError::ProjectDispatch("Invalid responsibility reservation evidence".into());
-    check_bounded_id(&json!(occurrence_id))?;
-    if view["responsibilityId"] != identity || !now.is_finite() || now <= 0.0 {
-        return Err(invalid());
-    }
-    let allowance = responsibility_allowance(&view["request"])?;
-    let (occurrences, reserved) = responsibility_reservations(view, identity, &allowance)?;
-    if let Some(old) = occurrences.iter().find(|row| row["occurrenceId"] == occurrence_id) {
-        return Ok(json!({"action": "existing", "occurrence": old}));
-    }
-    match view["state"].as_str() {
-        Some("active") => {},
-        Some("publishing" | "paused" | "cancelled" | "expired" | "exhausted") => {
-            return Ok(json!({"action": "inactive"}));
-        }
-        _ => return Err(invalid()),
-    }
-    let tokens = allowance.per_run_tokens;
-    let terminal_state = if stopped {
-        Some("cancelled")
-    } else if now >= allowance.deadline {
-        Some("expired")
-    } else if occurrences.len() as u64 >= allowance.max_runs || tokens > allowance.total_tokens - reserved {
-        Some("exhausted")
-    } else {
-        None
-    };
-    if let Some(st) = terminal_state {
-        return Ok(json!({"action": "terminate", "state": st}));
-    }
-    let deadline = allowance.deadline.min(now + allowance.per_run_seconds as f64);
-    let occ = json!({
-        "occurrenceId": occurrence_id,
-        "commandId": responsibility_child_command(identity, occurrence_id),
-        "reservedTokens": tokens,
-        "deadline": deadline,
-        "status": "reserved",
-        "assignmentId": Value::Null,
-    });
-    Ok(json!({"action": "reserve", "occurrence": occ, "tokens": tokens}))
+    let plan = plan_reservation(view, identity, occurrence_id, stopped, now, sha256_hex)
+        .map_err(ProjectError::value)?;
+    Ok(match plan {
+        Reservation::Existing(occurrence) => json!({"action":"existing", "occurrence":occurrence}),
+        Reservation::Inactive => json!({"action":"inactive"}),
+        Reservation::Terminate(state) => json!({"action":"terminate", "state":state}),
+        Reservation::New(occurrence) => json!({
+            "action":"reserve", "tokens":occurrence["reservedTokens"], "occurrence":occurrence,
+        }),
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════════

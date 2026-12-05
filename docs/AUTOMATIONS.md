@@ -351,14 +351,15 @@ retains the wake floor; progress CAS conflicts suspend for immediate takeover.
 Alternatives rejected: another queue duplicates authority; availability alone
 loses wakes; resetting intent or replaying unknown writes duplicates effects.
 
-The supplied presentation port persists `task.show_time` output using frozen
-actual-start evidence. Worker/all roles install clock, event and run handlers
-through `lib/automations/runtime.py`; import performs no I/O. Every claimed job
-starts on demand; the runtime contract names the fixed `TOFU_AGENT_WORKERS`
-idle-reuse hint, with lazy executor growth and one idle queue poll.
-Shutdown revokes dispatch, awaits effects/heartbeats, then defers the owned claim
-before storage closes. Native/SQLite/PostgreSQL tests prove immediate recovery
-and unknown-write reconciliation. Owned time publication is installed; skills/Agent/Flow ports remain unfinished.
+The Rust resident owns clock, event and run workers. `task.show_time` persists
+presentation output using frozen actual-start evidence. `project.responsibility.run`
+uses the fenced run transition to reserve the finite standing allowance and
+publish a child through the existing project dispatch journal. A new worker can
+follow the recorded child to its Attempt and apply the same settlement rules.
+The original human grant, the stored system principal of the rule and the
+worker lease each have their own checks. TofuDB and the SQLite Sidecar apply
+these changes in their storage transactions. See
+[scope withdrawal and finite responsibility](PROJECT_COORDINATION.md#scope-withdrawal-finite-responsibility-and-shared-versions).
 
 ## Authenticated management
 

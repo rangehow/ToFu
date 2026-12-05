@@ -2137,6 +2137,11 @@ fn compile_turn(
         let project_scope_change_id = payload.get("project_scope_change_id").map(|_| {
             required_text(&payload, "project_scope_change_id", 128).map(str::to_owned)
         }).transpose()?;
+        let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment") {
+            None => false,
+            Some(Value::Bool(true)) if project_assignment.is_some() => true,
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        };
         if project_assignment.is_some() && project_scope_change_id.is_some() {
             return Err(SemanticExecutionError::InvalidPayload);
         }
@@ -2161,6 +2166,7 @@ fn compile_turn(
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
                     project_assignment,
+                    cancel_staged_project_assignment,
                     project_scope_change_id,
                     user_id,
                     principal: Value::Object(principal.clone()),
@@ -10169,8 +10175,10 @@ fn compile_automation_run(
             "now_ms",
         ];
         let companion = payload.get("responsibility");
-        if payload.len() != fields.len() + usize::from(companion.is_some())
+        let control = payload.get("responsibility_control");
+        if payload.len() != fields.len() + usize::from(companion.is_some()) + usize::from(control.is_some())
             || companion.is_some_and(|value| !value.is_object())
+            || control.is_some_and(|value| !value.is_object())
             || fields.iter().any(|field| !payload.contains_key(*field))
         {
             return Err(SemanticExecutionError::InvalidPayload);

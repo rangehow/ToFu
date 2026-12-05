@@ -33,6 +33,25 @@
 mod consultation;
 pub(super) use consultation::{read_assignment_history, read_batch_receipt};
 
+pub(super) async fn resume_responsibility_publication(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    row: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(command) = row["commandId"].as_str().and_then(|id| id.parse().ok()) else {
+        return v4_bad_request(method, "Invalid responsibility publication identity", path, request_id);
+    };
+    let Some(request) = row["view"]["request"].as_object() else {
+        return v4_bad_request(method, "Invalid responsibility publication request", path, request_id);
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", command);
+    consultation::responsibility::create(routes, method, path, &headers, auth, request.clone(), request_id).await
+}
+
 use crate::auth::AuthContext;
 use crate::routes::multipart::{
     extract_zip_entry, multipart_boundary, parse_multipart, parse_zip_directory,

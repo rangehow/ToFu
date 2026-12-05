@@ -29,7 +29,7 @@ fn record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> 
     record_get(session, namespace, key)
 }
 
-fn assignment_document(
+pub(in crate::ops) fn assignment_document(
     session: &Session<'_>, project_key: &str, id: &str,
 ) -> OpResult<Option<DispatchDocument>> {
     let hashed = format!("{:x}", Sha256::digest(id.as_bytes()));
@@ -244,6 +244,7 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_conflict", "Project grant does not admit a new tool-free consultation");
     }
     validate_live(session, owner, recipient.as_str(), project, coordinator, grant, source, created, &project_key)?;
+    require_responsibility(session, &project_key, row, now_ms())?;
     check_dependencies(session, owner, row, &project_key, false)?;
     let mut pair = json!({
         "user_id":owner,"conversation_id":recipient,"command_id":command,
@@ -304,13 +305,10 @@ fn validate_live(
     project_key: &str,
 ) -> OpResult<()> {
     let binding = record(session, BINDINGS, project_key)?;
-    let binding = &binding["value"];
-    if binding["projectPath"] != project
-        || binding["conversationId"] != coordinator
-        || binding["availability"] != "available"
-        || binding["revision"] != grant["bindingRevision"]
-        || binding["revision"].as_u64().is_none_or(|rev| rev == 0)
-    {
+    if !tofu_contracts::project_dispatch::coordination_binding_matches(
+        &binding["value"], binding["version"].as_u64().unwrap_or(0), owner as u64,
+        project, coordinator, &grant["bindingRevision"],
+    ) {
         return fail("database_conflict", "Project coordination binding changed");
     }
     validate_participants(session, owner, project, [coordinator, recipient], created)?;
@@ -332,6 +330,18 @@ fn validate_live(
     Ok(())
 }
 
+fn require_responsibility(session: &Session<'_>, project_key: &str, assignment: &Value, now: i64) -> OpResult<()> {
+    if assignment["grant"].get("responsibility").is_none() {
+        return Ok(());
+    }
+    let namespace = tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
+    let current = record(session, namespace, project_key)?;
+    if !tofu_contracts::project_responsibility::child_admitted(&current["value"], assignment, now as f64 / 1000.0) {
+        return fail("database_conflict", "Standing responsibility no longer admits this child");
+    }
+    Ok(())
+}
+
 pub(in crate::ops) fn validate_participants(
     session: &Session<'_>,
     owner: i64,
@@ -346,7 +356,7 @@ pub(in crate::ops) fn validate_participants(
     }
 }
 
-fn participant_evidence(
+pub(in crate::ops) fn participant_evidence(
     session: &Session<'_>,
     owner: i64,
     project: &str,
@@ -401,6 +411,7 @@ fn associated_grant(
     config: &Value,
     expected_assignment: &str,
     tenant: &Value,
+    cancel_only: bool,
 ) -> OpResult<AssociatedGrant> {
     let admission = &config[ADMISSION];
     let Some(project) = admission["projectPath"].as_str() else {
@@ -429,16 +440,17 @@ fn associated_grant(
         || row["id"] != expected_assignment
         || row["grant"]["owner"] != owner
         || row["grant"]["tenant"] != *tenant
-        || row["grant"]["revision"] != admission["revision"]
-        || row["grant"]["revoked"] != false
+        || !tofu_contracts::project_dispatch::queue_grant_matches(&row["grant"], admission, cancel_only)
         || row["request"]["projectPath"] != project
         || row["request"]["recipientId"] != conversation
         || config[CONSULTATION] != request_fingerprint(&row["request"])
     {
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
-    check_dependencies(session, owner, row, &project_key,
-        dependency_evidence_consumed(&row["request"], config))?;
+    if !cancel_only {
+        check_dependencies(session, owner, row, &project_key,
+            dependency_evidence_consumed(&row["request"], config))?;
+    }
     Ok(AssociatedGrant { project_key, document })
 }
 
@@ -481,9 +493,10 @@ pub(super) fn check_queue_association(
     attempt: &crate::session::Row,
     assignment: &str,
     tenant: Option<&str>,
+    cancel_only: bool,
 ) -> OpResult<()> {
     let config = load(attempt.get("config_json"))?;
-    associated_grant(session, owner, attempt, &config, assignment, &json!(tenant))?;
+    associated_grant(session, owner, attempt, &config, assignment, &json!(tenant), cancel_only)?;
     Ok(())
 }
 
@@ -502,7 +515,7 @@ pub(super) fn reserve_model(
         return fail("database_conflict", "Missing project consultation identity");
     };
     let AssociatedGrant { project_key, mut document } =
-        associated_grant(session, owner, attempt, config, id, &admission["tenant"])?;
+        associated_grant(session, owner, attempt, config, id, &admission["tenant"], false)?;
     if document.is_segmented() && !project_segmented_grants {
         return fail("database_conflict", "The worker cannot settle a segmented project grant");
     }
@@ -536,6 +549,7 @@ pub(super) fn reserve_model(
     {
         return fail("database_conflict", "Project consultation authorization changed or was consumed");
     }
+    require_responsibility(session, &project_key, row, now)?;
     validate_live(
         session,
         owner,

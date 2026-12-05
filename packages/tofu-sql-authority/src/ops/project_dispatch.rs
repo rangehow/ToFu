@@ -22,8 +22,8 @@ use crate::session::Session;
 
 // `lib/storage/generated_project_dispatch_contract.py::SPEC`.
 const FORMAT: &str = "tofu.project-dispatch-storage/v2";
-const HEADS: &str = "project.dispatch.heads.v2";
-const DOCUMENTS: &str = "project.dispatch.documents.v2";
+pub(super) const HEADS: &str = "project.dispatch.heads.v2";
+pub(super) const DOCUMENTS: &str = "project.dispatch.documents.v2";
 const COLLECTIONS: &[&str] = &[
     "assignments",
     "batches",
@@ -200,7 +200,7 @@ fn record_delete(session: &Session<'_>, namespace: &str, key: &str, expected: i6
 
 // private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_list_owned
 // (binary_order=True over a dispatch namespace); shared owner: core
-fn record_list(
+pub(super) fn record_list(
     session: &Session<'_>,
     namespace: &str,
     prefix: &str,

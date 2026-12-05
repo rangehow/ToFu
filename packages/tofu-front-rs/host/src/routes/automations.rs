@@ -1897,7 +1897,42 @@ async fn handle_definition_inactive(
         .into_response(method, path, request_id);
     };
 
-    let entity = match repo_get(routes, &scope, NS_DEFINITION, entity_id).await {
+    disable_definition(routes, entity_id, retire, method, path, ctx, &scope, Some(expected_rev), req_id, None, request_id).await
+}
+
+pub(super) async fn disable_responsibility_definition(
+    routes: &NativeRoutes,
+    entity_id: &str,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    command: &str,
+    control: &tofu_contracts::project_responsibility::Control,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let (ctx, scope) = match require_manage_scopes(Some(auth)) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(method, path, request_id),
+    };
+    let command = format!("responsibility-control-{}", sha256_hex(command.as_bytes()));
+    disable_definition(routes, entity_id, false, method, path, ctx, &scope, None, &command, Some(control), request_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn disable_definition(
+    routes: &NativeRoutes,
+    entity_id: &str,
+    retire: bool,
+    method: &Method,
+    path: &str,
+    ctx: &AuthContext,
+    scope: &Scope,
+    expected_revision: Option<i64>,
+    req_id: &str,
+    responsibility: Option<&tofu_contracts::project_responsibility::Control>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let entity = match repo_get(routes, scope, NS_DEFINITION, entity_id).await {
         Ok(Some(e)) => e,
         Ok(None) => {
             return AutoErr::not_found("Automation resource does not exist")
@@ -1911,6 +1946,7 @@ async fn handle_definition_inactive(
         .and_then(Value::as_object)
         .and_then(|c| c.get("id"))
         .and_then(Value::as_str);
+    let expected_rev = expected_revision.unwrap_or(entity.version);
     let cas_version = if entity.version == expected_rev {
         entity.version
     } else if entity.version == expected_rev + 1 && cmd_id_stored == Some(req_id) {
@@ -1965,6 +2001,9 @@ async fn handle_definition_inactive(
     );
     payload.insert("first_due_ms".to_owned(), Value::Null);
     payload.insert("now_ms".to_owned(), Value::from(now_millis()));
+    if let Some(control) = responsibility {
+        payload.insert("responsibility_control".to_owned(), json!(control));
+    }
 
     let row = match routes
         .command("automation.definition.update", payload, None)
@@ -1976,7 +2015,7 @@ async fn handle_definition_inactive(
         }
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
-    let saved = match decode_entity(&scope, entity_id, &row) {
+    let saved = match decode_entity(scope, entity_id, &row) {
         Ok(Some(e)) => e,
         Ok(None) => {
             return AutoErr::integrity("Invalid automation record envelope")

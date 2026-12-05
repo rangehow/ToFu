@@ -333,7 +333,8 @@ pub fn run_admit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             || !py_eq(get_or_none(&run, "definitionDigest")?, &json!(digest))
             || truthy(get_or_none(value, "deleted")?)
             || (!truthy(item(item(value, "definition")?, "enabled")?)
-                && !py_eq(item(item(&run, "trigger")?, "kind")?, &json!("manual"))))
+                && (!py_eq(item(item(&run, "trigger")?, "kind")?, &json!("manual"))
+                    || compiled["actions"].get("project.responsibility.run").is_some())))
     })()
     .raise()?;
     if changed {
@@ -733,6 +734,8 @@ pub fn run_advance(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     }
     let version = integer(payload, "expected_version", None, Some(1), None)?;
     publish_presentations(session, &prefix, current, &run)?;
+    super::responsibility::reserve(session, current, &run, owner, &tenant)?;
+    super::responsibility::settle(session, current, &run, owner, &tenant)?;
     let saved = put(session, "run", &key, &run, version)?;
     index(session, &prefix, &run)?;
     Ok(with_value(saved, run))

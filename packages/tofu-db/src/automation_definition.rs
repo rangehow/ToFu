@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tofu_contracts::{
     project_dispatch::{COORDINATION_BINDING_NAMESPACE, RESPONSIBILITIES_NAMESPACE},
-    project_responsibility::{definition as responsibility_definition, Publication},
+    project_responsibility::{definition as responsibility_definition, Control, Publication},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,6 +42,8 @@ pub struct Request {
     now_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     responsibility: Option<Publication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    responsibility_control: Option<Control>,
 }
 
 fn fields(value: &Value, required: &[&str]) -> io::Result<()> {
@@ -146,6 +148,7 @@ impl Request {
         if matches!(self.mode.as_str(), "pause" | "retire") {
             if self.expected_version == 0
                 || self.responsibility.is_some()
+                || self.responsibility_control.as_ref().is_some_and(|control| self.mode != "pause" || !control.valid())
                 || !self.record.is_null()
                 || self.definition_json.is_none()
                 || !self
@@ -160,6 +163,9 @@ impl Request {
                 return Err(invalid("invalid retirement fields"));
             }
             return Ok(());
+        }
+        if self.responsibility_control.is_some() {
+            return Err(invalid("Responsibility control requires an inactive automation update"));
         }
         if self.mode != "publish" {
             return Err(invalid("unsupported publication mode"));
@@ -306,6 +312,9 @@ impl Request {
         if let Some(publication) = &self.responsibility {
             basis["responsibility"] = json!(publication);
         }
+        if let Some(control) = &self.responsibility_control {
+            basis["responsibility_control"] = json!(control);
+        }
         Ok(digest(&encode(&basis)?))
     }
 }
@@ -376,6 +385,21 @@ pub(crate) fn execute(
     }
     if let Some(publication) = &req.responsibility {
         publish_responsibility(db, tx, req, publication)?;
+    }
+    if req.mode != "publish" {
+        let rule = &current.as_ref().expect("inactive definition was checked")["value"]["definition"];
+        let protected = rule["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
+        if protected != req.responsibility_control.is_some() {
+            return Err(conflict("Manage the responsibility through its project"));
+        }
+        if let Some(control) = &req.responsibility_control {
+            let key = format!("{}:{}", req.user_id, digest(control.project_path.as_bytes()));
+            let record = read(db, tx, RESPONSIBILITIES_NAMESPACE, &key)?
+                .ok_or_else(|| conflict("Responsibility grant is missing"))?;
+            if let Some(next) = control.apply(&record, rule, req.user_id, &req.tenant_id).map_err(conflict)? {
+                put(db, tx, RESPONSIBILITIES_NAMESPACE, &key, &next, control.expected_version, req.now_ms)?;
+            }
+        }
     }
     let mut last_clock_failure = current
         .as_ref()

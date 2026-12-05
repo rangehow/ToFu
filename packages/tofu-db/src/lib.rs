@@ -33,6 +33,7 @@ mod automation_definition;
 mod automation_events;
 mod automation_presentation;
 mod automation_project;
+mod automation_responsibility;
 mod automation_run;
 mod automation_skill_source;
 pub mod background_pack;

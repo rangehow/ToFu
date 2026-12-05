@@ -136,7 +136,7 @@ pub(super) async fn draft(
             }
             _ => return v4_bad_request(method, "Invalid Idempotency-Key", path, request_id),
         },
-        None => "",
+        None => None,
     };
     let Some(execution) = routes.task_execution().cloned() else {
         return v4_problem_with_code(
@@ -161,7 +161,7 @@ pub(super) async fn draft(
         owner: owner as u64,
         tenant,
         wallet: billing.as_ref().map(|account| account.wallet.clone()),
-        retry_digest: sha256_hex(retry_key.as_bytes()),
+        retry_digest: retry_key.map(|key| sha256_hex(key.as_bytes())),
         source_task_id: source_task_id.clone(),
         source_version,
         idea_id: idea_id.to_owned(),

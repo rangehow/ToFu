@@ -312,6 +312,11 @@ fn verify(sqlite: bool) {
         200,
     );
     assert_eq!(proposal["data"]["draft"]["source_task_id"], "history");
+    let conflict = json_response(
+        &draft(server.address, "latest", "Exact direction", "success"),
+        409,
+    );
+    assert_eq!(conflict["code"], "research_draft_input_changed");
     assert_eq!(
         proposal["data"]["draft"]["protocol"]["primary_metric"],
         "accuracy"

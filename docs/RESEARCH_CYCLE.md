@@ -1277,8 +1277,8 @@ route remains the authority for saving it.
 
 Paid proposals reuse the direct request wallet hold and invoice. A stable
 attempt identity binds the owner, tenant, wallet, source revision, exact
-messages and model. An explicit `Idempotency-Key` can identify a new attempt
-for the same inputs. The owner-scoped receipt retains the observed response
+messages and model. An explicit `Idempotency-Key` identifies one attempt
+and cannot be reused with different inputs. The owner-scoped receipt retains the response
 before settlement so replay can return it without rerunning the provider.
 Missing usage leaves the original hold unresolved. This avoids unmetered
 fallback and rebilling an ambiguous call. Tests use a local metered Chat

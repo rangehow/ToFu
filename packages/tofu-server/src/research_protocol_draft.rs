@@ -171,14 +171,16 @@ pub(crate) fn execute(
     {
         return Err(unavailable());
     }
-    let encoded_scope = serde_json::to_vec(&request.scope).map_err(|_| unavailable())?;
+    let encoded_scope = request
+        .scope
+        .identity_material()
+        .map_err(|_| unavailable())?;
     let identity =
         request_id(&format!("{:x}", Sha256::digest(encoded_scope))).ok_or_else(unavailable)?;
     let key = format!("{owner}:{identity}");
     let saved = read_draft(client, &key)?;
     if let Some((_, draft)) = saved.as_ref() {
         if draft.owner != owner
-            || draft.scope != request.scope
             || request
                 .billing
                 .as_ref()
@@ -186,6 +188,16 @@ pub(crate) fn execute(
         {
             return Err(unavailable());
         }
+    }
+    if saved
+        .as_ref()
+        .is_some_and(|(_, draft)| draft.scope != request.scope)
+    {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            "research_draft_input_changed",
+            "This protocol draft retry key already identifies different Research inputs.",
+        ));
     }
     if let Some((_, draft)) = saved.as_ref().filter(|(_, draft)| draft.response.is_none()) {
         let authority =

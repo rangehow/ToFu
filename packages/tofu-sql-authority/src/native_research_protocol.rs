@@ -28,13 +28,13 @@ pub(crate) fn authorize_record(session: &Session<'_>, operation: &str, payload: 
         Ok(scope) => scope,
         Err(_) => return forbidden(),
     };
-    let request = format!("{:x}", Sha256::digest(serde_json::to_vec(&scope).expect("typed Research draft scope")));
+    let request = format!("{:x}", Sha256::digest(scope.identity_material().expect("typed Research draft scope")));
     let identity = drafts::request_id(&request).expect("Research draft digest");
     if draft["owner"].as_i64() != Some(owner)
         || scope.owner != owner as u64
         || !scope.tenant.is_empty()
         || format!("{owner}:{identity}") != key
-        || !drafts::digest_hex(&scope.retry_digest)
+        || scope.retry_digest.as_deref().is_some_and(|digest| !drafts::digest_hex(digest))
         || !drafts::digest_hex(&scope.prompt_digest)
     {
         return forbidden();

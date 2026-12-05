@@ -1,6 +1,8 @@
 //! Value types shared by the engine's ports and policy modules.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
+use tofu_contracts::image_attachments::ImageReference;
 
 /// One tool call requested by the model, as the provider stream finished it.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,12 +13,54 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum MessageImage {
+    Reference(ImageReference),
+    Verified(VerifiedImage),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedImage {
+    reference: ImageReference,
+    mime: &'static str,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for MessageImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageImage").field("reference", self.reference()).finish()
+    }
+}
+
+impl MessageImage {
+    pub fn reference(&self) -> &ImageReference {
+        match self {
+            Self::Reference(reference) => reference,
+            Self::Verified(image) => &image.reference,
+        }
+    }
+
+    pub(super) fn verified(reference: ImageReference, mime: &'static str, bytes: Vec<u8>) -> Self {
+        Self::Verified(VerifiedImage { reference, mime, bytes: bytes.into() })
+    }
+
+    pub(super) fn data_uri(&self) -> Option<String> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Verified(image) => {
+                Some(format!("data:{};base64,{}", image.mime, STANDARD.encode(&image.bytes)))
+            }
+        }
+    }
+}
+
 /// One message of the model-visible history. `content` is the text body;
 /// assistant tool calls and tool results carry their call identities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    pub images: Vec<MessageImage>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -45,6 +89,7 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -54,6 +99,7 @@ impl Message {
         Self {
             role: Role::Tool,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
         }

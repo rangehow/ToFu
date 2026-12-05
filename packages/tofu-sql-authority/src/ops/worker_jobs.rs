@@ -822,6 +822,7 @@ fn timer_evaluation_job(
     owner: i64,
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
 ) -> OpResult<(String, Value)> {
     use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
 
@@ -834,7 +835,7 @@ fn timer_evaluation_job(
         || job["payload"]["timerId"] != timer
         || job["payload"]["pollCount"] != admission.poll_count
         || job["payload"]["payer"] != json!(&admission.payer)
-        || job["cancelRequestedAtMs"] != 0
+        || (job["cancelRequestedAtMs"] != 0) != cancelled
     {
         return fail("database_conflict", "Worker claim cannot evaluate this timer");
     }
@@ -847,7 +848,7 @@ pub(crate) fn admit_timer_evaluation(
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
 ) -> OpResult<bool> {
-    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission)?;
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission, false)?;
     if job["replayCursor"] != 0 {
         return Ok(false);
     }
@@ -869,7 +870,17 @@ pub(crate) fn timer_evaluation_cursor(
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
 ) -> OpResult<u64> {
-    let (_, job) = timer_evaluation_job(session, owner, timer, admission)?;
+    timer_model_transport_cursor(session, owner, timer, admission, false)
+}
+
+pub(crate) fn timer_model_transport_cursor(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
+) -> OpResult<u64> {
+    let (_, job) = timer_evaluation_job(session, owner, timer, admission, cancelled)?;
     job["replayCursor"].as_u64().ok_or_else(|| {
         crate::error::StorageError::new("database_integrity", "Invalid timer evaluation cursor").into()
     })
@@ -882,7 +893,7 @@ pub(crate) fn settle_timer_evaluation(
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
     result_ref: &str,
 ) -> OpResult<()> {
-    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission)?;
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission, false)?;
     let claim = &admission.worker_claim;
     if job["replayCursor"] != claim.fencing_token {
         return fail("database_conflict", "Worker did not admit this timer evaluation");
@@ -1048,6 +1059,9 @@ fn complete_timer_evaluation_cancellation(session: &Session<'_>, payload: &Paylo
         return stale();
     }
     // The existing completion transaction verifies the live owner and fence.
+    if job["replayCursor"] != 0 && job["payload"]["payer"]["price"].is_object() {
+        return fail("database_protocol_error", "Priced timer cancellation requires its transport receipt");
+    }
     complete_job(session, payload)
 }
 

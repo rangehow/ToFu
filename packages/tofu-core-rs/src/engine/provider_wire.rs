@@ -66,11 +66,33 @@ pub fn prepare(
     let max_tokens = i64::try_from(options.max_tokens).map_err(|_| {
         canonical::Error::Unsupported("max_tokens exceeds stream parser i64 range".into())
     })?;
-    let messages: Vec<Value> = request
+    let has_images = request.messages.iter().any(|message| !message.images.is_empty());
+    if has_images && options.protocol != Protocol::OpenAi {
+        return Err(canonical::Error::Unsupported(
+            "Owned image inputs require OpenAI Chat Completions".into(),
+        ));
+    }
+    let messages = request
         .messages
         .iter()
-        .map(|message| {
+        .map(|message| -> canonical::Result<Value> {
             let mut row = json!({"role": message.role.as_str(), "content": message.content});
+            if !message.images.is_empty() {
+                if message.role != super::types::Role::User {
+                    return Err(canonical::Error::Unsupported("Only user messages can have owned images".into()));
+                }
+                let mut content = Vec::with_capacity(message.images.len() + 1);
+                if !message.content.is_empty() {
+                    content.push(json!({"type":"text","text":message.content}));
+                }
+                for image in &message.images {
+                    let uri = image.data_uri().ok_or_else(|| canonical::Error::Unsupported(
+                        "An input image was not resolved under the current owner".into(),
+                    ))?;
+                    content.push(json!({"type":"image_url","image_url":{"url":uri}}));
+                }
+                row["content"] = Value::Array(content);
+            }
             if !message.tool_calls.is_empty() {
                 row["tool_calls"] = Value::Array(
                     message
@@ -88,20 +110,22 @@ pub fn prepare(
             if let Some(id) = &message.tool_call_id {
                 row["tool_call_id"] = json!(id);
             }
-            row
+            Ok(row)
         })
-        .collect();
-    let body = canonical::build_body(
-        &messages,
-        &BodySpec {
-            model: &request.model,
-            max_tokens: options.max_tokens,
-            temperature: options.temperature,
-            tools: options.tools,
-            inference_profile: options.route.inference_profile,
-            reasoning: options.reasoning,
-        },
-    )?;
+        .collect::<canonical::Result<Vec<_>>>()?;
+    let spec = BodySpec {
+        model: &request.model,
+        max_tokens: options.max_tokens,
+        temperature: options.temperature,
+        tools: options.tools,
+        inference_profile: options.route.inference_profile,
+        reasoning: options.reasoning,
+    };
+    let body = if has_images {
+        canonical::build_body_with_verified_images(&messages, &spec)?
+    } else {
+        canonical::build_body(&messages, &spec)?
+    };
     let sealed = wire::prepare(body, options.protocol, &options.route)?;
     Ok(PreparedRequest {
         sealed,

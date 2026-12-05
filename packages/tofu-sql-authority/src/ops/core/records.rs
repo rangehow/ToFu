@@ -126,7 +126,8 @@ fn reserved_namespace(namespace: &str) -> bool {
 /// `_guard_dispatch_namespace`.
 fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     if let Some(Value::String(namespace)) = payload.get("namespace") {
-        if namespace == tofu_contracts::timer_management::CREATOR_EVIDENCE_NAMESPACE {
+        use tofu_contracts::timer_management::{CREATOR_EVIDENCE_NAMESPACE, MODEL_TRANSPORT_NAMESPACE};
+        if matches!(namespace.as_str(), CREATOR_EVIDENCE_NAMESPACE | MODEL_TRANSPORT_NAMESPACE) {
             return fail("database_forbidden", "Use the owned timer creator evidence read");
         }
         if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {

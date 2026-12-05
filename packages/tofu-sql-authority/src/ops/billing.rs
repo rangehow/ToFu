@@ -526,9 +526,54 @@ pub(crate) fn verify_compaction_settlement(
 }
 
 pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    wallet_settle_inner(session, payload, false)
+}
+
+pub(crate) fn timer_model_transport_hold(
+    session: &Session<'_>,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    claim: &tofu_contracts::timer_management::EvaluationClaim,
+) -> OpResult<(i64, bool)> {
+    let reserve = ledger_find_row(session, &payer.wallet, "reserve", "reserve", &payer.request_id)?;
+    let admission = ledger_find_row(session, &payer.wallet, "request_admission", "reserve", &payer.request_id)?;
+    if let (Some(reserve), Some(admission)) = (reserve, admission) {
+        if let Some(hold) = payer.transport_hold(claim, &ledger_document(&reserve)?, &ledger_document(&admission)?) {
+            return Ok(hold);
+        }
+    }
+    fail("database_forbidden", "Timer transport differs from its paid admission")
+}
+
+/// The surrounding timer transaction has proved no provider entry was possible.
+pub(crate) fn settle_unstarted_model_check(
+    session: &Session<'_>,
+    owner: i64,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    held: i64,
+) -> OpResult<()> {
+    let invoice = json!({
+        "user_id":payer.wallet,"ref_id":payer.request_id,"kind":"request_invoice",
+        "amount_micro":0,"ref_type":"reserve","allow_negative":true,
+        "ledger_id":format!("{}:invoice", payer.request_id),
+        "note":payer.zero_invoice(owner as u64, held).to_string(),
+    });
+    let settle = json!({
+        "user_id":payer.wallet,"ref_id":payer.request_id,"reserved_micro":held,"actual_micro":0,
+        "note":"Timer cancelled before provider entry",
+        "release_id":format!("{}:release", payer.request_id),
+        "debit_id":format!("{}:debit", payer.request_id),
+    });
+    if wallet_apply_inner(session, invoice.as_object().unwrap(), true)?["applied"] != true
+        || wallet_settle_inner(session, settle.as_object().unwrap(), true)?["applied"] != true
+    {
+        return fail("database_conflict", "Timer wallet entry was already settled");
+    }
+    Ok(())
+}
+
+fn wallet_settle_inner(session: &Session<'_>, payload: &Payload, timer_authorized: bool) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let ref_id = text(payload, "ref_id", 300, true)?;
-    reject_timer_wallet_mutation(&ref_id)?;
     let reserved = int_min(payload, "reserved_micro", 0)?;
     let actual = int_min(payload, "actual_micro", 0)?;
     let note = text(payload, "note", 4000, false)?;
@@ -536,6 +581,16 @@ pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResul
     let release_id = text(payload, "release_id", 200, true)?;
     let debit_id = text(payload, "debit_id", 200, true)?;
     session.lock_key("billing.wallet", &user_id);
+    if !timer_authorized && ref_id.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
+        let release = ledger_find_row(session, &user_id, "reserve_release", "reserve", &ref_id)?;
+        let debit = ledger_find_row(session, &user_id, "debit", "task", &ref_id)?;
+        if release.as_ref().and_then(|entry| entry.opt_int("amount_micro")) != Some(reserved)
+            || debit.as_ref().and_then(|entry| entry.opt_int("amount_micro")) != actual.checked_neg()
+        {
+            return fail("database_forbidden", "Timer billing requires its exact evaluation authority");
+        }
+        return Ok(json!({"applied":false,"wallet":current_wallet(session, &user_id)?}));
+    }
     if ledger_find_row(session, &user_id, "debit", "task", &ref_id)?.is_some() {
         return Ok(json!({"applied": false, "wallet": current_wallet(session, &user_id)?}));
     }

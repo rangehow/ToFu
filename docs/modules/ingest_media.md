@@ -76,6 +76,14 @@ Knowledge image drafts. It identifies these formats by their byte signatures.
 Image drafts reuse the owner’s source and digest identity, expose authenticated
 source and preview URLs, and use the same draft cleanup as documents.
 
+An ordinary image Turn submits its Knowledge attachment IDs. The storage
+authority resolves and retains each image in the transaction that creates the
+Turn and its worker. The Turn projection and checkpoint keep the image
+reference and digest. The resident opens the original under the signed-in
+owner and verifies the retained digest, size and format before encoding the
+image into an OpenAI Chat Completions request. Regenerate reopens the same
+retained source for the same submitted Turn.
+
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the
 displayed attachment from its own record, and promotes any draft in the same

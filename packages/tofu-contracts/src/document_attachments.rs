@@ -7,23 +7,12 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
     if attachments.is_null() {
         return Ok(Vec::new());
     }
-    let entries = attachments
-        .as_array()
-        .ok_or("attachments must be an array")?;
+    let entries = attachments.as_array().ok_or("attachments must be an array")?;
     let mut seen = std::collections::BTreeSet::new();
     entries
         .iter()
         .map(|entry| {
-            let id = entry["attachmentId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && id.len() <= 128
-                        && id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                })
-                .ok_or("Invalid document attachment identity")?;
+            let id = attachment_identity(entry).ok_or("Invalid document attachment identity")?;
             if entry["kind"] != "document" || !seen.insert(id) {
                 return Err("Only distinct indexed document attachments are supported");
             }
@@ -32,8 +21,20 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
         .collect()
 }
 
+pub(crate) fn attachment_identity(entry: &Value) -> Option<&str> {
+    entry["attachmentId"].as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
 pub fn retained_document_digest(entry: &Value) -> Option<&str> {
-    entry["documentDigest"]
+    retained_digest(entry, "documentDigest")
+}
+
+pub(crate) fn retained_digest<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
+    entry[field]
         .as_str()
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
@@ -90,7 +91,7 @@ pub fn references_document(
     document_id: &str,
     digest: &str,
 ) -> bool {
-    projection
+    let document = projection
         .get("attachments")
         .and_then(Value::as_array)
         .is_some_and(|entries| {
@@ -102,6 +103,16 @@ pub fn references_document(
                         Some(Value::String(stored)) => stored == digest,
                         _ => false,
                     }
+            })
+        });
+    document || projection
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["kind"] == "image"
+                    && entry["attachmentId"] == document_id
+                    && super::image_attachments::retained_image_digest(entry) == Some(digest)
             })
         })
 }

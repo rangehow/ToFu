@@ -55,6 +55,8 @@ mod fabric;
 mod poll;
 mod wake;
 pub(crate) mod pairing_redeem;
+#[cfg(unix)]
+pub(in crate::routes) use dispatch::CommandFailure;
 pub(in crate::routes) use dispatch::DesktopCommands;
 pub(super) use fabric::ResourcePresence;
 pub(super) use poll::poll_device;

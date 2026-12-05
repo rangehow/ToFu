@@ -69,7 +69,7 @@ test-native: test-api test-execution-host test-engine test-storage test-project 
 test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
 	$(RUST_TEST) --manifest-path packages/tofu-environments/Cargo.toml
 
-test-trading: ## Verify native historical fee, fill and equity calculations
+test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST) --manifest-path plugins/tofu-trading/Cargo.toml
 
 test-unit: test ## Run the root workspace tests

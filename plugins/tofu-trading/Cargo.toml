@@ -10,6 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 serde = { version = "1", features = ["derive"] }
 
 [lints.rust]

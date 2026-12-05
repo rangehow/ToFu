@@ -855,10 +855,27 @@ contract.
 
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
-named TCP service has an eligible route for the selected command node. The
-response returns the exact `cwd` and optional `services` in `execution.run_command`
-for the caller to use with its own command. The binding address follows a
-migration. Actual execution checks current access and the use of a service
+named TCP service has an eligible route for the selected command node.
+
+**Problem.** An execution preflight used to report the missing permission
+without giving the owner the execution review available from a refused command.
+
+**Decision.** A preflight for a writable binding can return
+`execution.state: approval_required` after checking the live command target,
+requested toolchains, and service dependencies. Its `execution.review_request`
+names the logical binding and opens the same owner review in ordinary chat.
+The result omits `run_command` until the grant is in effect. A read-only
+binding, missing requirement, or unavailable executor returns a refusal.
+Draft creation and confirmation still occur through the existing resource
+review. The preflight launches no command and creates no change record.
+
+**Alternatives considered.** Asking the model to try a command first introduces
+an unnecessary execution attempt. Drafting a grant from an inventory match
+alone can ask the owner to approve a command target that cannot run.
+
+An admitted plan returns the exact `cwd` and optional `services` in
+`execution.run_command` for the caller to use with its own command. The binding
+address follows a migration. Actual execution checks current access and the use of a service
 can still encounter a connection failure. The query uses reported evidence
 and does not start probes, reserve service ports, or launch commands.
 

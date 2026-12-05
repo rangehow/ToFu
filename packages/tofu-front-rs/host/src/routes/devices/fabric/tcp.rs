@@ -252,13 +252,13 @@ impl NativeRoutes {
     pub(super) async fn check_tcp_service_placement(
         &self,
         owner: i64,
-        consumer: &Link,
+        consumer: Option<&Link>,
         consumer_id: &NodeId,
         config: &Map<String, Value>,
         ids: &std::collections::BTreeSet<ServiceId>,
     ) -> tofu_resource_fabric::error::Result<()> {
         use tofu_resource_fabric::error::{codes, FabricError};
-        let current = self.live_tcp_inventory(owner, Some(consumer), consumer_id, config, |id| ids.contains(id))
+        let current = self.live_tcp_inventory(owner, consumer, consumer_id, config, |id| ids.contains(id))
             .await.map_err(|_| FabricError::new(codes::NETWORK_UNAVAILABLE, "The TCP service inventory is unavailable."))?;
         let now = now_millis() as f64 / 1000.0;
         for id in ids {

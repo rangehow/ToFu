@@ -107,6 +107,7 @@ mod project_consultation;
 #[path = "serve/project_file_worker.rs"]
 mod project_file_worker;
 mod working_view;
+mod scheduled_compaction;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -1262,9 +1263,10 @@ impl DurableStore for ResidentDurableStore {
         content: &str,
         messages: &[Message],
         compacted: bool,
+        applied_scheduled_request: Option<&str>,
     ) {
         if let Some(candidate) = self.working_view.as_ref()
-            .and_then(|view| view.candidate(messages, model, compacted, turn_id, content))
+            .and_then(|view| view.candidate(messages, model, compacted, applied_scheduled_request, turn_id, content))
         {
             self.inner.stage_model_continuation(candidate);
         }
@@ -1924,6 +1926,12 @@ fn build_provider_from_config(
         .map(|(provider, _)| provider)
 }
 
+#[derive(Default)]
+struct ResidentRouteContext {
+    window: Option<u64>,
+    scheduled_budget: Option<ContextBudgetConfig>,
+}
+
 fn build_provider_with_context_window(
     ctx: &ServeContext,
     attempt_config: &Map<String, Value>,
@@ -1931,7 +1939,7 @@ fn build_provider_with_context_window(
     fallback_model: Option<&str>,
     conversation_id: &str,
     attempt_id: &str,
-) -> Result<(ResidentStreamingProvider, Option<u64>), String> {
+) -> Result<(ResidentStreamingProvider, ResidentRouteContext), String> {
     let explicit_base_url = attempt_config
         .get("providerBaseUrl")
         .or_else(|| attempt_config.get("baseUrl"))
@@ -1955,7 +1963,7 @@ fn build_provider_with_context_window(
     let reasoning = attempt_config.get("reasoning").cloned();
 
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
-    let mut route_window = None;
+    let mut context = ResidentRouteContext::default();
     let known_window = |routes: &[super::provider_routing::ResolvedProviderRoute]| {
         routes.iter().try_fold(u64::MAX, |smallest, route| {
             route.context_window.filter(|window| *window > 0).map(|window| smallest.min(window))
@@ -2019,12 +2027,23 @@ fn build_provider_with_context_window(
         let resolved_list = resolver
             .resolve_all(&primary_lookup)
             .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
-        route_window = known_window(&resolved_list);
+        context.window = known_window(&resolved_list);
         let config_max = attempt_config
             .get("maxTokens")
             .or_else(|| attempt_config.get("max_tokens"))
             .and_then(Value::as_u64)
             .filter(|&n| n > 0);
+        if let [route] = resolved_list.as_slice() {
+            if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
+                let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
+                context.scheduled_budget = route.scheduled_summary_context(output).and_then(|window| {
+                    let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
+                    budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
+                    let ceiling = super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;
+                    (budget.tool_schema_tokens < ceiling).then_some(budget)
+                });
+            }
+        }
         let primary_targets: Vec<WireEndpointTarget> = resolved_list
             .into_iter()
             .map(|resolved| {
@@ -2040,7 +2059,7 @@ fn build_provider_with_context_window(
             let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
                 if !fb_list.is_empty() {
-                    route_window = route_window.zip(known_window(&fb_list)).map(|(a, b)| a.min(b));
+                    context.window = context.window.zip(known_window(&fb_list)).map(|(a, b)| a.min(b));
                 }
                 let fb_targets: Vec<WireEndpointTarget> = fb_list
                     .into_iter()
@@ -2067,7 +2086,7 @@ fn build_provider_with_context_window(
         trace_id: format!("resident-{attempt_id}"),
         sleep_fn: None,
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
-    }, route_window))
+    }, context))
 }
 
 fn finish_worker_job(
@@ -2980,7 +2999,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
     }
 
-    let (mut provider, route_window) = match build_provider_with_context_window(
+    let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
         &attempt_config,
         &model,
@@ -3181,7 +3200,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     let configured_window = attempt_config.get("contextWindow")
         .or_else(|| attempt_config.get("context_window"))
         .and_then(Value::as_u64).filter(|window| *window > 0);
-    let context_window = match (configured_window, route_window) {
+    let context_window = match (configured_window, route_context.window) {
         (Some(configured), Some(capacity)) => Some(configured.min(capacity)),
         (configured, capacity) => configured.or(capacity),
     };
@@ -3224,6 +3243,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
 
     let runtime_opts = RuntimeOptions {
         context_budget,
+        scheduled_summary: None,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
         tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
@@ -3249,6 +3269,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     } else {
         has_resume_source.then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
     };
+    let mut scheduled_retirement = None;
     let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) = adopted_checkpoint {
         match adopted {
             Err(err) => Err(err),
@@ -3381,6 +3402,47 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
+                                let scheduled_provider = route_context.scheduled_budget.as_ref().and_then(|_| {
+                                    if configured_window.is_some() {
+                                        return None;
+                                    }
+                                    let [target] = provider.routes.get(&model)?.as_slice() else {
+                                        return None;
+                                    };
+                                    Some(ResilientStreamingProvider {
+                                        routes: HashMap::from([(model.clone(), vec![target.clone()])]),
+                                        transport: Arc::clone(&provider.transport),
+                                        retry: RetryBackoffConfig {
+                                            max_retries_per_endpoint: 0, max_total_attempts: 1,
+                                            ..RetryBackoffConfig::default()
+                                        },
+                                        temperature: None, tools: None, reasoning: None,
+                                        lineage: provider.lineage.clone(),
+                                        working_dir: provider.working_dir.clone(),
+                                        trace_id: format!("{}-scheduled-compaction", provider.trace_id),
+                                        sleep_fn: None,
+                                        circuit_breaker: provider.circuit_breaker.clone(),
+                                    })
+                                });
+                                let marker = working_view.as_ref().and_then(|view| {
+                                    if restricted_project || staged_automation_agent || cancel.is_cancelled() {
+                                        return None;
+                                    }
+                                    let marker = scheduled_compaction::Marker::read(&ctx.client, &identity)?;
+                                    if view.carries_scheduled_request(&marker.request_id) {
+                                        marker.retire(&ctx.client);
+                                        return None;
+                                    }
+                                    scheduled_provider.as_ref()?;
+                                    marker.claim(&ctx.client, &identity, &claim)
+                                });
+                                let run_options = RuntimeOptions {
+                                    scheduled_summary: marker.as_ref().zip(scheduled_provider.as_ref())
+                                        .zip(route_context.scheduled_budget).map(|((marker, provider), budget)| super::context::ScheduledSummary {
+                                            budget, provider, request_id: &marker.request_id, attempt_id,
+                                        }),
+                                    ..runtime_opts
+                                };
                                 store.working_view = working_view;
                                 let session_cfg = SessionConfig {
                                     task_id: task_id.to_owned(),
@@ -3392,7 +3454,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     resumed_accepted_model: None,
                                     auto_turn_retry_max,
                                 };
-                                Ok(run_with_runtime(
+                                let outcome = run_with_runtime(
                                     &session_cfg,
                                     messages,
                                     String::new(),
@@ -3404,9 +3466,19 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         redactor: ctx.redactor.as_ref(),
                                         pause: &pause,
                                     },
-                                    &runtime_opts,
+                                    &run_options,
                                     &cancel,
-                                ))
+                                );
+                                if outcome.terminal_committed {
+                                    if let Some(marker) = marker {
+                                        if working_view::WorkingView::stored_scheduled_request(
+                                            &ctx.client, &identity, &marker.request_id,
+                                        ) {
+                                            scheduled_retirement = Some(marker);
+                                        }
+                                    }
+                                }
+                                Ok(outcome)
                             }
                         }
                     }
@@ -3446,6 +3518,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 }
             }
             finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            if let Some(marker) = scheduled_retirement {
+                marker.retire(&ctx.client);
+            }
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");

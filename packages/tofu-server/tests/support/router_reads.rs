@@ -158,6 +158,49 @@ fn verify_projects(
         })
     );
     assert!(!bound.to_string().contains("private coordinator input"));
+
+    let report = seed(
+        "turn.append_settled",
+        json!({
+            "user_id":1,"conversation_id":"project-router-conv-1","command_id":"router-report-turn",
+            "turn_id":"router-report-turn","actor":"assistant","kind":"coordinator_report.decision",
+            "projection":{"content":"private full report body"},
+        }),
+        "router-report-turn",
+    );
+    let key = tofu_project::dispatch_repo_ext::seg_key(&serde_json::to_string(project).unwrap());
+    let pointer = json!({
+        "turnId":"router-report-turn","kind":"decision","title":"Project outcome",
+        "createdAt":1000,"ordinal":report["turn"]["ordinal"],
+    });
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordinator.reports.v1","user_id":1,
+            "key":format!("1:{key}"),"expected_version":0,
+            "value":{"scope":{"owner":1,"projectPath":project,
+                "coordinatorId":"project-router-conv-1","bindingRevision":1},
+                "latest":pointer,"readOrdinal":-1},
+        }),
+        "router-report-head",
+    );
+    let encoded_path: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let reports_path = format!("/api/v4/project/coordination/reports?path={encoded_path}");
+    let detailed = json_response(&get(server.address, &reports_path), 200);
+    assert_eq!(detailed["data"]["latest"]["turnId"], "router-report-turn");
+    assert_eq!(
+        detailed["data"]["latest"]["content"],
+        "private full report body"
+    );
+    let directory = json_response(&get(server.address, path), 200);
+    assert_eq!(
+        directory["data"]["projects"][0]["lastReport"],
+        json!({
+            "turnId":"router-report-turn","kind":"decision","title":"Project outcome",
+            "createdAt":1000,"unread":true,
+        })
+    );
+    assert!(!directory.to_string().contains("private full report body"));
 }
 
 #[test]

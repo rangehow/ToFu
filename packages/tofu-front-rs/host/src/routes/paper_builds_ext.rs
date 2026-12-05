@@ -362,12 +362,171 @@ pub(crate) async fn handle(
                 }
             }
             let source = non_empty_str(&parsed, "source").unwrap_or_default();
+            if source == "local" {
+                let Some(main_file) = non_empty_str(&parsed, "main_file")
+                    .or_else(|| non_empty_str(&parsed, "path"))
+                    .map(str::to_owned)
+                else {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "build_contract",
+                        "main_file is required for a local paper build",
+                        path,
+                        request_id,
+                    ));
+                };
+                let conv_id = non_empty_str(&parsed, "conv_id").unwrap_or_default();
+                let conversation = match routes
+                    .query(
+                        "conversation.get",
+                        json!({
+                            "conv_id": conv_id,
+                            "user_id": owner,
+                            "derive_messages": false,
+                            "message_window": 0,
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    )
+                    .await
+                {
+                    Ok(value) if !value.is_null() => value,
+                    Ok(_) => {
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            "The conversation is absent or not owned",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    Err(error) => {
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "paper_runtime_unavailable",
+                            &format!("The paper project settings are unavailable: {error:?}"),
+                            path,
+                            request_id,
+                        ));
+                    }
+                };
+                let settings = &conversation["metadata"]["settings"];
+                let mut roots: Vec<std::path::PathBuf> = Vec::new();
+                if let Some(root) = settings.get("projectPath").and_then(Value::as_str) {
+                    if !root.starts_with("remote:") {
+                        if let Ok(path) = std::fs::canonicalize(root) {
+                            roots.push(path);
+                        }
+                    }
+                }
+                for root in settings
+                    .get("projectPaths")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !root.starts_with("remote:") {
+                        if let Ok(path) = std::fs::canonicalize(root) {
+                            roots.push(path);
+                        }
+                    }
+                }
+                let requested_root = non_empty_str(&parsed, "project_root")
+                    .or_else(|| non_empty_str(&parsed, "project_path"));
+                let project_root = match requested_root {
+                    Some(raw) => match std::fs::canonicalize(raw) {
+                        Ok(path) if roots.iter().any(|root| root == &path) => path,
+                        _ => {
+                            return Some(v4_problem_with_code(
+                                method,
+                                StatusCode::FORBIDDEN,
+                                "forbidden",
+                                "The paper project is outside this conversation's owned roots",
+                                path,
+                                request_id,
+                            ));
+                        }
+                    },
+                    None => match roots.first() {
+                        Some(root) => root.clone(),
+                        None => {
+                            return Some(v4_problem_with_code(
+                                method,
+                                StatusCode::BAD_REQUEST,
+                                "build_contract",
+                                "The conversation has no owned local paper project",
+                                path,
+                                request_id,
+                            ));
+                        }
+                    },
+                };
+                let Some(port) = routes.task_execution().cloned() else {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "paper_runtime_unavailable",
+                        "The local paper build owner is unavailable",
+                        path,
+                        request_id,
+                    ));
+                };
+                let execution = crate::routes::execution::LocalPaperBuildExecutionRequest {
+                    owner_user_id: owner,
+                    conversation_id: conv_id.to_owned(),
+                    project_root: project_root.to_string_lossy().into_owned(),
+                    main_file,
+                    engine: non_empty_str(&parsed, "engine")
+                        .unwrap_or("auto")
+                        .to_owned(),
+                    label: "Local paper".to_owned(),
+                };
+                let result =
+                    tokio::task::spawn_blocking(move || port.run_local_paper_build(&execution))
+                        .await;
+                return Some(match result {
+                    Ok(Ok(value)) => v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "task_id": value["receipt"]["build_id"],
+                            "document_id": value["document_id"],
+                            "build_id": value["receipt"]["build_id"],
+                            "status": value["receipt"]["status"],
+                            "published": value["published"],
+                            "receipt": value["receipt"],
+                        }),
+                        request_id,
+                    ),
+                    Ok(Err(failure)) => v4_problem_with_code(
+                        method,
+                        failure.status,
+                        &failure.code,
+                        &failure.detail,
+                        path,
+                        request_id,
+                    ),
+                    Err(_) => v4_problem_with_code(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "paper_runtime_unavailable",
+                        "The local paper build task did not complete",
+                        path,
+                        request_id,
+                    ),
+                });
+            }
             if source != "overleaf" {
                 return Some(v4_problem_with_code(
                     method,
-                    StatusCode::CONFLICT,
-                    "paper_runtime_unavailable",
-                    "Local paper builds still require the host/desktop build owner; this route compiles bound Overleaf projects.",
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "source must be local or overleaf",
                     path,
                     request_id,
                 ));

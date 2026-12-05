@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
-    PaperBuildExecutionRequest, TaskExecutionFailure, TaskExecutionPort,
+    LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
+    TaskExecutionPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_paper::overleaf_build::OverleafMcp;
@@ -22,14 +23,21 @@ use tofu_paper::paper_build::{
     run_overleaf_paper_build, OverleafPaperBuildRequest, PaperBuildStore,
 };
 
-struct Store;
+struct Store {
+    project_root: std::path::PathBuf,
+}
 
 impl ApiStoragePort for Store {
     fn query(
         &self,
-        _operation: &str,
+        operation: &str,
         _payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        if operation == "conversation.get" {
+            return Ok(json!({
+                "metadata": {"settings": {"projectPath": self.project_root.to_string_lossy()}}
+            }));
+        }
         Ok(Value::Null)
     }
 
@@ -126,6 +134,34 @@ impl TaskExecutionPort for FakeExecution {
         ))
     }
 
+    fn run_local_paper_build(
+        &self,
+        request: &LocalPaperBuildExecutionRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        assert_eq!(request.owner_user_id, 7);
+        assert_eq!(request.conversation_id, "conv-paper");
+        assert_eq!(request.main_file, "main.tex");
+        assert_eq!(request.engine, "auto");
+        assert!(std::path::Path::new(&request.project_root).join("main.tex").is_file());
+        Ok(json!({
+            "receipt": {
+                "schema_version": 1,
+                "owner_user_id": 7,
+                "document_id": "d".repeat(64),
+                "build_id": "c".repeat(32),
+                "target": "host",
+                "status": "success",
+                "main_file": "main.tex",
+                "artifacts": [],
+                "diagnostics": [],
+            },
+            "document_id": "d".repeat(64),
+            "generation": 1,
+            "published": true,
+            "artifacts": ["document.pdf"],
+        }))
+    }
+
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
@@ -200,9 +236,17 @@ async fn post(routes: &NativeRoutes) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+fn store_with_root(root: &std::path::Path) -> Arc<Store> {
+    std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+    Arc::new(Store {
+        project_root: root.to_path_buf(),
+    })
+}
+
 #[tokio::test]
 async fn post_paper_builds_delegates_and_returns_the_retained_receipt() {
-    let routes = NativeRoutes::with_store(Arc::new(Store))
+    let root = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(store_with_root(root.path()))
         .with_task_execution(Arc::new(FakeExecution));
     let (status, body) = post(&routes).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -214,7 +258,8 @@ async fn post_paper_builds_delegates_and_returns_the_retained_receipt() {
 
 #[tokio::test]
 async fn post_paper_builds_fails_closed_without_the_execution_owner() {
-    let routes = NativeRoutes::with_store(Arc::new(Store));
+    let root = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(store_with_root(root.path()));
     let (status, body) = post(&routes).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(
@@ -224,10 +269,10 @@ async fn post_paper_builds_fails_closed_without_the_execution_owner() {
 }
 
 #[tokio::test]
-async fn post_paper_builds_rejects_local_source_before_delegation() {
-    let routes = NativeRoutes::with_store(Arc::new(Store)).with_task_execution(Arc::new(
-        FakeExecution,
-    ));
+async fn post_paper_builds_rejects_local_without_owned_project() {
+    let root = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(store_with_root(root.path()))
+        .with_task_execution(Arc::new(FakeExecution));
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let response = routes
@@ -250,5 +295,41 @@ async fn post_paper_builds_rejects_local_source_before_delegation() {
         )
         .await
         .expect("route must be handled");
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn post_paper_builds_compiles_an_owned_local_project() {
+    let root = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(store_with_root(root.path()))
+        .with_task_execution(Arc::new(FakeExecution));
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let response = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/builds",
+            None,
+            &headers,
+            Bytes::from(
+                json!({
+                    "source": "local",
+                    "conv_id": "conv-paper",
+                    "request_id": "req-paper",
+                    "subscriber_id": "sub-paper",
+                    "project_root": root.path().to_string_lossy(),
+                    "main_file": "main.tex",
+                })
+                .to_string(),
+            ),
+            Some(&principal()),
+            "paper-local-test",
+        )
+        .await
+        .expect("route must be handled");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["published"], true, "{body}");
+    assert_eq!(body["data"]["receipt"]["target"], "host");
 }

@@ -1945,6 +1945,7 @@ dependencies = [
 name = "tofu-environments"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "flate2",
  "rustix",

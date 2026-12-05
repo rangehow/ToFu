@@ -525,8 +525,8 @@ transition, a change in the total count on another page, or updated prefetch
 data refreshes the cached response.
 
 `contracts/conversation_lifecycle_v1.yaml` is the machine-readable authority
-for delete, restore, clone, purge, and trash retention. Public HTTP exposes only
-the first three:
+for delete, restore, clone, purge, and trash retention. Delete, restore and
+clone use the configured storage authority's owner-scoped transactions.
 
 | Action | Endpoint | Success |
 |---|---|---|

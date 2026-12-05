@@ -50,6 +50,7 @@ fn public_conversation_search_from_sqlite() {
     let data = json_response(&response, 200)["data"].clone();
     assert_eq!(data["coverage"], "ready");
     assert_eq!(data["items"], json!([]));
+    assert_owner_lifecycle(server.address);
     verify_catalog_cache(server.address);
 }
 
@@ -104,6 +105,29 @@ fn verify_catalog_cache(address: SocketAddr) {
     let current_etag = response_header(&refreshed, "etag");
     assert_ne!(current_etag, etag);
     assert!(conditional_get(address, &page_path, current_etag).starts_with("HTTP/1.1 304 "));
+
+    let restored = json_response(&request(address, "POST", &format!("{CATALOG}/{hidden}/restore")), 200);
+    assert_eq!(restored["data"]["restored"], true);
+    assert_eq!(restored["data"]["turnCount"], 1);
+    let clone = request_with_body(address, "POST", &format!("{CATALOG}/{hidden}/clone"),
+        None, r#"{"conversationId":"catalog-copy","title":"Retained copy"}"#);
+    let clone = json_response(&clone, 200);
+    assert_eq!(clone["data"]["conversationId"], "catalog-copy");
+    assert_eq!(clone["data"]["turnCount"], 1);
+    let reopened = json_response(&get(address, CATALOG), 200);
+    assert_eq!(reopened["data"]["page"]["totalCount"], 3);
+    assert!(reopened["data"]["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == "catalog-copy" && item["title"] == "Retained copy"
+    }));
+}
+
+fn assert_owner_lifecycle(address: SocketAddr) {
+    let foreign = format!("{CATALOG}/foreign-transcript");
+    json_response(&request(address, "DELETE", &foreign), 404);
+    json_response(&request(address, "POST", &format!("{foreign}/restore")), 404);
+    let clone = request_with_body(address, "POST", &format!("{foreign}/clone"), None,
+        r#"{"conversationId":"foreign-copy"}"#);
+    json_response(&clone, 404);
 }
 
 fn response_header<'a>(response: &'a str, name: &str) -> &'a str {

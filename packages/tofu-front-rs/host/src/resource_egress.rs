@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
-use tofu_resource_fabric::network::relay_socket::socket_address;
+use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME};
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
@@ -60,13 +60,6 @@ enum Request {
     Execute(WorkspaceExecRequest),
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum WorkspaceRequest {
-    Read(WorkspaceReadRequest),
-    Execute(WorkspaceExecRequest),
-}
-
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
     let requested_owner = stream.read_u64().await?;
     let size = usize::from(stream.read_u16().await?);
@@ -82,14 +75,14 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
+    if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
+        return serde_json::from_slice(&bytes[1..]).map(Request::Execute).map_err(io::Error::other);
+    }
     if bytes.first() == Some(&b'{') {
-        return match serde_json::from_slice(&bytes).map_err(io::Error::other)? {
-            WorkspaceRequest::Read(request) => {
-                request.validate()?;
-                Ok(Request::Workspace(request))
-            }
-            WorkspaceRequest::Execute(request) => Ok(Request::Execute(request)),
-        };
+        let request: WorkspaceReadRequest =
+            serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        request.validate()?;
+        return Ok(Request::Workspace(request));
     }
     if size > MAX_TARGET_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());

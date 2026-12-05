@@ -13,6 +13,8 @@ use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
+pub const WORKSPACE_EXEC_FRAME: u8 = 0;
+
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
     let digest = Sha256::digest(directory.as_os_str().as_bytes());
@@ -81,7 +83,8 @@ pub fn request_workspace_exec(
     owner: u64,
     request: &WorkspaceExecRequest,
 ) -> io::Result<WorkspaceExecReply> {
-    let payload = serde_json::to_vec(request).map_err(io::Error::other)?;
+    let mut payload = vec![WORKSPACE_EXEC_FRAME];
+    serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
     send(&mut stream, owner, &payload)?;
     // The provider's own process deadline governs command completion.
     stream.set_read_timeout(None)?;

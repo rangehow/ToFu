@@ -1109,7 +1109,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            network::relay_socket::socket_address,
+            network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME},
             workspace_execution::WorkspaceExecRequest,
         };
 
@@ -1133,7 +1133,8 @@ mod tests {
             assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
             let mut data = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
             stream.read_exact(&mut data).unwrap();
-            let request: WorkspaceExecRequest = serde_json::from_slice(&data).unwrap();
+            assert_eq!(data[0], WORKSPACE_EXEC_FRAME);
+            let request: WorkspaceExecRequest = serde_json::from_slice(&data[1..]).unwrap();
             assert_eq!(request.uri, cwd);
             assert_eq!(request.command, "pwd");
             assert_eq!(request.timeout_seconds, Some(15.0));

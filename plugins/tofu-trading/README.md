@@ -20,6 +20,12 @@ line per newly settled day after the checkpoint and receipt commit together,
 followed by a run status line. The status and day commands read the accepted
 records without reopening the scenario.
 
+A scenario can select retained prices with `"archive_symbols": ["600519"]`.
+Provide exactly one market source, `bars` or `archive_symbols`. The archive
+reader requires bars for each symbol within the configured dates. It uses the
+retained NAV for the close and preserves unavailable opens. Archived inputs
+come from the same configured storage authority and enter the run fingerprint.
+
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
 tofu-trading status STORAGE.json RUN_ID
@@ -55,5 +61,5 @@ repository consumes the resulting versioned documents.
 
 Run `make test-trading` from the repository root. The
 [retired test inventory](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json)
-records parity evidence and the remaining `trading-sim` task, market acquisition,
+records parity evidence and the remaining `trading-sim` task, live market acquisition,
 model-driven simulation, and full portfolio and backtest workflows.

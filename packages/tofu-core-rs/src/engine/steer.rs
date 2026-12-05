@@ -168,6 +168,7 @@ pub struct SteerItem {
     pub author: Option<Value>,
     /// Built from a committed record rather than this process's inbox.
     pub committed: bool,
+    pub(crate) report_witness: Option<tofu_contracts::router_report_notice::SteerWitness>,
 }
 
 /// `_committed_item`: a complete preview is the exact steered text; past the
@@ -186,7 +187,16 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
         .unwrap_or("")
         .to_string();
     let author = record.get("author").filter(|a| a.is_object()).cloned();
-    if text.chars().count() >= INJECTION_PREVIEW_CHARS {
+    let report_command = block_id.strip_prefix(tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX);
+    let marker = record.get(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD);
+    let report_witness = match (report_command, marker) {
+        (None, None) => None,
+        (Some(_), Some(witness)) if author.is_none() => {
+            Some(serde_json::from_value(witness.clone()).ok()?)
+        }
+        _ => return None,
+    };
+    if report_witness.is_none() && text.chars().count() >= INJECTION_PREVIEW_CHARS {
         match author
             .as_ref()
             .and_then(|a| a.get("text"))
@@ -207,12 +217,16 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
                 .unwrap_or("")
                 .to_string()
         });
+    if report_command.is_some_and(|command| command != injection_id) {
+        return None;
+    }
     Some(SteerItem {
         block_id: block_id.to_string(),
         injection_id,
         value: text,
         author,
         committed: true,
+        report_witness,
     })
 }
 
@@ -294,16 +308,12 @@ pub fn take_steers(
     let taken = ledger.taken(records);
     let pending = records
         .iter()
-        .filter_map(Value::as_object)
         .filter(|record| {
-            record.get("deliveryState").and_then(Value::as_str) == Some("pending")
-                && record
-                    .get("blockId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|block| {
-                        block.starts_with(STEER_BLOCK_PREFIX) && !taken.contains(block)
-                    })
-        });
+            record["deliveryState"] == "pending"
+                && tofu_contracts::turn_steer::committed_record(record)
+                    .is_some_and(|block| !taken.contains(block))
+        })
+        .filter_map(Value::as_object);
     let mut blocks = BTreeSet::new();
     let mut chosen: Vec<SteerItem> = local
         .into_iter()
@@ -428,6 +438,7 @@ mod tests {
             value: text.into(),
             author: None,
             committed: false,
+            report_witness: None,
         }
     }
 

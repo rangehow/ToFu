@@ -85,3 +85,36 @@
   background: var(--bg-primary);
   border-radius: var(--radius-sm);
 }
+
+.trading-portfolio {
+  margin-block-end: var(--space-4);
+  padding: var(--space-5);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.trading-portfolio dl {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.trading-portfolio dd {
+  margin: var(--space-0);
+  font-variant-numeric: tabular-nums;
+}
+
+.trading-portfolio-table {
+  overflow-x: auto;
+}
+
+.trading-portfolio table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.trading-portfolio :is(th, td) {
+  padding: var(--space-2);
+  text-align: start;
+  border-block-end: 1px solid var(--border);
+}

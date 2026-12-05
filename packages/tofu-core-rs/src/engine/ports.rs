@@ -256,6 +256,15 @@ pub trait DurableStore: Send + Sync {
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError>;
     /// Steers committed for this attempt and not yet consumed, in order.
     fn take_steers(&self) -> Result<Vec<Value>, StoreError>;
+    /// Resolve a nonhuman report's full body from its same-conversation notice.
+    fn read_router_report_steer(
+        &self,
+        _witness: &tofu_contracts::router_report_notice::SteerWitness,
+        _command: &str,
+        _preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
     /// Persist delivery against the original block identities after a verified
     /// provider return. The host owns the existing steer projection writer.
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError>;

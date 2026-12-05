@@ -1,6 +1,21 @@
 /** trading endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
 
+export interface TradingHolding {
+  id: string;
+  symbol: string;
+  asset_name: string;
+  shares: number;
+  buy_price: number;
+  buy_date: string;
+  note: string;
+}
+
+export interface TradingPortfolio {
+  holdings: TradingHolding[];
+  available_cash: number;
+}
+
 export interface TradingReplayStatus {
   run_id: string;
   status: 'running' | 'complete' | 'cancelled';
@@ -19,6 +34,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
   const _TRADING_BASE = '/api/v4/trading';
   const trading = {
     base: () => _resolve(_TRADING_BASE),
+    holdings: (signal?: AbortSignal) => request<TradingPortfolio>(
+      `${_TRADING_BASE}/holdings`, {method: 'GET', parse: 'json', signal},
+    ),
     replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},
     ),

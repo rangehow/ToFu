@@ -3230,6 +3230,12 @@ shared-file records by exact owner-prefixed key. Task history and report
 links use one owner and project partition per listing, including both
 pagination bounds. All four reads require the connection owner explicitly.
 
+Environment SDK checkpoints use the existing `tofu.environments` operation
+namespace. The SQL client accepts the exact v1 manifest and scopes get and
+compare-and-set keys to the authenticated owner's tenantless digest. The
+native TofuDB session also binds the configured tenant. Checkpoints whose
+bytes require credential redaction are refused before storage.
+
 A SQLite Sidecar advertising `ownerScopedManualCompaction: 1` also serves
 the Rust manual compaction route. The bridge maps its recovery records to
 owner-prefixed keys and allows compare-and-set writes in that namespace.

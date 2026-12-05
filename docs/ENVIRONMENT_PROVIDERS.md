@@ -1,12 +1,33 @@
 # Environment providers
 
-`packages/tofu-environments/` is an optional, independently installed SDK and
-MCP service and native compatibility adapters for image/workspace provisioning
-and remote batch compute. Its public
-contract is `tofu_environments/spec.schema.json`; provider implementations conform
-to `tofu_environments.contracts.Provider`. Neither schema nor workflow assumes a
-company, cloud, registry or login system. The core agent wheel has no dependency
-on this package. Installing it does not start Docker, authenticate or allocate.
+`packages/tofu-environments/` is the optional Rust SDK for image and workspace
+provisioning and batch compute. The provider-neutral API v1 JSON schemas live
+under `tofu_environments/`. The package starts no provider, authentication or
+allocation at initialization.
+
+## Native embedding
+
+An embedding constructs an authenticated `repository::Actor` and supplies an
+actor-aware `service::EnvironmentProviders` implementation. The SDK exposes
+`catalog`, `plan`, `apply` and `status` from `service::EnvironmentService`.
+A plan binds stable provider evidence, actor scope and canonical project root.
+Apply checks the displayed plan and its digest, consumes the embedding's exact
+authorization, revalidates provider admission and records the write claim before
+calling the provider. Status reads or reconciles the claimed operation and checks
+that any returned resource identity matches the owned record.
+
+Use `StorageRepository` with the configured authenticated semantic storage
+client. It registers the existing `tofu.environments` version 1 manifest and
+preserves the original scope and operation keys. Each CAS has a fresh command ID
+so receipt replay cannot make two independent claims succeed. Storage refuses
+an exact checkpoint whose contents require credential redaction, preserving the
+plan and admission seals. `MemoryRepository` covers transient embeddings.
+
+The Linux `tofu-job-runner` executes job-runner v1 and v2 contracts. Run
+`make test-environment-runner` for the native SDK, both storage authorities and
+process supervision receipts. The following historical deployment and compute
+sections preserve the behavior contract for adapters still in the migration
+ledger. The Python and pip commands are retired.
 
 ## Design decision
 

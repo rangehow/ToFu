@@ -4,6 +4,8 @@
   "title": "Immutable research model budget binding",
   "x-tofu-publication": {
     "protocol": "research-budgeted-publication/v1",
+    "acknowledged_protocol": "research-published-resume/v1",
+    "legacy_protocol": "research-published-resume/v2",
     "runs": "research.runs.v1",
     "index": "research.run_index.v1",
     "budgets": "research.model_budget_bindings.v1"

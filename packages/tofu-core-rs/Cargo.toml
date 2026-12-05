@@ -20,6 +20,7 @@ sha1_smol = "1"
 flate2 = "1"
 base64 = "0.22"
 libc = "0.2"
+tofu-channels-router = { path = "../tofu-channels-router" }
 # Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
 # versions as packages/tofu-manager and packages/tofu-runtime).
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }

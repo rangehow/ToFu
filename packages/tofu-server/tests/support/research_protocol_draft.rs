@@ -1159,3 +1159,207 @@ fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value,
     record["checkpoint"]["stages"]["publish"] = publication.checkpoint;
     (record, publication.artifacts)
 }
+
+#[test]
+fn sqlite_resumes_an_acknowledged_legacy_research_publication() {
+    verify_legacy_published_resume(true, true);
+}
+
+#[test]
+fn tofudb_resumes_an_acknowledged_legacy_research_publication() {
+    verify_legacy_published_resume(false, true);
+}
+
+#[test]
+fn sqlite_resumes_a_pending_legacy_research_publication() {
+    verify_legacy_published_resume(true, false);
+}
+
+#[test]
+fn tofudb_resumes_a_pending_legacy_research_publication() {
+    verify_legacy_published_resume(false, false);
+}
+
+fn verify_legacy_published_resume(sqlite: bool, already_published: bool) {
+    let root = scratch("legacy-published-research-resume");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| {
+        authority_with_database(Some(Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+        ))))
+    });
+    let authority = sql
+        .as_ref()
+        .map(|sidecar| &sidecar.authority)
+        .or(native.as_ref())
+        .unwrap();
+    let connection = if sqlite {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1,"ownerId":1})
+    };
+    let config_path = root.join("published-research-storage.json");
+    std::fs::write(&config_path, connection.to_string()).unwrap();
+    let storage =
+        StorageV2Client::new(tofu_storage_client::read_connection_file(&config_path).unwrap())
+            .unwrap();
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let command = |operation, payload: Value, id| {
+        if let Some(sidecar) = &sql {
+            sidecar.seed(operation, payload, id)
+        } else {
+            storage
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap()
+        }
+    };
+    let lookup = |namespace, key: &str| {
+        let payload = json!({"namespace":namespace,"key":key});
+        if let Some(sidecar) = &sql {
+            sidecar.query_fixture("record.get", payload)
+        } else {
+            storage
+                .query("record.get", payload.as_object(), None, None)
+                .unwrap()
+        }
+    };
+
+    let task = "legacy_published_research";
+    let created_at = 120;
+    let key = format!("1:{task}");
+    let index = format!("1:{:013}:{task}", 9_999_999_999_999u64 - created_at);
+    let (mut frozen, pair) = complete_direction_source(1, task, created_at);
+    let expected_result = frozen.as_object_mut().unwrap().remove("result").unwrap();
+    frozen
+        .as_object_mut()
+        .unwrap()
+        .remove("published_resume_v1");
+    frozen["status"] = json!("running");
+    let published_checkpoint = frozen["checkpoint"]["stages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("publish")
+        .unwrap();
+    command(
+        "record.put",
+        json!({"namespace":"research.runs.v1","key":key,
+        "value":frozen,"expected_version":0}),
+        "seed-legacy-before-publish",
+    );
+    command(
+        "record.put",
+        json!({"namespace":"research.run_index.v1","key":index,
+        "value":{"schema_version":1,"task_id":task,"direction":frozen["direction"],
+            "lang":"en","status":"running","created_at":created_at,"updated_at":created_at},
+        "expected_version":0}),
+        "seed-legacy-run-index",
+    );
+
+    let server = start_server_at_connection(root, connection, |_, _| {});
+    let endpoint = format!("/api/v4/research/records/{task}/resume");
+    let resume = || request_with_body(server.address, "POST", &endpoint, None, "{}");
+    let before = lookup("research.runs.v1", &key);
+    let before_index = lookup("research.run_index.v1", &index);
+    assert_eq!(
+        json_response(&resume(), 501)["code"],
+        "research_resume_runtime_required"
+    );
+    assert_eq!(lookup("research.runs.v1", &key), before);
+    assert_eq!(lookup("research.run_index.v1", &index), before_index);
+
+    let artifact_request = json!({"user_id":1,"paper_hash":pair[0]["paper_hash"],"lang":"en"});
+    let read_artifacts = || {
+        storage
+            .query(
+                "research.artifacts.get",
+                artifact_request.as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(read_artifacts(), json!([]));
+    let acknowledged_artifacts = if already_published {
+        command(
+            "research.artifact.upsert",
+            json!({"user_id":1,"publication_pair":pair}),
+            "legacy-research-publication",
+        );
+        let artifacts = read_artifacts();
+        assert_eq!(artifacts.as_array().unwrap().len(), 2);
+
+        // The historical executor saved stage_done before writing the terminal.
+        // Recreate a crash after that acknowledged checkpoint on the original row.
+        frozen["checkpoint"]["stages"]["publish"] = published_checkpoint;
+        Some(artifacts)
+    } else {
+        frozen["status"] = json!("aborted");
+        None
+    };
+    command(
+        "record.put",
+        json!({"namespace":"research.runs.v1","key":key,
+        "value":frozen,"expected_version":before["version"]}),
+        "seed-legacy-after-publish",
+    );
+
+    for deduped in [false, true] {
+        assert_eq!(
+            json_response(&resume(), 200)["data"],
+            json!({"task_id":task,"deduped":deduped})
+        );
+        let terminal = lookup("research.runs.v1", &key);
+        assert_eq!(terminal["version"], 3);
+        assert_eq!(terminal["value"]["status"], "done");
+        assert_eq!(terminal["value"]["result"], expected_result);
+        let index = lookup("research.run_index.v1", &index);
+        assert_eq!(index["version"], 2);
+        assert_eq!(index["value"]["status"], "done");
+        let artifacts = read_artifacts();
+        if let Some(acknowledged) = &acknowledged_artifacts {
+            assert_eq!(&artifacts, acknowledged);
+        } else {
+            let actual = artifacts.as_array().unwrap();
+            assert_eq!(actual.len(), 2);
+            for artifact in pair.as_array().unwrap() {
+                assert!(actual.iter().any(|row| {
+                    row["lang_key"] == artifact["lang_key"] && row["report"] == artifact["report"]
+                }));
+            }
+        }
+    }
+    if let Some(sidecar) = &sql {
+        let request = sidecar
+            .authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(op, payload)| {
+                op == "record.put" && payload["research_resume_record_version"] == 2
+            })
+            .unwrap()
+            .1
+            .clone();
+        for (owner, scoped_key) in [(2, key.clone()), (1, format!("2:{task}"))] {
+            let mut foreign = request.clone();
+            foreign["user_id"] = json!(owner);
+            foreign["key"] = json!(scoped_key);
+            let previous = sidecar.authority.seen.lock().unwrap().len();
+            let denied = storage
+                .command(
+                    "record.put",
+                    foreign.as_object(),
+                    Some("invalid-legacy-publication-scope"),
+                    None,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                denied.code.as_str(),
+                "database_unsupported" | "database_forbidden"
+            ));
+            assert_eq!(sidecar.authority.seen.lock().unwrap().len(), previous);
+        }
+    }
+}

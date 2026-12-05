@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 395,
-  "operationsSha256": "9cfc480646d75e215c5ea317c20f5dcc9588215f6d7bb44cf8007cf879dd0579",
+  "operationCount": 396,
+  "operationsSha256": "f7f8cb6dcca904fbd0a42684bef44107189512605f50c4de228a585a52f33547",
   "operations": [
     {
       "name": "artifact.create",
@@ -1705,6 +1705,14 @@
     },
     {
       "name": "project.coordinator.report.publish",
+      "domain": "turns",
+      "kind": "command",
+      "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "project.coordinator.report.relay",
       "domain": "turns",
       "kind": "command",
       "receiptRequired": true,

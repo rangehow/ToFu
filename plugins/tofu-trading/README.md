@@ -89,6 +89,16 @@ documents sent through named manifest operations.
 
 ## Legacy migration
 
+The Rust `storage::TradingRepository` registers the original `tofu.trading`
+v1 manifest and opens existing versioned documents through the selected native
+authority. It retains the 36 legacy scan definitions, ordered primary keys and
+owner partitions. Its owner-bound operations can read, page and compare-and-set
+rows, including committing a group of row mutations in one transaction. The
+native repository tests reopen both SQLite and TofuDB after a legacy-format
+read, successful writes and an intentionally rolled back batch.
+
+The migration sequence below describes the retired importer.
+
 The first startup after upgrading registers namespace `tofu.trading`, scans
 the 36 exactly declared legacy tables inside the sidecar, and copies every row
 into the plugin's `rows` collection. Each table is accepted only after its row

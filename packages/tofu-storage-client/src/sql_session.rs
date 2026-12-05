@@ -3,6 +3,7 @@
 
 mod automation;
 mod environments;
+mod trading;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -1892,6 +1893,12 @@ impl SessionTransport for SqlSession {
             Ok(environment) => environment.or(kind),
             Err(()) => {
                 return Ok(refusal("database_forbidden", "Environment storage request escaped its configured scope"));
+            }
+        };
+        let kind = match trading::operation_kind(self.owner, operation, payload) {
+            Ok(trading) => trading.or(kind),
+            Err(()) => {
+                return Ok(refusal("database_forbidden", "Trading storage request escaped its configured owner"));
             }
         };
         let swarm_session_read = matches!(operation, "swarm.session.get" | "swarm.agents.page");

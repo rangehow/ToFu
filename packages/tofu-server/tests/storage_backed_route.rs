@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,6 +39,17 @@ struct FakeAuthority {
     port: u16,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     pause: Arc<Mutex<Option<PausedStorageCommand>>>,
+    listener: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
+}
+
+impl Drop for FakeAuthority {
+    fn drop(&mut self) {
+        if let Some((stopping, listener)) = self.listener.take() {
+            stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            let _ = listener.join();
+        }
+    }
 }
 
 #[path = "support/manual_compaction_sql.rs"]
@@ -212,8 +224,13 @@ fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: 
     let shared = Arc::clone(&seen);
     let pause = Arc::new(Mutex::new(None));
     let paused_commands = pause.clone();
-    thread::spawn(move || {
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopping);
+    let accept = thread::spawn(move || {
         for stream in listener.incoming() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(stream) = stream else { return };
             let shared = Arc::clone(&shared);
             let database = database.clone();
@@ -221,7 +238,15 @@ fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: 
             thread::spawn(move || serve(stream, shared, database.as_deref(), owner, &pause));
         }
     });
-    FakeAuthority { port, seen, pause }
+    FakeAuthority { port, seen, pause, listener: Some((stopping, accept)) }
+}
+
+#[test]
+fn dropped_fixture_authority_releases_the_accept_thread() {
+    let authority = fake_authority();
+    let observation = Arc::downgrade(&authority.seen);
+    drop(authority);
+    assert!(observation.upgrade().is_none());
 }
 
 fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64, pause: &Mutex<Option<PausedStorageCommand>>) {

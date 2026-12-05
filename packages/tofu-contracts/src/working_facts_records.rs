@@ -1,12 +1,58 @@
 //! Working-fact record keys and the owner-only SQLite request boundary.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const FACTS: &str = "working_facts_v1";
 pub const CONSUMERS: &str = "working_fact_consumers_v1";
 pub const CONVERSATION: &str = "working_facts_conversation_id";
+pub const WORKER_ADMISSION: &str = "working_facts_worker_admission";
 
 const COMMIT_DIGEST: &str = "_commitDigest";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAdmission {
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub worker_claim: Value,
+}
+
+impl WorkerAdmission {
+    pub fn valid(&self) -> bool {
+        [&self.turn_id, &self.attempt_id]
+            .into_iter()
+            .all(|id| !id.is_empty() && id.chars().count() <= 128)
+            && self
+                .worker_claim
+                .as_object()
+                .is_some_and(|claim| claim.len() == 2)
+            && self.worker_claim["worker_id"]
+                .as_str()
+                .is_some_and(|worker| !worker.is_empty() && worker.chars().count() <= 256)
+            && self.worker_claim["fencing_token"]
+                .as_i64()
+                .is_some_and(|token| token > 0)
+    }
+
+    pub fn task_id(&self) -> String {
+        format!("conversation-attempt:{}", self.attempt_id)
+    }
+}
+
+pub fn worker_admission(
+    payload: &Map<String, Value>,
+) -> Result<Option<WorkerAdmission>, &'static str> {
+    let Some(value) = payload.get(WORKER_ADMISSION) else {
+        return Ok(None);
+    };
+    let admission: WorkerAdmission = serde_json::from_value(value.clone())
+        .map_err(|_| "Invalid working-fact Worker admission")?;
+    if payload.get("namespace").and_then(Value::as_str) != Some(FACTS) || !admission.valid() {
+        return Err("Invalid working-fact Worker admission");
+    }
+    Ok(Some(admission))
+}
 
 pub struct ScopedRecord<'a> {
     owner: u64,
@@ -195,6 +241,7 @@ pub fn owns(payload: &Map<String, Value>) -> bool {
         payload.get("namespace").and_then(Value::as_str),
         Some(FACTS | CONSUMERS)
     ) || payload.contains_key(CONVERSATION)
+        || payload.contains_key(WORKER_ADMISSION)
 }
 
 pub fn key(
@@ -220,6 +267,7 @@ pub fn sqlite_scope<'a>(
         || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         || conversation.is_empty()
         || conversation.chars().count() > 128
+        || (operation != "record.put" && payload.contains_key(WORKER_ADMISSION))
     {
         return None;
     }

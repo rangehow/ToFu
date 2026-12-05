@@ -75,6 +75,11 @@ consumer cursor prefix from the configured owner and named conversation. The
 SQLite authority checks conversation ownership in the same transaction as the
 record operation. Existing keys and durable documents remain readable.
 
+A resident proposal includes the issuing Turn and Attempt and its Worker claim.
+Both authorities recheck the live claim and current main-lane Attempt inside
+the same transaction as the aggregate revision CAS. Owner HTTP decisions use
+the existing authenticated conversation scope.
+
 `GET/POST /api/v4/conversations/{conv_id}/working-facts` uses the normal `chat`
 authority. POST accepts a proposal or an explicit owner confirm/correct/retract
 with a note and aggregate revision. Stale revisions return 409, missing/foreign

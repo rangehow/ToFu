@@ -381,6 +381,23 @@ pub struct BackgroundCommandHandle {
 // BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
 const BACKGROUND_COMMAND_COMPLETION_COMMAND_MAX_CHARS: usize = 2000;
 
+fn background_start_instant(started_at_ms: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_millis(now_unix_ms().saturating_sub(started_at_ms)))
+        .unwrap_or(now)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct RecoveredBackgroundObservation(Arc<BackgroundCommandHandle>);
+
+#[cfg(target_os = "linux")]
+impl Drop for RecoveredBackgroundObservation {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+        self.0.reaped.store(true, Ordering::SeqCst);
+    }
+}
+
 impl BackgroundCommandHandle {
     /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
     /// tracking its liveness until physical exit.
@@ -417,6 +434,9 @@ impl BackgroundCommandHandle {
         services: Option<super::tools::command_services::CommandServiceLease>,
         completion: Option<super::tools::command_background::Completion>,
     ) -> Arc<Self> {
+        let started_at_ms = completion.as_ref()
+            .and_then(super::tools::command_background::Completion::started_at_ms)
+            .unwrap_or_else(now_unix_ms);
         let running = Arc::new(AtomicBool::new(true));
         let reaped = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
@@ -448,8 +468,8 @@ impl BackgroundCommandHandle {
             command_id,
             command,
             pid,
-            started_at_ms: now_unix_ms(),
-            started_at: Instant::now(),
+            started_at_ms,
+            started_at: background_start_instant(started_at_ms),
             running,
             reaped,
             exit_code,
@@ -480,6 +500,9 @@ impl BackgroundCommandHandle {
     }
 
     pub fn terminate_and_join(&self) {
+        let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
         if self.is_running() && self.pid > 0 {
             #[cfg(unix)]
             // SAFETY: signaling the isolated process group of the backgrounded child.
@@ -488,9 +511,7 @@ impl BackgroundCommandHandle {
                 libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
             }
         }
-        if let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
-        }
+        let _ = handle.join();
     }
 }
 
@@ -863,6 +884,36 @@ impl ActiveTurnRegistry {
             .unwrap_or_else(|e| e.into_inner());
         bg.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
         bg.insert(handle.command_id.clone(), handle);
+    }
+
+    /// Publish the recovery watcher's observation without acquiring a Child
+    /// or the ability to signal its process group.
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe_recovered_background_command(
+        &self, owner: u64, conversation: &str, command_id: &str, command: &str,
+        pid: u32, started_at_ms: u64,
+    ) -> Option<RecoveredBackgroundObservation> {
+        let mut commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        commands.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
+        let Entry::Vacant(entry) = commands.entry(command_id.to_owned()) else {
+            return None;
+        };
+        let handle = Arc::new(BackgroundCommandHandle {
+            owner_user_id: owner,
+            task_id: String::new(),
+            conversation_id: conversation.to_owned(),
+            command_id: command_id.to_owned(),
+            command: command.to_owned(),
+            pid,
+            started_at_ms,
+            started_at: background_start_instant(started_at_ms),
+            running: Arc::new(AtomicBool::new(true)),
+            reaped: Arc::new(AtomicBool::new(false)),
+            exit_code: Arc::new(Mutex::new(None)),
+            reaper: Mutex::new(None),
+        });
+        entry.insert(Arc::clone(&handle));
+        Some(RecoveredBackgroundObservation(handle))
     }
 
     pub(super) fn register_direct_background_command(

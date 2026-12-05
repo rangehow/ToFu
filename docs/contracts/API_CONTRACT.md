@@ -1491,7 +1491,10 @@ Rust `background_activity` command control operation
 (`contracts/command_control_v1.json`). The API reads its in-process commands
 and the resident snapshot, retaining one command per ID. The command handoff
 captures the conversation identity from the owned Turn so activity stays
-attached after the Turn settles. Swarm status, abort and agent stop reach
+attached after the Turn settles. On Linux, the replacement resident also
+shows commands whose durable launch record and live kernel identity match,
+with their original conversation, PID and start time. Swarm status, abort and
+agent stop reach
 the session the same way, the local process first. When the execution host
 does not confirm, each of these routes answers 503: an unconfirmed view is
 never reported as empty, a live swarm never as unknown, and a control never as

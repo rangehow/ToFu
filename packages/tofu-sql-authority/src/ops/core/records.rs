@@ -162,6 +162,20 @@ pub(crate) fn authorize_working_facts(
     )?.is_none() {
         return fail("database_not_found", "Working facts conversation is unavailable");
     }
+    let Ok(admission) = working_facts_records::worker_admission(payload) else {
+        return fail("database_forbidden", "Invalid working-fact Worker admission");
+    };
+    if let Some(admission) = admission {
+        let task = admission.task_id();
+        crate::ops::turns::require_owner_publication_claim(
+            session, &admission.attempt_id, &task, owner, &admission.worker_claim,
+        )?;
+        if crate::ops::turns::current_main_attempt(
+            session, owner, conversation, &admission.turn_id, &admission.attempt_id, &task,
+        )?.is_none() {
+            return fail("database_conflict", "Working facts require the current running attempt");
+        }
+    }
     Ok(())
 }
 

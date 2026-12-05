@@ -110,22 +110,6 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(Value, &str) -> Value)
     let foreign = get_run(&format!("/{FOREIGN}/events?cursor=2"));
     assert_eq!(json_response(&foreign, 404)["events"], json!([]));
 
-    let detail = get_run(&format!("/{LEGACY}"));
-    let replay = get_run(&format!("/{LEGACY}/events"));
-    let statuses = [&detail, &replay].map(|response| response.lines().next().unwrap_or(""));
-    assert!(
-        statuses
-            .iter()
-            .all(|line| line.starts_with("HTTP/1.1 200 ")),
-        "{statuses:?}"
-    );
-    let detail = json_response(&detail, 200);
-    let projected = &detail["data"]["run"]["definition"];
-    assert_eq!(projected["nodes"][0]["pos"], json!({"x":40,"y":30}));
-    assert_eq!(projected["nodes"][1]["pos"], json!({"x":40,"y":180}));
-    assert_eq!(projected["edges"], old["edges"]);
-    assert_eq!(detail["data"]["run"]["outcome"]["category"], "success");
-
     let first_list = json_response(&get_run("?limit=1"), 200);
     assert_eq!(
         first_list["data"]["page"],
@@ -143,6 +127,22 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(Value, &str) -> Value)
         let row = runs.iter().find(|row| row["id"] == id).unwrap();
         assert!(row.get("definition").is_none());
     }
+
+    let detail = get_run(&format!("/{LEGACY}"));
+    let replay = get_run(&format!("/{LEGACY}/events"));
+    let statuses = [&detail, &replay].map(|response| response.lines().next().unwrap_or(""));
+    assert!(
+        statuses
+            .iter()
+            .all(|line| line.starts_with("HTTP/1.1 200 ")),
+        "{statuses:?}"
+    );
+    let detail = json_response(&detail, 200);
+    let projected = &detail["data"]["run"]["definition"];
+    assert_eq!(projected["nodes"][0]["pos"], json!({"x":40,"y":30}));
+    assert_eq!(projected["nodes"][1]["pos"], json!({"x":40,"y":180}));
+    assert_eq!(projected["edges"], old["edges"]);
+    assert_eq!(detail["data"]["run"]["outcome"]["category"], "success");
 
     let replay = json_response(&replay, 200);
     let events = replay["data"]["events"].as_array().unwrap();

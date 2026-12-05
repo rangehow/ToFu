@@ -264,6 +264,23 @@ offer is bound to the current provider credential and requires its egress
 ceiling when the node opens the upload. Home releases the offer when the
 consumer disconnects.
 
+In ordinary owner chat, `download_file` takes a public URL and a destination
+path for a binary download. The normal web route is tried first and a DNS
+or TCP failure can use a previously approved site or page share. Redirects
+re-enter destination admission. Tofu stages the response on the task
+filesystem until the read completes, then publishes it as one file.
+The destination can be in the current project or use a logical workspace
+address. A destination directory must already exist. Replacing a file
+requires requesting an overwrite.
+
+A registered destination uses its current binding when publication begins.
+Home applies the same writable path grants, paired node ceilings and
+migration lease as other file writes. The byte transport works with local
+registered roots, paired nodes advertising `workspace_file_upload`, and
+pinned SSH hosts with an upload-capable `tofu-fabric` helper. The receiver
+checks the complete byte count before replacing the destination. The
+existing write receipt protects migration if an upload loses its reply.
+
 An origin-wide tunnel would admit additional methods and payloads. The
 chosen scope describes public reads and keeps the destination explicit.
 Selecting a node in chat for every read would also duplicate the existing

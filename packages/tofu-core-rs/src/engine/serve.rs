@@ -2754,8 +2754,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
         }
     }
-    let web_search_enabled =
-        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
+    let download_allowed = cfg!(unix)
+        && resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config)
+        && !attempt_config.get("disabledTools")
+            .or_else(|| attempt_config.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == super::tools::resource_download::NAME));
+    if download_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            super::tools::resource_download::advertise(specs);
+        }
+    }
+    let web_search_enabled =        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
         if let Some(specs) = attempt_config
             .get_mut("tools")

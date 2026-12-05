@@ -19,13 +19,13 @@ use tofu_resource_fabric::{
     migration::TreeVersion,
     network::public_page::{PublicPage, PublicWebScope, STREAM_COMMAND},
     native_workspace::{
-        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, VERSION,
+        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, UPLOAD_FILE, VERSION,
     },
     workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
 };
 #[cfg(target_os = "linux")]
 use tofu_resource_fabric::{
-    native_workspace::{NativeWorkspaceMutation, CANCEL_EXECUTION, SEAL_MUTATION},
+    native_workspace::{NativeWorkspaceMutation, NativeWorkspaceUpload, CANCEL_EXECUTION, SEAL_MUTATION},
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
@@ -128,6 +128,28 @@ impl WorkspaceBridge {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn upload(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        request: NativeWorkspaceUpload,
+        mut body: tokio::net::unix::OwnedReadHalf,
+    ) -> io::Result<MutationReceipt> {
+        let (reader, writer) = LocalStream::pair()?;
+        writer.set_nonblocking(true)?;
+        let mut writer = UnixStream::from_std(writer)?;
+        let params = serde_json::to_value(request).map_err(io::Error::other)?;
+        let send = async {
+            let _ = tokio::io::copy(&mut body, &mut writer).await;
+            let _ = writer.shutdown().await;
+        };
+        let (receipt, _) = tokio::join!(
+            self.offer(&routes.desktop_commands, link, UPLOAD_FILE, params, Some(reader)), send,
+        );
+        serde_json::from_value(receipt?).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn stop_execution(
         &self, routes: &NativeRoutes, link: &Link, ticket: &MutationTicket,
     ) -> io::Result<MutationReceipt> {
@@ -213,7 +235,7 @@ impl WorkspaceBridge {
         if let Some(stream) = stream {
             let (method, tier) = match command {
                 EXPORT | READ | LIST => (Method::PUT, "read"),
-                IMPORT | MUTATE => (Method::GET, "write"),
+                IMPORT | MUTATE | UPLOAD_FILE => (Method::GET, "write"),
                 STREAM_COMMAND => (Method::PUT, "egress"),
                 _ => return Err(unavailable()),
             };

@@ -1,0 +1,245 @@
+#![forbid(unsafe_code)]
+//! Role policy for the native agent harness: who may ask a human, and which
+//! sessions pulse the DAG worker lease on every tool completion.
+//!
+//! Responsibility: encode the three-tier autonomy rule at the tool boundary.
+//! `TaskWorkerL2` workers may never open a human question (the kernel refuses
+//! the tool before entry and the schemas are not offered to them);
+//! `ProjectCoordinatorL1` questions are routed through the decision gate;
+//! `L0`/unspecified sessions keep their existing behavior.
+//!
+//! The DAG pulse is a non-blocking port: a tool completion calls
+//! [`DagPulseSink::record_tool_step`] synchronously and the sink must return
+//! immediately (usually by queueing). The sink resolves the node by the
+//! worker conversation id, so the harness never needs the DAG topology here.
+
+/// The session's actor role in the multi-level autonomy model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    GlobalRouterL0,
+    ProjectCoordinatorL1,
+    TaskWorkerL2,
+    /// Legacy/unknown sessions: the historical interactive behavior is kept.
+    Unspecified,
+}
+
+impl SessionRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GlobalRouterL0 => "global_router_l0",
+            Self::ProjectCoordinatorL1 => "project_coordinator_l1",
+            Self::TaskWorkerL2 => "task_worker_l2",
+            Self::Unspecified => "unspecified",
+        }
+    }
+
+    /// Resolve the role from an explicit label plus the durable fact that the
+    /// task is bound to a DAG node. An explicitly labelled session wins; a
+    /// task carrying a DAG node id is an L2 worker even if the label is
+    /// missing, so the gate cannot be bypassed by omitting the field.
+    pub fn resolve(explicit: Option<&str>, bound_to_dag_node: bool) -> Self {
+        match explicit.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => Self::parse(raw),
+            None if bound_to_dag_node => Self::TaskWorkerL2,
+            None => Self::Unspecified,
+        }
+    }
+
+    /// Parse an explicit role label. Unknown labels fall back to
+    /// `Unspecified` so a typo never silently grants an L2 worker the human
+    /// gate; callers that must be strict compare the result themselves.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global_router_l0" | "l0" | "global_router" => Self::GlobalRouterL0,
+            "project_coordinator_l1" | "l1" | "project_coordinator" => Self::ProjectCoordinatorL1,
+            "task_worker_l2" | "l2" | "task_worker" => Self::TaskWorkerL2,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+/// Tools that block on a human answer. They are physically absent from an L2
+/// worker's schema set and refused before entry even if a caller names them.
+pub const HUMAN_GATE_TOOLS: [&str; 3] = ["ask_human", "ask_user_question", "request_approval"];
+
+pub const L2_HUMAN_GATE_REFUSAL: &str =
+    "TaskWorkerL2 is forbidden from asking a human. Resolve engineering details yourself and, \
+     if a decision is truly needed, report the concrete options to your ProjectCoordinatorL1, \
+     who routes them through the decision gate.";
+
+pub const L1_HUMAN_GATE_REFUSAL: &str =
+    "ProjectCoordinatorL1 cannot open a blocking human request. Route it through \
+     router.decision.evaluate: Tier1 engineering decides in place, Tier2 proceeds with a \
+     reversible decision memo, and only a Tier3 redline suspends the node with a TTL, a \
+     timeout fallback, the DAG revision and the context fingerprint.";
+
+/// `Some(message)` when this role may never open the legacy blocking human
+/// gate. L2 has no path to a human at all; L1 must use the decision gate so a
+/// question is never an indefinite zombie card.
+pub fn human_gate_refusal(role: SessionRole) -> Option<&'static str> {
+    match role {
+        SessionRole::TaskWorkerL2 => Some(L2_HUMAN_GATE_REFUSAL),
+        SessionRole::ProjectCoordinatorL1 => Some(L1_HUMAN_GATE_REFUSAL),
+        SessionRole::GlobalRouterL0 | SessionRole::Unspecified => None,
+    }
+}
+
+/// Remove human-gate tools from a schema map for a role that cannot use them.
+pub fn prune_human_gate_schemas(
+    role: SessionRole,
+    schemas: &mut std::collections::HashMap<String, serde_json::Value>,
+) -> usize {
+    if human_gate_refusal(role).is_none() {
+        return 0;
+    }
+    HUMAN_GATE_TOOLS
+        .iter()
+        .filter(|name| schemas.remove(**name).is_some())
+        .count()
+}
+
+/// Native file and verification tools advertised to scoped DAG workers.
+pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "read_files"
+            | "list_files"
+            | "glob"
+            | "grep_search"
+            | "search_files"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+            | "todo_write"
+            | "todo_list"
+    ) || (can_write
+        && matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "multi_edit"
+                | "delete_file"
+                | "move_file"
+                | "apply_patch"
+                | "run_command"
+        ))
+}
+
+/// One tool-completion pulse for the DAG worker lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStepPulse {
+    pub owner_user_id: u64,
+    pub conversation_id: String,
+    pub task_id: String,
+    pub tool_name: String,
+    pub is_error: bool,
+}
+
+/// Non-blocking sink for DAG step pulses. Implementations must return quickly
+/// and must never fail the tool call: a lost pulse is recovered by the
+/// three-minute lease and the watchdog sweep, never by blocking a model turn.
+pub trait DagPulseSink: Send + Sync {
+    fn record_tool_step(&self, pulse: &ToolStepPulse);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn l0_and_unspecified_keep_the_gate_while_l2_and_l1_are_refused() {
+        for role in [SessionRole::GlobalRouterL0, SessionRole::Unspecified] {
+            assert!(human_gate_refusal(role).is_none(), "{role:?}");
+        }
+        assert_eq!(
+            human_gate_refusal(SessionRole::TaskWorkerL2),
+            Some(L2_HUMAN_GATE_REFUSAL)
+        );
+        assert!(L2_HUMAN_GATE_REFUSAL.contains("ProjectCoordinatorL1"));
+        assert_eq!(
+            human_gate_refusal(SessionRole::ProjectCoordinatorL1),
+            Some(L1_HUMAN_GATE_REFUSAL)
+        );
+        assert!(L1_HUMAN_GATE_REFUSAL.contains("router.decision.evaluate"));
+        assert!(L1_HUMAN_GATE_REFUSAL.contains("Tier3"));
+
+        for role in [SessionRole::TaskWorkerL2, SessionRole::ProjectCoordinatorL1] {
+            let mut schemas: HashMap<String, serde_json::Value> = HUMAN_GATE_TOOLS
+                .iter()
+                .map(|name| ((*name).to_owned(), json!({"name": name})))
+                .chain([("read_file".to_owned(), json!({"name": "read_file"}))])
+                .collect();
+            assert_eq!(prune_human_gate_schemas(role, &mut schemas), 3, "{role:?}");
+            assert_eq!(schemas.len(), 1);
+            assert!(schemas.contains_key("read_file"));
+        }
+
+        let mut l0: HashMap<String, serde_json::Value> = HUMAN_GATE_TOOLS
+            .iter()
+            .map(|name| ((*name).to_owned(), json!({})))
+            .collect();
+        assert_eq!(
+            prune_human_gate_schemas(SessionRole::GlobalRouterL0, &mut l0),
+            0
+        );
+        assert_eq!(l0.len(), 3);
+    }
+
+    #[test]
+    fn a_dag_bound_task_is_an_l2_worker_even_without_an_explicit_label() {
+        assert_eq!(SessionRole::resolve(None, true), SessionRole::TaskWorkerL2);
+        assert_eq!(
+            SessionRole::resolve(Some("  "), true),
+            SessionRole::TaskWorkerL2
+        );
+        assert_eq!(SessionRole::resolve(None, false), SessionRole::Unspecified);
+        // An explicit label always wins (a coordinator may inspect a node).
+        assert_eq!(
+            SessionRole::resolve(Some("project_coordinator_l1"), true),
+            SessionRole::ProjectCoordinatorL1
+        );
+    }
+
+    #[test]
+    fn role_labels_round_trip_and_unknown_labels_stay_unspecified() {
+        assert_eq!(SessionRole::parse("L2"), SessionRole::TaskWorkerL2);
+        assert_eq!(
+            SessionRole::parse("project_coordinator_l1"),
+            SessionRole::ProjectCoordinatorL1
+        );
+        assert_eq!(
+            SessionRole::parse("global_router_l0"),
+            SessionRole::GlobalRouterL0
+        );
+        assert_eq!(SessionRole::parse("typo"), SessionRole::Unspecified);
+        assert_eq!(SessionRole::TaskWorkerL2.as_str(), "task_worker_l2");
+    }
+
+    struct CountingSink(Arc<AtomicUsize>);
+
+    impl DagPulseSink for CountingSink {
+        fn record_tool_step(&self, pulse: &ToolStepPulse) {
+            assert_eq!(pulse.owner_user_id, 7);
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_sink_port_is_object_safe_and_receives_the_pulse() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let sink: Arc<dyn DagPulseSink> = Arc::new(CountingSink(Arc::clone(&count)));
+        sink.record_tool_step(&ToolStepPulse {
+            owner_user_id: 7,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            tool_name: "write_file".into(),
+            is_error: false,
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}

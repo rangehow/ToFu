@@ -70,6 +70,7 @@ export interface OfficeProjectFacts {
   projectPath: string;
   coordinatorConversationId: string;
   availability: 'unbound' | 'available' | 'unavailable';
+  followUpState?: 'active' | 'paused' | 'archiving' | 'archived';
   activeWorkers?: number;
   openQuestions?: number;
   overdueCommitments?: number;

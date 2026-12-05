@@ -1,0 +1,76 @@
+# Project follow-up and native dispatch
+
+An owned project has a durable follow-up policy and a coordinator binding. The
+project dispatch head owns follow-up and the active graph. The coordination
+binding identifies who continues the work and provides access to prior Turns.
+See [project coordination](PROJECT_COORDINATION.md) and [owner delegation](ROUTER.md).
+
+## Follow-up
+
+| State | Admission | Outstanding work |
+| --- | --- | --- |
+| Active | Admit new explicitly scoped tasks | Run ready nodes on demand |
+| Paused | Require an explicit resume or the owner's resume-and-submit | Continue admitted work and verification |
+| Archived | Require the owner's explicit resume | Display archiving until admitted work and live decisions drain |
+
+The coordinator management view reads and changes follow-up through
+`/api/v4/project/coordination/lifecycle`. Mutations take the lifecycle revision
+and a stable command key. A lifecycle receipt and its dispatch head commit use
+the same storage transaction. Missing lifecycle metadata on older projects
+means active. Restoring follow-up uses the existing project coordinator.
+
+The main coordinator's native `router_project` tool reads follow-up, pauses it
+and can archive a verified current DAG under its owner delegation. It checks
+the current binding, tenant and grant. Autonomous archival requires every
+active node to have succeeded and live decisions to be settled. The evidence
+records the DAG revision and initiating Turn. An idle project stays eligible
+for demand without a timer or periodic model call.
+
+## Execution and recovery
+
+1. The native DAG admission endpoint freezes node scopes, model and acceptance
+   checks. The admission CAS checks the follow-up policy, publishes the graph,
+   binds exact worker identities and records execution intents. Ready nodes
+   have no local concurrency quota. Earlier work drains separately from new
+   admissions.
+2. Only a committed intent can create a Worker conversation and its canonical
+   Turn. The execution port creates isolated worktrees for writable nodes.
+   Read-only nodes receive a reduced tool surface. Tool heartbeats address
+   a single node document and leave the head revision free for scheduling.
+3. The resident settlement callback applies the exact revision and attempt.
+   Successful read-only nodes with no additional checks can release their
+   dependents immediately. Work with acceptance checks enters verification.
+   Writable work also captures a scoped Git checkpoint and requires a landed
+   ancestor witness. Verify the pinned result with
+   `POST /api/v4/projects/dags/verify`. The verifier supplies evidence for
+   the published acceptance checks.
+4. Abort, spawn and coordinator wake intents are durable behind the head CAS.
+   An acknowledgement removes the pending pointer after execution accepts the
+   effect. The existing dispatch tick retries pending intents. Canonical Turn
+   receipts and deterministic task identities fence repeated launch. A
+   coordinator wake opens a synthetic-input Turn in the current binding.
+5. Single-target directives and the redline decision gate keep unrelated
+   projects and workers outside the request. A default decision is reversible.
+   Redline resolution or expiry advances only the scoped branch.
+
+The storage contract owns the new lifecycle and execution intent collections.
+Their append-only receipts grow per lifecycle change or transition. A lifecycle
+receipt stores its reason, actor and previous/resulting revision. The head
+retains the current lifecycle and the pending execution identities.
+
+## Verification and tradeoffs
+
+Use an ordinary session for local tasks that share one context. Use the native
+DAG for independent work with concrete dependencies. Run deterministic checks
+before requesting evidence review. Use independent review for data, references
+and conclusions whose defects can survive an author's own check. Manual
+verification of arbitrary acceptance prose belongs to the existing review
+and publication boundary.
+
+The dispatch integration suite covers the public routes, pause and archive
+admission, draining, exact settlement, storage conflicts, redline expiry,
+outbox ordering and effect deduplication. Compare workflow changes against the
+same task inputs and acceptance checks. Record first useful result and verified
+delivery latency, total model spend including retries, intervention and detected
+defects. Synthetic provider and storage fixtures measure execution behavior.
+Paid model and research quality comparisons require representative workloads.

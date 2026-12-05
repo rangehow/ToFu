@@ -1,5 +1,8 @@
 # Project Coordinator and team workspace
 
+[Project follow-up and native DAG dispatch](PROJECT_DISPATCH_DAG.md) defines the
+current pause, archive, admission and execution policy.
+
 Responsibility: explicit coordinator binding, passive same-project messages
 (and messages between the owner's project leads across projects),
 consideration receipts, optional model-input boundaries and explicit-human

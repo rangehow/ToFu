@@ -34,6 +34,13 @@ const COLLECTIONS: &[&str] = &[
     "accounts",
     "model_attempts",
     "indexes",
+    "scoped_directives",
+    "dag_revisions",
+    "task_nodes",
+    "decisions",
+    "lifecycle_events",
+    "dispatch_effects",
+    "decision_memos",
 ];
 const PROJECT_PATH_CHARACTERS: usize = 4096;
 const IDENTITY_CHARACTERS: usize = 256;
@@ -500,5 +507,26 @@ mod witness_tests {
         let repeated = json!([witness, witness]);
         assert!(matches!(require_turn_witnesses(&session, 7, &repeated),
             Err(crate::error::Failure::Storage(error)) if error.message == "Duplicate dispatch Turn witness"));
+    }
+
+    /// Contract drift gate: this crate's collection whitelist must be exactly
+    /// the collections declared by `contracts/project_dispatch_storage_v2.json`
+    /// in the same order. A contract change or a whitelist change that is not
+    /// mirrored on the other side fails here instead of at runtime.
+    #[test]
+    fn collections_match_the_dispatch_storage_contract() {
+        const CONTRACT: &str =
+            include_str!("../../../../contracts/project_dispatch_storage_v2.json");
+        let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
+        let declared: Vec<&str> = parsed["collections"]
+            .as_array()
+            .expect("contract declares a collections array")
+            .iter()
+            .map(|value| value.as_str().expect("collection names are strings"))
+            .collect();
+        assert_eq!(
+            COLLECTIONS, declared.as_slice(),
+            "project_dispatch collection whitelist drifted from the storage contract"
+        );
     }
 }

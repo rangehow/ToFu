@@ -87,6 +87,7 @@
             return function () { projectReadListeners.delete(refresh); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
+          followUp: { read: api.projectFollowUp, change: api.changeProjectFollowUp },
 
           workerConversations: function (path, cursor, signal) { return sharedRead('workerConversations', [path, cursor], signal); },
           dispatch: {

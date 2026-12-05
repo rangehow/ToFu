@@ -18,6 +18,8 @@ pub const LIST: &str = "resource_workspace_list";
 pub const MUTATION_FEATURE: &str = "workspace_mutation";
 pub const MUTATE: &str = "resource_workspace_mutate";
 pub const SEAL_MUTATION: &str = "resource_workspace_seal_mutation";
+pub const EXEC_FEATURE: &str = "workspace_exec";
+pub const EXECUTE: &str = "resource_workspace_execute";
 pub const STREAM_PREFIX: &str = "/api/desktop/workspace-stream/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,7 @@ pub fn feature_for_command(name: &str) -> Option<&'static str> {
         READ => Some(READ_FEATURE),
         LIST => Some(LIST_FEATURE),
         MUTATE | SEAL_MUTATION => Some(MUTATION_FEATURE),
+        EXECUTE => Some(EXEC_FEATURE),
         _ => None,
     }
 }

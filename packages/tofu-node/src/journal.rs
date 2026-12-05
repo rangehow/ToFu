@@ -53,7 +53,7 @@ pub fn journal_dir() -> PathBuf {
 
 fn journaled(cmd_type: &str, params: &Value) -> bool {
     // The non-expiring workspace checkpoint owns these writes.
-    if cmd_type == tofu_resource_fabric::native_workspace::MUTATE {
+    if matches!(cmd_type, tofu_resource_fabric::native_workspace::MUTATE | tofu_resource_fabric::native_workspace::EXECUTE) {
         return false;
     }
     !matches!(

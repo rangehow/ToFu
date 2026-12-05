@@ -71,6 +71,7 @@ const LINK_COMMANDS: &[&str] = &[
     tofu_resource_fabric::native_workspace::IMPORT,
     tofu_resource_fabric::native_workspace::MUTATE,
     tofu_resource_fabric::native_workspace::SEAL_MUTATION,
+    tofu_resource_fabric::native_workspace::EXECUTE,
 ];
 
 pub fn is_streamed(cmd_type: &str) -> bool {

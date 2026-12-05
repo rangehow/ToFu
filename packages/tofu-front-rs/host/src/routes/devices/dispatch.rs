@@ -278,6 +278,7 @@ impl DesktopCommands {
     }
 
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
+        let completion_owned = command.cmd_type == tofu_resource_fabric::native_workspace::EXECUTE;
         let deadline = Instant::now() + ttl;
         let id = command.cmd_id.clone();
         self.engine.enqueue_command(command).ok()?;
@@ -285,18 +286,36 @@ impl DesktopCommands {
             engine: &self.engine,
             id,
         };
+        let mut inactive_since = None;
         loop {
             let notified = self.completed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let mut command = self.engine.command_snapshot(&pending.id, false);
-            if command.is_null() || Instant::now() >= deadline {
+            if command.is_null() || (!completion_owned && Instant::now() >= deadline) {
                 return None;
             }
             if command["settled"] == true {
                 return command["error"].is_null().then(|| command["result"].take());
             }
-            timeout_at(deadline, notified).await.ok()?;
+            let now = Instant::now();
+            let wait_until = if completion_owned && command["delivery_acknowledged"] == true {
+                let window = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+                if self.engine.command_active_by_id(&pending.id, now_seconds()) {
+                    inactive_since = None;
+                    now + window
+                } else {
+                    // Active IDs and the terminal result can briefly differ
+                    // while the front door applies one poll's outboxes.
+                    *inactive_since.get_or_insert(now) + window
+                }
+            } else {
+                deadline
+            };
+            if now >= wait_until {
+                return None;
+            }
+            let _ = timeout_at(wait_until, notified).await;
         }
     }
 }

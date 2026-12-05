@@ -1,0 +1,81 @@
+//! Foreground commands on an authorized logical workspace binding. Result
+//! text is a transport reply; the provider checkpoints only effect metadata.
+
+use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
+use serde::{Deserialize, Serialize};
+use std::io;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceExecRequest {
+    pub uri: String,
+    pub command: String,
+    pub timeout_seconds: Option<f64>,
+}
+
+impl WorkspaceExecRequest {
+    pub fn validate(&self) -> io::Result<()> {
+        validate_command(&self.command, self.timeout_seconds)
+    }
+}
+
+pub fn validate_command(command: &str, timeout_seconds: Option<f64>) -> io::Result<()> {
+    if command.trim().is_empty()
+        || command.contains('\0')
+        || timeout_seconds.is_some_and(|seconds| {
+            std::time::Duration::try_from_secs_f64(seconds)
+                .ok()
+                .and_then(|elapsed| std::time::Instant::now().checked_add(elapsed))
+                .is_none()
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Provide a nonempty command and a valid command timeout.",
+        ));
+    }
+    Ok(())
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceExecCommand {
+    pub root_id: crate::ResourceId,
+    pub root_path: String,
+    pub operation: RemoteMutation,
+    pub command: String,
+    pub timeout_seconds: Option<f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkspaceExecResult {
+    pub receipt: MutationReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<CommandOutput>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorkspaceExecReply {
+    Finished {
+        node: crate::NodeId,
+        output: CommandOutput,
+    },
+    Refused {
+        detail: String,
+    },
+    Unknown {
+        detail: String,
+    },
+}

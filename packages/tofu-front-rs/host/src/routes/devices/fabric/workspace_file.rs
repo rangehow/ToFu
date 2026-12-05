@@ -5,30 +5,29 @@ use super::{build_inventory, load_config, now_millis, workspace_lease, NativeRou
 use super::workspace_remote_write::Binding;
 use crate::routes::{desktop_workspace, devices::registered_resource_node_link};
 use rustix::fs::FlockOperation;
-use std::{io, path::Path};
+use std::{io, os::fd::OwnedFd, path::Path};
 use tofu_resource_fabric::{
-    capability::{WORKSPACE_READ, WORKSPACE_WRITE},
+    capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
     migration::{mutate_file, SshWorkspaceConnection},
-    native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, LIST, READ},
+    native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
     workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace},
+    workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest},
-    AccessKind,
+    AccessKind, WorkspaceId,
 };
 
 impl NativeRoutes {
-    pub(crate) async fn mutate_workspace(
-        &self,
-        owner: i64,
-        request: WorkspaceMutationRequest,
-    ) -> io::Result<String> {
+    async fn lease_registered_workspace(
+        &self, owner: i64, uri: &str, file_required: bool,
+    ) -> io::Result<(WorkspaceId, String, OwnedFd)> {
         if owner <= 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (workspace, alias, relative) =
-            parse_workspace_uri(&request.uri).map_err(io::Error::other)?;
-        if relative.is_empty() {
+            parse_workspace_uri(uri).map_err(io::Error::other)?;
+        if file_required && relative.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "A workspace file path is required.",
@@ -67,6 +66,65 @@ impl NativeRoutes {
                 error
             }
         })?;
+        Ok((workspace, alias, lease))
+    }
+
+    pub(crate) async fn execute_workspace(
+        &self, owner: i64, request: WorkspaceExecRequest,
+    ) -> io::Result<WorkspaceExecReply> {
+        request.validate()?;
+        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
+        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let inventory = build_inventory(self, owner, &config).await
+            .map_err(|_| unavailable())?.map_err(io::Error::other)?;
+        let now = now_millis() as f64 / 1000.0;
+        let path = resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_EXEC, now)
+            .map_err(io::Error::other)?;
+        resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_WRITE, now)
+            .map_err(io::Error::other)?;
+        if path.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
+        }
+        let unavailable_node = || io::Error::new(io::ErrorKind::NotConnected,
+            "Run a registered workspace command on a paired Linux node with workspace execution enabled.");
+        if !path.access.iter().any(|access| access.kind == AccessKind::Native) {
+            return Err(unavailable_node());
+        }
+        let node = path.node_id.clone();
+        let (policy, _) = super::super::read_device_policy(self, owner).await.map_err(|_| unavailable())?;
+        if super::super::ceiling_tiers(&policy, node.as_str())["exec"] != true {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home does not allow execution on this node."));
+        }
+        let link = registered_resource_node_link(self, owner, "", node.as_str()).await
+            .map_err(|_| unavailable())?
+            .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
+            .ok_or_else(unavailable_node)?;
+        let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
+        let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
+        let binding = Binding { owner, workspace: &workspace, alias: &alias };
+        let result = binding.execute(self, link, path, root, request).await;
+        drop(lease);
+        let result = result?;
+        match (result.receipt, result.output) {
+            (MutationReceipt::Applied { .. }, Some(output)) => Ok(WorkspaceExecReply::Finished { node, output }),
+            (MutationReceipt::Refused { detail }, _) => Ok(WorkspaceExecReply::Refused { detail }),
+            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Refused {
+                detail: "The workspace command stopped before entry.".into(),
+            }),
+            _ => Ok(WorkspaceExecReply::Unknown {
+                detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
+            }),
+        }
+    }
+
+    pub(crate) async fn mutate_workspace(
+        &self,
+        owner: i64,
+        request: WorkspaceMutationRequest,
+    ) -> io::Result<String> {
+        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, true).await?;
+        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         // Resolve after taking the same lease as migration cutover.
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
         let inventory = build_inventory(self, owner, &config)
@@ -109,7 +167,7 @@ impl NativeRoutes {
             MutationReceipt::Applied { summary } => Ok(format!("{summary} to {uri}")),
             MutationReceipt::Refused { detail } => Err(io::Error::other(detail)),
             MutationReceipt::NotStarted => Err(io::Error::other("The remote write ended before it changed the file.")),
-            MutationReceipt::Unknown => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
+            MutationReceipt::Unknown | MutationReceipt::Busy | MutationReceipt::CommandRunning { .. } => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
                 format!("The write to {uri} is unconfirmed. Read the file before retrying."))),
         }
     }

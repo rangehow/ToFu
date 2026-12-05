@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The artifact PDF deadline retained from the original browser worker.
-const PRINT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PRINT_TIMEOUT: Duration = Duration::from_secs(30);
 const MILLIMETRES_PER_INCH: f64 = 25.4;
 
 pub fn managed_chromium(project_root: &Path) -> Option<PathBuf> {

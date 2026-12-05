@@ -464,13 +464,48 @@ fn timer_poll_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 }
 
 fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let timer_id = timer_id(payload)?;
+    let user_id = timer_owner(payload)?;
+    session.lock_key("timer", &timer_id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&timer_id, user_id],
+    )?;
+    let Some(row) = row else { return fail("database_not_found", "Timer not found"); };
+    let timer = timer_document(&row)?;
+    let evaluation = if let Some(value) = payload.get("evaluation") {
+        use tofu_contracts::timer_management::{evaluation_poll_id, evaluation_refusal, EvaluationAdmission};
+        let Ok(admission) = serde_json::from_value::<EvaluationAdmission>(value.clone()) else {
+            return fail("database_protocol_error", "Invalid timer evaluation commitment");
+        };
+        let poll_id = required_text(payload, "poll_id", 80)?;
+        if !admission.valid()
+            || evaluation_poll_id(&timer_id, admission.poll_count).as_deref() != Some(poll_id.as_str())
+        {
+            return fail("database_protocol_error", "Invalid timer evaluation commitment");
+        }
+        if evaluation_refusal(&timer, admission.poll_count).is_some() {
+            return fail("database_conflict", "Timer evaluation frontier changed");
+        }
+        Some((admission, poll_id))
+    } else {
+        if timer["status"] == "active" {
+            if let Some(count) = timer["poll_count"].as_i64() {
+                if super::worker_jobs::timer_evaluation_admitted(session, user_id, &timer_id, count)? {
+                    return fail("database_conflict", "The admitted timer evaluation requires its Worker claim");
+                }
+            }
+        }
+        None
+    };
     let mut result = poll_append(session, payload, true)?;
     if result["inserted"] != Value::Bool(true) {
+        if evaluation.is_some() {
+            return fail("database_conflict", "Timer evaluation did not publish a new poll");
+        }
         result["advanced"] = Value::Bool(false);
         return Ok(result);
     }
-    let timer_id = timer_id(payload)?;
-    let user_id = timer_owner(payload)?;
     let poll_time = required_text(payload, "poll_time", 64)?;
     let changed = session.execute(
         "UPDATE storage_timers SET poll_count=poll_count+1, \
@@ -487,6 +522,9 @@ fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     )?;
     if changed == 0 {
         return fail("database_not_found", "Timer not found");
+    }
+    if let Some((admission, poll_id)) = evaluation {
+        super::worker_jobs::settle_timer_evaluation(session, user_id, &timer_id, &admission, &poll_id)?;
     }
     result["advanced"] = Value::Bool(true);
     Ok(result)

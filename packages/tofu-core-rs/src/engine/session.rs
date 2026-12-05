@@ -27,6 +27,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+pub(super) mod attended_tool_budget;
+
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -206,6 +208,8 @@ struct Loop<'a> {
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
     live_text: String,
     deadline_usage_unconfirmed: bool,
+    tool_limit: Option<u64>,
+    admitted_tool_calls: u64,
     trace: SessionOutcome,
 }
 
@@ -266,6 +270,8 @@ pub fn run_with_runtime(
         stall_nudges: 0,
         live_text: content.clone(),
         deadline_usage_unconfirmed: false,
+        tool_limit: ports.tools.attended_tool_limit(),
+        admitted_tool_calls: 0,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -460,6 +466,12 @@ impl Loop<'_> {
                         tool_call_id: None,
                         steer_blocks: Vec::new(),
                     });
+                    if let Some(reason) = self.tool_limit.and_then(|limit| {
+                        attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
+                    }) {
+                        self.refuse_tool_batch(round, &tool_calls, reason);
+                        return self.settle_failed(round, "error", "budget_exceeded", reason);
+                    }
                     self.run_tools(round, &tool_calls, pre_executed);
                     self.checkpoint(None);
                     self.emit(
@@ -580,7 +592,9 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let enable_spec = self.runtime.enable_streaming_tool_exec && attempt == 0;
+            let enable_spec = self.runtime.enable_streaming_tool_exec
+                && attempt == 0
+                && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
             let tool_schemas = self.runtime.tool_schemas;
 
@@ -892,6 +906,22 @@ impl Loop<'_> {
     /// Plan every call, repair/validate arguments, enforce optional human
     /// approval gates, commit durable intents in call order, run the admitted
     /// calls at once (one thread per call, no pool), then settle in order.
+    fn refuse_tool_batch(&mut self, round: u32, calls: &[ToolCall], reason: &str) {
+        self.flush_events();
+        for (index, call) in calls.iter().enumerate() {
+            let effect = plan_effect(
+                call,
+                i64::from(round),
+                RecoveryPolicy::from(self.ports.tools.effect_class(&call.name)),
+                EffectScope::Attempt,
+                operation_id(&self.config.attempt_id, round, index, &call.id),
+            ).effect;
+            self.settle_tool(round, call, effect, ToolRun::RefusedBeforeEntry {
+                reason: reason.into(),
+            });
+        }
+    }
+
     fn run_tools(&mut self, round: u32, calls: &[ToolCall], mut pre_executed: PreExecutedMap) {
         let mut effective_calls: Vec<ToolCall> = calls.to_vec();
         let mut admitted = Vec::new();
@@ -1026,6 +1056,9 @@ impl Loop<'_> {
             }
             match decide_entry(planned, ack, self.cancel.is_cancelled()) {
                 EntryDecision::Enter(effect) => {
+                    if self.tool_limit.is_some() {
+                        self.admitted_tool_calls = self.admitted_tool_calls.saturating_add(1);
+                    }
                     if policy == RecoveryPolicy::ReadOnly {
                         if let Some((pre_name, pre_args, pre_run)) = pre_executed.remove(&call.id) {
                             if pre_name == call.name && pre_args == call.arguments {

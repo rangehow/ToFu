@@ -139,6 +139,10 @@ pub struct WorkingFactInput {
 }
 
 pub trait ToolPort: Send + Sync {
+    fn attended_tool_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn select_working_fact_input(&self, _tokens: u64, _cancel: &CancelToken) -> Option<WorkingFactInput> {
         None
     }

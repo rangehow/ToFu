@@ -613,6 +613,13 @@ impl Server {
         if draft_scope && !compaction {
             return Err(StorageError::new("database_forbidden", "Research protocol draft requires its scoped authority"));
         }
+        let direct_chat_wallet = operation.starts_with("billing.")
+            && payload.get("ref_id").and_then(Value::as_str).is_some_and(|request| {
+                request.starts_with(tofu_contracts::direct_model_pricing::DIRECT_CHAT_REQUEST_PREFIX)
+            });
+        if direct_chat_wallet && !compaction {
+            return Err(StorageError::new("database_forbidden", "Direct chat wallet requires its scoped authority"));
+        }
         let spec = self.resolve(&operation, &kind)?;
         let receipt_required = spec.requires_receipt(payload) ||
             (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
@@ -739,3 +746,6 @@ impl Server {
         Err(StorageError::protocol("Unknown storage operation"))
     }
 }
+
+#[cfg(test)]
+mod direct_wallet_tests;

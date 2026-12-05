@@ -308,9 +308,15 @@ the final `[DONE]` delimiter.
 
 A structured `model` selection on `/api/v4/chat/stream-direct` uses the
 owner's canonical routing catalog and sends the deployment's wire model ID.
-This path requires an eligible loopback provider with local identity and
-explicit zero USD input, output, cache-read and cache-write rates. When no
-such route is configured, the server returns 503 before opening the SSE stream.
+Free requests require an eligible loopback provider with local identity and
+explicit zero USD input, output, cache-read and cache-write rates.
+When billing is enabled, a wallet-backed caller can also use a priced
+OpenAI-compatible loopback route with a verified output limit. The server
+reserves funds before opening SSE and requests explicit usage from the provider.
+Reusing an admitted `Idempotency-Key` returns 409 without another provider call.
+Incomplete usage keeps the original hold and emits `billing_pending_usage`
+before the stream delimiter. The server returns 503 before opening SSE when
+it cannot verify an eligible route or admit the wallet hold.
 
 Handoff decision record (owner decision 2026-11-03). Problem: keeping every
 command in the foreground let one command (a server started without
@@ -1199,6 +1205,10 @@ print(resp.choices[0].message.content)
 * `model` remains the upstream-compatible string. Native
   `/api/v4/chat/completions` instead requires the structured creator/model
   identity shown in §3.1.
+* Blocking `/v1/chat/completions` and `/v1/messages` require a complete
+  upstream response. An invalid JSON body, an upstream error object, or a
+  missing completion reason returns HTTP 502 in the endpoint's native error
+  format. Complete same-protocol replies retain the provider's response body.
 * Streaming returns standard `chat.completion.chunk` SSE frames.
 * Task-backed responses (no `tools`) report in `model` the model that
   answered, as OpenAI defines it, not the requested one. The source is the

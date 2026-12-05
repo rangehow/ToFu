@@ -24,6 +24,11 @@ detach/renew update the subscriber record by compare-and-set so build settlement
 preserves concurrent subscription changes. An unknown task or subscriber returns
 the corresponding `detached: false` or `renewed: false` response. Renewal requires
 an attached subscriber and an active build in the current server instance.
+An expired subscription cannot renew. For a local build, detachment or
+expiry stops source acquisition and the compiler, and the task settles as
+`aborted`. The compiler uses the same lease to check final publication, which
+serializes against a detach that has committed. Each local task abandons only
+its own requested document generation.
 A task whose owning route instance
 changed is reported as `interrupted by restart` instead of staying queued
 forever.

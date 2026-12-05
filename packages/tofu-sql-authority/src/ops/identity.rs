@@ -290,37 +290,16 @@ WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
 }
 
 fn tenant_user_patch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    use tofu_contracts::account_patch::{AccountPatch, AccountPatchActor};
+    use tofu_contracts::account_patch::AccountPatch;
     let request: AccountPatch = serde_json::from_value(Value::Object(payload.clone()))
         .map_err(|_| StorageError::protocol("Invalid administrator account patch"))?;
     if !request.valid() {
         return protocol("Invalid administrator account patch");
     }
-    let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &request.actor else {
-        return fail("database_forbidden", "Account patch requires an active administrator");
-    };
-    if !tenant_id.is_empty() {
+    if matches!(&request.actor, tofu_contracts::account_patch::AccountPatchActor::Credential { tenant_id, .. } if !tenant_id.is_empty()) {
         return fail("database_forbidden", "Account patch is outside the supported tenant");
     }
-    let owner_user_id = *owner_user_id as i64;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| StorageError::new("database_integrity", "Invalid account authority clock"))?
-        .as_secs_f64();
-    let actor = session.fetch_one(
-        "SELECT account_user_id, scopes FROM auth_credentials \
-WHERE id = ? AND owner_user_id = ? AND tenant_id = ? AND disabled = 0 \
-AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-        &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
-    )?;
-    let Some(actor) = actor else {
-        return fail("database_forbidden", "Account patch requires an active administrator");
-    };
-    let scopes = codec::load(actor.require("scopes")?)?;
-    let account_user_id = actor.text("account_user_id");
-    if !scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
-        || (!account_user_id.is_empty() && account_rejected(session, &account_user_id, owner_user_id)?)
-    {
+    if !active_administrator(session, &request.actor)? {
         return fail("database_forbidden", "Account patch requires an active administrator");
     }
     let Some(target) = tenant_user_by_id(session, &request.user_id)? else {
@@ -338,6 +317,63 @@ WHERE id = ? AND owner_user_id = ?",
     let updated = tenant_user_by_id(session, &request.user_id)?
         .ok_or_else(|| StorageError::new("database_integrity", "Account patch target disappeared"))?;
     tenant_user_document(&updated)
+}
+
+fn active_administrator(
+    session: &Session<'_>,
+    actor: &tofu_contracts::account_patch::AccountPatchActor,
+) -> OpResult<bool> {
+    use tofu_contracts::account_patch::AccountPatchActor;
+    let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = actor else {
+        return Ok(false);
+    };
+    if !tenant_id.is_empty() {
+        return Ok(false);
+    }
+    let owner_user_id = *owner_user_id as i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| StorageError::new("database_integrity", "Invalid account authority clock"))?
+        .as_secs_f64();
+    let actor = session.fetch_one(
+        "SELECT account_user_id, scopes FROM auth_credentials \
+WHERE id = ? AND owner_user_id = ? AND tenant_id = ? AND disabled = 0 \
+AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
+    )?;
+    let Some(actor) = actor else {
+        return Ok(false);
+    };
+    let scopes = codec::load(actor.require("scopes")?)?;
+    let account_user_id = actor.text("account_user_id");
+    Ok(scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
+        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?))
+}
+
+pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::AdminUserKeyMint;
+    let request: AdminUserKeyMint = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator user key request"))?;
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "User key issuance requires an active administrator");
+    }
+
+    let Some(target) = tenant_user_by_id(session, &request.credential.account_user_id)? else {
+        return Ok(Value::Null);
+    };
+    if u64::try_from(target.int("owner_user_id")?).ok() != Some(request.target_owner_user_id) {
+        return fail("database_forbidden", "User key target owner changed");
+    }
+    let Value::Object(mut key) = serde_json::to_value(request.credential)
+        .map_err(|_| StorageError::protocol("Invalid user key"))? else {
+        unreachable!("a user key serializes as an object");
+    };
+    key.insert("owner_user_id".into(), json!(request.target_owner_user_id));
+    key.insert(
+        "metadata".into(),
+        json!({"origin":"admin_mint","email":target.text("email")}),
+    );
+    credential_create(session, &key)
 }
 
 fn tenant_user_set_status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

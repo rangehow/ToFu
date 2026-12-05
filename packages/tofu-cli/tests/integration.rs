@@ -201,7 +201,10 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
     fs::create_dir(&bin).unwrap();
     fs::create_dir_all(tofu.parent().unwrap()).unwrap();
     for (path, script) in [
-        (bin.join("node"), "#!/bin/sh\nexit 0\n"),
+        (
+            bin.join("node"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' \"$TOFU_TEST_NODE_VERSION\"; fi\nexit 0\n",
+        ),
         (bin.join("npm"), "#!/bin/sh\nexit 1\n"),
         (bin.join("make"), "#!/bin/sh\n[ \"$1\" = build-native ]\n"),
         (
@@ -217,15 +220,25 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
             .unwrap();
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
-    let output = Command::new("bash")
-        .arg(installer)
-        .arg("--dir")
-        .arg(&selected)
-        .arg("--no-launch")
-        .env("PATH", path)
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .output()
-        .unwrap();
+    let run = |version: &str| {
+        Command::new("bash")
+            .arg(&installer)
+            .arg("--dir")
+            .arg(&selected)
+            .arg("--no-launch")
+            .env("PATH", &path)
+            .env("TOFU_TEST_NODE_VERSION", version)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap()
+    };
+    let prerelease = run("v22.12.0-rc.1");
+    let stderr = String::from_utf8_lossy(&prerelease.stderr);
+    assert_eq!(prerelease.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("found v22.12.0-rc.1"), "{stderr}");
+    assert!(!selected.join("logs").exists());
+
+    let output = run("v22.12.0");
     assert!(
         output.status.success(),
         "{}",

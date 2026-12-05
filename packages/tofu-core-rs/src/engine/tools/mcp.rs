@@ -412,13 +412,13 @@ impl McpHostClient {
             let Some(row) = rows.get(name) else {
                 return Ok(json!({"error":"mcp_server_not_found"}));
             };
-            match saved_server_enabled(row) {
-                Some(false) => return Ok(json!({"error":"mcp_server_disabled"})),
-                Some(true) => {}
+            let operation = match saved_server_enabled(row) {
+                Some(false) => "reenable_saved_server",
+                Some(true) => "connect_saved_server",
                 None => return Ok(json!({"error":"mcp_config_unavailable"})),
-            }
+            };
             (
-                "connect_saved_server",
+                operation,
                 json!({"owner_user_id":owner,"name":name,"config":row}),
             )
         } else {
@@ -446,6 +446,29 @@ impl McpHostClient {
         }
         let process = self.ensure_started()?;
         self.request_on_process(&process, method, params, None, Some(deadline))
+    }
+
+    pub(crate) fn disconnect_configured(
+        &self,
+        owner: u64,
+        name: &str,
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        if !self.has_native_network(owner) {
+            return Err(McpCallError::new("unavailable", "Owner MCP host is unavailable"));
+        }
+        let deadline = Instant::now() + budget;
+        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(process) = process else {
+            return Ok(json!({"disconnected":true}));
+        };
+        self.request_on_process(
+            &process,
+            "disconnect_saved_server",
+            json!({"owner_user_id":owner,"name":name}),
+            None,
+            Some(deadline),
+        )
     }
 
     fn request_on_process(

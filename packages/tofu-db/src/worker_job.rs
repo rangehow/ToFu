@@ -1587,6 +1587,7 @@ pub(crate) struct DeferRequest<'a> {
     pub fence: u64,
     pub now_ms: u64,
     pub available_at_ms: u64,
+    pub automation_clock: bool,
     pub replay_cursor: u64,
     pub observed_cancel_sequence: u64,
     pub observed_wake_sequence: u64,
@@ -1600,6 +1601,11 @@ pub(crate) fn defer(
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if request.automation_clock && (job.task_kind != "automation-clock"
+        || request.replay_cursor > request.now_ms)
+    {
+        return Err(invalid_input("calendar horizon requires an owned clock job"));
+    }
     if job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
         && request.replay_cursor > job.replay_cursor
     {

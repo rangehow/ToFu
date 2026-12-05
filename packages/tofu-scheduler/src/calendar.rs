@@ -86,7 +86,12 @@ impl CalendarFields {
             .collect()
     }
 
-    fn dates(&self, start: NaiveDate, forward: bool) -> Vec<NaiveDate> {
+    fn visit_dates(
+        &self,
+        start: NaiveDate,
+        forward: bool,
+        mut visit: impl FnMut(NaiveDate) -> bool,
+    ) {
         let years: Vec<i32> = if forward {
             (start.year()..=MAX_YEAR.min(start.year() + CALENDAR_CYCLE_YEARS)).collect()
         } else {
@@ -101,7 +106,6 @@ impl CalendarFields {
             days.reverse();
         }
         let weekdays = self.python_weekdays();
-        let mut out = Vec::new();
         for year in years {
             for month in &months {
                 let last_day = month_days(year, *month as u32);
@@ -116,13 +120,14 @@ impl CalendarFields {
                     if !weekdays.contains(&(candidate.weekday().num_days_from_monday() as i32)) {
                         continue;
                     }
-                    if (forward && candidate >= start) || (!forward && candidate <= start) {
-                        out.push(candidate);
+                    if ((forward && candidate >= start) || (!forward && candidate <= start))
+                        && !visit(candidate)
+                    {
+                        return;
                     }
                 }
             }
         }
-        out
     }
 
     fn slots(&self, day: NaiveDate, zone: Tz) -> Vec<DateTime<Utc>> {
@@ -167,14 +172,14 @@ impl CalendarFields {
             .max(NaiveDate::from_ymd_opt(MIN_YEAR, 1, 1).unwrap())
             .min(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 31).unwrap());
         let mut best: Option<DateTime<Utc>> = None;
-        for day in self.dates(start, forward) {
+        self.visit_dates(start, forward, |day| {
             if let Some(best) = best {
                 let best_ordinal = best.date_naive().num_days_from_ce();
                 let day_ordinal = day.num_days_from_ce();
                 if (forward && day_ordinal > best_ordinal + 1)
                     || (!forward && day_ordinal < best_ordinal - 1)
                 {
-                    break;
+                    return false;
                 }
             }
             for slot in self.slots(day, zone) {
@@ -200,8 +205,56 @@ impl CalendarFields {
                     best = Some(slot);
                 }
             }
-        }
+            true
+        });
         best
+    }
+
+    /// Return the first UTC slot strictly after a Unix millisecond timestamp.
+    pub fn next_after_ms(&self, zone: Tz, clock_ms: i64) -> Result<Option<i64>, String> {
+        let clock = DateTime::from_timestamp_millis(clock_ms).ok_or("invalid UTC clock")?;
+        Ok(self
+            .nearest(clock, zone, true)
+            .filter(|slot| (MIN_YEAR..=MAX_YEAR).contains(&slot.year()))
+            .map(|slot| slot.timestamp_millis()))
+    }
+
+    /// Select one occurrence from an interval under the definition’s catch-up policy.
+    pub fn due_slot_ms(
+        &self,
+        zone: Tz,
+        after_ms: i64,
+        through_ms: i64,
+        catch_up: &str,
+    ) -> Result<Option<i64>, String> {
+        let after = DateTime::from_timestamp_millis(after_ms).ok_or("invalid UTC clock")?;
+        let through = DateTime::from_timestamp_millis(through_ms).ok_or("invalid UTC clock")?;
+        Ok(self
+            .select_due(zone, after, through, catch_up)?
+            .map(|slot| slot.timestamp_millis()))
+    }
+
+    fn select_due(
+        &self,
+        zone: Tz,
+        after: DateTime<Utc>,
+        through: DateTime<Utc>,
+        catch_up: &str,
+    ) -> Result<Option<DateTime<Utc>>, String> {
+        if !matches!(catch_up, "skip" | "latest") {
+            return Err("Unsupported automation catch-up policy".into());
+        }
+        if through < after {
+            return Err("Calendar interval regressed".into());
+        }
+        Ok(self
+            .nearest(through, zone, false)
+            .filter(|slot| (MIN_YEAR..=MAX_YEAR).contains(&slot.year()))
+            .filter(|slot| {
+                *slot > after
+                    && (catch_up == "latest"
+                        || slot.timestamp().div_euclid(60) == through.timestamp().div_euclid(60))
+            }))
     }
 }
 
@@ -289,27 +342,15 @@ pub fn due_slot(
     now: UtcParts,
     catch_up: &str,
 ) -> Result<Option<UtcParts>, String> {
-    if catch_up != "latest" && catch_up != "skip" {
-        return Err("Unsupported automation catch-up policy".to_owned());
-    }
-    let _fields = parse_calendar(expression)?;
-    let _zone = parse_zone(timezone)?;
-    let now_value = utc_from_parts(now.0, now.1, now.2, now.3, now.4, now.5, now.6)?;
-    let candidate = latest_between(expression, timezone, after, now)?;
-    if catch_up == "skip" {
-        if let Some(candidate) = candidate {
-            let (y, mo, d, h, mi, _s, _us) = candidate;
-            let candidate = utc_from_parts(y, mo, d, h, mi, 0, 0)?;
-            let now_floor = now_value
-                .with_second(0)
-                .and_then(|value| value.with_nanosecond(0))
-                .ok_or("invalid UTC floor")?;
-            if candidate != now_floor {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(candidate)
+    let fields = parse_calendar(expression)?;
+    let zone = parse_zone(timezone)?;
+    let lower = utc_from_parts(
+        after.0, after.1, after.2, after.3, after.4, after.5, after.6,
+    )?;
+    let upper = utc_from_parts(now.0, now.1, now.2, now.3, now.4, now.5, now.6)?;
+    Ok(fields
+        .select_due(zone, lower, upper, catch_up)?
+        .and_then(parts))
 }
 
 #[cfg(test)]
@@ -350,6 +391,47 @@ mod tests {
             )
             .unwrap(),
             Some(utc("2026-10-03T03:20:00Z"))
+        );
+    }
+
+    #[test]
+    fn unix_clock_keeps_distinct_dst_slots_and_cron_day_conjunction() {
+        let new_york = parse_zone("America/New_York").unwrap();
+        let utc = parse_zone("UTC").unwrap();
+        let instant = |month, day, hour, minute| {
+            Utc.with_ymd_and_hms(2026, month, day, hour, minute, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let fold = validate_calendar_schedule("30 1 * * *", "America/New_York").unwrap();
+        let first = instant(11, 1, 5, 30);
+        let second = instant(11, 1, 6, 30);
+        assert_eq!(
+            fold.next_after_ms(new_york, first - 1).unwrap(),
+            Some(first)
+        );
+        assert_eq!(fold.next_after_ms(new_york, first).unwrap(), Some(second));
+        assert_eq!(
+            fold.due_slot_ms(new_york, first - 1, second + 60_000, "latest")
+                .unwrap(),
+            Some(second)
+        );
+        assert_eq!(
+            fold.due_slot_ms(new_york, first - 1, second + 60_000, "skip")
+                .unwrap(),
+            None
+        );
+        let gap = validate_calendar_schedule("30 2 * * *", "America/New_York").unwrap();
+        assert_eq!(
+            gap.next_after_ms(new_york, instant(3, 8, 0, 0)).unwrap(),
+            Some(instant(3, 9, 6, 30))
+        );
+        let friday_thirteenth = validate_calendar_schedule("0 9 13 * 5", "UTC").unwrap();
+        assert_eq!(
+            friday_thirteenth
+                .next_after_ms(utc, instant(10, 1, 0, 0))
+                .unwrap(),
+            Some(instant(11, 13, 9, 0))
         );
     }
 

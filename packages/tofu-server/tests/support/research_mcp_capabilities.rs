@@ -156,10 +156,6 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert!(!wire.exists());
 
     assert_eq!(
-        json_response(&connect("owner-scope", "offline"), 409)["code"],
-        "mcp_server_disabled"
-    );
-    assert_eq!(
         json_response(&connect("owner-scope", "other"), 404)["code"],
         "mcp_server_not_found"
     );
@@ -400,6 +396,172 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         );
     }
 
+    let enabled_wire = root.join("mcp-enabled-wire.log");
+    let mut reenable = empty.clone();
+    reenable["enabled"] = json!(false);
+    reenable["args"][2] = json!(enabled_wire);
+    let mut saved = settings_map.clone();
+    saved["reenable"] = reenable;
+    owner_mcp_config(&root, saved.clone());
+    json_response(&connect("different-owner", "reenable"), 401);
+    assert_eq!(
+        json_response(&connect("different-tenant", "reenable"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert!(!enabled_wire.exists());
+    let (first, second) = std::thread::scope(|scope| {
+        let second = scope.spawn(|| connect("owner-scope", "reenable"));
+        (connect("owner-scope", "reenable"), second.join().unwrap())
+    });
+    let receipts = [json_response(&first, 200), json_response(&second, 200)];
+    for receipt in &receipts {
+        assert_eq!(receipt["data"]["tool_names"], json!([]));
+    }
+    let mut reused =
+        receipts.map(|receipt| receipt["data"]["execution"]["reused"].as_bool().unwrap());
+    reused.sort();
+    assert_eq!(reused, [false, true]);
+    saved["reenable"]["enabled"] = json!(true);
+    let read_saved = || {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(root.join("data/config/mcp_servers/1.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(read_saved(), saved);
+    assert_eq!(
+        json_response(&connect("owner-scope", "reenable"), 200)["data"]["execution"]["reused"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(&enabled_wire)
+            .unwrap()
+            .matches("\"method\":\"initialize\"")
+            .count(),
+        1
+    );
+    assert_eq!(
+        json_response(&tools(TOOLS), 200)["data"]["servers_connected"],
+        3
+    );
+
+    let reenable_failure_wire = root.join("mcp-reenable-failed-wire.log");
+    saved["reenable_failure"] = json!({
+        "enabled":false,"command":"node","args":[failed_script,reenable_failure_wire],
+    });
+    owner_mcp_config(&root, saved.clone());
+    for attempts in 1..=2 {
+        assert_eq!(
+            json_response(&connect("owner-scope", "reenable_failure"), 502)["code"],
+            "mcp_connect_failed",
+        );
+        assert_eq!(read_saved(), saved);
+        assert_eq!(
+            std::fs::read_to_string(&reenable_failure_wire).unwrap(),
+            "started\n".repeat(attempts),
+        );
+    }
+
+    let stale_case = root.join("mcp-stale.json");
+    let stale_wire = root.join("mcp-stale-wire.log");
+    let release = root.join("release-mcp-tools-list");
+    std::fs::write(
+        &stale_case,
+        json!({
+            "tools":[{"name":"stale","inputSchema":{"type":"object"}}],
+            "toolsListReleaseFile":release,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    saved["stale"] = json!({"enabled":false,"transport":"stdio","command":"node","args":[replay,stale_case,stale_wire]});
+    owner_mcp_config(&root, saved.clone());
+    let stale_response = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| connect("owner-scope", "stale"));
+        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        while !std::fs::read_to_string(&stale_wire).is_ok_and(|wire| wire.contains("tools/list")) {
+            assert!(
+                Instant::now() < deadline,
+                "the prepared MCP peer did not request tool inventory"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        saved["stale"]["description"] = json!("owner changed the saved configuration");
+        let mut replacement = saved["stale"].clone();
+        replacement["name"] = json!("stale");
+        let edit = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/mcp/servers",
+            Some("tofu_live_research_mcp_owner-scope"),
+            &replacement.to_string(),
+        );
+        std::fs::write(&release, "").unwrap();
+        json_response(&edit, 200);
+        pending.join().unwrap()
+    });
+    assert_eq!(
+        json_response(&stale_response, 409)["code"],
+        "mcp_connect_config_changed"
+    );
+    assert_eq!(read_saved(), saved);
+    let after_stale = json_response(&tools(TOOLS), 200);
+    assert_eq!(after_stale["data"]["servers_connected"], 3);
+    assert_eq!(after_stale["data"]["tools"], inventory["tools"]);
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+
+    let disconnect = |key: &str| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/mcp/disconnect",
+            Some(&token),
+            r#"{"server":"fixture"}"#,
+        )
+    };
+    json_response(&disconnect("different-owner"), 401);
+    assert_eq!(
+        json_response(&disconnect("different-tenant"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    let closed_peer = std::fs::read_to_string(root.join("peer-state.pids")).unwrap();
+    let closed_peer = closed_peer.lines().last().unwrap().parse::<u32>().unwrap();
+    for _ in 0..2 {
+        let response = json_response(&disconnect("owner-scope"), 200);
+        assert_eq!(response["data"]["execution"]["state"], "disconnected");
+        assert_eq!(read_saved(), saved);
+        assert_eq!(
+            json_response(&read(), 200)["data"]["catalog"]["tools"],
+            json!([])
+        );
+        let inventory = json_response(&tools(TOOLS), 200);
+        assert_eq!(inventory["data"]["servers_connected"], 2);
+        assert_eq!(inventory["data"]["tools"], json!([]));
+        assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
+    }
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while Path::new(&format!("/proc/{closed_peer}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "disconnected MCP peer still owns a process"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 200)["data"]["execution"]["reused"],
+        false,
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    let reconnected_wire = std::fs::read_to_string(&wire).unwrap();
+    assert_eq!(
+        reconnected_wire
+            .matches("\"method\":\"initialize\"")
+            .count(),
+        3
+    );
+
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);
     std::fs::write(&state, incarnation.to_string()).unwrap();
@@ -419,6 +581,6 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         std::fs::read_to_string(&failed_wire).unwrap(),
         "started\nstarted\n"
     );
-    assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), reconnected_wire);
     mcp.close();
 }

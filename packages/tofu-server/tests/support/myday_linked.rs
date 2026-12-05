@@ -336,4 +336,74 @@ fn verify(
             stored_follow["version"].as_u64().map(|v| v + 1)
         );
     }
+
+    let restored = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &route,
+            None,
+            &json!({"projectPath":project, "sourceAttemptId":source}).to_string(),
+        ),
+        200,
+    )["data"]["goal"]
+        .clone();
+    let saved_link = restored["link"].clone();
+    let goal_route = format!("/api/v4/myday/goals/{goal_id}");
+    let items_route = format!("{goal_route}/items");
+    let owner_request = |method: &str, path: &str, body: &str| {
+        let response = request_with_body(server.address, method, path, None, body);
+        let view = json_response(&response, 200)["data"]["goal"].clone();
+        assert_eq!(view["link"], saved_link, "{view}");
+        assert_eq!(view["request"]["workers"], 2, "{view}");
+        assert!(view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["evidence"]["reason"] == "awaiting_review" }));
+        view
+    };
+
+    let archived = r#"{"text":"Review linked delivery","state":"archived"}"#;
+    let view = owner_request("PATCH", &goal_route, archived);
+    assert_eq!(view["text"], "Review linked delivery");
+    assert_eq!(view["state"], "archived");
+    assert!(view["archivedAt"].as_u64().is_some());
+    let archived_record = record();
+    assert_eq!(owner_request("PATCH", &goal_route, archived), view);
+    assert_eq!(record(), archived_record);
+    patch(
+        stranger.address,
+        &goal_route,
+        Some(OTHER_KEY),
+        r#"{"text":"Foreign title"}"#,
+        404,
+    );
+    assert_eq!(record(), archived_record);
+
+    let view = owner_request("POST", &items_route, r#"{"text":"Check constraints"}"#);
+    let row = &view["items"][0];
+    assert_eq!(row["text"], "Check constraints");
+    assert_eq!(row["origin"], "owner");
+    assert_eq!(view["progress"]["percent"], 33);
+    let manual_item = item_route(goal_id, row["id"].as_str().unwrap());
+    let edit = r#"{"text":"Check deployment constraints","status":"completed"}"#;
+    let view = owner_request("PATCH", &manual_item, edit);
+    assert_eq!(view["items"][0]["text"], "Check deployment constraints");
+    assert_eq!(view["items"][0]["status"], "completed");
+    assert_eq!(view["progress"]["percent"], 66);
+    let edited_record = record();
+    assert_eq!(owner_request("PATCH", &manual_item, edit), view);
+    assert_eq!(record(), edited_record);
+    let view = owner_request("DELETE", &manual_item, "");
+    assert_eq!(view["items"].as_array().unwrap().len(), 2);
+    assert_eq!(view["progress"]["percent"], 50);
+
+    let view = owner_request("PATCH", &goal_route, r#"{"state":"active"}"#);
+    assert_eq!(view["state"], "active");
+    assert!(view["archivedAt"].is_null());
+    assert_eq!(view["progress"]["percent"], 50);
+    let stored = record();
+    assert_eq!(stored["value"]["link"], saved_link);
+    assert_eq!(stored["value"]["items"], json!([]));
 }

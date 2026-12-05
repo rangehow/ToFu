@@ -10,55 +10,70 @@ const CONVERSATION: &str = "coordinator-native-report-publication";
 const TITLE: &str = "Verified project checkpoint";
 const MESSAGE: &str = "The staged prototype passed the scoped verification.";
 const CALL: &str = "publish-report-fixture";
+const FINDINGS: &str = "# Validated project findings\n";
+const DECISION: &str = "%PDF-1.4\n";
+const SUMMARY: &str = "<!doctype html><title>Summary</title><p>Verified</p>\n";
+const DIAGRAM: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>Verified</title></svg>\n";
 const BOARD_TASK: &str = "a1111111111111111111111111111111";
 const ARCHIVED_TASK: &str = "b1111111111111111111111111111111";
 const STALE_TASK: &str = "c1111111111111111111111111111111";
 
 #[test]
 fn sqlite_coordinator_tool_publishes_a_visible_report() {
-    verify(true, true, false, false);
+    verify(true, ReportExercise::Text);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_tool_publishes_a_visible_report() {
-    verify(false, true, false, false);
+    verify(false, ReportExercise::Text);
 }
 
 #[test]
 fn sqlite_coordinator_turn_reaches_the_model() {
-    verify(true, false, false, false);
+    verify(true, ReportExercise::Completion);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_turn_reaches_the_model() {
-    verify(false, false, false, false);
+    verify(false, ReportExercise::Completion);
 }
 
 #[test]
 fn sqlite_coordinator_report_links_task_titles_through_the_receipt() {
-    verify(true, true, true, false);
+    verify(true, ReportExercise::TaskLinks);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_links_task_titles_through_the_receipt() {
-    verify(false, true, true, false);
+    verify(false, ReportExercise::TaskLinks);
 }
 
 #[test]
 fn sqlite_coordinator_report_publishes_owned_workspace_files() {
-    verify(true, true, false, true);
+    verify(true, ReportExercise::Files);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_publishes_owned_workspace_files() {
-    verify(false, true, false, true);
+    verify(false, ReportExercise::Files);
 }
 
-fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportExercise {
+    Completion,
+    Text,
+    TaskLinks,
+    Files,
+}
+
+fn verify(sqlite: bool, exercise: ReportExercise) {
+    let publish = exercise != ReportExercise::Completion;
+    let task_links = exercise == ReportExercise::TaskLinks;
+    let report_files = exercise == ReportExercise::Files;
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -196,8 +211,10 @@ fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
         let saved = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
         let workspace = std::path::Path::new(saved["config"]["projectPath"].as_str().unwrap());
         std::fs::create_dir_all(workspace).unwrap();
-        std::fs::write(workspace.join("findings.md"), "# Validated project findings\n").unwrap();
-        std::fs::write(workspace.join("decision.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(workspace.join("findings.md"), FINDINGS).unwrap();
+        std::fs::write(workspace.join("decision.pdf"), DECISION).unwrap();
+        std::fs::write(workspace.join("summary.html"), SUMMARY).unwrap();
+        std::fs::write(workspace.join("diagram.svg"), DIAGRAM).unwrap();
     }
     drop(initial);
 
@@ -261,7 +278,7 @@ fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
             let schema = request["tools"].as_array().unwrap().iter()
                 .find(|tool| tool["function"]["name"] == "report_to_user").unwrap();
             assert_eq!(schema["function"]["parameters"]["properties"]["files"]["type"], "array");
-            arguments["files"] = json!(["findings.md", "decision.pdf"]);
+            arguments["files"] = json!(["findings.md", "decision.pdf", "summary.html", "diagram.svg"]);
         }
         if task_links {
             arguments["kind"] = json!("delivery");
@@ -438,10 +455,12 @@ fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
     }
     if report_files {
         let files = receipt["files"].as_array().unwrap_or_else(|| panic!("{receipt}"));
-        assert_eq!(files.len(), 2, "{receipt}");
+        assert_eq!(files.len(), 4, "{receipt}");
         for (file, filename, kind, mime, expected_body) in [
-            (&files[0], "findings.md", "document", "text/markdown", "# Validated project findings\n"),
-            (&files[1], "decision.pdf", "file", "application/pdf", "%PDF-1.4\n"),
+            (&files[0], "findings.md", "document", "text/markdown", FINDINGS),
+            (&files[1], "decision.pdf", "file", "application/pdf", DECISION),
+            (&files[2], "summary.html", "document", "text/plain", SUMMARY),
+            (&files[3], "diagram.svg", "document", "text/plain", DIAGRAM),
         ] {
             assert_eq!(file["filename"], filename, "{receipt}");
             assert_eq!(file["kind"], kind, "{receipt}");

@@ -93,6 +93,7 @@ impl SessionConnector for SqlConnector {
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
             desktop_device_wait_delivery: false,
+            desktop_connection_observation: false,
             desktop_confirmation: false,
             desktop_defaults: false,
             desktop_replacement: false,
@@ -144,6 +145,7 @@ impl SessionConnector for SqlConnector {
         session.desktop_device_waits = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaits"] == 1;
         session.desktop_device_wait_registration = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitRegistration"] == 1;
         session.desktop_device_wait_delivery = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitDelivery"] == 1;
+        session.desktop_connection_observation = self.backend == "sqlite" && health["ownerScopedDesktopConnectionObservation"] == 1;
         session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
         session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
@@ -184,6 +186,7 @@ struct SqlSession {
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
     desktop_device_wait_delivery: bool,
+    desktop_connection_observation: bool,
     desktop_confirmation: bool,
     desktop_defaults: bool,
     desktop_replacement: bool,
@@ -689,6 +692,15 @@ impl SessionTransport for SqlSession {
             && desktop::sqlite_defaults(self.owner, operation, payload);
         let desktop_replacement = self.desktop_replacement && operation == "record.put"
             && desktop::sqlite_replacement(payload, self.owner);
+        let desktop_observation = operation == "credential.touch" && payload.contains_key(tofu_db::desktop_device_waits::OBSERVE);
+        if desktop_observation {
+            if !self.desktop_connection_observation {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop observation is unavailable"));
+            }
+            if tofu_db::desktop_device_waits::observed_sqlite(self.owner, payload).is_none() {
+                return Ok(refusal("database_forbidden", "Desktop observation escaped the configured owner"));
+            }
+        }
         let device_wait_kind = if operation.starts_with("record.")
             && tofu_db::desktop_device_waits::namespace(payload).is_some()
         {
@@ -860,7 +872,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if device_wait_kind.is_some() {
+        if device_wait_kind.is_some() || desktop_observation {
             body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
             body.insert("owner_user_id".into(), json!(self.owner));
         }

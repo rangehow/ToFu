@@ -128,7 +128,12 @@ pub(in crate::routes) async fn poll_device(
             command["target_agent_id"] = Value::from(node_id);
         }
     }
-    if routes.task_execution().is_some() && !connection.is_null() {
+    if routes.task_execution().is_some() {
+        let connection = if connection.is_null() {
+            engine.agent_snapshot(&binding.agent_key)
+        } else {
+            connection
+        };
         let observation = super::wake::Observation {
             owner,
             tenant: &tenant,

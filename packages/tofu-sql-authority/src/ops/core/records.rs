@@ -126,6 +126,9 @@ fn reserved_namespace(namespace: &str) -> bool {
 /// `_guard_dispatch_namespace`.
 fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     if let Some(Value::String(namespace)) = payload.get("namespace") {
+        if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {
+            return fail("database_forbidden", "Use the active desktop bridge observation authority");
+        }
         if DISPATCH_NAMESPACES.contains(&namespace.as_str()) {
             return protocol("Use owned project dispatch operations");
         }

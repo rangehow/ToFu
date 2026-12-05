@@ -163,7 +163,6 @@ fn exercise(sqlite: bool, public_check: bool) {
         }
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("server_config.json"), "{}").unwrap();
         std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
     }
     let start_api = || {
@@ -206,6 +205,12 @@ fn exercise(sqlite: bool, public_check: bool) {
         let timer_state =
             |timer: &str| query("timer.get", json!({"timer_id":timer,"user_id":owner}));
         let listen = || provider_listener.try_clone().unwrap();
+        assert_eq!(
+            json_response(&check_at("model-only"), 503)["code"],
+            "timer_readiness_unavailable",
+        );
+        assert!(worker("model-only", 0).is_null());
+        std::fs::write(root.join("data/config/server_config.json"), "{}").unwrap();
         assert_eq!(
             json_response(&check_at("model-only"), 402)["code"],
             "insufficient_funds"

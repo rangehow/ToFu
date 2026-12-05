@@ -167,6 +167,7 @@ fn poll_owned(
     let requested_run = args["swarm_run_id"].as_str().map(str::trim).filter(|run| !run.is_empty());
     let mut bound_run: Option<String> = None;
     let mut rechecked_after_owner_exit = false;
+    let mut durable_swarm_watch: Option<super::command_background_wait::DurableSwarmWatch> = None;
     // Register before reading the first command snapshot. The exact Swarm
     // run is bound after its durable resolution, then sampled again.
     let subscription = (wait_s > 0.0).then(|| registry.background_poll_events.subscribe(
@@ -237,12 +238,24 @@ fn poll_owned(
                         port.owner_user_id, &swarm.key, &swarm.run_id, &pending_members,
                     )
                 });
-                if !has_owner {
+                if !has_owner && durable_swarm_watch.as_ref().is_none_or(|watch| watch.failed()) {
                     if !rechecked_after_owner_exit {
                         // The worker can disappear between the durable read and the
                         // local owner check. Confirm its now-committed result first.
                         rechecked_after_owner_exit = true;
                         continue;
+                    }
+                    if durable_swarm_watch.is_none()
+                        && tofu_contracts::swarm_native_dispatch::native_run_digest(&swarm.run_id).is_some()
+                    {
+                        durable_swarm_watch = super::command_background_wait::DurableSwarmWatch::attach(
+                            Arc::clone(storage), conversation, &swarm.run_id, deadline, cancel, waiter,
+                        );
+                        if durable_swarm_watch.is_some() {
+                            waiter.bind_swarm(&swarm.key, &swarm.run_id);
+                            bound_run = Some(swarm.run_id.clone());
+                            continue;
+                        }
                     }
                     break (snapshots, false, true, swarm_error);
                 }
@@ -293,7 +306,7 @@ fn poll_owned(
         }
         sections.push(format!("Background handle(s) unavailable in this conversation: {}.", unavailable.join(", ")));
     } else if swarm_owner_missing {
-        sections.push("The resident can wait when it owns execution of the pending Swarm members. Their current snapshots are shown above.".into());
+        sections.push("No completion watch is available for the pending Swarm members. Their current snapshots are shown above.".into());
     } else if pending_input {
         sections.push("The wait ended because new input is ready for this conversation.".into());
     } else if wait_s > 0.0 && Instant::now() >= deadline

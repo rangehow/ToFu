@@ -1077,7 +1077,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
         ],
     )?;
     session.hint_queue_changed();
-    session.hint_cancelled_task(&task_id);
+    session.hint_cancelled_task(user_id, &task_id);
     let updated = job_row(session, &task_id)?;
     Ok(json!({
         "accepted": true,

@@ -6,16 +6,24 @@ use tofu_contracts::project_dispatch::result_revision;
 #[test]
 fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
     for sqlite in [true, false] {
-        exercise_file_grant(sqlite, false);
-        exercise_file_grant(sqlite, true);
+        for setup in [ProjectSetup::Ordinary, ProjectSetup::Plain, ProjectSetup::Managed] {
+            exercise_file_grant(sqlite, setup);
+        }
     }
 }
 
-fn exercise_file_grant(sqlite: bool, prepare: bool) {
+enum ProjectSetup {
+    Ordinary,
+    Plain,
+    Managed,
+}
+
+fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
     const BRIEF: &str = "Write and deliver the approved file";
     const DOWNSTREAM: &str = "Read the delivered prerequisite result";
     const CONTENT: &str = "Native file-grant delivery\n";
     const REFERENCE: &str = "Source marked as a shared reference\n";
+    const UPDATED_INPUT: &str = "User changes captured by the next file grant\n";
     const TOKEN: &str = "tofu_live_native_file_grant_fixture";
     const ENDPOINT: &str = "/api/v4/project/coordination/assignments";
 
@@ -41,6 +49,13 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         );
     };
     fs::write(project.join("readme.txt"), "Base\n").unwrap();
+    let prepare = !matches!(setup, ProjectSetup::Ordinary);
+    let already_managed = matches!(setup, ProjectSetup::Managed);
+    let (read_path, read_text) = if already_managed {
+        ("readme.txt", UPDATED_INPUT)
+    } else {
+        ("reference/note.txt", REFERENCE)
+    };
     let file_rounds = if prepare { 3 } else { 2 };
     let file_calls = file_rounds - 1;
     if prepare {
@@ -53,6 +68,15 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
         git(&["add", "--", "readme.txt"]);
         git(&["commit", "-m", "Base"]);
+    }
+    if already_managed {
+        use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
+        prepare_managed_folder(
+            &project,
+            &ManagedFolderOptions { apply: true, ..Default::default() },
+            || Ok(()),
+        ).unwrap();
+        fs::write(project.join(read_path), read_text).unwrap();
     }
 
     let storage = root.join("storage.json");
@@ -134,13 +158,13 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
                 assert!(tools.iter().any(|tool| tool["function"]["name"] == "write_file"));
                 if prepare && call == 0 {
                     assert!(tools.iter().any(|tool| tool["function"]["name"] == "read_files"));
-                    let args = json!({"path":"reference/note.txt"}).to_string();
+                    let args = json!({"path":read_path}).to_string();
                     (sse_tool_call("file-read", "read_files", &args), "tool_calls")
                 } else if call + 1 == file_rounds - 1 {
                     if prepare {
                         assert!(messages.iter().any(|message| message["role"] == "tool"
                             && message["tool_call_id"] == "file-read"
-                            && message["content"] == REFERENCE));
+                            && message["content"] == read_text));
                     } else {
                         assert_eq!(messages.len(), 1);
                     }
@@ -187,7 +211,7 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
             "projectionRevision":source["turn"]["projectionRevision"]},
         "budget":{"maxTokens":8192,"maxModelRequests":file_rounds,"deadline":now_unix_ms() as f64 / 1000.0 + 180.0},
         "profile":{"mode":"files","tools":if prepare { json!(["read_files","write_file"]) } else { json!(["write_file"]) },
-            "readPaths":if prepare { json!(["deliver.txt","reference/note.txt"]) } else { json!(["deliver.txt"]) },
+            "readPaths":if prepare { json!(["deliver.txt",read_path]) } else { json!(["deliver.txt"]) },
             "writePaths":["deliver.txt"],"maxToolCalls":file_calls,"mcpServers":[]}
     });
     let response = http.request_with_auth(
@@ -277,10 +301,18 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         let manifest: Value = serde_json::from_slice(
             &fs::read(project.join(".git/tofu-managed.json")).unwrap(),
         ).unwrap();
-        assert_eq!(manifest["baseline"], staged["base_sha"]);
+        if already_managed {
+            assert_ne!(manifest["baseline"], staged["base_sha"]);
+            git(&["merge-base", "--is-ancestor", manifest["baseline"].as_str().unwrap(), staged["base_sha"].as_str().unwrap()]);
+        } else {
+            assert_eq!(manifest["baseline"], staged["base_sha"]);
+        }
         assert_eq!(manifest["shared"], json!(["reference"]));
         assert!(project.join("AGENTS.md").is_file());
-        assert_eq!(fs::read_to_string(project.join("readme.txt")).unwrap(), "Base\n");
+        assert_eq!(
+            fs::read_to_string(project.join("readme.txt")).unwrap(),
+            if already_managed { UPDATED_INPUT } else { "Base\n" },
+        );
     }
 
     let downstream_request = json!({

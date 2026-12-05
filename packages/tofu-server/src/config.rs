@@ -183,7 +183,7 @@ impl ServerConfig {
 }
 
 /// `TOFU_PROJECT_PATH` (set by every launcher) or the process cwd.
-fn project_root() -> PathBuf {
+pub(crate) fn project_root() -> PathBuf {
     std::env::var("TOFU_PROJECT_PATH")
         .ok()
         .map(|value| value.trim().to_owned())

@@ -166,6 +166,16 @@ impl NetworkServiceExport {
             .is_none_or(|owner| owner == home_id)
     }
 
+    pub(crate) fn is_standing_export(&self, home: &NodeId, now: f64) -> bool {
+        self.is_active(now)
+            && self.belongs_to_home(home)
+            && self.home_allowed
+            && self.node_exported
+            && self.resource_allowed
+            && self.allows_task_scope(None)
+            && self.data_policy.allowed_environments.is_empty()
+    }
+
     pub fn allows_consumer(&self, consumer: &NodeId) -> bool {
         self.allowed_consumers.is_empty() || self.allowed_consumers.contains(consumer)
     }

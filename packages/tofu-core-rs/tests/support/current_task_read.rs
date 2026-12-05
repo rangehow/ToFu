@@ -131,7 +131,7 @@ fn exercise(
     seed_credential: impl Fn(&str, Value),
     seed_model: impl FnOnce(&Path, &str),
     exit: Exit,
-) {
+) -> Option<String> {
     seed_credential(
         "current-task-reader",
         json!({
@@ -327,7 +327,7 @@ fn exercise(
         assert_eq!(summary[0]["status"], "interrupted");
         assert_eq!(summary[0]["content"], PARTIAL);
         assert!(summary[0]["seq"].is_null());
-        return;
+        return None;
     }
 
     release.send(()).unwrap();
@@ -648,13 +648,14 @@ fn exercise(
         assert_eq!(data["taskId"], task_id);
         assert_eq!(data["content"], content);
     }
+    Some(task_id.to_owned())
 }
 
 fn exercise_sqlite(exit: Exit) {
     let root = unique_test_dir("current-task-read-sqlite");
     let storage = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage);
-    exercise(
+    let _ = exercise(
         &root,
         &storage,
         &sidecar.client(&storage),
@@ -672,7 +673,7 @@ fn exercise_tofudb(exit: Exit) {
     let backend = IsolatedTofuDb::open_or_init(root.join("db"));
     backend.write_storage_config(&storage);
     let client = backend.client();
-    exercise(
+    let completed_task_id = exercise(
         &root,
         &storage,
         &client,
@@ -685,7 +686,21 @@ fn exercise_tofudb(exit: Exit) {
         exit,
     );
     drop(client);
-    drop(backend);
+    let db_dir = backend.shutdown();
+    if let Some(task_id) = completed_task_id {
+        let foreign_owner = OWNER_ID + 1;
+        let backend = IsolatedTofuDb::open_or_init_for_owner(db_dir, foreign_owner);
+        backend.write_storage_config(&storage);
+        let client = backend.client();
+        let foreign_http = foreign_task_reader(&root, &storage, &|id, body| {
+            client
+                .command("credential.create", body.as_object(), Some(id), None)
+                .unwrap();
+        });
+        let path = format!("/api/v4/tasks/{task_id}/requests");
+        foreign_http.request("GET", &path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &format!("{path}/1"), FOREIGN_TOKEN, None, 404);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

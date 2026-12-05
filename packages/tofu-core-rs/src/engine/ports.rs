@@ -19,6 +19,22 @@ pub struct ProviderRequest {
     pub round: u32,
 }
 
+/// The exact managed section and its admission callback for one provider request.
+pub struct WorkingFactWireInput<'a> {
+    pub(crate) position: usize,
+    pub(crate) content: &'a str,
+    pub(crate) admit: &'a mut dyn FnMut() -> bool,
+    pub(crate) returned: bool,
+}
+
+impl WorkingFactWireInput<'_> {
+    pub(crate) fn without_section(&self, request: &ProviderRequest) -> ProviderRequest {
+        let mut base = request.clone();
+        base.messages.remove(self.position);
+        base
+    }
+}
+
 /// Incremental output observed while a request streams.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
@@ -45,6 +61,16 @@ pub trait ProviderPort: Send + Sync {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome;
+
+    fn stream_with_working_fact_input(
+        &self,
+        request: &ProviderRequest,
+        input: &mut WorkingFactWireInput<'_>,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream(&input.without_section(request), on_item, cancel)
+    }
 
     /// The metered wire port must authorize the sealed exchange before it sends.
     fn stream_authorized_metered_chat(
@@ -90,7 +116,23 @@ pub type ToolEventPublisher = std::sync::Arc<
     dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>> + Send + Sync,
 >;
 
+pub struct WorkingFactInput {
+    pub(crate) message: Message,
+    pub(crate) references: serde_json::Map<String, Value>,
+    pub(crate) requires_confirmation: bool,
+}
+
 pub trait ToolPort: Send + Sync {
+    fn select_working_fact_input(&self, _tokens: u64, _cancel: &CancelToken) -> Option<WorkingFactInput> {
+        None
+    }
+
+    fn prepare_working_fact_input(&self, _input: &WorkingFactInput, _cancel: &CancelToken) -> bool {
+        false
+    }
+
+    fn confirm_working_fact_input(&self, _input: &WorkingFactInput, _cancel: &CancelToken) {}
+
     fn run_with_live_events(
         &self,
         call: &ToolCall,

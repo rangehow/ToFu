@@ -318,13 +318,13 @@ cost savings or evidence of complete source coverage.
 Problem: fact-to-fact invalidation did not identify tasks exposed to an older
 basis, and Inspector snapshots expire. Decision: retain one owner/tenant/
 conversation/task record in the existing selected-store record authority.
-The shared prompt-admission boundary records potential consumption of a complete,
-hash-matched working-fact block before dispatch. Final request observation checks
-the actual block bytes again; only the existing verified provider-return owner
-confirms that exact prepared set. Python fallback/rescue observes sealed physical
-input through the existing request lease; native context observes its owned
-admitted history. Both use the same dependency service. Suppressed, compacted-away and altered blocks cannot
-borrow a manifest's old receipt. Composer acquisition remains read-only.
+The resident selects working facts within the common prompt budget using the
+registered context composer. It checks the exact section in the sealed
+provider request before recording the prepared fact revisions. The selected
+authority binds that CAS to the active Attempt, conversation scope and Worker
+lease. The accepted provider response confirms only the section admitted to
+that exchange. When an endpoint removes or changes the section, the resident
+sends the base request. Composer acquisition remains read-only.
 
 Preparation derives the block hash from the admitted message contents. A task's
 cached hash map is not evidence: list identity and length stay unchanged when a

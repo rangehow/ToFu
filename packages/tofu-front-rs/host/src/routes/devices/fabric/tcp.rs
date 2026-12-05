@@ -208,7 +208,7 @@ impl NativeRoutes {
         }
     }
 
-    async fn live_tcp_inventory(
+    pub(super) async fn live_tcp_inventory(
         &self,
         owner: i64,
         consumer: Option<&Link>,

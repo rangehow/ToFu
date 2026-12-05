@@ -378,9 +378,16 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await.unwrap_err();
     assert_eq!(plan_refusal.code, "unauthorized");
     assert!(plan_refusal.message.contains("not approved for commands on node tcp-consumer"));
+    let home_advice = workspace_placement(&directory.0, json!({"network":"tofu://service/home-only"})).await.unwrap();
+    assert_eq!(home_advice["network"], json!({"mode":"service_relay", "consumer":"home",
+        "provider":"tcp-provider", "target":"tofu://service/home-only", "protocol":"tcp"}));
+    let denied = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "network":"tofu://service/home-only",
+    })).await.unwrap_err();
+    assert_eq!(denied.code, "unauthorized");
     let refused = workspace_command(&directory.0, &json!({"cwd":cwd,"services":home_only}), "touch should-not-run").await;
     assert!(
-        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail }
+        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail, approval: None }
         if detail.contains("not approved for commands on node tcp-consumer"))
     );
     assert!(!consumer_root.join("should-not-run").exists());
@@ -416,6 +423,11 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await.unwrap();
     assert_eq!(plan["execution"]["run_command"]["cwd"], cwd);
     assert_eq!(plan["execution"]["node"], "tcp-provider");
+    let advice = workspace_placement(&directory.0, json!({
+        "workspace":cwd, "network":"tofu://service/fixture",
+    })).await.unwrap();
+    assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"tcp-provider",
+        "provider":"tcp-provider", "target":"tofu://service/fixture", "protocol":"tcp"}));
     check_workspace_tcp(&directory.0, &plan, "tcp-provider").await;
     consumer_node.kill().await.unwrap();
 

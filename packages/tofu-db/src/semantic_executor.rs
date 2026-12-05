@@ -4140,6 +4140,12 @@ fn compile_record(
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
     let namespace_for_guard = namespace.clone();
+    if namespace == facts::CONSUMERS
+        && admitted.operation.name == "record.put"
+        && working_fact_admission.is_none()
+    {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
@@ -4533,9 +4539,15 @@ fn compile_record(
                     Some(Value::String(tenant)) => Some(tenant.as_str()),
                     _ => return Err(SemanticExecutionError::AuthorityScopeMismatch),
                 };
-                let record_key = facts::key(owner_user_id, tenant, &conversation, |bytes| {
-                    format!("{:x}", Sha256::digest(bytes))
-                });
+                let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+                let record_key = if namespace == facts::CONSUMERS {
+                    if !admission.matches_consumer(&payload, document) {
+                        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+                    }
+                    facts::consumer_key(owner_user_id, tenant, &conversation, &admission.task_id(), hash)
+                } else {
+                    facts::key(owner_user_id, tenant, &conversation, hash)
+                };
                 if expected_version.is_none()
                     || payload.get("user_id").and_then(Value::as_u64) != Some(owner_user_id)
                     || document.get("owner").and_then(Value::as_u64) != Some(owner_user_id)

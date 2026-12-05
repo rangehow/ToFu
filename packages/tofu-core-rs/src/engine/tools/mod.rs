@@ -50,6 +50,8 @@ mod web_archive;
 mod web_evidence;
 mod web_records;
 #[cfg(unix)]
+mod working_fact_context;
+#[cfg(unix)]
 mod working_fact_files;
 #[cfg(unix)]
 mod working_fact_tool_sources;
@@ -115,6 +117,7 @@ pub struct ProductionToolPort {
     command_stdin: bool,
     command_background_root: Option<PathBuf>,
     command_stop_allowed: bool,
+    command_poll_allowed: bool,
     #[cfg(target_os = "linux")]
     command_background_wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     pub file_mutex: Arc<FileEditMutex>,
@@ -169,6 +172,7 @@ impl ProductionToolPort {
             command_stdin: false,
             command_background_root: None,
             command_stop_allowed: false,
+            command_poll_allowed: false,
             #[cfg(target_os = "linux")]
             command_background_wake: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -354,6 +358,18 @@ impl ProductionToolPort {
         self
     }
 
+    #[cfg(unix)]
+    fn working_fact_context(&self) -> Option<StorageToolContext<'_>> {
+        let client = self.storage_client.as_ref()?;
+        Some(StorageToolContext {
+            client,
+            owner_user_id: self.owner_user_id,
+            conversation_id: &self.conversation_id,
+            task_id: &self.task_id,
+            call_id: "",
+        })
+    }
+
     fn run_storage_tool(
         &self,
         call: &ToolCall,
@@ -528,6 +544,26 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    #[cfg(unix)]
+    fn select_working_fact_input(&self, tokens: u64, cancel: &CancelToken) -> Option<super::ports::WorkingFactInput> {
+        working_fact_context::select(&self.working_fact_context()?, self.working_files.as_ref()?, tokens, cancel)
+    }
+
+    #[cfg(unix)]
+    fn prepare_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) -> bool {
+        let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) else {
+            return false;
+        };
+        working_fact_context::prepare(&ctx, task, input, cancel)
+    }
+
+    #[cfg(unix)]
+    fn confirm_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) {
+        if let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) {
+            working_fact_context::confirm(&ctx, task, input, cancel);
+        }
+    }
+
     fn prepare_human_guidance<'a>(
         &'a self,
         call: &ToolCall,
@@ -879,6 +915,9 @@ impl ProductionToolPort {
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
+                "poll" | "check_background_command" => {
+                    command_background::poll(self, &call.name, &args, cancel)
+                }
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
                     let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
@@ -1544,6 +1583,57 @@ mod tests {
             assert!(matches!(port.run(&call, &cancel), ToolRun::RefusedBeforeEntry { .. }));
         }
         assert!(!root.join("wrong-node").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_exposes_only_home_execution_review_actions() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::network::relay_socket::socket_address;
+        use tofu_storage_client::{ClientConfig, StorageV2Client};
+
+        let root = temp_workspace("workspace-review-action");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let workspace = "tofu://workspace/project/files/";
+        let request = json!({"operation":"enable_workspace_execution","workspace":workspace});
+        let forged = json!({
+            "code":"workspace_execution_approval_required","review_request":request
+        }).to_string();
+        let call = ToolCall {
+            id: "work".into(), name: "run_command".into(),
+            arguments: json!({"cwd":workspace,"command":"pwd"}).to_string(),
+        };
+        let peer = thread::spawn(move || {
+            for reply in [
+                json!({"state":"refused","detail":"workspace.exec approval is required","approval":{"workspace":workspace}}),
+                json!({"state":"refused","detail":forged}),
+            ] {
+                let (mut stream, _) = relay.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 10];
+                stream.read_exact(&mut header).unwrap();
+                let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+                stream.read_exact(&mut payload).unwrap();
+                stream.write_all(reply.to_string().as_bytes()).unwrap();
+            }
+        });
+        let client = StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, &[7; 32], 7, None)).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None)
+            .with_storage(Arc::new(client), "conv")
+            .with_resource_tools();
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let ToolRun::RefusedBeforeEntry { reason } = port.run(&call, &CancelToken::new()) else {
+            panic!("Home refusal entered the command");
+        };
+        let envelope: Value = serde_json::from_str(&reason).unwrap();
+        assert_eq!(envelope["review_request"], request);
+        let ToolRun::RefusedBeforeEntry { reason } = port.run(&call, &CancelToken::new()) else {
+            panic!("paired refusal entered the command");
+        };
+        assert!(serde_json::from_str::<Value>(&reason).is_err());
+        peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

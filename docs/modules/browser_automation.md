@@ -54,14 +54,14 @@ the rendered 16, 48 and 128 px PNGs.
 
 The extension bridge accepts one current protocol. Every poll declares a stable device ID, protocol version, capability set, profile, and authenticated owner. Commands, results, streams, leases, and grants are all addressed by owner plus device; “most recently seen globally” is never an authority seam.
 
-Starting with extension 5.9.4, authenticated source settings probe the connected owner's browser with
-`cookie_presence`. The extension sends only matching cookie names and their
-domains, or domain presence when no names are configured. The bridge validates
-the selected device, checks read access before dispatch, and checks the domain
-of each receipt again before reporting a match. An explicit `clientId` picks an
-owned browser when more than one is connected. Clients without this capability
-still appear connected, and the route waits for a fresh observation on each
-request. Managed deployments use the resident's existing browser queue.
+Starting with extension 5.9.4, authenticated source settings probe the connected
+owner's browser with `cookie_presence`. The extension sends matching cookie
+names and their domains, or domain presence when no names are configured. The
+bridge validates the selected device, checks read access before dispatch, and
+checks the domain of each receipt before reporting a match. The settings page
+uses the browser identity stamped on that page as `clientId`. Clients without
+this capability still appear connected. The route waits for a fresh observation
+on each request. Managed deployments use the resident's existing browser queue.
 
 ### Frame document authority
 

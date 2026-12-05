@@ -64,6 +64,19 @@ fn round_trip(sqlite: bool) {
         let request = read_http_post_json(&mut socket);
         let sequence = provider_round.fetch_add(1, Ordering::SeqCst);
         let messages = request["messages"].as_array().unwrap();
+        if (3..=9).contains(&sequence) {
+            let basis = messages
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str())
+                .flat_map(str::lines)
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|message| message["facts"].is_array())
+                .expect("the admitted facts in the actual provider request");
+            let expected_revision = [1, 1, 2, 3, 3, 3, 4][sequence - 3];
+            assert_eq!(basis["revision"], expected_revision);
+            assert_eq!(basis["facts"].as_array().unwrap().len(), expected_revision);
+        }
         if sequence == 0 {
             provider_ready
                 .lock()
@@ -327,6 +340,15 @@ fn round_trip(sqlite: bool) {
     let read = || app.request("GET", &endpoint, token, None, 200)["data"].clone();
     let committed = read();
     assert_eq!(committed["revision"], 4);
+    let usage = app.request("GET", &format!("{endpoint}/consumers"), token, None, 200);
+    let consumer = &usage["data"]["consumers"][0];
+    assert_eq!(consumer["taskId"], *task);
+    assert_eq!(consumer["consumptionUncertain"], false);
+    let dependencies = consumer["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 4);
+    assert!(dependencies
+        .iter()
+        .all(|row| row["confirmedLastRevision"] == 1));
     assert_eq!(committed["facts"][0]["producerTaskId"], *task);
     assert_eq!(committed["facts"][0]["status"], "observed");
 
@@ -391,5 +413,16 @@ fn round_trip(sqlite: bool) {
     assert_eq!(tool_facts.len(), 2);
     assert!(tool_facts.iter().all(|fact| fact["status"] == "observed"));
     assert_eq!(status("criterion"), "stale");
+    let impact = app.request("GET", &format!("{endpoint}/consumers"), token, None, 200);
+    let affected = &impact["data"]["consumers"][0];
+    assert_eq!(affected["requiresRevalidation"], true);
+    assert_eq!(affected["consumptionUncertain"], false);
+    let changed_dependencies = affected["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["status"] == "changed")
+        .count();
+    assert_eq!(changed_dependencies, 2);
     child.terminate_and_expect_clean_exit();
 }

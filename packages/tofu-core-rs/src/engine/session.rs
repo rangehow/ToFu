@@ -44,7 +44,7 @@ use super::intent_stall::{
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
-    StoreError, StreamItem, ToolPort,
+    StoreError, StreamItem, ToolPort, WorkingFactWireInput,
 };
 use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
@@ -477,11 +477,22 @@ impl Loop<'_> {
                 .fallback
                 .begin_request(in_refused_tool_loop)
                 .to_string();
-            let request = ProviderRequest {
+            let mut request = ProviderRequest {
                 model,
                 messages: self.trace.messages.clone(),
                 round,
             };
+            let fact_input = self.runtime.context_budget.as_ref().and_then(|cfg| {
+                let budget = super::compaction::AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
+                let used = super::context::estimate_messages_tokens(&request.messages)
+                    .saturating_add(cfg.tool_schema_tokens);
+                self.ports.tools.select_working_fact_input(budget.hard_ceiling.saturating_sub(used), self.cancel)
+            });
+            let fact_position = fact_input.as_ref().map(|input| {
+                let boundary = request.messages.iter().take_while(|message| message.role == Role::System).count();
+                request.messages.insert(boundary, input.message.clone());
+                boundary
+            });
             self.trace.requests.push(request.clone());
             // Everything emitted so far is durable before the paid request.
             self.flush_events();
@@ -500,13 +511,11 @@ impl Loop<'_> {
                 spec_cancel_hook.cancel("parent_cancelled");
             });
 
-            let (outcome, pre_executed) = std::thread::scope(|scope| {
+            let (outcome, pre_executed, facts_returned) = std::thread::scope(|scope| {
                 let mut spec_handles: Vec<
                     std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun)>,
                 > = Vec::new();
-                let outcome = provider.stream(
-                    &request,
-                    &mut |item| match item {
+                let mut on_item = |item| match item {
                         _ if cancel.is_cancelled() => {}
                         StreamItem::Text(text) => {
                             streamed.push_str(&text);
@@ -566,9 +575,17 @@ impl Loop<'_> {
                             }
                             announced.push(call);
                         }
-                    },
-                    cancel,
-                );
+                };
+                let (outcome, facts_returned) = if let Some((input, position)) = fact_input.as_ref().zip(fact_position) {
+                    let mut admit = || tools.prepare_working_fact_input(input, cancel);
+                    let mut observation = WorkingFactWireInput {
+                        position, content: &input.message.content, admit: &mut admit, returned: false,
+                    };
+                    let outcome = provider.stream_with_working_fact_input(&request, &mut observation, &mut on_item, cancel);
+                    (outcome, observation.returned)
+                } else {
+                    (provider.stream(&request, &mut on_item, cancel), false)
+                };
                 let keep_spec =
                     matches!(outcome, ProviderOutcome::Completed { .. }) && !cancel.is_cancelled();
                 if !keep_spec {
@@ -582,7 +599,7 @@ impl Loop<'_> {
                         }
                     }
                 }
-                (outcome, pre_map)
+                (outcome, pre_map, facts_returned)
             });
 
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
@@ -603,6 +620,9 @@ impl Loop<'_> {
                     else {
                         unreachable!("fallback accepts only completed outcomes")
                     };
+                    if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
+                        self.ports.tools.confirm_working_fact_input(input, self.cancel);
+                    }
                     let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
                     if has_usage {
                         self.trace.usage_rounds.push(usage.clone());

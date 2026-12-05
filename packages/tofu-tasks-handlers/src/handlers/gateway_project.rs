@@ -547,9 +547,12 @@ pub fn format_check_background_result(
         } else {
             result_raw.as_str()
         };
-        format!(
-            "Background command {command_id} completed (elapsed {elapsed_str}s):\n\n{result_text}"
-        )
+        let elapsed = if elapsed_s.is_null() {
+            String::new()
+        } else {
+            format!(" (elapsed {elapsed_str}s)")
+        };
+        format!("Background command {command_id} completed{elapsed}:\n\n{result_text}")
     } else {
         format!(
             "Background command {command_id} is still running (elapsed {elapsed_str}s). Command: {}",
@@ -580,7 +583,7 @@ pub fn format_check_background_result(
         "completed": status == "completed",
         "tool_content": tool_content,
         "title": format!("{command_id}: {status}"),
-        "snippet": format!("elapsed {elapsed_str}s"),
+        "snippet": if elapsed_s.is_null() { status.clone() } else { format!("elapsed {elapsed_str}s") },
         "badge": if status == "completed" { "done" } else { "running" },
         "extra": {
             "commandId": command_id,
@@ -661,6 +664,21 @@ pub fn format_kill_handle_outcome(
     json!({"line": line, "killed": killed})
 }
 
+fn background_completion_prefix(command_id: &str) -> String {
+    format!(
+        "<background-command id=\"{command_id}\" status=\"completed\">\n\
+         A background command has finished. This is its authoritative result; do not rerun it \
+         merely to obtain the exit status.\n\n"
+    )
+}
+
+const BACKGROUND_COMPLETION_SUFFIX: &str = "\n</background-command>";
+
+pub fn background_completion_body<'a>(command_id: &str, payload: &'a str) -> Option<&'a str> {
+    payload.strip_prefix(&background_completion_prefix(command_id))?
+        .strip_suffix(BACKGROUND_COMPLETION_SUFFIX)
+}
+
 pub fn build_background_completion_envelope(
     command_id: &str,
     command: &str,
@@ -673,11 +691,7 @@ pub fn build_background_completion_envelope(
         result.to_string()
     };
     let payload = format!(
-        "<background-command id=\"{command_id}\" status=\"completed\">\n\
-         A background command has finished. This is its authoritative result; do not rerun it \
-         merely to obtain the exit status.\n\n\
-         {body}\n\
-         </background-command>"
+        "{}{body}{BACKGROUND_COMPLETION_SUFFIX}", background_completion_prefix(command_id),
     );
     let mut record = Map::new();
     record.insert(

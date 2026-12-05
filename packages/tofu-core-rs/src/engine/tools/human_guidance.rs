@@ -60,6 +60,7 @@ impl ProductionToolPort {
         self.command_background_root =
             Self::permits_owner_conversation_tools(context).then(|| data_root.to_path_buf());
         self.command_stop_allowed = super::command_background::permits_stop(context);
+        self.command_poll_allowed = super::command_background::permits_poll(context);
         #[cfg(target_os = "linux")]
         if self.command_background_root.is_some()
             && context.get("_projectDispatchAdmission").is_none_or(Value::is_null)
@@ -72,7 +73,7 @@ impl ProductionToolPort {
             super::command_background::Delivery::owned(&self),
         ) {
             let stop_scope = self.storage_client.as_ref().filter(|_| self.command_stop_allowed)
-                .and_then(|storage| crate::engine::resident::BackgroundStopScope::from_storage(storage));
+                .and_then(|storage| crate::engine::resident::BackgroundCommandScope::from_storage(storage));
             registry.bind_handoff_delivery(
                 self.owner_user_id, &self.task_id, &self.conversation_id, delivery, stop_scope,
             );

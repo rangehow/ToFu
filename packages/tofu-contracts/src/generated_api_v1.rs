@@ -42952,6 +42952,8 @@ pub type ApiV1AuthSourcesV4ToggleAuthSource2PostResponseN500 = Problem;
 pub struct ApiV1AuthSourcesV4AuthSourceLiveSession3GetParams {
     #[serde(rename = "domain")]
     pub domain: String,
+    #[serde(rename = "clientId", default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 /// `200` JSON response of `GET /api/v4/auth-sources/{domain}/live-session`.

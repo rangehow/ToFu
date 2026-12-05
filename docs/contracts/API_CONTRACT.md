@@ -1434,19 +1434,20 @@ Both Rust routes read the resident registry through the authenticated control
 socket. A scoped live response includes the registered run and its roster.
 A conversation Worker or a pending saved spawn assignment alone gives no
 live Swarm evidence. With TofuDB or a SQLite sidecar advertising owner-scoped
-Swarm dispatch, the Rust resident admits one local text Swarm agent when the
-parent's model has an exact zero-price route. SQLite dispatch uses the
+Swarm dispatch, the Rust resident admits independent local text Swarm members
+when the parent's model has an exact zero-price route. SQLite dispatch uses the
 ordinary main-lane owner Attempt in the sidecar's default tenant scope.
-The accepted session, pending agent and Worker job commit under the parent
-Attempt's live claim. The child uses the shared Session and confirms its exact
-Worker lease before the first model call. Its agent, session, Worker and owned
-`swarm.run_results.v1` archive settle in the same transaction. A new accepted
+The accepted session, pending roster and one Worker job per member commit under
+the parent Attempt's live claim. Each child uses the shared Session and confirms
+its exact Worker lease before its one model call. The child outcome, Worker and
+owned `swarm.run_results.v1` archive settle together. The final member's
+settlement also terminates the run. A new accepted
 launch can replace the exact terminal run after verifying its Worker and
 sealing its archive through the existing teardown. Exact `run` and `agent`
 queries can still find the earlier result after replacement and restart.
 A replacement Worker does not repeat an already-entered model call. Terminal
 runs created before this archive write retain their current-session result.
-Multi-agent graphs, paid routes and child tool timelines remain pending.
+Dependencies between members, paid routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.

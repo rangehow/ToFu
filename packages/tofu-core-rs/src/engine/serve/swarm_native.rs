@@ -8,16 +8,16 @@ use crate::engine::tools::ClientOnlyToolPort;
 use crate::engine::types::{ProviderOutcome, ToolRun};
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
-    NativeSwarmLaunch, LAUNCH_MODE, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
+    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
 };
 
 pub(super) const TOOL: &str = "spawn_agents";
 
 pub(super) fn specification() -> Value {
     json!({"type":"function","function":{
-        "name":TOOL,"description":"Run one local text-only agent in the background.",
+        "name":TOOL,"description":"Run independent local text agents in the background.",
         "parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{
-            "agents":{"type":"array","minItems":1,"maxItems":1,"items":{
+            "agents":{"type":"array","minItems":1,"items":{
                 "type":"object","additionalProperties":false,"required":["agent_id","role","objective"],
                 "properties":{"agent_id":{"type":"string"},
                      "role":{"type":"string","enum":["researcher","analyst","reviewer","writer","general"]},
@@ -124,23 +124,28 @@ impl LaunchPort {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: false };
         }
-        let Some([agent]) = args["agents"].as_array().map(Vec::as_slice) else {
-            return refuse("Native Swarm accepts one local text agent");
+        let Some(agents) = args.get("agents").and_then(Value::as_array) else {
+            return refuse("Native Swarm requires a roster of independent local agents");
         };
-        if args.as_object().is_none_or(|fields| fields.len() != 1)
-            || agent.as_object().is_none_or(|fields| fields.len() != 3)
-        {
+        if args.as_object().is_none_or(|fields| fields.len() != 1) {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         }
-        let text = |field: &str| agent[field].as_str().unwrap_or("").to_owned();
+        let Ok(agents) = serde_json::from_value::<Vec<NativeSwarmAgent>>(Value::Array(agents.clone())) else {
+            return refuse("Native Swarm accepts an agent ID, role and objective");
+        };
+        let mut agents = agents.into_iter();
+        let Some(NativeSwarmAgent { agent_id, role, objective }) = agents.next() else {
+            return refuse("Native Swarm requires at least one agent");
+        };
         let launch = NativeSwarmLaunch {
             conversation_id: self.conversation_id.clone(),
             turn_id: self.turn_id.clone(),
             attempt_id: self.attempt_id.clone(),
             call_id: call.id.clone(),
-            agent_id: text("agent_id"),
-            role: text("role"),
-            objective: text("objective"),
+            agent_id,
+            role,
+            objective,
+            additional_agents: agents.collect(),
             price: self.price.clone(),
             parent_claim: self.parent_claim.clone(),
         };
@@ -166,7 +171,8 @@ impl LaunchPort {
             Ok(receipt) if receipt["admitted"] == true => ToolRun::Finished {
                 output:json!({"ok":true,"swarm_key":receipt["identity"]["swarm_key"],
                     "swarm_run_id":receipt["identity"]["run_id"],"task_id":receipt["job"]["taskId"],
-                    "spawned":[{"agent_id":launch.agent_id,"role":launch.role,"status":"pending"}]}).to_string(),
+                    "spawned":receipt.get("spawned").cloned().unwrap_or_else(||
+                        json!([{"agent_id":launch.agent_id,"role":launch.role,"status":"pending"}]))}).to_string(),
                 is_error:false,
             },
             _ => ToolRun::Finished {
@@ -200,6 +206,9 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         ctx,
         task_id,
         claim,
+        swarm,
+        run,
+        agent_id: &launch.agent_id,
     };
     let Some(target) = bound_target(ctx, price) else {
         return store.finish(
@@ -233,7 +242,26 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             )
         };
     }
-    ctx.swarms.register(SwarmSessionState {
+    let mut agents: Vec<_> = entry.as_ref().ok().and_then(|receipt| receipt["agents"].as_array())
+        .into_iter().flatten().filter_map(|member| {
+            let agent_id = member["agent_id"].as_str()?;
+            Some(SwarmAgentState {
+                agent_id:agent_id.into(),
+                role:member["role"].as_str()?.into(),
+                status:member["status"].as_str()?.into(),
+                cancel:if agent_id == launch.agent_id { cancel.clone() } else { CancelToken::new() },
+            })
+        }).collect();
+    if agents.is_empty() {
+        // Before roster replies the acknowledged entry carried only this single Worker.
+        agents.push(SwarmAgentState {
+            agent_id:launch.agent_id.clone(),
+            role:launch.role.clone(),
+            status:"running".into(),
+            cancel:cancel.clone(),
+        });
+    }
+    ctx.swarms.register_native_member(SwarmSessionState {
         owner_user_id: ctx.owner_user_id,
         swarm_id: swarm.into(),
         swarm_run_id: run.into(),
@@ -245,14 +273,9 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         ],
         terminated: false,
         awaiting_continue: false,
-        cancel: cancel.clone(),
-        agents: vec![SwarmAgentState {
-            agent_id: launch.agent_id,
-            role: launch.role,
-            status: "running".into(),
-            cancel: cancel.clone(),
-        }],
-    });
+        cancel: CancelToken::new(),
+        agents,
+    }, &launch.agent_id);
     let provider = ResilientStreamingProvider {
         routes: HashMap::from([(price.model.clone(), vec![target])]),
         transport: Arc::clone(&ctx.transport),
@@ -308,7 +331,6 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         },
         &cancel,
     );
-    ctx.swarms.unregister_run(ctx.owner_user_id, swarm, run);
     if !outcome.terminal_committed {
         return Err("The Swarm worker terminal was not acknowledged".into());
     }
@@ -385,6 +407,9 @@ struct WorkerStore<'a> {
     ctx: &'a ServeContext,
     task_id: &'a str,
     claim: &'a WorkerClaim,
+    swarm: &'a str,
+    run: &'a str,
+    agent_id: &'a str,
 }
 
 fn refused(message: &str) -> StoreError {
@@ -404,6 +429,14 @@ impl WorkerStore<'_> {
         }).as_object(),Some(&format!("swarm-terminal:{}:{}",self.task_id,self.claim.fencing_token)),None)
             .map_err(|err|err.code)?;
         if response["settled"] == true {
+            // The older single-Worker receipt settled and terminated together.
+            if response["terminated"].as_bool().unwrap_or(true) {
+                self.ctx.swarms.unregister_run(self.ctx.owner_user_id, self.swarm, self.run);
+            } else {
+                self.ctx.swarms.settle_native_member(
+                    self.ctx.owner_user_id, self.swarm, self.run, self.agent_id, status,
+                );
+            }
             Ok(())
         } else {
             Err("Swarm terminal was not confirmed".into())

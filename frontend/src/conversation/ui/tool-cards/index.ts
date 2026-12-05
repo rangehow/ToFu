@@ -20,6 +20,7 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
+import { isWorkspaceBindingAddress } from '../../presentation/workspace-execution-approval';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -203,10 +204,27 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
   };
 }
 
-/** Delegated click for a card's "open conversation" control. */
-export function handleToolCardClick(event: Event, openConversation: (conversationId: string) => void): void {
+/** Delegated click for a tool card's navigation and review controls. */
+export function handleToolCardClick(
+  event: Event,
+  openConversation: (conversationId: string) => void,
+  openExecutionReview?: (workspace: string, isCurrent: () => boolean) => Promise<void>,
+): void {
   const target = event.target as Partial<Element> | null;
   if (!target || typeof target.closest !== 'function') return;
+  const review = (target as Element).closest<HTMLButtonElement>('button[data-tool-workspace-execution-review]');
+  const workspace = review?.dataset.toolWorkspaceExecutionReview;
+  if (review && openExecutionReview && isWorkspaceBindingAddress(workspace)) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (review.disabled) return;
+    const location = review.ownerDocument.defaultView?.location;
+    const route = location?.hash;
+    review.disabled = true;
+    const restore = () => { review.disabled = false; };
+    void openExecutionReview(workspace, () => location?.hash === route).then(restore, restore);
+    return;
+  }
   const button = (target as Element).closest<HTMLElement>('[data-tool-open-conversation]');
   const conversationId = button?.dataset.toolOpenConversation;
   if (!conversationId) return;

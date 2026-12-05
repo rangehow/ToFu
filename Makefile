@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -62,7 +62,12 @@ check-rust-locks: ## Verify every tracked Rust lockfile for the local host witho
 
 test-full: check-rust-locks test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
+
+.PHONY: test-environment-runner
+
+test-environment-runner: ## Verify the native batch runner, process cleanup and output receipts
+	$(RUST_TEST) --manifest-path packages/tofu-environments/Cargo.toml
 
 test-unit: test ## Run the root workspace tests
 
@@ -133,6 +138,12 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 test-all: test-full contracts-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
+.PHONY: test-source-bound
+
+test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof engine-wire
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof sql-wire
+
 build-frontend-tools:
 	$(CARGO) build --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
 
@@ -149,6 +160,9 @@ contracts: ## Generate Rust HTTP types and the endpoint index
 
 contracts-check: ## Check generated HTTP contract artifacts
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- contracts --check
+
+retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- retired-tests --git
 
 lint: fmt ## Formatting gate
 

@@ -111,6 +111,14 @@ chat (no judgment, violates low-disturbance norms and R3's decision).
 Verification: `test_report_tool_states_the_delivery_boundary` in
 `tests/project_mod/test_coordinator_reports.py` pins the tool text.
 
+Bound Coordinator replies use the ordinary native Attempt commands for Continue
+and Regenerate. Attempt creation checks the saved source owner, tenant, and
+Coordinator scope against the current binding in the same transaction that
+queues the successor Worker. A binding revision change refuses the successor.
+Continue uses the existing checkpoint and retained tool receipts, with the
+checkpoint recovery tool policy. Regenerate starts from the original human
+input and can use the bound Coordinator report tool.
+
 ## Interactive Coordinator and workers
 
 Problem: executing work in the Coordinator or its temporary children hides the
@@ -4506,7 +4514,11 @@ The deliverables projection gives each report its `tasks`; a page filters by
 latest title, count, newest time) and `otherCount`. Only a task of the lead's
 own project counts as a task: reports the Global Router relays from projects
 keep their `tasks` for display but read under `other`. `progressState.taskKeys`
-gives the browser each board task's key.
+gives the browser each board task's key. The Rust resident resolves these
+titles against the committed board and history for its bound Coordinator
+revision using the same matching rules as the manual report-link route. The
+source Turn's tool receipt retains the stable task keys and any unmatched
+titles. Deliverables reads those receipts for task filtering after restart.
 
 #### Automatic work reports and report links (owner request 2026-11-17)
 

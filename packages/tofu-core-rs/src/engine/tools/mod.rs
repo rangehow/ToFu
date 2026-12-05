@@ -49,6 +49,7 @@ pub(crate) mod resource_download;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
 pub(super) mod coordinator_report;
+mod coordinator_report_tasks;
 pub(super) mod device_wait;
 pub(super) mod timer_create;
 pub mod web;

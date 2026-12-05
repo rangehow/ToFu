@@ -12,14 +12,14 @@ use tofu_resource_fabric::{
     error::{codes, FabricError, Result},
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkTopology},
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
-    Inventory, NodeId,
+    Inventory,
 };
 
 impl NativeRoutes {
     pub(crate) async fn advise_resource_placement(
         &self,
         owner: i64,
-        request: AdviceRequest,
+        mut request: AdviceRequest,
     ) -> Result<Value> {
         let unavailable = || {
             FabricError::new(
@@ -33,13 +33,49 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .map_err(|detail| unavailable().with_reason(detail))?;
         let now = now_millis() as f64 / 1000.0;
-        let mut advice = placement_advice::advise(&inventory, request, now)?;
+        let Some(alternatives) = request.take_workspace_alternatives(&inventory, now)? else {
+            return self.advise_one_placement(owner, &inventory, &config, request, now).await;
+        };
+
+        let mut pending_review = None;
+        let mut reasons = alternatives.unresolved;
+        for address in alternatives.addresses {
+            let candidate = request.for_workspace_candidate(address.clone());
+            match self.advise_one_placement(owner, &inventory, &config, candidate, now).await {
+                Ok(plan) if plan["execution"].get("run_command").is_some() => return Ok(plan),
+                Ok(plan) if alternatives.may_review => {
+                    pending_review.get_or_insert(plan);
+                }
+                Ok(_) => reasons.push(format!("{address}: an owner approval is required")),
+                Err(error) => reasons.push(format!("{address}: {error}")),
+            }
+        }
+        if let Some(plan) = pending_review {
+            return Ok(plan);
+        }
+        let message = if reasons.is_empty() {
+            "No registered workspace currently has usable execution access."
+        } else {
+            "No workspace candidate can currently run a command with all the requested requirements."
+        };
+        Err(FabricError::new(codes::NO_CANDIDATE, message).with_reasons(reasons))
+    }
+
+    async fn advise_one_placement(
+        &self,
+        owner: i64,
+        inventory: &Inventory,
+        config: &Map<String, Value>,
+        request: AdviceRequest,
+        now: f64,
+    ) -> Result<Value> {
+        let mut advice = placement_advice::advise(inventory, request, now)?;
         if let Some(command) = advice.command {
             let (target, approval) = self
                 .workspace_command_target(
                     owner,
-                    &inventory,
-                    &config,
+                    inventory,
+                    config,
                     &command.cwd,
                     &command.services,
                     now,
@@ -48,7 +84,7 @@ impl NativeRoutes {
                 .await
                 .map_err(command_refusal)?;
             let service_reviews = self.command_service_reviews(
-                owner, &inventory, &config, target, &command.services,
+                owner, inventory, config, target, &command.services,
             ).await?;
             if let Some(approval) = approval {
                 let mut requirement = approval.refusal();
@@ -65,7 +101,7 @@ impl NativeRoutes {
         }
         if let Some(route) = advice.shared_route {
             let network = self
-                .advise_shared_route(owner, &inventory, &config, route)
+                .advise_shared_route(owner, inventory, config, route)
                 .await?;
             if network["state"] == "approval_required" {
                 if let Some(execution) = advice.summary.get_mut("execution").and_then(Value::as_object_mut) {

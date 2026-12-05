@@ -1,0 +1,2100 @@
+{
+  "$comment": "Every Python test file deleted at the zero-Python boundary is assigned to exactly one owner row; the owner decision applies to all of its files. Verify with `tofu-xtask retired-tests --git` (or `make retired-tests-check`).",
+  "contract": "tofu.retired-test-coverage/v1",
+  "boundary": {
+    "commit": "0cec4c3d67322d6b5a999ebf7e653032499ffc4d",
+    "parent": "341cea8748f2ab801c1047b18c456937d0124572",
+    "filePattern": "tests?/**/*.py, test_*.py, *_test.py",
+    "files": 5904,
+    "functions": 47482,
+    "countRule": "files matching the pattern; functions are `\\bdef\\s+test` occurrences in those files"
+  },
+  "summary": {
+    "owners": 202,
+    "replaced": 176,
+    "retired": 24,
+    "gap": 2,
+    "filesReplaced": 5674,
+    "filesRetired": 188,
+    "filesGap": 42
+  },
+  "owners": [
+    {
+      "owner": "android",
+      "files": 1,
+      "functions": 6,
+      "decision": "retired",
+      "suites": [],
+      "note": "One-off Android profile query oracle, superseded by tofu-ops-tools android suites."
+    },
+    {
+      "owner": "android/runtime",
+      "files": 8,
+      "functions": 48,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools"
+      ],
+      "note": "Android runtime archive/artifact and profile-save suites."
+    },
+    {
+      "owner": "audit",
+      "files": 1,
+      "functions": 11,
+      "decision": "retired",
+      "suites": [],
+      "note": "One-off terminal-retry audit oracle, not a runtime contract."
+    },
+    {
+      "owner": "designs",
+      "files": 1,
+      "functions": 4,
+      "decision": "retired",
+      "suites": [],
+      "note": "Research-design analysis script, not a runtime contract."
+    },
+    {
+      "owner": "docs",
+      "files": 2,
+      "functions": 11,
+      "decision": "retired",
+      "suites": [],
+      "note": "One-off documentation evidence scripts, not a runtime contract."
+    },
+    {
+      "owner": "evidence",
+      "files": 1,
+      "functions": 1,
+      "decision": "retired",
+      "suites": [],
+      "note": "One-off provider-layout evidence script, not a runtime contract."
+    },
+    {
+      "owner": "lib",
+      "files": 2,
+      "functions": 0,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python import validator retired with the Python tree."
+    },
+    {
+      "owner": "packages/tofu-agent-runtime",
+      "files": 5,
+      "functions": 0,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python fake ACP/Codex fixtures were test helpers, not behavior tests; Rust agent-runtime has its own suites."
+    },
+    {
+      "owner": "packages/tofu-channel-stdio",
+      "files": 1,
+      "functions": 0,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-channel-stdio"
+      ],
+      "note": "Channel-stdio differential oracle replaced by the Rust crate suites."
+    },
+    {
+      "owner": "packages/tofu-environments",
+      "files": 12,
+      "functions": 108,
+      "decision": "gap",
+      "suites": [],
+      "note": "The native tofu-job-runner covers subprocess deadlines and output receipts. Provider orchestration, durable adapters and the MCP launcher still need Rust runtime coverage."
+    },
+    {
+      "owner": "packages/tofu-harness-py",
+      "files": 3,
+      "functions": 17,
+      "decision": "retired",
+      "suites": [],
+      "note": "PyO3 Python SDK retired with the Python tree."
+    },
+    {
+      "owner": "packages/tofu-search",
+      "files": 127,
+      "functions": 1230,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-search/rust"
+      ],
+      "note": "Rust search crate owns tokenizer, HTML extraction and CLI suites."
+    },
+    {
+      "owner": "plugins/tofu-trading",
+      "files": 30,
+      "functions": 298,
+      "decision": "gap",
+      "suites": [],
+      "note": "Python trading plugin backend was deleted; only static templates/JS remain. Restoring it needs a Rust plugin host or an explicit product retirement."
+    },
+    {
+      "owner": "scripts",
+      "files": 4,
+      "functions": 0,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python build/release scripts retired with the Python toolchain."
+    },
+    {
+      "owner": "tests",
+      "files": 42,
+      "functions": 100,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-contracts",
+        "packages/tofu-server"
+      ],
+      "note": "Cross-cutting acceptance helpers; their checks live in the Rust contract, server and front-host suites."
+    },
+    {
+      "owner": "tests/agent_core",
+      "files": 119,
+      "functions": 963,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-agent-core",
+        "packages/tofu-core-rs"
+      ],
+      "note": "Agent budget, stream and tool-effect suites."
+    },
+    {
+      "owner": "tests/agent_verdict",
+      "files": 5,
+      "functions": 39,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-lib-tail",
+        "packages/tofu-core-rs"
+      ],
+      "note": "Agent verdict/execution surfaces in lib-tail and core engine tests."
+    },
+    {
+      "owner": "tests/api",
+      "files": 89,
+      "functions": 722,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-contracts"
+      ],
+      "note": "HTTP route, request-gate and generated-contract suites."
+    },
+    {
+      "owner": "tests/api_keys",
+      "files": 13,
+      "functions": 103,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-cli",
+        "packages/tofu-front-rs"
+      ],
+      "note": "API-key bootstrap and credential-resolution suites."
+    },
+    {
+      "owner": "tests/api_v4",
+      "files": 3,
+      "functions": 13,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-contracts"
+      ],
+      "note": "V4 durable-view routes and generated contract suites."
+    },
+    {
+      "owner": "tests/app_assembly",
+      "files": 2,
+      "functions": 11,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Application assembly suites."
+    },
+    {
+      "owner": "tests/app_factory",
+      "files": 4,
+      "functions": 33,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Boot gates and orchestrator health probes in assembly suites."
+    },
+    {
+      "owner": "tests/app_lifecycle",
+      "files": 2,
+      "functions": 8,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager"
+      ],
+      "note": "Lifecycle and manager delegate suites."
+    },
+    {
+      "owner": "tests/application_shell_fragments",
+      "files": 3,
+      "functions": 11,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "tests"
+      ],
+      "note": "Shell fragments plus retained frontend JS rendering tests."
+    },
+    {
+      "owner": "tests/artifacts",
+      "files": 20,
+      "functions": 225,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-sql-authority"
+      ],
+      "note": "Artifact review and SQL artifact suites."
+    },
+    {
+      "owner": "tests/attachments",
+      "files": 4,
+      "functions": 51,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Attachment/artifact read paths across core-utils and front routes."
+    },
+    {
+      "owner": "tests/auth",
+      "files": 14,
+      "functions": 129,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "Access-matrix and auth route suites."
+    },
+    {
+      "owner": "tests/auto_restart",
+      "files": 4,
+      "functions": 25,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager"
+      ],
+      "note": "Auto-restart and manager-delegate suites."
+    },
+    {
+      "owner": "tests/automations",
+      "files": 28,
+      "functions": 203,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-sql-authority",
+        "packages/tofu-channels-router",
+        "packages/tofu-business-domains"
+      ],
+      "note": "Automation storage, scheduler and approval suites."
+    },
+    {
+      "owner": "tests/background",
+      "files": 26,
+      "functions": 163,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-core-utils"
+      ],
+      "note": "Background service supervision and durable-worker suites."
+    },
+    {
+      "owner": "tests/benchmark_contract",
+      "files": 13,
+      "functions": 90,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "packages/tofu-runtime-ops"
+      ],
+      "note": "Benchmark usage and harness-profile suites."
+    },
+    {
+      "owner": "tests/billing",
+      "files": 32,
+      "functions": 227,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains"
+      ],
+      "note": "Billing admission and settlement suites."
+    },
+    {
+      "owner": "tests/blackbox",
+      "files": 8,
+      "functions": 27,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-server"
+      ],
+      "note": "HTTP differential and push behavior now covered by Rust request-gate/front-host suites."
+    },
+    {
+      "owner": "tests/boot_identity",
+      "files": 4,
+      "functions": 19,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-process-identity"
+      ],
+      "note": "Boot/code fingerprint and process-identity suites."
+    },
+    {
+      "owner": "tests/boot_profile",
+      "files": 2,
+      "functions": 6,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager"
+      ],
+      "note": "Boot-profile and manager boot suites."
+    },
+    {
+      "owner": "tests/bootstrap",
+      "files": 9,
+      "functions": 42,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-cli"
+      ],
+      "note": "Bootstrap, native source and external-kill suites."
+    },
+    {
+      "owner": "tests/branch_meta",
+      "files": 2,
+      "functions": 17,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-project"
+      ],
+      "note": "Project git-lane and branch metadata suites."
+    },
+    {
+      "owner": "tests/browser",
+      "files": 85,
+      "functions": 939,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-browser",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Browser bridge, access and front-host browser routes."
+    },
+    {
+      "owner": "tests/byo_egress",
+      "files": 2,
+      "functions": 13,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-node"
+      ],
+      "note": "BYO egress node command suites."
+    },
+    {
+      "owner": "tests/byo_providers",
+      "files": 2,
+      "functions": 11,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-model-routing",
+        "packages/tofu-llm"
+      ],
+      "note": "BYO provider admission and routing suites."
+    },
+    {
+      "owner": "tests/cache",
+      "files": 59,
+      "functions": 662,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm",
+        "packages/tofu-core-rs"
+      ],
+      "note": "Prompt-cache accounting and engine cache-reuse suites."
+    },
+    {
+      "owner": "tests/cgroup_guard",
+      "files": 4,
+      "functions": 76,
+      "decision": "retired",
+      "suites": [],
+      "note": "cgroup admission guard was retired by the hardware-never-limits-work policy."
+    },
+    {
+      "owner": "tests/channels",
+      "files": 48,
+      "functions": 386,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-channels-router",
+        "packages/tofu-channel-stdio"
+      ],
+      "note": "Channel router, platform sender and stdio differential suites."
+    },
+    {
+      "owner": "tests/chaos",
+      "files": 19,
+      "functions": 54,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-manager"
+      ],
+      "note": "Fault watchdog, restart notice and manager restart suites."
+    },
+    {
+      "owner": "tests/chat",
+      "files": 8,
+      "functions": 95,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-conversation-sync"
+      ],
+      "note": "Chat dispatch and conversation route suites."
+    },
+    {
+      "owner": "tests/ci",
+      "files": 2,
+      "functions": 2,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools"
+      ],
+      "note": "CI/workflow and git-hygiene checks live in ops-tools script suites."
+    },
+    {
+      "owner": "tests/compaction",
+      "files": 88,
+      "functions": 970,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-compaction",
+        "packages/tofu-core-rs",
+        "packages/tofu-server"
+      ],
+      "note": "Compaction wave, engine and working-view suites."
+    },
+    {
+      "owner": "tests/compat",
+      "files": 9,
+      "functions": 99,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Provider compatibility adapters live in core-utils/compat."
+    },
+    {
+      "owner": "tests/config_dir",
+      "files": 2,
+      "functions": 3,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager"
+      ],
+      "note": "Manager datapath/config-dir suites."
+    },
+    {
+      "owner": "tests/context",
+      "files": 35,
+      "functions": 365,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-tasks-runtime",
+        "packages/tofu-core-rs"
+      ],
+      "note": "Context composer, model-context and tool-context suites."
+    },
+    {
+      "owner": "tests/control_rpc",
+      "files": 3,
+      "functions": 18,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-execution-host",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Execution-host control and HTTP control-route suites."
+    },
+    {
+      "owner": "tests/conv_config",
+      "files": 2,
+      "functions": 5,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-conversation-sync"
+      ],
+      "note": "Conversation configuration and dispatch policy suites."
+    },
+    {
+      "owner": "tests/conv_ref",
+      "files": 5,
+      "functions": 45,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Conversation reference/recall domain and route suites."
+    },
+    {
+      "owner": "tests/conversation",
+      "files": 124,
+      "functions": 1129,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-conversation-sync",
+        "packages/tofu-db",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Conversation dispatch, storage and route suites."
+    },
+    {
+      "owner": "tests/conversation_sync",
+      "files": 17,
+      "functions": 105,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-conversation-sync"
+      ],
+      "note": "Conversation sync v3 attempt, broker and dispatch-contract suites."
+    },
+    {
+      "owner": "tests/core_rs",
+      "files": 1,
+      "functions": 4,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-rs"
+      ],
+      "note": "Engine runtime, streaming and tool suites."
+    },
+    {
+      "owner": "tests/cost",
+      "files": 3,
+      "functions": 66,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-tasks-core",
+        "packages/tofu-core-utils"
+      ],
+      "note": "Cost projection and cost-experiment suites."
+    },
+    {
+      "owner": "tests/credentials_vault",
+      "files": 5,
+      "functions": 69,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-lib"
+      ],
+      "note": "Credential vault and atomic staging suites."
+    },
+    {
+      "owner": "tests/daily_report",
+      "files": 8,
+      "functions": 65,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Daily-report cost, calendar and todo suites."
+    },
+    {
+      "owner": "tests/database_panel",
+      "files": 8,
+      "functions": 87,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Database panel probes and switch suites."
+    },
+    {
+      "owner": "tests/deploy",
+      "files": 12,
+      "functions": 146,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "packages/tofu-manager"
+      ],
+      "note": "Helm/deploy checks and manager lifecycle suites."
+    },
+    {
+      "owner": "tests/design_sys",
+      "files": 4,
+      "functions": 31,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Design-system prompt and catalog suites in core-utils/design_sys."
+    },
+    {
+      "owner": "tests/desktop",
+      "files": 68,
+      "functions": 760,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime-ops",
+        "packages/tofu-node",
+        "packages/tofu-ops-tools"
+      ],
+      "note": "Desktop runtime, node GUI and desktop tooling suites."
+    },
+    {
+      "owner": "tests/desktop_dist",
+      "files": 8,
+      "functions": 88,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime-ops"
+      ],
+      "note": "Desktop distribution builders, mirrors and platform suites."
+    },
+    {
+      "owner": "tests/diagnostics",
+      "files": 34,
+      "functions": 370,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm",
+        "packages/tofu-runtime-ops",
+        "packages/tofu-cli"
+      ],
+      "note": "Diagnostic timing, support-bundle and CLI diagnostics suites."
+    },
+    {
+      "owner": "tests/doc_parser",
+      "files": 6,
+      "functions": 40,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio",
+        "packages/tofu-lib-tail"
+      ],
+      "note": "Document parser and docs-PDF suites."
+    },
+    {
+      "owner": "tests/e2e",
+      "files": 20,
+      "functions": 91,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server",
+        "packages/tofu-execution-host"
+      ],
+      "note": "End-to-end resident and storage-backed integration suites."
+    },
+    {
+      "owner": "tests/env_health",
+      "files": 2,
+      "functions": 17,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-cli"
+      ],
+      "note": "Environment health checks are covered by tofu-cli doctor/support-bundle suites."
+    },
+    {
+      "owner": "tests/error_envelope",
+      "files": 12,
+      "functions": 84,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Problem/error-envelope suites."
+    },
+    {
+      "owner": "tests/evaluations",
+      "files": 73,
+      "functions": 655,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-research",
+        "packages/tofu-runtime-ops"
+      ],
+      "note": "Evaluation resume/quality and harness-profile suites."
+    },
+    {
+      "owner": "tests/events",
+      "files": 16,
+      "functions": 125,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-contracts",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Event contract fixtures plus front-host event/push routes."
+    },
+    {
+      "owner": "tests/evidence",
+      "files": 1,
+      "functions": 0,
+      "decision": "retired",
+      "suites": [],
+      "note": "One-off evidence vector, not a runtime contract."
+    },
+    {
+      "owner": "tests/experiments",
+      "files": 2,
+      "functions": 9,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Experiment framework and cost-experiment suites."
+    },
+    {
+      "owner": "tests/export",
+      "files": 37,
+      "functions": 310,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-media-studio"
+      ],
+      "note": "PDF/artifact export and slide export suites."
+    },
+    {
+      "owner": "tests/feishu",
+      "files": 7,
+      "functions": 73,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Feishu authority and integration suites."
+    },
+    {
+      "owner": "tests/file_history",
+      "files": 8,
+      "functions": 47,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "File-history compaction and external-edit guard suites."
+    },
+    {
+      "owner": "tests/file_reader",
+      "files": 4,
+      "functions": 29,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-rs",
+        "packages/tofu-core-utils"
+      ],
+      "note": "Tool file-reader and image-inspection suites."
+    },
+    {
+      "owner": "tests/fixtures",
+      "files": 4,
+      "functions": 10,
+      "decision": "retired",
+      "suites": [],
+      "note": "Fixture generators only; generated fixtures are retained under contracts/fixtures and checked by tofu-contracts."
+    },
+    {
+      "owner": "tests/frontend",
+      "files": 376,
+      "functions": 1439,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "tests"
+      ],
+      "note": "Front-host route suites plus the retained JS DOM/rendering harnesses; Python Playwright-only cases are retired."
+    },
+    {
+      "owner": "tests/fs_keepalive",
+      "files": 2,
+      "functions": 7,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Filesystem keepalive is covered by server shutdown/keepalive suites."
+    },
+    {
+      "owner": "tests/goals",
+      "files": 36,
+      "functions": 219,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains",
+        "packages/tofu-tasks-runtime"
+      ],
+      "note": "Goal/checklist domain lives in tofu-business-domains goal_runs and task runtime context tests."
+    },
+    {
+      "owner": "tests/golden_documents",
+      "files": 6,
+      "functions": 32,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools"
+      ],
+      "note": "Golden-document generation is covered by ops-tools script suites."
+    },
+    {
+      "owner": "tests/i18n",
+      "files": 11,
+      "functions": 55,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Locale generation plus translation/copy suites."
+    },
+    {
+      "owner": "tests/idempotency",
+      "files": 2,
+      "functions": 6,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-db",
+        "packages/tofu-server"
+      ],
+      "note": "Durable idempotency and server retry suites."
+    },
+    {
+      "owner": "tests/identity",
+      "files": 5,
+      "functions": 32,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-process-identity",
+        "packages/tofu-model-routing"
+      ],
+      "note": "Process identity plus creator-identity suites."
+    },
+    {
+      "owner": "tests/ids",
+      "files": 2,
+      "functions": 6,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-compaction"
+      ],
+      "note": "ID generation and compaction short-id suites."
+    },
+    {
+      "owner": "tests/image_gen",
+      "files": 3,
+      "functions": 19,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm"
+      ],
+      "note": "Image generation facade and LLM image suites."
+    },
+    {
+      "owner": "tests/installer",
+      "files": 26,
+      "functions": 203,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-cli",
+        "packages/tofu-manager"
+      ],
+      "note": "Installer/bootstrap and manager certification suites."
+    },
+    {
+      "owner": "tests/json_store",
+      "files": 6,
+      "functions": 52,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-core-lib"
+      ],
+      "note": "Atomic JSON stores and vault API utilities."
+    },
+    {
+      "owner": "tests/key_stats",
+      "files": 6,
+      "functions": 52,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Key admission, normalization and billing-stop suites."
+    },
+    {
+      "owner": "tests/knowledge",
+      "files": 34,
+      "functions": 163,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Knowledge ingest, tokenize, store-domain and asset suites."
+    },
+    {
+      "owner": "tests/lang_correct",
+      "files": 2,
+      "functions": 32,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python language-convention checker retired with the Python tree."
+    },
+    {
+      "owner": "tests/lifecycle_approval",
+      "files": 6,
+      "functions": 62,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-tasks-runtime",
+        "packages/tofu-turn-lifecycle"
+      ],
+      "note": "Approval gate and persistence suites."
+    },
+    {
+      "owner": "tests/llm",
+      "files": 131,
+      "functions": 1481,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm"
+      ],
+      "note": "LLM adapter, cache and diagnostic suites."
+    },
+    {
+      "owner": "tests/llm_dispatch",
+      "files": 74,
+      "functions": 730,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm-dispatch"
+      ],
+      "note": "Dispatch contention, pause/escalation and catalog suites."
+    },
+    {
+      "owner": "tests/llm_errors",
+      "files": 6,
+      "functions": 68,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm"
+      ],
+      "note": "LLM error classification and recovery suites."
+    },
+    {
+      "owner": "tests/llm_sanitize",
+      "files": 7,
+      "functions": 67,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "LLM sanitization is covered by core-utils/llm_sanitize tests."
+    },
+    {
+      "owner": "tests/local_serve",
+      "files": 12,
+      "functions": 220,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Local-serve discovery, proxy and browser-extension boundary suites."
+    },
+    {
+      "owner": "tests/log",
+      "files": 19,
+      "functions": 212,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Audit-log rotation and non-blocking logging suites."
+    },
+    {
+      "owner": "tests/longform",
+      "files": 25,
+      "functions": 328,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-research"
+      ],
+      "note": "Longform document and appendix suites."
+    },
+    {
+      "owner": "tests/mcp_protocol",
+      "files": 54,
+      "functions": 733,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-mcp",
+        "packages/tofu-ops-tools"
+      ],
+      "note": "MCP protocol, managed search and Overleaf MCP suites."
+    },
+    {
+      "owner": "tests/memory",
+      "files": 37,
+      "functions": 285,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-memory",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Memory store, availability and memory-route suites."
+    },
+    {
+      "owner": "tests/message_queue",
+      "files": 7,
+      "functions": 42,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-lib",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Queue state/RPC plus front-host queue-route suites."
+    },
+    {
+      "owner": "tests/meta",
+      "files": 189,
+      "functions": 1072,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "packages/tofu-contracts",
+        "packages/tofu-xtask"
+      ],
+      "note": "Rust hygiene/audit scripts, contract tests and generator checks; Python-only meta checks retired."
+    },
+    {
+      "owner": "tests/mobile",
+      "files": 13,
+      "functions": 61,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "tests"
+      ],
+      "note": "Android proot/profile suites plus retained frontend mobile JS tests."
+    },
+    {
+      "owner": "tests/model_catalog",
+      "files": 4,
+      "functions": 36,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-model-routing"
+      ],
+      "note": "Model catalog, pricing and creator-identity suites."
+    },
+    {
+      "owner": "tests/model_routing",
+      "files": 117,
+      "functions": 886,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-model-routing"
+      ],
+      "note": "Routing catalog, candidate, controls and CLI suites."
+    },
+    {
+      "owner": "tests/motion_video",
+      "files": 37,
+      "functions": 594,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-media-studio"
+      ],
+      "note": "Motion scene, subtitle, publication and RPC suites."
+    },
+    {
+      "owner": "tests/myday",
+      "files": 11,
+      "functions": 28,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-business-domains"
+      ],
+      "note": "MyDay routes and domain decomposition suites."
+    },
+    {
+      "owner": "tests/netpath",
+      "files": 3,
+      "functions": 45,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-resource-fabric"
+      ],
+      "note": "Network path/reachability and web-forward suites."
+    },
+    {
+      "owner": "tests/oauth",
+      "files": 52,
+      "functions": 556,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-oauth"
+      ],
+      "note": "OAuth account, usage and Codex catalog suites."
+    },
+    {
+      "owner": "tests/observability",
+      "files": 6,
+      "functions": 21,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-llm"
+      ],
+      "note": "Logging/metrics and LLM diagnostic suites."
+    },
+    {
+      "owner": "tests/onnx_thread_guard",
+      "files": 2,
+      "functions": 7,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python onnxruntime monkeypatch has no Rust runtime equivalent; no ONNX inference owner remains."
+    },
+    {
+      "owner": "tests/openapi",
+      "files": 4,
+      "functions": 31,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-contracts"
+      ],
+      "note": "OpenAPI contract and generated-operation suites."
+    },
+    {
+      "owner": "tests/optimizer",
+      "files": 5,
+      "functions": 67,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Optimizer action, cache and common suites."
+    },
+    {
+      "owner": "tests/orchestration",
+      "files": 133,
+      "functions": 939,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-orchestration",
+        "packages/tofu-tasks-runtime",
+        "packages/tofu-server"
+      ],
+      "note": "Orchestration engine and control-plane suites, including server orchestration-control tests."
+    },
+    {
+      "owner": "tests/package_facades",
+      "files": 2,
+      "functions": 42,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python package facade contracts retired with the Python tree."
+    },
+    {
+      "owner": "tests/paper",
+      "files": 149,
+      "functions": 1292,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-paper",
+        "packages/tofu-paper-build",
+        "packages/tofu-front-rs",
+        "packages/tofu-server"
+      ],
+      "note": "Paper domain, shared compiler, route and resident paper-build suites."
+    },
+    {
+      "owner": "tests/pdf_parser",
+      "files": 20,
+      "functions": 105,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains"
+      ],
+      "note": "PDF parser text/figure extraction suites."
+    },
+    {
+      "owner": "tests/pdf_relayout",
+      "files": 2,
+      "functions": 5,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-lib-tail"
+      ],
+      "note": "PDF relayout is covered by lib-tail docs_pdf suites."
+    },
+    {
+      "owner": "tests/pdf_translate",
+      "files": 2,
+      "functions": 9,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "PDF translation blocks are covered by translate suites."
+    },
+    {
+      "owner": "tests/perf_project_owner",
+      "files": 19,
+      "functions": 10,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools"
+      ],
+      "note": "Performance measurements are now covered by ops-tools benchmark/metrics scripts, not a Python runner."
+    },
+    {
+      "owner": "tests/presence",
+      "files": 4,
+      "functions": 25,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-browser",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Presence keepalive and browser state suites."
+    },
+    {
+      "owner": "tests/pricing",
+      "files": 7,
+      "functions": 72,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-tasks-core"
+      ],
+      "note": "Pricing tables and cost projection suites."
+    },
+    {
+      "owner": "tests/private_hosts",
+      "files": 2,
+      "functions": 22,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-lib",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Private-host network authorization and config-surface suites."
+    },
+    {
+      "owner": "tests/production",
+      "files": 13,
+      "functions": 144,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Production assembly and research workflow suites."
+    },
+    {
+      "owner": "tests/project_mod",
+      "files": 327,
+      "functions": 3680,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-project",
+        "packages/tofu-workspace",
+        "packages/tofu-node"
+      ],
+      "note": "Project lanes, workspace isolation and node project-command suites."
+    },
+    {
+      "owner": "tests/proof",
+      "files": 3,
+      "functions": 24,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-lib-tail"
+      ],
+      "note": "Deliverable proof routes and replay/execution suites."
+    },
+    {
+      "owner": "tests/provider_probe",
+      "files": 7,
+      "functions": 70,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-model-routing"
+      ],
+      "note": "Provider probe cells are covered by model-routing probe tests."
+    },
+    {
+      "owner": "tests/provider_template_recipes",
+      "files": 2,
+      "functions": 6,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-model-routing"
+      ],
+      "note": "Provider template and pricing-tier recipes live in model-routing."
+    },
+    {
+      "owner": "tests/providers",
+      "files": 47,
+      "functions": 426,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-llm"
+      ],
+      "note": "Provider routes and LLM adapter suites."
+    },
+    {
+      "owner": "tests/proxy",
+      "files": 15,
+      "functions": 176,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-resource-fabric"
+      ],
+      "note": "Proxy control, network policy and reachability suites."
+    },
+    {
+      "owner": "tests/qr",
+      "files": 2,
+      "functions": 30,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-channels-router",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Channel login/QR payload and front-host channel suites."
+    },
+    {
+      "owner": "tests/rate_limit_api",
+      "files": 4,
+      "functions": 25,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Rate-limit store and request-gate suites."
+    },
+    {
+      "owner": "tests/rate_limit_store",
+      "files": 1,
+      "functions": 0,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Rate-limit store lives in server-platform/logging_pkg/rate_limit."
+    },
+    {
+      "owner": "tests/raw_archive",
+      "files": 2,
+      "functions": 3,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-sql-authority"
+      ],
+      "note": "Raw transcript archive and SQL archive-operation suites."
+    },
+    {
+      "owner": "tests/release",
+      "files": 22,
+      "functions": 144,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-ops-tools",
+        "packages/tofu-runtime-ops",
+        "packages/tofu-manager"
+      ],
+      "note": "Release, desktop-distribution and certification suites."
+    },
+    {
+      "owner": "tests/repo_map",
+      "files": 35,
+      "functions": 189,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Repository map and child-memory suites."
+    },
+    {
+      "owner": "tests/request_parser",
+      "files": 2,
+      "functions": 2,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "Request gate and parser suites."
+    },
+    {
+      "owner": "tests/research",
+      "files": 99,
+      "functions": 854,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-research",
+        "packages/tofu-server"
+      ],
+      "note": "Research discovery, evaluation and server research suites."
+    },
+    {
+      "owner": "tests/resource_control",
+      "files": 4,
+      "functions": 34,
+      "decision": "retired",
+      "suites": [],
+      "note": "Admission/capacity control was retired by the hardware-never-limits-work policy; resource-fabric owns placement without caps."
+    },
+    {
+      "owner": "tests/rootless_vm",
+      "files": 7,
+      "functions": 165,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime-ops"
+      ],
+      "note": "Rootless VM preflight, transfer and harness-profile suites."
+    },
+    {
+      "owner": "tests/router",
+      "files": 60,
+      "functions": 588,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-channels-router"
+      ],
+      "note": "Channel router continuation and owner-op suites."
+    },
+    {
+      "owner": "tests/runtime",
+      "files": 1,
+      "functions": 9,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime"
+      ],
+      "note": "Runtime vertical-cutover and runtime crate suites."
+    },
+    {
+      "owner": "tests/runtime_checkout_distributions",
+      "files": 2,
+      "functions": 4,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager"
+      ],
+      "note": "Runtime checkout/distribution suites."
+    },
+    {
+      "owner": "tests/runtime_layout",
+      "files": 3,
+      "functions": 10,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime",
+        "packages/tofu-manager"
+      ],
+      "note": "Runtime layout and tooling-exclusion suites."
+    },
+    {
+      "owner": "tests/runtime_paths",
+      "files": 5,
+      "functions": 52,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-runtime",
+        "packages/tofu-server-platform"
+      ],
+      "note": "Data-layout separation and path-policy suites."
+    },
+    {
+      "owner": "tests/runtime_pinned_helper_source",
+      "files": 2,
+      "functions": 7,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python helper-source pinning retired with the Python runtime."
+    },
+    {
+      "owner": "tests/runtime_pinned_import_source",
+      "files": 2,
+      "functions": 21,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python import-source pinning retired with the Python runtime."
+    },
+    {
+      "owner": "tests/runtime_state_store",
+      "files": 3,
+      "functions": 32,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Runtime state-store and backend suites."
+    },
+    {
+      "owner": "tests/rust_parity",
+      "files": 5,
+      "functions": 4,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python-vs-Rust differential oracle retired once the Python implementation was deleted."
+    },
+    {
+      "owner": "tests/rust_parity_engine",
+      "files": 11,
+      "functions": 13,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python-vs-Rust engine parity corpus retired with the Python implementation."
+    },
+    {
+      "owner": "tests/safe_fetch",
+      "files": 3,
+      "functions": 15,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-resource-fabric"
+      ],
+      "note": "Public-fetch SSRF policy and network suites."
+    },
+    {
+      "owner": "tests/scheduler",
+      "files": 62,
+      "functions": 435,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-scheduler",
+        "packages/tofu-sql-authority"
+      ],
+      "note": "Cron, calendar, executor and SQL scheduler-operation suites."
+    },
+    {
+      "owner": "tests/sdk",
+      "files": 7,
+      "functions": 39,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python SDK facade retired; native clients use storage-client and the generated HTTP contract."
+    },
+    {
+      "owner": "tests/search",
+      "files": 46,
+      "functions": 247,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-search/rust",
+        "packages/tofu-core-utils"
+      ],
+      "note": "Search HTML/tokenizer plus search-adjacent core-utils suites."
+    },
+    {
+      "owner": "tests/self_update",
+      "files": 6,
+      "functions": 38,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Self-update version, git and repository-observation suites."
+    },
+    {
+      "owner": "tests/server",
+      "files": 172,
+      "functions": 1255,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server",
+        "packages/tofu-front-rs",
+        "packages/tofu-server-platform"
+      ],
+      "note": "Server, front-door and platform assembly suites."
+    },
+    {
+      "owner": "tests/server_boot",
+      "files": 7,
+      "functions": 40,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Instance-lock and boot recovery suites."
+    },
+    {
+      "owner": "tests/server_mlock",
+      "files": 2,
+      "functions": 7,
+      "decision": "retired",
+      "suites": [],
+      "note": "Mlock memory-headroom gating was retired by the hardware-never-limits-work policy."
+    },
+    {
+      "owner": "tests/server_reexec",
+      "files": 2,
+      "functions": 8,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-manager",
+        "packages/tofu-server-platform"
+      ],
+      "note": "Restart/reexec and write-freshness suites."
+    },
+    {
+      "owner": "tests/server_tls",
+      "files": 2,
+      "functions": 2,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "TLS configuration and SAN handling live in server-platform/server/tls."
+    },
+    {
+      "owner": "tests/serving_loop_lifecycle",
+      "files": 3,
+      "functions": 8,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform"
+      ],
+      "note": "Serving-loop and restart-settlement suites."
+    },
+    {
+      "owner": "tests/settings_panels",
+      "files": 2,
+      "functions": 9,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "tests"
+      ],
+      "note": "Settings routes plus retained frontend JS panel tests."
+    },
+    {
+      "owner": "tests/site_packs",
+      "files": 9,
+      "functions": 58,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-contracts"
+      ],
+      "note": "Site-pack scope and auth-source route suites."
+    },
+    {
+      "owner": "tests/skills",
+      "files": 25,
+      "functions": 212,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Skill and automation-artifact suites."
+    },
+    {
+      "owner": "tests/slides",
+      "files": 31,
+      "functions": 326,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-media-studio"
+      ],
+      "note": "Slide material, export and coverage suites."
+    },
+    {
+      "owner": "tests/smoke",
+      "files": 5,
+      "functions": 53,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server"
+      ],
+      "note": "Server smoke paths are covered by server integration suites."
+    },
+    {
+      "owner": "tests/sse",
+      "files": 10,
+      "functions": 102,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "SSE stream and push transport suites."
+    },
+    {
+      "owner": "tests/startup",
+      "files": 9,
+      "functions": 36,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-server-platform",
+        "packages/tofu-manager"
+      ],
+      "note": "Server assembly and startup boundary suites."
+    },
+    {
+      "owner": "tests/static_serving",
+      "files": 14,
+      "functions": 112,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "Static-serving bundle and corruption-guard suites."
+    },
+    {
+      "owner": "tests/storage",
+      "files": 169,
+      "functions": 1374,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-db",
+        "packages/tofu-sql-authority",
+        "packages/tofu-storage-ops",
+        "packages/tofu-storage-client"
+      ],
+      "note": "Native TofuDB, SQL authority, migration and storage-client suites."
+    },
+    {
+      "owner": "tests/storage_authority_sql",
+      "files": 18,
+      "functions": 206,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-sql-authority"
+      ],
+      "note": "SQL authority fastpath, backup and operation suites."
+    },
+    {
+      "owner": "tests/subscription_quota",
+      "files": 2,
+      "functions": 16,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-lib",
+        "packages/tofu-oauth"
+      ],
+      "note": "Codex quota/usage facts and account-usage suites."
+    },
+    {
+      "owner": "tests/support",
+      "files": 118,
+      "functions": 10,
+      "decision": "retired",
+      "suites": [],
+      "note": "Test-only Python helper modules, not behavior tests; equivalent helpers now live inside Rust test support modules."
+    },
+    {
+      "owner": "tests/swarm",
+      "files": 99,
+      "functions": 840,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-swarm",
+        "packages/tofu-server"
+      ],
+      "note": "Swarm DAG, harness store and dispatch suites."
+    },
+    {
+      "owner": "tests/tasks_pkg",
+      "files": 528,
+      "functions": 4823,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-tasks-runtime",
+        "packages/tofu-tasks-core",
+        "packages/tofu-tasks-handlers",
+        "packages/tofu-server"
+      ],
+      "note": "Task admission, round loop, handlers and resident routes are covered by the split Rust task crates and server suites."
+    },
+    {
+      "owner": "tests/text_lang",
+      "files": 3,
+      "functions": 23,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Text ratio and language-policy suites."
+    },
+    {
+      "owner": "tests/tofu_agent",
+      "files": 13,
+      "functions": 55,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains",
+        "packages/tofu-agent-core"
+      ],
+      "note": "Agent headless producer and protocol suites."
+    },
+    {
+      "owner": "tests/tofudb",
+      "files": 79,
+      "functions": 819,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-db"
+      ],
+      "note": "Native TofuDB engine, turn, backup and fastpath suites."
+    },
+    {
+      "owner": "tests/token_counter",
+      "files": 15,
+      "functions": 120,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-compaction",
+        "packages/tofu-mcp-and-tooling"
+      ],
+      "note": "Token counting is covered by compaction and MCP/tooling suites."
+    },
+    {
+      "owner": "tests/tool_input_repair",
+      "files": 3,
+      "functions": 30,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-rs"
+      ],
+      "note": "Tool argument repair is covered by engine/tool_repair tests."
+    },
+    {
+      "owner": "tests/tool_result_artifact_writer",
+      "files": 2,
+      "functions": 4,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Artifact writer is covered by core-utils artifact tests."
+    },
+    {
+      "owner": "tests/tool_result_artifacts",
+      "files": 3,
+      "functions": 10,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils",
+        "packages/tofu-sql-authority"
+      ],
+      "note": "Artifact origin/persistence and SQL artifact-operation suites."
+    },
+    {
+      "owner": "tests/tool_results",
+      "files": 1,
+      "functions": 7,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-rs",
+        "packages/tofu-mcp-and-tooling"
+      ],
+      "note": "Tool-result projection and MCP/tooling adapter suites."
+    },
+    {
+      "owner": "tests/tools",
+      "files": 180,
+      "functions": 1923,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-rs",
+        "packages/tofu-tools",
+        "packages/tofu-mcp"
+      ],
+      "note": "Engine tools, tool registry and MCP bridge suites."
+    },
+    {
+      "owner": "tests/trajectory",
+      "files": 6,
+      "functions": 34,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-business-domains",
+        "packages/tofu-lib-tail"
+      ],
+      "note": "ATIF trajectory and agent execution suites."
+    },
+    {
+      "owner": "tests/transcription",
+      "files": 4,
+      "functions": 44,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Audio transcription and video-analysis audio suites."
+    },
+    {
+      "owner": "tests/translate",
+      "files": 46,
+      "functions": 343,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-knowledge-studio"
+      ],
+      "note": "Translation engine, quality and snapshot suites."
+    },
+    {
+      "owner": "tests/ttl_cache",
+      "files": 2,
+      "functions": 21,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-llm"
+      ],
+      "note": "Generic Python TTL helper was retired; Rust owners use typed crate-local caches, exercised by LLM cache tests."
+    },
+    {
+      "owner": "tests/tts",
+      "files": 2,
+      "functions": 22,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "Speech/TTS routes are covered by front-host speech and paper-podcast suites."
+    },
+    {
+      "owner": "tests/turn_lifecycle",
+      "files": 90,
+      "functions": 707,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-turn-lifecycle",
+        "packages/tofu-db"
+      ],
+      "note": "Turn lifecycle, settlement and projection suites."
+    },
+    {
+      "owner": "tests/ui_nav",
+      "files": 2,
+      "functions": 8,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "tests"
+      ],
+      "note": "Navigation contract plus retained frontend JS navigation tests."
+    },
+    {
+      "owner": "tests/usage_tracker",
+      "files": 3,
+      "functions": 19,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-oauth"
+      ],
+      "note": "Usage routes and account-usage suites."
+    },
+    {
+      "owner": "tests/users",
+      "files": 7,
+      "functions": 108,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs",
+        "packages/tofu-browser",
+        "packages/tofu-business-domains"
+      ],
+      "note": "User context, browser access and billing-user suites."
+    },
+    {
+      "owner": "tests/utils",
+      "files": 4,
+      "functions": 57,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Shared utility suites now live in tofu-core-utils."
+    },
+    {
+      "owner": "tests/video_analysis",
+      "files": 3,
+      "functions": 87,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-core-utils"
+      ],
+      "note": "Video inspection and analysis suites."
+    },
+    {
+      "owner": "tests/visual",
+      "files": 209,
+      "functions": 449,
+      "decision": "replaced",
+      "suites": [
+        "tests",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Retained JS DOM/visual harnesses and front-host routes; Python screenshot-diff oracle retired."
+    },
+    {
+      "owner": "tests/vite_assets",
+      "files": 3,
+      "functions": 11,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-cli",
+        "packages/tofu-front-rs"
+      ],
+      "note": "Frontend artifact validation in tofu-cli plus front-host asset suites."
+    },
+    {
+      "owner": "tests/weak_lock_pool",
+      "files": 2,
+      "functions": 2,
+      "decision": "retired",
+      "suites": [],
+      "note": "Python weak-lock utility was retired; Rust owners use typed locks/registries."
+    },
+    {
+      "owner": "tests/webhook_policy",
+      "files": 2,
+      "functions": 3,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-channels-router"
+      ],
+      "note": "Webhook resource policy in channels-router."
+    },
+    {
+      "owner": "tests/websocket",
+      "files": 2,
+      "functions": 9,
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-front-rs"
+      ],
+      "note": "WebSocket request correlation and push socket suites."
+    }
+  ]
+}

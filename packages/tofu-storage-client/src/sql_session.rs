@@ -1664,8 +1664,19 @@ impl SessionTransport for SqlSession {
         } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
             Some("command")
         } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
-            && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
+            && match payload.get("operation").and_then(Value::as_str) {
+                Some("regenerate") => true,
+                Some("continue") => payload.get("config")
+                    .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+                    .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
+                    .is_some_and(|scope| {
+                        scope.owner == self.owner
+                            && scope.binding_revision > 0
+                            && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
+                    }),
+                _ => false,
+            }
         {
             Some("command")
         } else if operation == "knowledge.settings.patch"

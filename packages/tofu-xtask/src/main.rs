@@ -12,13 +12,20 @@
 //!
 //! Python emitters and Python-owner checks were retired with the Python tree;
 //! retained Python artifacts are not regenerated.
+//!
+//! `tofu-xtask retired-tests [--git]` verifies the deleted-Python-test
+//! coverage ledger and, with `--git`, recomputes its owner inventory from the
+//! boundary commit.
+//! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 
 mod api_v1;
 mod events;
 mod json;
 mod names;
+mod native_proof;
 mod output;
 mod python;
+mod retired_tests;
 mod wire_fixtures;
 
 use std::collections::HashSet;
@@ -27,6 +34,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use output::Output;
+
+enum Command {
+    Contracts { check: bool },
+    RetiredTests { git: bool },
+}
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
     fs::read_to_string(root.join(relative)).map_err(|error| format!("{relative}: {error}"))
@@ -54,16 +66,17 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     Ok(outputs)
 }
 
-fn parse_args() -> Result<(bool, PathBuf), String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
     let mut check = false;
+    let mut git = false;
     let mut root: Option<PathBuf> = None;
-    let mut command = false;
+    let mut command: Option<&str> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "contracts" => command = true,
+            "contracts" | "retired-tests" => command = Some(&args[index]),
             "--check" => check = true,
+            "--git" => git = true,
             "--root" => {
                 index += 1;
                 root = Some(PathBuf::from(
@@ -74,15 +87,48 @@ fn parse_args() -> Result<(bool, PathBuf), String> {
         }
         index += 1;
     }
-    if !command {
-        return Err("usage: tofu-xtask contracts [--check] [--root DIR]".into());
-    }
+    let command = match command {
+        Some("contracts") => Command::Contracts { check },
+        Some("retired-tests") => {
+            if check {
+                return Err("retired-tests always verifies; drop --check".into());
+            }
+            Command::RetiredTests { git }
+        }
+        _ => {
+            return Err(
+                "usage: tofu-xtask contracts [--check] | retired-tests [--git] [--root DIR] | native-proof <engine-wire|sql-wire>".into(),
+            )
+        }
+    };
     let root = root.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    Ok((check, root))
+    Ok((command, root))
 }
 
 fn run() -> Result<ExitCode, String> {
-    let (check, root) = parse_args()?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "native-proof") {
+        return native_proof::run(
+            &args[1..],
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        );
+    }
+    let (command, root) = parse_args(&args)?;
+    let check = match command {
+        Command::RetiredTests { git } => {
+            return match retired_tests::verify(&root, git) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(errors) => {
+                    eprintln!("{errors}");
+                    Ok(ExitCode::FAILURE)
+                }
+            };
+        }
+        Command::Contracts { check } => check,
+    };
     let outputs = contract_outputs(&root)?;
     let expected: HashSet<String> = outputs
         .iter()

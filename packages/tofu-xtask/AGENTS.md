@@ -12,22 +12,19 @@ renders the retained non-Python artifacts:
 
 `make contracts` writes, `make contracts-check` fails on stale outputs. Python
 emitters and Python-owner checks were retired with the Python tree; retained
-Python artifacts are not regenerated. Focused subcommands remain available for
-callers holding one contract family.
+Python artifacts are not regenerated.
 
-- Contract modules: `src/api_v1.rs`, `src/events.rs`,
-  `src/storage_operations.rs`, `src/storage_v2.rs`, `src/api_v4.rs`,
-  `src/api_v1_model_routing.rs`, `src/conversation_sync.rs`, `src/tofudb_ir.rs`,
-  `src/tofusql_catalog.rs`, `src/automation.rs`, `src/oauth.rs`,
-  `src/project_contracts.rs`, `src/schema_ts.rs`, `src/storage_and_replay.rs`,
-  `src/policy_and_abi.rs`, `src/wire_fixtures.rs`, `src/packaged_runtime.rs`,
-  `src/execution_and_tokens.rs`, `src/orchestration_and_docs.rs`; shared
-  spelling in `src/names.rs`, Python-style value reads in `src/json.rs`,
-  JSON-Schema TypeScript projection in `src/json_schema_ts.rs`, Python
-  literal/`pprint`/JSON formatting and duplicate-key-rejecting YAML loading in
-  `src/python.rs`, Python literal AST parsing in `src/py_literal.rs`, pure-Rust
-  SHA-256/Base64 in `src/sha256.rs`, rustfmt (including
-  `edition.workspace = true` lookup) and atomic publication in `src/output.rs`.
+`tofu-xtask retired-tests --git` verifies
+`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`
+against the zero-Python boundary commit: every deleted test owner must have
+exactly one row, replacement suites must exist and contain retained Rust or
+JavaScript tests, and retired/gap rows must carry a reason. `make
+retired-tests-check` is the gate.
+
+- Modules: `src/api_v1.rs`, `src/events.rs`, `src/wire_fixtures.rs`, and
+  `src/retired_tests.rs`; shared spelling in `src/names.rs`, JSON-shape reads in
+  `src/json.rs`, duplicate-key-rejecting YAML plus fixture JSON formatting in
+  `src/python.rs`, and rustfmt/atomic publication in `src/output.rs`.
   A renderer reads only its contract, never Python or the outputs of another
   renderer.
 - Generated Rust passes through rustfmt in its crate (`RUSTFMT` overrides the
@@ -43,3 +40,7 @@ Verify with the Cargo from `serverctl_pkg.native_engine.resolve_cargo`, under
 `nice -n 19 ionice -c3` on a loaded host: `cargo test --release`,
 `cargo clippy --release --all-targets -- -D warnings`, `cargo fmt --check`
 here, then `make contracts-check` from the repository root.
+
+`src/native_proof.rs` owns `make test-source-bound`. It exports a clean
+committed source tree, builds the declared native test targets offline, and
+records the source archive and executable hashes. See `docs/RUST_BUILDS.md`.

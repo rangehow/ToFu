@@ -389,6 +389,18 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let home_placement = json!({"workspace":"Home project", "execute":true, "services":home_only});
     let plan = workspace_placement(&directory.0, home_placement.clone()).await.unwrap();
     assert_eq!(plan["execution"]["state"], "approval_required");
+    let home_address = plan["storage"]["address"].as_str().unwrap();
+    let home_pending = workspace_placement(&directory.0, json!({
+        "workspace_candidates":["Consumer project", "Home project"],
+        "execute":true, "services":home_only,
+    })).await.unwrap();
+    assert_eq!(home_pending, plan);
+    let denied_automatic = workspace_placement(&directory.0, json!({
+        "workspace_candidates":"registered", "execute":true, "services":home_only,
+    })).await.unwrap_err();
+    assert_eq!(denied_automatic.code, "no_eligible_resource");
+    assert!(denied_automatic.reasons.iter().all(|reason| !reason.contains(home_address)));
+    assert!(denied_automatic.reasons.iter().any(|reason| reason.contains("not approved for commands on node tcp-consumer")));
     let device_policy = ("desktop.device_policy.v1".into(), "1".into());
     store.records.lock().unwrap().get_mut(&device_policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = false.into();
     let blocked = workspace_placement(&directory.0, home_placement).await;
@@ -413,8 +425,24 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(plan["execution"]["run_command"], json!({
         "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
     }));
+    let alternative = workspace_placement(&directory.0, json!({
+        "workspace_candidates":["Home project", "Consumer project", cwd],
+        "execute":true, "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"},
+        "network":"tofu://service/fixture",
+    })).await.unwrap();
+    assert_eq!(alternative["execution"]["node"], "tcp-consumer");
+    assert_eq!(alternative["execution"]["run_command"], json!({
+        "cwd":cwd, "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+    }));
+    assert_eq!(alternative["network"]["consumer"], "tcp-consumer");
+    let automatic = workspace_placement(&directory.0, json!({
+        "workspace_candidates":"registered", "execute":true, "runtimes":["git"],
+        "services":{"SERVICE_ADDR":"tofu://service/fixture"},
+    })).await.unwrap();
+    assert_eq!(automatic["execution"]["run_command"]["runtimes"], json!(["git"]));
+    assert!(matches!(automatic["execution"]["node"].as_str(), Some("tcp-consumer" | "tcp-provider")));
     assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.workspace_write.v1"));
-    check_workspace_tcp(&directory.0, &plan, "tcp-consumer").await;
+    check_workspace_tcp(&directory.0, &alternative, "tcp-consumer").await;
     let named = json!({"execution":{"run_command":{"workspace":"Consumer project",
         "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}}}});
     check_workspace_tcp(&directory.0, &named, "tcp-consumer").await;

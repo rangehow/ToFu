@@ -36,7 +36,7 @@ pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
-fn coordinator_workspace_matches(settings: &Map<String, Value>, project: &str, stored: bool) -> bool {
+pub(super) fn coordinator_workspace_matches(settings: &Map<String, Value>, project: &str, stored: bool) -> bool {
     let mut other = settings.clone();
     let selected = other.remove("projectPath");
     let roots = other.remove("projectPaths");

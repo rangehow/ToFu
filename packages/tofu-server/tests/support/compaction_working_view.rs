@@ -12,6 +12,7 @@ enum ModelQuote {
     TrustedAutomatic,
     Free,
     FreeDuringActiveRetry,
+    FreeDuringEmptyStop,
     RepricedDuringActiveRetry,
     Paid,
     PaidBeyondWindow { scheduled: bool },
@@ -46,6 +47,16 @@ fn native_scheduled_compaction_applies_to_the_active_text_reply_retry() {
 #[test]
 fn sqlite_scheduled_compaction_applies_to_the_active_text_reply_retry() {
     exercise_compaction_view(true, ModelQuote::FreeDuringActiveRetry, false);
+}
+
+#[test]
+fn native_scheduled_compaction_applies_before_same_round_empty_stop_retry() {
+    exercise_compaction_view(false, ModelQuote::FreeDuringEmptyStop, false);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_applies_before_same_round_empty_stop_retry() {
+    exercise_compaction_view(true, ModelQuote::FreeDuringEmptyStop, false);
 }
 
 #[test]
@@ -119,12 +130,15 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
         ModelQuote::Free
         | ModelQuote::FreeDuringActiveRetry
+        | ModelQuote::FreeDuringEmptyStop
         | ModelQuote::RepricedDuringActiveRetry
         | ModelQuote::ToolSchemasFillWindow { .. } => Some(0),
     };
     let reprice_during_wire = matches!(model_quote, ModelQuote::RepricedDuringActiveRetry);
-    let schedule_during_wire =
-        reprice_during_wire || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
+    let empty_stop = matches!(model_quote, ModelQuote::FreeDuringEmptyStop);
+    let schedule_during_wire = reprice_during_wire
+        || empty_stop
+        || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
     let scheduled_unavailable = reprice_during_wire || matches!(model_quote, ModelQuote::Paid);
     let ordinary_automatic = matches!(model_quote, ModelQuote::PaidBeyondWindow { .. });
     let tool_schema_floor = matches!(model_quote, ModelQuote::ToolSchemasFillWindow { .. });
@@ -347,7 +361,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let (sender, requests) = mpsc::channel();
     let serving = (!tool_schema_floor).then(|| thread::spawn(move || {
         let mut replies = 0;
-        let mut drop_initial_stream = schedule_during_wire;
+        let mut interrupt_initial_reply = schedule_during_wire;
         loop {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -371,12 +385,17 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             let summary_request =
                 request_contains(&payload, "Summarize the following conversation segment:");
             sender.send(payload).unwrap();
-            if std::mem::take(&mut drop_initial_stream) {
+            if std::mem::take(&mut interrupt_initial_reply) {
                 notify_first_wire.send(()).unwrap();
                 wait_for_first_wire_release.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
-                let event = json!({"choices":[{"index":0,"delta":{"content":"Discard the incomplete reply"},"finish_reason":null}]});
-                let partial = format!("data: {event}\n\n");
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len()).unwrap();
+                let sse = if empty_stop {
+                    let event = json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]});
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                } else {
+                    let event = json!({"choices":[{"index":0,"delta":{"content":"Discard the incomplete reply"},"finish_reason":null}]});
+                    format!("data: {event}\n\n")
+                };
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
                 continue;
             }
             let text = if summary_request {
@@ -494,6 +513,29 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     }
     let serving = serving.unwrap();
     wait_for_resident_attempt(&client, attempt, &mut worker, &log_path);
+    if empty_stop {
+        let seen = authority.seen.lock().unwrap();
+        let rounds: std::collections::BTreeSet<_> = seen
+            .iter()
+            .filter(|(operation, _)| {
+                matches!(
+                    operation.as_str(),
+                    "turn.event.record" | "turn.event.record_batch"
+                )
+            })
+            .flat_map(|(_, payload)| {
+                payload["entries"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(std::slice::from_ref(payload))
+            })
+            .filter(|entry| entry["attempt_id"] == attempt)
+            .map(|entry| &entry["task_event"]["event"])
+            .filter(|event| event["type"] == "round_start")
+            .filter_map(|event| event["roundNum"].as_u64())
+            .collect();
+        assert_eq!(rounds, std::collections::BTreeSet::from([1]));
+    }
     let checkpoint = client
         .query(
             "model_continuation.get",

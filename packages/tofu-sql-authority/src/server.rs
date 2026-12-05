@@ -550,14 +550,15 @@ impl Server {
             let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).map_err(|_| refused())?;
             mac.update(&message);
             mac.verify_slice(&signature).map_err(|_| refused())?;
-            Some(body)
+            Some(Value::Object(body))
         } else {
             if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD) {
                 return Err(StorageError::new("database_forbidden", "Unexpected administrator account patch proof"));
             }
             None
         };
-        let payload = account_patch_body.as_ref().unwrap_or(payload);
+        let payload_value = account_patch_body.as_ref().unwrap_or(&payload_value);
+        let payload = payload_value.as_object().expect("authority payload is an object");
         use tofu_contracts::account_read::{
             AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD,
             BILLING_SCOPE_FIELD, PAYMENT_LIST,
@@ -646,7 +647,7 @@ impl Server {
         }
         let digest = hex::encode(Sha256::digest(json::canonical_json(&json!({
             "operation": operation,
-            "payload": payload,
+            "payload": payload_value,
         }))));
         if kind == "maintenance" {
             if receipt_required {
@@ -692,7 +693,7 @@ impl Server {
                     request_id,
                     &digest,
                     command_id,
-                    &payload_value,
+                    payload_value,
                     &response,
                     &mutations,
                 )?);

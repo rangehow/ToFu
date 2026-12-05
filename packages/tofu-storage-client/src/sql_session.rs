@@ -764,15 +764,13 @@ impl SessionTransport for SqlSession {
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
         use tofu_db::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
-        let account_patch_proof = if operation == ADMIN_USER_PATCH {
-            use hmac::{Hmac, Mac};
-            use sha2::Sha256;
+        let account_patch = if operation == ADMIN_USER_PATCH {
             if !self.admin_user_patch {
                 return Ok(refusal("database_unsupported", "SQL Sidecar administrator account patch is unavailable"));
             }
-            let Some(command_id) = command_id else {
+            if command_id.is_none() {
                 return Ok(refusal("database_protocol_error", "Administrator account patch requires a command receipt"));
-            };
+            }
             let patch: AccountPatch = match serde_json::from_value(Value::Object(payload.clone())) {
                 Ok(patch) => patch,
                 Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator account patch")),
@@ -780,12 +778,7 @@ impl SessionTransport for SqlSession {
             if !patch.valid() || patch.sqlite_actor_owner() != Some(self.owner) {
                 return Ok(refusal("database_forbidden", "Administrator account patch escaped the configured SQLite scope"));
             }
-            let message = patch.sqlite_proof_message(command_id)
-                .map_err(|error| TransportError::Protocol(error.to_string()))?;
-            let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
-                .map_err(|error| TransportError::Protocol(error.to_string()))?;
-            mac.update(&message);
-            Some(format!("{:x}", mac.finalize().into_bytes()))
+            Some(patch)
         } else {
             None
         };
@@ -1209,7 +1202,7 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || account_patch_proof.is_some() {
+        } else if integration_command || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
@@ -1395,9 +1388,6 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if let Some(proof) = account_patch_proof {
-            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(proof));
-        }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);
         }
@@ -1450,7 +1440,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !conversation_watch && !wallet && !scoped_read
+        if !timer_watch && !conversation_watch && !wallet && !scoped_read && account_patch.is_none()
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1467,6 +1457,17 @@ impl SessionTransport for SqlSession {
                 Sha256::digest(id.as_bytes())
             )
         });
+        if let (Some(patch), Some(receipt)) = (account_patch, receipt.as_deref()) {
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+
+            let message = patch.sqlite_proof_message(receipt)
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            mac.update(&message);
+            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(format!("{:x}", mac.finalize().into_bytes())));
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         // One contiguous write carries the length prefix and body together.
         let mut framed = vec![0; 4];

@@ -23,6 +23,7 @@ pub enum AccountPatchActor {
 #[serde(deny_unknown_fields)]
 pub struct AccountPatch {
     pub user_id: String,
+    #[serde(rename = "owner_user_id")]
     pub target_owner_user_id: u64,
     pub actor: AccountPatchActor,
     #[serde(default, skip_serializing_if = "Option::is_none")]

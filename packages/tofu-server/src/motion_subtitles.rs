@@ -848,6 +848,7 @@ fn author_scene(
 ) -> io::Result<String> {
     let provider = provider.ok_or_else(|| io::Error::other("scene author is unavailable"))?;
     let prompt = ProviderRequest {
+        allow_tools: true,
         model: model.to_owned(), round: 1,
         messages: vec![
             Message::text(Role::System, "Edit a single HyperFrames composition. Return the complete index.html only. Keep the composition ID, duration, frame size, timeline registration, and local asset references. Keep required captions legible. Apply the requested visual changes and keep external networking out of the composition."),

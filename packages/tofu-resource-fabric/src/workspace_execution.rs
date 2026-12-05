@@ -8,6 +8,7 @@ use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
     changes::{ChangeIntent, PublicWebReview},
+    network::http_service,
     Inventory,
 };
 use serde::{Deserialize, Serialize};
@@ -164,12 +165,73 @@ impl fmt::Display for WorkspaceExecutionApproval {
 
 impl std::error::Error for WorkspaceExecutionApproval {}
 
+/// A review names a logical service. The owner dialog resolves its exact
+/// destination through the existing named-service draft authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedServiceReview {
+    service_id: crate::ServiceId,
+    consumer: crate::NodeId,
+}
+
+impl NamedServiceReview {
+    pub fn new(service_id: crate::ServiceId, consumer: crate::NodeId) -> Self {
+        Self { service_id, consumer }
+    }
+
+    pub fn service_id(&self) -> &crate::ServiceId { &self.service_id }
+
+    pub fn for_home(&self) -> bool { self.consumer.as_str() == "home" }
+
+    pub fn advice(&self) -> Value {
+        let address = http_service::address(&self.service_id);
+        let mut request = json!({"operation": "share_named_service", "service_id": address});
+        if self.consumer.as_str() != "home" {
+            request["paired_nodes"] = json!(true);
+        }
+        json!({
+            "state": "approval_required",
+            "reason": "share_missing",
+            "consumer": self.consumer,
+            "target": address,
+            "review_request": request,
+            "next_action": "Use resource_change with review_request to open the owner review for this named service.",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandServiceReview {
+    PublicWeb(PublicWebReview),
+    Named(NamedServiceReview),
+}
+
+impl CommandServiceReview {
+    pub fn advice(&self) -> Value {
+        match self {
+            Self::PublicWeb(review) => review.advice(),
+            Self::Named(review) => review.advice(),
+        }
+    }
+}
+
+impl From<PublicWebReview> for CommandServiceReview {
+    fn from(review: PublicWebReview) -> Self { Self::PublicWeb(review) }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct CommandServiceReviews(pub Vec<PublicWebReview>);
+pub struct CommandServiceReviews(pub Vec<CommandServiceReview>);
 
 impl CommandServiceReviews {
-    const MESSAGE: &str = "Public webpage sharing requires approval before the command can start.";
+    fn message(reviews: &[CommandServiceReview]) -> &'static str {
+        if !reviews.is_empty() && reviews.iter().all(|review| matches!(review, CommandServiceReview::PublicWeb(_))) {
+            "Public webpage sharing requires approval before the command can start."
+        } else {
+            "The command requires approval for shared resources before it can start."
+        }
+    }
 
     pub fn refusal(&self) -> Value {
         self.with_workspace_approval(None)
@@ -182,7 +244,7 @@ impl CommandServiceReviews {
         }));
         if !self.0.is_empty() {
             decision["state"] = json!("approval_required");
-            decision["service_reviews"] = json!(self.0.iter().map(PublicWebReview::advice).collect::<Vec<_>>());
+            decision["service_reviews"] = json!(self.0.iter().map(CommandServiceReview::advice).collect::<Vec<_>>());
         }
         decision
     }
@@ -190,7 +252,7 @@ impl CommandServiceReviews {
 
 impl fmt::Display for CommandServiceReviews {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(Self::MESSAGE)
+        f.write_str(Self::message(&self.0))
     }
 }
 
@@ -213,7 +275,7 @@ pub enum WorkspaceExecReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<WorkspaceExecutionApproval>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        service_reviews: Vec<PublicWebReview>,
+        service_reviews: Vec<CommandServiceReview>,
     },
     Unknown {
         detail: String,
@@ -221,9 +283,9 @@ pub enum WorkspaceExecReply {
 }
 
 impl WorkspaceExecReply {
-    pub fn refused_for_reviews(approval: Option<WorkspaceExecutionApproval>, service_reviews: Vec<PublicWebReview>) -> Self {
+    pub fn refused_for_reviews(approval: Option<WorkspaceExecutionApproval>, service_reviews: Vec<CommandServiceReview>) -> Self {
         let detail = approval.as_ref().map(ToString::to_string)
-            .unwrap_or_else(|| CommandServiceReviews::MESSAGE.to_owned());
+            .unwrap_or_else(|| CommandServiceReviews::message(&service_reviews).to_owned());
         Self::Refused { detail, approval, service_reviews }
     }
 }

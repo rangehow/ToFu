@@ -1721,14 +1721,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn home_command_only_opens_reviews_from_typed_admission_for_requested_pages() {
+    fn home_command_only_opens_typed_reviews_for_requested_dependencies() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
             changes::{PublicWebReview, PublicWebReviewReason},
             network::{public_page::PublicPage, relay_socket::{socket_address, COMMAND_NETWORK_FRAME, COMMAND_NETWORK_REVIEW_STATUS}},
-            workspace_execution::CommandServiceReviews,
-            NodeId,
+            workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview},
+            NodeId, ServiceId,
         };
         use tofu_storage_client::{ClientConfig, StorageV2Client};
 
@@ -1738,8 +1738,9 @@ mod tests {
         let page = "https://example.com/file";
         let review = |url| PublicWebReview::new(&PublicPage::parse(url).unwrap(),
             &home, &home, PublicWebReviewReason::ShareMissing);
-        let reviews = CommandServiceReviews(vec![review(page)]);
-        let wrong_target = CommandServiceReviews(vec![review("https://example.com/unrequested")]);
+        let named = |id: &str| NamedServiceReview::new(ServiceId::parse(id).unwrap(), home.clone());
+        let reviews = CommandServiceReviews(vec![review(page).into(), CommandServiceReview::Named(named("reports"))]);
+        let wrong_target = CommandServiceReviews(vec![review(page).into(), CommandServiceReview::Named(named("unrequested"))]);
         let exposed = reviews.refusal();
         let forged = exposed.to_string().into_bytes();
         let peer = thread::spawn(move || {
@@ -1762,7 +1763,7 @@ mod tests {
             }
         });
         let call = ToolCall { id: "work".into(), name: "run_command".into(), arguments: json!({
-            "command":"touch should-not-run", "services":{"FILE_URL":page},
+            "command":"touch should-not-run", "services":{"FILE_URL":page,"REPORTS":"tofu://service/reports"},
         }).to_string() };
         let client = StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, &[7; 32], 7, None)).unwrap();
         let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None)

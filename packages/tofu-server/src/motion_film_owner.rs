@@ -392,7 +392,7 @@ fn plan_film(
     cancel: &CancelToken,
 ) -> io::Result<Vec<Value>> {
     let provider = provider.ok_or_else(|| io::Error::other("motion author is unavailable"))?;
-    let prompt = ProviderRequest { model: model.to_owned(), round: 1, messages: vec![
+    let prompt = ProviderRequest { allow_tools: true, model: model.to_owned(), round: 1, messages: vec![
         Message::text(Role::System, "Draft a timed video storyboard as a JSON array. Each scene has text, on_screen, visual and duration_s. Use the requested language. Do not invent evidence or citations."),
         Message::text(Role::User, json!({"topic":topic,"language":lang,"maximumScenes":max_scenes}).to_string()),
     ]};

@@ -1,21 +1,132 @@
 //! Read-only placement advice from the same live Home that admits resource use.
 
-use super::public_page::{public_route_requirement, resolve_command_http};
+use super::public_page::{available_web_providers, observed_route_is_usable, public_route_requirement};
 use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
-use std::io;
+use std::{collections::BTreeSet, io};
 use tofu_resource_fabric::{
-    changes::PublicWebReview,
+    changes::{ChangeIntent, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
-    network::{http_service, tcp_service, NetworkPlacementMode, NetworkTopology},
+    network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
+    registered::config_list,
+    workspace_execution::{CommandServiceReview, NamedServiceReview},
+    NodeId, ServiceId,
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
     Inventory,
 };
 
+pub(super) struct CommandNetworkAdmission {
+    pub(super) http: BTreeSet<ServiceId>,
+    pub(super) reviews: Vec<CommandServiceReview>,
+}
+
+struct NamedAccess {
+    http: BTreeSet<ServiceId>,
+    tcp: BTreeSet<ServiceId>,
+    pending_http: bool,
+    reviews: Vec<CommandServiceReview>,
+}
+
 impl NativeRoutes {
+    async fn named_access(
+        &self, owner: i64, home: &NodeId, consumer: &NodeId,
+        config: &Map<String, Value>, ids: &BTreeSet<ServiceId>,
+    ) -> io::Result<NamedAccess> {
+        let empty = NamedAccess { http: BTreeSet::new(), tcp: BTreeSet::new(), pending_http: false, reviews: Vec::new() };
+        if ids.is_empty() {
+            return Ok(empty);
+        }
+        let exports = config_list::<NetworkServiceExport>(config, "network_exports")
+            .map_err(|_| io::Error::other("Command service permissions are unavailable."))?;
+        let now = now_millis() as f64 / 1000.0;
+        let (http, tcp) = CommandServices::approved_named_protocols(ids, &exports, home, consumer, now)?;
+        let mut access = NamedAccess { http, tcp, ..empty };
+        let missing: Vec<_> = ids.iter().filter(|id| !access.http.contains(*id) && !access.tcp.contains(*id)).collect();
+        if missing.is_empty() {
+            return Ok(access);
+        }
+        // A policy or audience on an existing grant cannot be expanded by
+        // an automatic suggestion for a new share.
+        let registered: BTreeSet<_> = exports.iter().filter_map(|export| {
+            http_service::HttpService::from_export(export).map(|service| service.id().clone())
+                .or_else(|| tcp_service::TcpService::from_export(export).map(|service| service.id().clone()))
+        }).collect();
+        let providers = available_web_providers(self, owner, "").await
+            .map_err(|_| io::Error::other("Command service offers are unavailable."))?;
+        for id in missing {
+            let unapproved = || CommandServices::missing_approval(id, home, consumer);
+            if registered.contains(id) {
+                return Err(unapproved());
+            }
+            let request = NamedServiceRequest {
+                service_id: http_service::address(id), endpoint: None, offer: None, paired_nodes: consumer != home,
+            };
+            let intent = request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
+                .map_err(|_| unapproved())?;
+            let (target, protocol, feature, stream) = match intent {
+                ChangeIntent::ShareHttpService { endpoint, .. } => {
+                    let service = http_service::HttpService::parse(id, &endpoint).ok_or_else(unapproved)?;
+                    (service.target().to_owned(), service.protocol().to_owned(), http_service::FEATURE, true)
+                }
+                ChangeIntent::ShareTcpService { endpoint, .. } => {
+                    let service = tcp_service::TcpService::parse(id, &endpoint).ok_or_else(unapproved)?;
+                    (service.target().to_owned(), tcp_service::PROTOCOL.to_owned(), tcp_service::FEATURE, false)
+                }
+                _ => return Err(unapproved()),
+            };
+            if !providers.iter().any(|(binding, manifest, _)| {
+                self.desktop_commands.web_feature_available(binding, feature)
+                    && (!stream || self.desktop_commands.public_web_stream_available(binding))
+                    && manifest.network.as_ref().is_some_and(|network| network.exported_services.iter().any(|offer| {
+                        &offer.service_id == id && offer.target == target && offer.protocol == protocol
+                            && offer.bridge_kind == tofu_resource_fabric::network::BridgeKind::ServiceRelay
+                    }))
+                    && observed_route_is_usable(manifest, &target, &protocol, now)
+            }) {
+                return Err(unapproved());
+            }
+            access.pending_http |= stream;
+            access.reviews.push(CommandServiceReview::Named(NamedServiceReview::new(id.clone(), consumer.clone())));
+        }
+        Ok(access)
+    }
+
+    pub(super) async fn command_network_admission(
+        &self, owner: i64, config: &Map<String, Value>, node: &NodeId,
+        link: Option<&crate::routes::desktop_workspace::Link>,
+        request: &tofu_resource_fabric::network::relay_socket::CommandNetworkRequest,
+        inventory: Option<&Inventory>, check_tcp: bool,
+    ) -> io::Result<CommandNetworkAdmission> {
+        use tofu_resource_fabric::native_workspace::{EXEC_SERVICES_NAMED_HTTP_VERSION, EXEC_SERVICES_WEB_VERSION};
+        use tofu_resource_fabric::network::public_page::PublicPage;
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let NamedAccess { http, tcp, pending_http, mut reviews } =
+            self.named_access(owner, &home, node, config, &request.ids).await?;
+        let source = link.map(|link| (node, link.credential.as_str()));
+        if let Some(link) = link.filter(|_| !request.ids.is_empty() || !request.pages.is_empty()) {
+            let minimum = if !http.is_empty() || pending_http { EXEC_SERVICES_NAMED_HTTP_VERSION }
+                else if !request.pages.is_empty() { EXEC_SERVICES_WEB_VERSION } else { 1 };
+            if !self.desktop_commands.workspace_command_services_available(link, minimum) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported,
+                    if minimum == EXEC_SERVICES_NAMED_HTTP_VERSION { "Update the paired workspace node to use named HTTP services in commands." }
+                    else if minimum == EXEC_SERVICES_WEB_VERSION { "The paired workspace node needs the command web service feature." }
+                    else { "The paired workspace node needs the command TCP service feature." }));
+            }
+        }
+        let pages = request.pages.iter().map(|url| PublicPage::parse(url).ok_or(io::ErrorKind::InvalidInput))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.check_command_http(owner, source, http.clone()).await?;
+        reviews.extend(self.command_web_reviews(owner, source, pages, config, inventory).await?
+            .into_iter().map(CommandServiceReview::from));
+        if (check_tcp || !reviews.is_empty()) && !tcp.is_empty() {
+            self.check_tcp_service_placement(owner, link, node, config, &tcp).await.map_err(io::Error::other)?;
+        }
+        Ok(CommandNetworkAdmission { http, reviews })
+    }
+
     pub(crate) async fn advise_resource_placement(
         &self,
         owner: i64,
@@ -75,9 +186,7 @@ impl NativeRoutes {
                 .workspace_command_target(
                     owner,
                     inventory,
-                    config,
                     &command.cwd,
-                    &command.services,
                     now,
                     false,
                 )
@@ -86,9 +195,9 @@ impl NativeRoutes {
             if let WorkspaceCommandTarget::Local(path) = &target {
                 self.open_home_workspace(inventory, path).await.map_err(command_refusal)?;
             }
-            let service_reviews = self.command_service_reviews(
-                owner, inventory, config, &target, &command.services,
-            ).await?;
+            let network = self.workspace_command_network(owner, inventory, config, &target, &command.services, true)
+                .await.map_err(command_refusal)?;
+            let service_reviews = network.reviews;
             if let Some(approval) = approval {
                 let mut requirement = approval.refusal();
                 requirement["state"] = json!("approval_required");
@@ -99,7 +208,7 @@ impl NativeRoutes {
             if !service_reviews.is_empty() {
                 let execution = &mut advice.summary["execution"];
                 execution["state"] = json!("approval_required");
-                execution["service_reviews"] = json!(service_reviews.iter().map(PublicWebReview::advice).collect::<Vec<_>>());
+                execution["service_reviews"] = json!(service_reviews.iter().map(CommandServiceReview::advice).collect::<Vec<_>>());
             }
         }
         if let Some(route) = advice.shared_route {
@@ -116,30 +225,16 @@ impl NativeRoutes {
         Ok(advice.summary)
     }
 
-    pub(super) async fn command_service_reviews(
-        &self,
-        owner: i64,
-        inventory: &Inventory,
-        config: &Map<String, Value>,
-        target: &WorkspaceCommandTarget,
-        services: &CommandServices,
-    ) -> Result<Vec<PublicWebReview>> {
-        let mut tcp = services.service_ids();
-        let (node, link, http) = match target {
-            WorkspaceCommandTarget::Local(path) => {
-                let http = resolve_command_http(config, &path.node_id, &tcp).map_err(command_refusal)?;
-                (&path.node_id, None, http)
-            }
-            WorkspaceCommandTarget::Paired { path, link, http } => (&path.node_id, Some(link), http.clone()),
+    pub(super) async fn workspace_command_network(
+        &self, owner: i64, inventory: &Inventory, config: &Map<String, Value>,
+        target: &WorkspaceCommandTarget, services: &CommandServices, check_tcp: bool,
+    ) -> io::Result<CommandNetworkAdmission> {
+        let (node, link) = match target {
+            WorkspaceCommandTarget::Local(path) => (&path.node_id, None),
+            WorkspaceCommandTarget::Paired { path, link } => (&path.node_id, Some(link)),
         };
-        let source = link.map(|link| (node, link.credential.as_str()));
-        tcp.retain(|id| !http.contains(id));
-        self.check_command_http(owner, source, http).await.map_err(command_refusal)?;
-        if !tcp.is_empty() {
-            self.check_tcp_service_placement(owner, link, node, config, &tcp).await?;
-        }
-        let pages = services.web().map(|(_, page)| page.clone()).collect();
-        self.command_web_reviews(owner, source, pages, config, Some(inventory)).await.map_err(command_refusal)
+        let request = tofu_resource_fabric::network::relay_socket::CommandNetworkRequest::from_services(services);
+        self.command_network_admission(owner, config, node, link, &request, Some(inventory), check_tcp).await
     }
 
     async fn advise_shared_route(
@@ -177,9 +272,12 @@ impl NativeRoutes {
             }
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
-                let http = resolve_command_http(config, &consumer, &[id.clone()].into())
-                    .map_err(command_refusal)?;
-                if http.contains(&id) {
+                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into())
+                    .await.map_err(command_refusal)?;
+                if let Some(review) = access.reviews.first() {
+                    return Ok(review.advice());
+                }
+                if access.http.contains(&id) {
                     let (provider, service) = self.command_http_provider(owner, source, &id)
                         .await.map_err(route_error)?;
                     (address, provider, service.protocol().to_owned())

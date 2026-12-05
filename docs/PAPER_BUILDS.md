@@ -1000,7 +1000,10 @@ default native compilation and cloud export wait for actual owned completion.
 Positive caller deadlines reach native workers without an upper clamp; toolchain
 version probes retain their separate diagnostic policy. Desktop compilation
 checks connection, Stop and worker ownership; Research maintains its subscriber
-while awaiting the task. Overleaf build calls no longer create a private deadline.
+while awaiting the task. Overleaf build calls no longer create a private deadline,
+and the private `command_control_v1` `paper_build` client now waits for the actual
+build reply instead of applying the two-second acknowledgement timeout; a caller
+deadline is honored without an upper clamp.
 MCP document calls may omit a deadline or request a positive one above 300
 seconds, retaining configured server policy, cancellation and no ambiguous-call
 replay. Artifact chunk-transfer and lease lifecycles remain independent.

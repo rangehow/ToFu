@@ -243,6 +243,7 @@ async fn schedule_build(
         .await
         .map_err(|_| paper_task_storage_problem(method, path, request_id))?;
     let store = routes.store_arc();
+    let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
     let local = matches!(&execution, BuildExecution::Local(_)).then(|| {
         routes.local_paper_builds.register(owner, &task_id, expires_at_ms)
@@ -280,6 +281,7 @@ async fn schedule_build(
         }) {
             eprintln!("Paper build task {task} could not settle: {}", error.code);
         }
+        settlements.notify_one();
     });
     if let Err(error) = worker {
         let store = routes.store_arc();

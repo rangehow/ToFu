@@ -7,6 +7,23 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 fn sqlite_request_inspector_reads_populated_conversation_wire() {
     let root = scratch("sqlite-conversation-wire");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    sidecar.seed(
+        "task_results.checkpoint",
+        json!({
+            "key":"foreign-wire-task","expected_version":0,
+            "value":{"user_id":2,"task_id":"foreign-wire-task","status":"completed"},
+        }),
+        "foreign-wire-task-result",
+    );
+    sidecar.seed(
+        "event.append",
+        json!({
+            "user_id":2,"task_id":"foreign-wire-task","sequence":1,
+            "event":{"type":"messages_snapshot","roundNum":1,"kind":"request",
+                     "messages":[{"role":"user","content":"Foreign request"}]},
+        }),
+        "foreign-wire-snapshot",
+    );
     verify(
         root,
         json!({
@@ -148,6 +165,38 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
             server.address,
             &format!("/api/v4/tasks/{TASK}%23agent%3Aabsent/requests/1"),
         ),
+        404,
+    );
+    seed(
+        "task_results.checkpoint",
+        json!({
+            "key":"standalone-wire-task","expected_version":0,
+            "value":{"user_id":1,"task_id":"standalone-wire-task","status":"completed"},
+        }),
+        "standalone-wire-task-result",
+    );
+    seed(
+        "event.append",
+        json!({
+            "user_id":1,"task_id":"standalone-wire-task","sequence":1,
+            "event":{"type":"messages_snapshot","roundNum":1,"kind":"request",
+                     "messages":[{"role":"user","content":"Standalone request"}]},
+        }),
+        "standalone-wire-snapshot",
+    );
+    let standalone = json_response(
+        &get(
+            server.address,
+            "/api/v4/tasks/standalone-wire-task/requests/1",
+        ),
+        200,
+    );
+    assert_eq!(
+        standalone["data"]["messages"][0]["content"],
+        "Standalone request"
+    );
+    json_response(
+        &get(server.address, "/api/v4/tasks/foreign-wire-task/requests/1"),
         404,
     );
     let head = request(

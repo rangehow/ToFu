@@ -66,7 +66,7 @@ use super::session::{
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
-    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt,
+    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt_with_project_grant,
     verify_worker_claim_state, worker_cancellation_requested, CheckpointArchive, PreparedTurnEvent,
     SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
     StorageV2DurableStore, WorkerClaim,
@@ -2412,13 +2412,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     // Commit durable worker entry before any model/tool effect.
     let worker_process = current_worker_process();
-    let started = match start_attempt(
+    let started = match start_attempt_with_project_grant(
         &ctx.client,
         ctx.owner_user_id,
         attempt_id,
         task_id,
         &claim,
         worker_process,
+        attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,

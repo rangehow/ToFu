@@ -326,8 +326,23 @@ tofu://home/workspace/<resource>/<relative>
 - **Alternatives considered.** Physical addresses expose placement and become
   stale after cutover. Mounting all roots makes the file namespace and access
   lifecycle depend on operating system mounts. The logical address gives the
-  existing chat tools a portable directory and file target. Edits and commands
-  still use their current project execution paths.
+  existing chat tools a portable directory and file target.
+
+Ordinary `write_file`, `edit_file` and `multi_edit` also accept a logical
+file address when its binding is backed by Home storage. Home resolves the
+binding under the same lease used for migration, checks the live
+`workspace.write` path grant and requires a read-write binding and root.
+Exact text edits also require `workspace.read`.
+Registered writes may create a file in an existing directory, replace it
+or append to it. An edit can apply several exact text replacements to one
+file in a single call. All anchors must match before publication. Home
+serializes registered changes in the target directory, rechecks the file
+before atomic publication and refuses symlinks. An unconfirmed write is
+reported as an unknown effect for the conversation to reconcile by reading
+the file. A binding uses one empty lease file shared by writes and
+migrations. Paired and SSH routes currently provide browsing and reading for
+ordinary chat. Their file updates need a receipt that survives a disconnect
+and fences migration until the write settles.
 
 ## SSH adapter & agentless discovery
 

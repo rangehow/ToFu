@@ -477,13 +477,13 @@ async fn handle_ledger(
 fn bind_sqlite_billing_read(
     routes: &NativeRoutes,
     owner: i64,
-    access: tofu_contracts::billing_read::BillingReadAccess,
+    access: tofu_contracts::account_read::AccountReadAccess,
     payload: &mut Map<String, Value>,
 ) {
     if routes.store.bound_sqlite_owner().is_some() {
-        use tofu_contracts::billing_read::{BillingReadScope, SCOPE_FIELD};
-        let scope = BillingReadScope { owner_user_id: owner as u64, access };
-        payload.insert(SCOPE_FIELD.into(), json!(scope));
+        use tofu_contracts::account_read::{AccountReadScope, BILLING_SCOPE_FIELD};
+        let scope = AccountReadScope { owner_user_id: owner as u64, access };
+        payload.insert(BILLING_SCOPE_FIELD.into(), json!(scope));
     }
 }
 
@@ -496,7 +496,7 @@ async fn handle_redeem_codes(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    use tofu_contracts::billing_read::{BillingReadAccess, REDEEM_CODE_LIST};
+    use tofu_contracts::account_read::{AccountReadAccess, REDEEM_CODE_LIST};
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
@@ -531,7 +531,7 @@ async fn handle_redeem_codes(
     payload.insert("limit".to_owned(), Value::from(limit));
     payload.insert("offset".to_owned(), Value::from(offset));
 
-    bind_sqlite_billing_read(routes, owner, BillingReadAccess::Admin, &mut payload);
+    bind_sqlite_billing_read(routes, owner, AccountReadAccess::Admin, &mut payload);
     let raw = match routes.query(REDEEM_CODE_LIST, payload).await {
         Ok(value) => value,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -599,7 +599,7 @@ async fn handle_payments(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    use tofu_contracts::billing_read::{BillingReadAccess, PAYMENT_LIST};
+    use tofu_contracts::account_read::{AccountReadAccess, PAYMENT_LIST};
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
@@ -609,9 +609,9 @@ async fn handle_payments(
         Err(resp) => return *resp,
     };
     let access = if query_param(query, "user_id").is_some_and(|id| !id.trim().is_empty()) {
-        BillingReadAccess::Admin
+        AccountReadAccess::Admin
     } else {
-        BillingReadAccess::OwnAccount
+        AccountReadAccess::OwnAccount
     };
     let Ok((limit, offset)) = parse_limit_offset(query, 50, 500) else {
         return v4_bad_request(method, "limit/offset must be integers", path, request_id);

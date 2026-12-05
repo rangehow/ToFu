@@ -14,9 +14,10 @@ use tofu_resource_fabric::{
     inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
     workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
 };
+use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Pass returned file addresses directly to read_files.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Pass file addresses to read_files, or to write_file and edit_file for a writable Home workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -57,6 +58,59 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
+    pub(super) fn mutate_workspace_file(
+        &self,
+        request: WorkspaceMutationRequest,
+        cancel: &super::super::cancel::CancelToken,
+    ) -> ToolRun {
+        #[cfg(target_os = "linux")]
+        {
+            use std::net::Shutdown;
+            use tofu_resource_fabric::network::relay_socket;
+
+            let Some(endpoint) = self.web_config.home_resources.as_ref() else {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "This conversation cannot modify registered workspaces.".into(),
+                };
+            };
+            let Ok(stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "The Home resource connection is unavailable.".into(),
+                };
+            };
+            let cancel_stream = match stream.try_clone() {
+                Ok(stream) => stream,
+                Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+            };
+            let _guard = cancel.on_cancel(move || {
+                let _ = cancel_stream.shutdown(Shutdown::Both);
+            });
+            if cancel.is_cancelled() {
+                return ToolRun::Cancelled { entered: false };
+            }
+            match relay_socket::request_workspace_mutation(stream, endpoint.owner, &request) {
+                Ok(Ok(output)) => ToolRun::Finished { output, is_error: false },
+                Ok(Err(error)) => ToolRun::Finished {
+                    output: format!("Error modifying {}: {error}", request.uri),
+                    is_error: true,
+                },
+                Err(_) => ToolRun::LostAfterEntry {
+                    detail: format!(
+                        "Home did not confirm the modification of {}. Read the file before retrying.",
+                        request.uri,
+                    ),
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (request, cancel);
+            ToolRun::RefusedBeforeEntry {
+                reason: "Registered workspace modifications require a Linux Home.".into(),
+            }
+        }
+    }
+
     pub(super) fn read_workspace_file(
         &self,
         uri: &str,

@@ -2083,6 +2083,8 @@ async fn list_workspace_paths(
 
 #[cfg(unix)]
 async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::SshAccess>) {
+    #[cfg(target_os = "linux")]
+    let home_target = ssh.is_none();
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("source");
     let target = scratch.path().join("target");
@@ -2177,6 +2179,59 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         let prefix = result.unwrap();
         assert_eq!(prefix.total_bytes, 3);
         assert_eq!(prefix.bytes, [0, 0x80]);
+
+        if home_target {
+            use rustix::fs::{flock, FlockOperation};
+            use tofu_resource_fabric::workspace_mutation::{
+                FileMutation, TextEdit, WorkspaceMutationRequest,
+            };
+            let uri = "tofu://workspace/project/files/notes.txt";
+            let mutate = |operation| {
+                let dir = data.clone();
+                tokio::task::spawn_blocking(move || {
+                    let socket = relay_socket::connect(&dir, std::time::Duration::from_secs(15)).unwrap();
+                    relay_socket::request_workspace_mutation(socket, 1, &WorkspaceMutationRequest {
+                        uri: uri.into(),
+                        operation,
+                    }).unwrap()
+                })
+            };
+            let large_text = "alpha".repeat(16 * 1024);
+            let write = || FileMutation::Write {
+                content: large_text.clone(), append: false, overwrite: false,
+            };
+            let exclusive = std::fs::File::open(lease.path()).unwrap();
+            flock(&exclusive, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(mutate(write()).await.unwrap().unwrap_err().contains("migration in progress"));
+            drop(exclusive);
+            assert!(!target.join("notes.txt").exists());
+
+            let approved = store.records.lock().unwrap()[&config_key].0.clone();
+            {
+                let mut records = store.records.lock().unwrap();
+                let (settings, _) = records.get_mut(&config_key).unwrap();
+                settings["grants"][1]["capabilities"] = json!(["workspace.read", "workspace.search"]);
+            }
+            assert!(mutate(write()).await.unwrap().unwrap_err().contains("workspace.write"));
+            {
+                let mut records = store.records.lock().unwrap();
+                let (settings, _) = records.get_mut(&config_key).unwrap();
+                *settings = approved.clone();
+                settings["workspaces"][0]["bindings"][0]["mode"] = json!("read_only");
+            }
+            assert!(mutate(write()).await.unwrap().unwrap_err().contains("read-only"));
+            store.records.lock().unwrap().get_mut(&config_key).unwrap().0 = approved;
+            assert!(!target.join("notes.txt").exists());
+
+            assert_eq!(mutate(write()).await.unwrap().unwrap(), format!("wrote {} bytes to {uri}", large_text.len()));
+            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), large_text);
+            assert!(!source.join("notes.txt").exists());
+            mutate(FileMutation::Edit { edits: vec![TextEdit {
+                target: "alpha".into(), replacement: "beta".into(), replace_all: true,
+            }]}).await.unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "beta".repeat(16 * 1024));
+            std::fs::remove_file(target.join("notes.txt")).unwrap();
+        }
     }
 
     let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,

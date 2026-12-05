@@ -449,7 +449,8 @@ impl Server {
                     health["ownerScopedConversationAttemptRoundReceipts"] = json!(1);
                     health["ownerScopedConversationAttemptTimingList"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
-                    health[tofu_contracts::billing_read::HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health["ownerScopedDesktopPairing"] = json!(1);
@@ -525,17 +526,29 @@ impl Server {
         let Value::Object(payload) = &payload_value else {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
-        use tofu_contracts::billing_read::{BillingReadAccess, BillingReadScope, PAYMENT_LIST, SCOPE_FIELD};
-        let billing_read = payload.get(SCOPE_FIELD)
-            .map(|scope| serde_json::from_value::<BillingReadScope>(scope.clone()))
+        use tofu_contracts::account_read::{
+            AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD,
+            BILLING_SCOPE_FIELD, PAYMENT_LIST,
+        };
+        let (scope_field, other_field) = if operation == ADMIN_USER_GET {
+            (ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD)
+        } else {
+            (BILLING_SCOPE_FIELD, ADMIN_USER_SCOPE_FIELD)
+        };
+        let read_scope_error = || StorageError::new("database_forbidden", "Invalid native account read scope");
+        if payload.contains_key(other_field) {
+            return Err(read_scope_error());
+        }
+        let account_read = payload.get(scope_field)
+            .map(|scope| serde_json::from_value::<AccountReadScope>(scope.clone()))
             .transpose()
-            .map_err(|_| StorageError::new("database_forbidden", "Invalid native billing read scope"))?;
-        if billing_read.is_some_and(|scope| {
+            .map_err(|_| read_scope_error())?;
+        if account_read.is_some_and(|scope| {
             self.backend.backend_name() != "sqlite" || kind != "query" || !scope.permits(&operation)
         }) {
-            return Err(StorageError::new("database_forbidden", "Invalid native billing read scope"));
+            return Err(read_scope_error());
         }
-        let billing_payment_account = if billing_read.is_some() && operation == PAYMENT_LIST {
+        let billing_payment_account = if account_read.is_some() && operation == PAYMENT_LIST {
             Some(payload.get("user_id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| StorageError::new("database_forbidden", "Billing payment requires an account"))?)
         } else {
@@ -573,8 +586,8 @@ impl Server {
             if compaction {
                 crate::native_manual_compaction::authorize(session, &operation, payload)?;
             }
-            if let (Some(scope), Some(account)) = (billing_read, billing_payment_account) {
-                if matches!(scope.access, BillingReadAccess::OwnAccount) {
+            if let (Some(scope), Some(account)) = (account_read, billing_payment_account) {
+                if matches!(scope.access, AccountReadAccess::OwnAccount) {
                     crate::ops::identity::require_wallet_owner(session, account, scope.owner_user_id as i64)?;
                 }
             }

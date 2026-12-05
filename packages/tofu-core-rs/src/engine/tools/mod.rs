@@ -595,21 +595,12 @@ impl ProductionToolPort {
                         });
                     ToolRun::Finished { output, is_error }
                 }
-                "write_file" => {
-                    let (output, is_error) =
-                        fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args);
-                    ToolRun::Finished { output, is_error }
-                }
-                "edit_file" => {
-                    let (output, is_error) =
-                        fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args);
-                    ToolRun::Finished { output, is_error }
-                }
-                "multi_edit" => {
-                    let (output, is_error) =
-                        fs_ops::tool_multi_edit(&self.workspace, &self.file_mutex, &args);
-                    ToolRun::Finished { output, is_error }
-                }
+                "write_file" => fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    self.mutate_workspace_file(request, cancel)
+                }),
+                "edit_file" | "multi_edit" => fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    self.mutate_workspace_file(request, cancel)
+                }),
                 "delete_file" => {
                     let (output, is_error) =
                         fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, &args);
@@ -1111,6 +1102,69 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn ordinary_mutations_use_registered_addresses_and_preserve_unknown_effects() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::socket_address,
+            workspace_mutation::{FileMutation, WorkspaceMutationRequest},
+        };
+
+        let root = temp_workspace("registered-mutation");
+        let uri = "tofu://workspace/project/docs/notes.txt";
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        let cancel = CancelToken::new();
+        let run = |port: &ProductionToolPort, name: &str, args: Value| port.run(
+            &ToolCall { id: name.into(), name: name.into(), arguments: args.to_string() },
+            &cancel,
+        );
+        let write = json!({"path": uri, "content": "hello", "overwrite": false});
+        assert!(matches!(run(&port, "write_file", write.clone()), ToolRun::RefusedBeforeEntry { .. }));
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        assert!(matches!(run(&port, "multi_edit", json!({
+            "path": uri,
+            "edits": [
+                {"target": "hello", "replacement": "first"},
+                {"path": "local.txt", "target": "hello", "replacement": "second"}
+            ],
+        })), ToolRun::RefusedBeforeEntry { .. }));
+
+        let peer = thread::spawn(move || {
+            let receive = || {
+                let (mut connection, _) = relay.accept().unwrap();
+                connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 10];
+                connection.read_exact(&mut header).unwrap();
+                assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+                assert_eq!(&header[8..], &[0, 0]);
+                let mut bytes = Vec::new();
+                connection.read_to_end(&mut bytes).unwrap();
+                let request: WorkspaceMutationRequest = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(request.uri, uri);
+                (connection, request.operation)
+            };
+            let (mut connection, write) = receive();
+            assert!(matches!(write, FileMutation::Write { content, append: false, overwrite: false } if content == "hello"));
+            connection.write_all(b"\x00wrote 5 bytes").unwrap();
+            drop(connection);
+            let (_connection, edit) = receive();
+            assert!(matches!(edit, FileMutation::Edit { edits }
+                if edits.len() == 1 && edits[0].target == "hello" && edits[0].replacement == "world"));
+            // Lose the receipt after the peer has read the entire mutation.
+        });
+        assert_eq!(run(&port, "write_file", write), ToolRun::Finished {
+            output: "wrote 5 bytes".into(), is_error: false,
+        });
+        assert!(matches!(run(&port, "edit_file", json!({
+            "path": uri, "anchor": "hello", "content": "world",
+        })), ToolRun::LostAfterEntry { detail } if detail.contains("Read the file before retrying")));
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn list_files_returns_workspace_addresses_ready_for_read_files() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
@@ -1254,8 +1308,8 @@ mod tests {
                         "target": format!("{k}:0"),
                         "replacement": format!("{k}:1"),
                     });
-                    let (msg, is_err) = fs_ops::tool_edit_file(&ws_c, &m_c, &args);
-                    assert!(!is_err, "edit {k} failed: {msg}");
+                    let result = fs_ops::tool_edit_file(&ws_c, &m_c, &args, |_| unreachable!());
+                    assert!(matches!(result, ToolRun::Finished { is_error: false, .. }), "edit {k} failed: {result:?}");
                 })
             })
             .collect();

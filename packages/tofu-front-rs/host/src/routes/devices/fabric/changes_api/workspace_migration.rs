@@ -3,6 +3,7 @@
 
 mod transport;
 use transport::MoveIo;
+use super::super::workspace_lease;
 
 use super::{
     build_inventory, integrity_err, load_config, read_change, response, write_change,
@@ -11,9 +12,8 @@ use super::{
 use crate::routes::{now_millis, v4_bad_request, v4_problem_with_code, v4_storage_problem};
 use crate::{auth::AuthContext, BoxBody};
 use http::{Response, StatusCode};
-use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
+use rustix::fs::FlockOperation;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::{io, os::fd::OwnedFd, path::Path, sync::Arc};
 use tofu_resource_fabric::{
     changes::{ChangeIntent, ChangeRecord, Settlement, WorkspaceMigration},
@@ -54,7 +54,7 @@ pub(super) async fn confirm(
             method,
             StatusCode::CONFLICT,
             "resource_migration_in_progress",
-            "This workspace binding has a migration in progress.",
+            "This workspace binding has a migration or file modification in progress.",
             path,
             request_id,
         ),
@@ -95,31 +95,13 @@ fn active(settlement: &Settlement) -> Option<&WorkspaceMove> {
 }
 
 fn lease(directory: &Path, owner: u64, placement: &WorkspaceMove) -> Result<OwnedFd, Failure> {
-    let directory = directory.join("resource-workspace-leases");
-    let lease_name = format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "{owner}:{}:{}",
-            placement.workspace, placement.before.alias
-        ),)
-    );
-    let acquire = || -> io::Result<_> {
-        std::fs::create_dir_all(&directory)?;
-        let directory = open(
-            &directory,
-            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let file = openat(
-            &directory,
-            lease_name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
-        Ok(file)
-    };
-    match acquire() {
+    match workspace_lease::acquire(
+        directory,
+        owner,
+        &placement.workspace,
+        &placement.before.alias,
+        FlockOperation::NonBlockingLockExclusive,
+    ) {
         Ok(lease) => Ok(lease),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(Failure::LeaseHeld),
         Err(error) => Err(Failure::CopyUnavailable(format!(

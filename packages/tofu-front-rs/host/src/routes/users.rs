@@ -141,7 +141,7 @@ pub(crate) async fn handle(
                 Some(handle_list_users(routes, method, query, headers, principal, request_id).await)
             }
             Method::POST => {
-                Some(handle_admin_create_user(routes, method, headers, body, request_id).await)
+                Some(handle_admin_create_user(routes, method, headers, body, principal, request_id).await)
             }
             _ => None,
         };
@@ -1289,6 +1289,7 @@ async fn create_tenant_user_record(
     password: &str,
     display_name: &str,
     role: &str,
+    actor: Option<AccountPatchActor>,
 ) -> Result<Value, Result<String, RouteStorageError>> {
     if !valid_email(email) {
         return Err(Ok(format!(
@@ -1340,7 +1341,11 @@ async fn create_tenant_user_record(
         Value::String(display_name.to_owned()),
     );
     payload.insert("role".to_owned(), Value::String(role.to_owned()));
-    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+    if let Some(actor) = actor {
+        payload.insert("actor".to_owned(), json!(actor));
+    } else {
+        payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+    }
     payload.insert("created_at".to_owned(), Value::from(created_at));
 
     match routes
@@ -1364,9 +1369,28 @@ async fn handle_admin_create_user(
     method: &Method,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let instance = "/api/v4/users";
+    let actor = if routes.store.bound_sqlite_owner().is_some() {
+        let Some(actor) = principal else {
+            return v4_unauthorized(method, instance, request_id);
+        };
+        let Some(owner) = require_owner_id(principal) else {
+            return v4_unauthorized(method, instance, request_id);
+        };
+        if actor.via_open_mode || actor.tenant_id.is_some() {
+            return v4_forbidden(method, "Account creation requires an administrator in the supported tenant", instance, request_id);
+        }
+        Some(AccountPatchActor::Credential {
+            owner_user_id: owner as u64,
+            credential_id: actor.key_id.clone(),
+            tenant_id: String::new(),
+        })
+    } else {
+        None
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -1401,7 +1425,7 @@ async fn handle_admin_create_user(
             request_id,
         );
     }
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, &role).await
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, &role, actor).await
     {
         Ok(r) => r,
         Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),
@@ -1472,7 +1496,7 @@ async fn handle_signup(
         .filter(|r| USER_ROLES.contains(r))
         .unwrap_or("user");
 
-    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role).await
+    let row = match create_tenant_user_record(routes, &email, &password, &display_name, role, None).await
     {
         Ok(r) => r,
         Err(Ok(bad)) => return v4_bad_request(method, &bad, instance, request_id),

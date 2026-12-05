@@ -33,6 +33,24 @@ tofu sql-authority settle-source --db "$sqlite_test_copy" --json
 tofu sql-authority settle-source --db "$sqlite_test_copy" --json --execute
 ```
 
+Run the source admission check on the closed, checkpointed copy before any
+transfer:
+
+```bash
+tofu sql-authority preflight-import-source --db "$sqlite_test_copy" --json
+```
+
+This read-only check reports the source authority UUID, file length and SHA-256,
+schema version, and the native v29 plan's table/domain inventory. It requires the
+current SQL authority schema and directs owners of recognized older schemas to
+upgrade a disposable copy. It refuses unknown or missing tables, incompatible
+table shapes, populated tables without a recognized plan disposition, unsettled
+work and unmaterialized Turn projections. A nonempty WAL can contain committed
+data absent from the main file and stops preflight. An empty WAL or stale SHM
+does not participate in the file fingerprint and is left untouched. Eligibility
+here covers the offline source only. Namespace and row mapping, target parity,
+and migration approval remain separate requirements.
+
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 

@@ -111,13 +111,15 @@ chat (no judgment, violates low-disturbance norms and R3's decision).
 Verification: `test_report_tool_states_the_delivery_boundary` in
 `tests/project_mod/test_coordinator_reports.py` pins the tool text.
 
-Bound Coordinator replies use the ordinary native Attempt commands for Continue
-and Regenerate. Attempt creation checks the saved source owner, tenant, and
-Coordinator scope against the current binding in the same transaction that
+Bound Coordinator replies use the ordinary native Attempt commands for Continue,
+checkpoint rewind, and Regenerate. Attempt creation checks the saved source
+owner, tenant, and Coordinator scope against the current binding in the same transaction that
 queues the successor Worker. A binding revision change refuses the successor.
 Continue uses the existing checkpoint and retained tool receipts, with the
 checkpoint recovery tool policy. Regenerate starts from the original human
 input and can use the bound Coordinator report tool.
+Checkpoint rewind retains the confirmed tool rounds and records the discarded
+draft in the Turn's rollback history without sending it to the next model call.
 
 ## Interactive Coordinator and workers
 

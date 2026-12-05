@@ -35,7 +35,7 @@ pub(super) fn launch(
     )?
     .ok_or_else(|| conflict("Native Swarm caller is unavailable"))?;
     let attempt_config = attempt
-        .get("config")
+        .get("_config")
         .and_then(Value::as_object)
         .ok_or_else(|| conflict("Native Swarm caller has no frozen model"))?;
     if turn.get("laneId").and_then(Value::as_str) != Some("main")

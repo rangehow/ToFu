@@ -135,7 +135,23 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             assert_eq!(queue, json!([]));
             continue;
         }
-        let accepted = result.unwrap();
+        let accepted = match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                drop(call);
+                let mut uncommitted = database.begin(7, 11).unwrap();
+                let cause = crate::swarm::execute(
+                    &database,
+                    &mut uncommitted,
+                    &crate::swarm::Request {
+                        operation: "swarm.session.save".into(),
+                        payload: launch.as_object().unwrap().clone(),
+                        now_ms: 2_000,
+                    },
+                );
+                panic!("native Swarm launch refused: {error:?} ({cause:?})");
+            }
+        };
         assert_eq!(accepted["admitted"], true);
         assert_eq!(accepted["job"]["taskKind"], WORKER_JOB_KIND);
         assert_eq!(accepted["job"]["status"], "queued");

@@ -1447,6 +1447,8 @@ sealing its archive through the existing teardown. Exact `run` and `agent`
 queries can still find the earlier result after replacement and restart.
 A replacement Worker does not repeat an already-entered model call. Terminal
 runs created before this archive write retain their current-session result.
+The SQLite mixed-outcome fixture retained 910 bytes of result bodies and 262
+bytes of archive keys across two members before database overhead.
 Dependencies between members, paid routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
@@ -1460,18 +1462,18 @@ representations; lifecycle times such as `created_at` remain seconds.
 
 `POST /api/v4/swarm/runs/<swarm_id>/agents/<agent_id>/stop` (scope
 `agents:swarm`) stops one running agent of the caller's live run and returns
-`{stopped: true, swarmId, agentId}`. The Rust resident signals the member's own cancellation token and its Worker
-settles `cancelled` through the same fenced terminal write. Siblings continue
-independently. A Stop accepted when a sibling has already exposed the member's
-durable start is carried into the member's local registration. `swarm_id` is the exact run identity
-`swarms[].swarm_id` from the background-activity snapshot below, never the
-reusable session key or a task alias, so a later run that reuses the key or
-the agent ID is unreachable from an older row. 404 `swarm_agent_not_found`:
-no live run owned by the caller with that ID lists the agent (another owner's
-run is indistinguishable from none). 409 `swarm_agent_not_running`: the agent
-has no live invocation to signal — it is pending, already settled, or starting
-or finishing an attempt; the detail names the status. Spec:
-`tests/swarm/test_swarm_agent_stop.py`.
+`{stopped: true, swarmId, agentId}`. The Rust resident signals the member's own
+cancellation token and its Worker settles `cancelled` through the fenced
+terminal write. Siblings continue independently. A Stop accepted when a sibling
+has already exposed the member's durable start is carried into the member's
+local registration. The background-activity snapshot publishes the exact run
+as `swarms[].swarm_id` and the reusable session key as `swarms[].swarm_key`.
+The Stop route requires the exact run ID. Another owner's run, a stale run,
+and a run outside the caller's tenant return 404 `swarm_agent_not_found`.
+A member in the current run without a running invocation returns 409
+`swarm_agent_not_running` with its status. The storage-backed HTTP tests in
+`packages/tofu-server/tests/support/swarm_dispatch.rs` exercise cancellation
+and the sibling's terminal result through SQLite and TofuDB.
 
 ### 2.19 Background-activity snapshot
 

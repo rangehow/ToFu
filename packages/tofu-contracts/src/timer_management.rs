@@ -225,6 +225,35 @@ pub fn recovery_projection(timer: &Value) -> Value {
 pub struct EvaluationAdmission {
     pub poll_count: i64,
     pub worker_claim: EvaluationClaim,
+    #[serde(default)]
+    pub payer: Option<ModelCheckPayer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCheckPayer {
+    pub wallet: String,
+    pub request_id: String,
+}
+
+impl ModelCheckPayer {
+    pub fn matches(&self, owner: u64, timer: &str, poll_count: i64) -> bool {
+        !self.wallet.is_empty()
+            && self.wallet.trim() == self.wallet
+            && self.wallet.chars().count() <= 256
+            && self.request_id == format!("timer-model-check:{owner}:{poll_count}:{timer}")
+    }
+}
+
+pub fn model_check_instruction(timer: &Value) -> Option<&str> {
+    if timer["condition_kind"] != "llm"
+        || ["condition_command", "condition_regex", "check_command"].iter().any(|key| {
+            !timer[*key].is_null() && timer[*key] != ""
+        })
+    {
+        return None;
+    }
+    timer["check_instruction"].as_str().filter(|text| !text.trim().is_empty())
 }
 
 #[derive(Clone, Debug, Deserialize)]

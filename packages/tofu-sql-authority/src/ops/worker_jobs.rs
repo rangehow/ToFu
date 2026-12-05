@@ -582,6 +582,7 @@ pub(crate) fn start_literal_timer_check(
     let admission = EvaluationAdmission {
         poll_count: request.poll_count,
         worker_claim: EvaluationClaim { worker_id: request.worker_id.clone(), fencing_token },
+        payer: None,
     };
     if !admit_timer_evaluation(session, owner, timer, &admission)? {
         return fail("database_conflict", "Timer evaluation was already admitted");
@@ -832,6 +833,7 @@ fn timer_evaluation_job(
     if job["taskKind"] != EVALUATION_JOB_KIND
         || job["payload"]["timerId"] != timer
         || job["payload"]["pollCount"] != admission.poll_count
+        || job["payload"]["payer"] != json!(&admission.payer)
         || job["cancelRequestedAtMs"] != 0
     {
         return fail("database_conflict", "Worker claim cannot evaluate this timer");

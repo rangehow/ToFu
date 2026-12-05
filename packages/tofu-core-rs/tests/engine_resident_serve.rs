@@ -4494,6 +4494,17 @@ impl ComposedHttp {
         body: Option<Value>,
         statuses: &[u16],
     ) -> Value {
+        self.request_receipt(method, path, auth_header, body, statuses).1
+    }
+
+    fn request_receipt(
+        &self,
+        method: &str,
+        path: &str,
+        auth_header: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> (u16, Value) {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
         let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
         let mut socket = TcpStream::connect(self.address).unwrap();
@@ -4504,13 +4515,11 @@ impl ComposedHttp {
         ).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
-        assert!(
-            statuses
-                .iter()
-                .any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
-            "{method} {path}: expected {statuses:?}, received {response}"
-        );
-        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        let status = statuses.iter().copied()
+            .find(|status| response.starts_with(&format!("HTTP/1.1 {status} ")))
+            .unwrap_or_else(|| panic!("{method} {path}: expected {statuses:?}, received {response}"));
+        let value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        (status, value)
     }
 }
 

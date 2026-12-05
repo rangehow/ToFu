@@ -27,6 +27,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 mod client_task;
+mod direct_chat_billing;
 pub(crate) mod task_journal;
 use task_journal::{SqliteChatMode, TaskJournal};
 
@@ -244,6 +245,9 @@ pub(crate) fn build_upstream_chat_request(
     body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
     body.insert("messages".to_owned(), Value::Array(final_msgs));
     body.insert("stream".to_owned(), Value::Bool(stream));
+    if stream && target.paid_chat.is_some() {
+        body.insert("stream_options".to_owned(), json!({"include_usage": true}));
+    }
     if let Some(t) = temperature {
         body.insert("temperature".to_owned(), Value::from(t));
     }
@@ -264,7 +268,7 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
-fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
     let raw = serde_json::from_slice::<Value>(body)
         .ok()
         .filter(Value::is_object)
@@ -850,7 +854,7 @@ async fn handle_chat_stream_direct(
     let requested_model = obj.get("model").and_then(Value::as_str);
     let preferred_provider = obj.get("provider_id").and_then(Value::as_str);
     let temperature = obj.get("temperature").and_then(Value::as_f64);
-    let max_tokens = obj.get("max_tokens").and_then(Value::as_u64);
+    let mut max_tokens = obj.get("max_tokens").and_then(Value::as_u64);
     let system_prompt = obj.get("system").and_then(Value::as_str);
     let tools = obj.get("tools");
     let tenant = tenant_id_str(Some(ctx));
@@ -860,10 +864,17 @@ async fn handle_chat_stream_direct(
         Err(message) => return v4_bad_request(method, message, path, request_id),
     };
     let resolved = if let Some(selection) = structured.as_ref() {
-        super::http_client::resolve_owner_free_local_chat_selection(
+        let free = super::http_client::resolve_owner_free_local_chat_selection(
             routes, owner_id, &tenant, selection,
         )
-        .await
+        .await;
+        if free.is_err() && direct_chat_billing::enabled(routes, ctx) {
+            super::http_client::resolve_owner_paid_local_chat_selection(
+                routes, owner_id, &tenant, selection,
+            ).await
+        } else {
+            free
+        }
     } else {
         resolve_owner_provider_target(
             routes,
@@ -878,6 +889,23 @@ async fn handle_chat_stream_direct(
     let target = match resolved {
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
+    };
+    let prepared_admission = if let Some(offer) = &target.paid_chat {
+        let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
+        if output == 0 {
+            return v4_bad_request(method, "max_tokens must be positive", path, request_id);
+        }
+        max_tokens = Some(output);
+        match direct_chat_billing::prepare(
+            routes, ctx, owner_id, &tenant, &target, offer, output, headers, request_id,
+        ) {
+            Ok(prepared) => Some(prepared),
+            Err(failure) => return super::v4_problem(
+                method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
+            ),
+        }
+    } else {
+        None
     };
 
     let (upstream_url, upstream_headers, upstream_body) = build_upstream_chat_request(
@@ -897,7 +925,29 @@ async fn handle_chat_stream_direct(
     let protocol = target.protocol.clone();
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let (admission_task, admission_receipt) = if let Some(prepared) = prepared_admission {
+        let (admitted, receipt) = tokio::sync::oneshot::channel();
+        (Some((prepared, admitted)), Some(receipt))
+    } else {
+        (None, None)
+    };
     tokio::spawn(async move {
+        // The provider exchange and settlement share one owning task, including
+        // when the HTTP caller disconnects during wallet admission.
+        let settlement = if let Some((prepared, admitted)) = admission_task {
+            match prepared.admit().await {
+                Ok(settlement) => {
+                    let _ = admitted.send(Ok(()));
+                    Some(settlement)
+                }
+                Err(error) => {
+                    let _ = admitted.send(Err(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
         let fut = tokio::spawn(async move {
             stream_post_lines(
@@ -911,7 +961,11 @@ async fn handle_chat_stream_direct(
         });
         let mut terminal_chunk = None;
         let mut anthropic_stopped = false;
+        let mut paid_usage = direct_chat_billing::StreamUsage::default();
         while let Some(line) = line_rx.recv().await {
+            if settlement.is_some() {
+                paid_usage.observe(&line);
+            }
             if protocol == "anthropic" {
                 anthropic_stopped |= line
                     .trim()
@@ -928,20 +982,39 @@ async fn handle_chat_stream_direct(
             ) {
                 if chunk.finish_reason.is_some() {
                     terminal_chunk = Some(chunk);
-                } else if tx.send(Bytes::from(chunk.frame)).await.is_err() {
+                } else if tx.send(Bytes::from(chunk.frame)).await.is_err() && settlement.is_none() {
                     break;
                 }
             }
         }
         drop(line_rx);
-        if let Some(failure) = provider_stream_failure(fut.await, anthropic_stopped || terminal_chunk.is_some()) {
-            let _ = tx.send(sse_task_error(&failure)).await;
-        } else if let Some(chunk) = terminal_chunk {
+        let failure = provider_stream_failure(fut.await, anthropic_stopped || terminal_chunk.is_some());
+        if let Some(failure) = failure.as_ref() {
+            let _ = tx.send(sse_task_error(failure)).await;
+        }
+        let paid_ok = if let Some(settlement) = settlement {
+            if let Err(error) = paid_usage.finish(settlement, failure.is_none()).await {
+                let _ = tx.send(direct_chat_billing::error_event(&error)).await;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if let Some(chunk) = terminal_chunk.filter(|_| failure.is_none() && paid_ok) {
             let _ = tx.send(Bytes::from(chunk.frame)).await;
         }
         let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
     });
 
+    if let Some(receipt) = admission_receipt {
+        if let Err(failure) = receipt.await.unwrap_or_else(|_| Err(direct_chat_billing::unavailable())) {
+            return super::v4_problem(
+                method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
+            );
+        }
+    }
     sse_channel_response(rx, request_id, &[])
 }
 

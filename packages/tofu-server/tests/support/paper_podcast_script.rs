@@ -14,6 +14,7 @@ const LOOKUP: &str = "/api/v4/paper/podcast/lookup";
 enum Case {
     Publish,
     Stop,
+    Audio,
 }
 
 #[test]
@@ -24,6 +25,11 @@ fn paper_podcast_script_persists_through_sqlite() {
 #[test]
 fn paper_podcast_stop_cancels_owned_provider_through_sqlite() {
     check_sqlite(Case::Stop);
+}
+
+#[test]
+fn paper_podcast_audio_persists_through_sqlite() {
+    check_sqlite(Case::Audio);
 }
 
 fn check_sqlite(case: Case) {
@@ -49,6 +55,11 @@ fn paper_podcast_script_persists_through_tofu_db() {
 #[test]
 fn paper_podcast_stop_cancels_owned_provider_through_tofu_db() {
     check_tofu_db(Case::Stop);
+}
+
+#[test]
+fn paper_podcast_audio_persists_through_tofu_db() {
+    check_tofu_db(Case::Audio);
 }
 
 fn check_tofu_db(case: Case) {
@@ -108,6 +119,29 @@ fn check(
             json!({"input":0,"output":0,"currency":"USD"}),
         ),
     ]));
+    let speech = (case == Case::Audio).then(|| {
+        let (address, requests) = speech_provider();
+        let speech_catalog = json!({
+            "models":[{"creator_id":"local","model_id":"fixture-speech","display_name":"Speech fixture","capabilities":["tts"],"context_window":8192}],
+            "providers":[{"provider_id":"speech","name":"Local speech","scope":"local"}],
+            "provider_accesses":[{"provider_access_id":"speech","provider_id":"speech","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"speech","provider_access_id":"speech","base_url":format!("http://{address}"),
+                "protocol":"openai","priority":1,"enabled":true}],
+            "credentials":[{"credential_id":"speech","provider_access_id":"speech","kind":"local_identity","enabled":true,
+                "secret_reference":"","authorization":{"connection_ids":["speech"],"models":[{"creator_id":"local","model_id":"fixture-speech"}]},"quota_policy":{}}],
+            "offerings":[{"offering_id":"speech","provider_access_id":"speech","identity_state":"confirmed",
+                "model":{"creator_id":"local","model_id":"fixture-speech"},"capabilities":["tts"],
+                "context_window":8192,"enabled":true,"stale":false,"priority":1,
+                "actual_pricing":{"input":0,"output":0,"currency":"USD"}}],
+            "deployments":[{"deployment_id":"speech","offering_id":"speech","connection_id":"speech",
+                "wire_model_id":"fixture-speech-wire","priority":1,"max_output_tokens":256,
+                "identity_confidence":"high","probe_status":"passed"}],
+        });
+        for (table, rows) in speech_catalog.as_object().unwrap() {
+            catalog["document"][table].as_array_mut().unwrap().extend(rows.as_array().unwrap().iter().cloned());
+        }
+        requests
+    });
     seed(
         "model_routing.commit",
         catalog.clone(),
@@ -185,7 +219,7 @@ fn check(
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("tts.json"),
-        json!({"default_voice":"cedar custom"}).to_string(),
+        json!({"default_voice":"cedar custom","max_input_chars":2000}).to_string(),
     )
     .unwrap();
     let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
@@ -286,31 +320,24 @@ fn check(
         json_response(&stop(id), 409);
         release.send(()).unwrap();
     }
-    let terminal = (0..100)
-        .find_map(|_| {
-            let value = json_response(
-                &get(
-                    server.address,
-                    &format!("/api/v4/paper/podcast/poll?task_id={id}"),
-                ),
-                200,
-            );
-            if value["data"]["status"] == "running" {
-                thread::sleep(Duration::from_millis(25));
-                None
-            } else {
-                Some(value["data"].clone())
-            }
-        })
-        .expect("Podcast task should settle");
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    let terminal = loop {
+        let value = poll();
+        if value["data"]["status"] != "running" {
+            break value["data"].clone();
+        }
+        assert!(Instant::now() < deadline, "Podcast still running: {value}");
+        thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(terminal["status"], "done", "{terminal}");
     json_response(&stop(id), 409);
     drop(server);
     let cold = start_server_at_connection(root, connection, |_, _| {});
     let reopened = post(&cold, LOOKUP, HASH);
     assert_eq!(
-        reopened["scriptOnly"], true,
-        "Cold lookup dropped the script: {reopened}"
+        reopened["scriptOnly"],
+        case != Case::Audio,
+        "Cold lookup mismatch: {reopened}"
     );
     assert_eq!(reopened["script"], terminal["script"]);
     let transcript = json_response(
@@ -324,8 +351,12 @@ fn check(
     assert_eq!(transcript["data"]["meta"], terminal["meta"]);
 
     assert_eq!(reopened["script"]["title"], "The violet lattice");
-    assert_eq!(reopened["audioUrl"], "");
-    assert_eq!(terminal["scriptOnly"], true);
+    assert_eq!(terminal["scriptOnly"], case != Case::Audio);
+    if let Some(speech) = speech {
+        verify_audio(&cold, &reopened, &terminal, speech);
+    } else {
+        assert_eq!(reopened["audioUrl"], "");
+    }
     assert!(
         request["messages"].to_string().contains(SOURCE),
         "{request}"
@@ -338,7 +369,9 @@ fn check(
     assert_eq!(post(&cold, START, FOREIGN)["report_required"], true);
     catalog["expected_revision"] = json!(1);
     catalog["document"]["revision"] = json!(2);
-    catalog["document"]["offerings"][0]["actual_pricing"] = json!({"output":0,"currency":"USD"});
+    let unpriced = if case == Case::Audio { 1 } else { 0 };
+    catalog["document"]["offerings"][unpriced]["actual_pricing"] =
+        json!({"output":0,"currency":"USD"});
     seed("model_routing.commit", catalog, "unpriced-podcast-writer");
     let refused = request_with_body(
         cold.address,
@@ -362,4 +395,110 @@ fn check(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+const WAV: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\x20\x00\x10\x00";
+
+fn speech_provider() -> (SocketAddr, mpsc::Receiver<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (send, received) = mpsc::channel();
+    thread::spawn(move || {
+        for index in 0..5_u8 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /audio/speech "), "{line}");
+            let mut size = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; size];
+            reader.read_exact(&mut request).unwrap();
+            send.send(serde_json::from_slice(&request).unwrap())
+                .unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", WAV.len()).unwrap();
+            let mut wav = WAV.to_vec();
+            wav[44] += index;
+            stream.write_all(&wav).unwrap();
+        }
+    });
+    (address, received)
+}
+
+fn verify_audio(
+    cold: &RunningServer,
+    reopened: &Value,
+    terminal: &Value,
+    speech: mpsc::Receiver<Value>,
+) {
+    assert_eq!(reopened["audioUrl"], terminal["audioUrl"]);
+    assert_eq!(reopened["durationSec"], terminal["durationSec"]);
+    assert_eq!(terminal["meta"]["timelineV1"]["basis"], "measured_pcm");
+    assert_eq!(
+        terminal["meta"]["timelineV1"]["segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(reopened["durationSec"].as_f64().unwrap() > 0.001);
+    let scripts = terminal["script"]["segments"].as_array().unwrap();
+    let requests = (0..5)
+        .map(|_| speech.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap())
+        .collect::<Vec<_>>();
+    for (request, script) in requests.iter().zip(scripts) {
+        assert_eq!(request["model"], "fixture-speech-wire");
+        assert_eq!(request["voice"], "cedar custom");
+        assert_eq!(request["input"], script["text"]);
+        assert_eq!(request["response_format"], "wav");
+    }
+    let audio = reopened["audioUrl"].as_str().unwrap();
+    assert!(audio.ends_with("/short/en/cedar%20custom"), "{audio}");
+    for (index, segment) in terminal["meta"]["timelineV1"]["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let frame = (segment["startSec"].as_f64().unwrap() * 8000.0).round() as usize;
+        let offset = 44 + frame * 2;
+        let end = offset + 3;
+        let mut socket = TcpStream::connect(cold.address).unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        write!(socket, "GET {audio} HTTP/1.1\r\nHost: test\r\nRange: bytes={offset}-{end}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        let headers = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 206 "),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(String::from_utf8_lossy(&response[..headers])
+            .to_ascii_lowercase()
+            .contains("content-type: audio/wav"));
+        assert_eq!(
+            &response[headers + 4..],
+            &[WAV[44] + index as u8, WAV[45], WAV[46], WAV[47]]
+        );
+    }
 }

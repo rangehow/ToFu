@@ -42,6 +42,7 @@ pub mod manager;
 pub mod native_execution;
 mod manual_compaction;
 mod direct_model_price;
+mod direct_chat_billing;
 mod timer_model_check;
 pub mod server;
 pub mod storage;

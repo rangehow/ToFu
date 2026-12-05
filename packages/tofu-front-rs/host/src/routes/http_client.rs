@@ -938,21 +938,38 @@ pub(crate) async fn stream_post_lines(
         let hdr_bytes = files.response_headers();
         let (status, _) = parse_curl_headers(&hdr_bytes);
         let exit_code = exit.ok().and_then(|s| s.code()).unwrap_or(-1);
-        if status == 0 {
-            if exit_code == 28 {
-                return Err(OutboundError::timeout("Upstream stream timed out"));
-            }
-            return Err(OutboundError::network(format!(
-                "Upstream stream failed (exit {exit_code})"
-            )));
-        }
-        Ok(status)
+        stream_curl_result(status, exit_code)
     })
     .await
     .map_err(|e| OutboundError::network(format!("Stream worker join failed: {e}")))?
 }
 
+fn stream_curl_result(status: u16, exit_code: i32) -> Result<u16, OutboundError> {
+    if exit_code == 28 {
+        return Err(OutboundError::timeout("Upstream stream timed out"));
+    }
+    if exit_code != 0 || status == 0 {
+        return Err(OutboundError::network(format!(
+            "Upstream stream failed (exit {exit_code})"
+        )));
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod stream_curl_tests {
+    #[test]
+    fn a_received_status_does_not_hide_transport_failure() {
+        assert!(super::stream_curl_result(200, 18).is_err());
+        assert!(super::stream_curl_result(200, 28).unwrap_err().timed_out);
+        assert_eq!(super::stream_curl_result(200, 0).unwrap(), 200);
+        assert_eq!(super::stream_curl_result(503, 0).unwrap(), 503);
+    }
+}
+
 mod canonical_chat;
+mod speech;
+pub(super) use speech::request_wav_speech;
 
 /// Resolved provider target for live LLM / image / audio / embedding calls.
 #[derive(Clone, Debug)]
@@ -964,6 +981,15 @@ pub(crate) struct ResolvedProviderTarget {
     pub(crate) protocol: String,
     pub(crate) api_key: String,
     pub(crate) extra_headers: Vec<(String, String)>,
+    pub(crate) paid_chat: Option<PaidChatRoute>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PaidChatRoute {
+    pub(crate) revision: u64,
+    pub(crate) offering: String,
+    pub(crate) deployment: String,
+    pub(crate) output_limit: u64,
 }
 
 fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -1051,6 +1077,18 @@ pub(super) async fn resolve_owner_free_local_chat_selection(
     ).await
 }
 
+pub(super) async fn resolve_owner_paid_local_chat_selection(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    structured: &tofu_model_routing::domain::NativeModelSelection,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, None, None, "chat",
+        OwnedRouteCatalog::Chat { structured: Some(structured), policy: canonical_chat::RoutePolicy::PaidLocal },
+    ).await
+}
+
 pub(super) async fn resolve_free_local_owner_chat_target(
     routes: &NativeRoutes,
     owner_user_id: i64,
@@ -1059,6 +1097,17 @@ pub(super) async fn resolve_free_local_owner_chat_target(
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
         routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
+    ).await
+}
+
+pub(super) async fn resolve_free_local_owner_speech_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, None, None, "tts",
+        OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
     ).await
 }
 
@@ -1099,7 +1148,7 @@ async fn resolve_provider_target(
     if let OwnedRouteCatalog::Chat { structured, policy } = catalog {
         if doc.contains_key("contract_version") {
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, policy,
+                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, policy, capability,
             ).await;
         }
         if policy != canonical_chat::RoutePolicy::Owned || structured.is_some() {
@@ -1294,5 +1343,6 @@ async fn resolve_provider_target(
         protocol,
         api_key,
         extra_headers,
+        paid_chat: None,
     })
 }

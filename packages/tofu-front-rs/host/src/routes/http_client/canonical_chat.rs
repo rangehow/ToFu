@@ -1,6 +1,6 @@
 //! Resolve the OpenAI-compatible chat front door through the owned route catalog.
 
-use super::{resolve_secret_plaintext, NativeRoutes, ResolvedProviderTarget};
+use super::{resolve_secret_plaintext, NativeRoutes, PaidChatRoute, ResolvedProviderTarget};
 use serde_json::Value;
 use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
 use tofu_model_routing::native_route::{
@@ -14,6 +14,7 @@ pub(super) enum RoutePolicy {
     Owned,
     FreeLocal,
     ExplicitZeroLocal,
+    PaidLocal,
 }
 
 pub(super) async fn resolve(
@@ -25,8 +26,10 @@ pub(super) async fn resolve(
     preferred_provider: Option<&str>,
     structured: Option<&NativeModelSelection>,
     policy: RoutePolicy,
+    capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
-    let free_local_only = policy != RoutePolicy::Owned;
+    let local_only = policy != RoutePolicy::Owned;
+    let free_only = matches!(policy, RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal);
     let model = requested_model
         .map(str::trim)
         .filter(|name| !name.is_empty());
@@ -37,15 +40,20 @@ pub(super) async fn resolve(
     let revision = row["revision"].as_i64().ok_or_else(unavailable)?;
     let authority =
         CompiledAuthority::from_normalized(row["document"].clone()).map_err(|_| unavailable())?;
+    let (capability, protocols): (&str, &[&str]) = if capability == "tts" {
+        ("tts", &["openai", "local"])
+    } else {
+        ("text", &["openai", "anthropic", "local"])
+    };
     let options = CompileOptions {
-        required_capabilities: vec!["text".into()],
-        required_protocols: ["openai", "anthropic", "local"]
-            .into_iter()
-            .map(str::to_owned)
+        required_capabilities: vec![capability.into()],
+        required_protocols: protocols
+            .iter()
+            .map(|protocol| (*protocol).to_owned())
             .collect(),
         required_context: 1,
-        max_input_price: free_local_only.then_some(0.0),
-        max_output_price: free_local_only.then_some(0.0),
+        max_input_price: free_only.then_some(0.0),
+        max_output_price: free_only.then_some(0.0),
         price_currency: "USD".into(),
         now: crate::routes::now_seconds(),
         ..CompileOptions::default()
@@ -55,7 +63,7 @@ pub(super) async fn resolve(
     } else {
         let choices = capability_routes_for_authority(
             &authority,
-            "text",
+            capability,
             &options.required_protocols,
             options.now,
         )
@@ -98,7 +106,7 @@ pub(super) async fn resolve(
         let candidates = compile_candidates(&authority, &selection, &options, None)
             .map_err(|_| unavailable())?;
         for candidate in candidates.candidates {
-            if free_local_only {
+            if free_only {
                 let price = &candidate.offering["actual_pricing"];
                 if price["currency"].as_str() != Some("USD")
                     || price["input"].as_f64() != Some(0.0)
@@ -108,12 +116,15 @@ pub(super) async fn resolve(
                 }
             }
             let candidate = candidate.to_json();
-            if policy == RoutePolicy::ExplicitZeroLocal
-                && tofu_contracts::direct_model_pricing::usd_rates(
+            if matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::PaidLocal) {
+                let Some(rates) = tofu_contracts::direct_model_pricing::usd_rates(
                     &candidate["offering"]["actual_pricing"],
-                ) != Some([0.0; 4])
-            {
-                continue;
+                ) else {
+                    continue;
+                };
+                if (rates == [0.0; 4]) != (policy == RoutePolicy::ExplicitZeroLocal) {
+                    continue;
+                }
             }
             let Ok(prepared) = native_route_prepare(
                 std::slice::from_ref(&candidate),
@@ -125,7 +136,7 @@ pub(super) async fn resolve(
             ) else {
                 continue;
             };
-            if free_local_only {
+            if local_only {
                 let host = prepared["base_url"]
                     .as_str()
                     .and_then(|base| url::Url::parse(base).ok());
@@ -138,10 +149,7 @@ pub(super) async fn resolve(
                             url::Host::Domain(host) => host == "localhost",
                         });
                 if !loopback
-                    || !matches!(
-                        prepared["protocol"].as_str(),
-                        Some("openai" | "local")
-                    )
+                    || !matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
                     || candidate["credential"]["kind"] != "local_identity"
                     || prepared["secret_reference"]
                         .as_str()
@@ -187,19 +195,36 @@ pub(super) async fn resolve(
 
             let metadata = &binding["metadata"];
             let private = &binding["private"];
-            if free_local_only
+            if local_only
                 && (metadata["local_inference"] != true || !private["oauth"].is_null())
             {
                 continue;
             }
             let protocol = metadata["protocol"].as_str().ok_or_else(unavailable)?;
+            let paid_chat = if policy == RoutePolicy::PaidLocal {
+                if protocol != "openai" {
+                    continue;
+                }
+                let Some(output_limit) = metadata["max_output_tokens"]
+                    .as_u64().filter(|limit| *limit > 0) else {
+                    continue;
+                };
+                Some(PaidChatRoute {
+                    revision: u64::try_from(revision).map_err(|_| unavailable())?,
+                    offering: metadata["offering_id"].as_str().ok_or_else(unavailable)?.to_owned(),
+                    deployment: metadata["deployment_id"].as_str().ok_or_else(unavailable)?.to_owned(),
+                    output_limit,
+                })
+            } else {
+                None
+            };
             let base = prepared["base_url"].as_str().ok_or_else(unavailable)?;
             let suffix = if protocol == "anthropic" {
                 "/messages"
             } else {
                 "/chat/completions"
             };
-            let endpoint = if base.ends_with(suffix) {
+            let endpoint = if capability == "tts" || base.ends_with(suffix) {
                 base
             } else {
                 private["endpoint"].as_str().ok_or_else(unavailable)?
@@ -231,6 +256,7 @@ pub(super) async fn resolve(
                 protocol: protocol.to_owned(),
                 api_key: String::new(),
                 extra_headers,
+                paid_chat,
             });
         }
     }

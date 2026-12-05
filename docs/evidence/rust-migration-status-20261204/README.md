@@ -118,8 +118,14 @@ Verified live on 2026-12-04:
   a separate API-surface change.
 - Python-era domain documents and tables remain under `docs/` as design
   history. Entry documents now state that status explicitly.
-- The Overleaf MCP catalog entry still expects the retired `tofu-overleaf-mcp`
-  provider; the Rust launcher path is unimplemented.
+- The Overleaf MCP catalog entry now launches the maintained upstream
+  `overleaf-mcp-plus[compile]==0.3.2` through `uvx` with the exact-pin supply
+  exemption, and stale `tofu-overleaf-mcp` launch commands migrate to it.
+  The repository-local wrapper's extra paper-build MCP tools are retired with
+  the Python tree; host-side selection/capability/chunk ops remain in
+  `packages/tofu-paper/`. The paper-build task request still pins
+  `"source":"local"`, so a native Overleaf build-execution path remains
+  follow-up work.
 - The `tofu healthcheck --runtime` / `doctor` browser probe is native as of
   2026-12-05: it launches the discovered Chromium/headless shell directly with
   `--dump-dom` and measures DOM glyph widths, so it needs no Python, Playwright

@@ -43,6 +43,7 @@ mod manual_compaction;
 mod direct_model_price;
 pub mod server;
 pub mod storage;
+mod timer_schedule;
 
 mod browser_bridge;
 mod motion_subtitles;

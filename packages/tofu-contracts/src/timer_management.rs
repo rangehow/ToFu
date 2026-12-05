@@ -87,7 +87,7 @@ pub fn create_specification() -> Value {
         "type":"function",
         "function":{
             "name":CREATE_NAME,
-            "description":"Save a literal timer for this conversation. The user can run Check on demand; this tool does not start automatic polling.",
+            "description":"Save a literal timer for this conversation. The server checks it on the saved interval, and the user can run Check sooner.",
             "parameters":{
                 "type":"object",
                 "properties":{
@@ -108,6 +108,8 @@ pub struct LiteralCheck {
     pub poll_count: i64,
     pub now: String,
     pub worker_id: String,
+    #[serde(default)]
+    pub due: bool,
 }
 
 impl LiteralCheck {
@@ -139,6 +141,31 @@ pub fn literal_result(ready: bool) -> (&'static str, &'static str) {
     } else {
         ("wait", "Predicate exited with status 1")
     }
+}
+
+pub fn literal_due_at(timer: &Value) -> Option<u64> {
+    let count = timer["poll_count"].as_i64()?;
+    if count < 0 || evaluation_refusal(timer, count).is_some() {
+        return None;
+    }
+    literal_condition(timer)?;
+    let interval = timer_interval_ms(timer)?;
+    let anchor = timer["last_poll_at"].as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| timer["created_at"].as_str())?;
+    crate::utc::parse_timestamp_millis(anchor)?.checked_add(interval)
+}
+
+pub fn timer_interval_ms(timer: &Value) -> Option<u64> {
+    timer["poll_interval"].as_u64().filter(|value| *value >= 10)?.checked_mul(1000)
+}
+
+pub fn recovery_projection(timer: &Value) -> Value {
+    json!({
+        "id":timer["id"], "created_at":timer["created_at"],
+        "last_poll_decision":timer["last_poll_decision"],
+        "due_at_ms":literal_due_at(timer), "interval_ms":timer_interval_ms(timer),
+    })
 }
 
 /// The live Worker must own this exact timer and committed poll frontier.

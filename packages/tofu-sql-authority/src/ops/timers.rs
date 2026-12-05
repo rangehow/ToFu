@@ -90,7 +90,8 @@ fn timer_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
     let user_id = timer_owner(payload)?;
     if payload.get("recovery_page").and_then(Value::as_bool) == Some(true) {
-        let fields = &["id", "created_at", "last_poll_decision"];
+        let fields = &["id", "status", "created_at", "last_poll_at", "last_poll_decision",
+            "poll_count", "poll_interval", "max_polls", "condition_kind", "condition_command", "condition_regex"];
         let base = format!(
             "SELECT {} FROM storage_timers WHERE user_id=? AND status='active'",
             fields.join(", "),
@@ -111,7 +112,11 @@ fn timer_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         } else {
             session.fetch_all(&format!("{base} {order}"), &params![user_id, limit])?
         };
-        return Ok(Value::Array(rows.iter().map(|row| document(row, fields, &[])).collect::<OpResult<_>>()?));
+        let rows = rows.iter().map(|row| {
+            let timer = document(row, fields, &["poll_count", "poll_interval", "max_polls"])?;
+            Ok(tofu_contracts::timer_management::recovery_projection(&timer))
+        }).collect::<OpResult<_>>()?;
+        return Ok(Value::Array(rows));
     }
     let sql = format!(
         "SELECT {} FROM storage_timers WHERE user_id=? \
@@ -206,6 +211,7 @@ fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     session.execute(&format!("INSERT INTO storage_timers ({columns}) VALUES ({placeholders})"), &fields)?;
     let row = session.fetch_one(&format!("SELECT {columns} FROM storage_timers WHERE id = ?"), &params![&timer_id])?;
     let Some(row) = row else { return crate::error::internal("created timer is missing") };
+    session.hint_queue_changed();
     Ok(json!({"applied": true, "timer": timer_document(&row)?}))
 }
 
@@ -258,6 +264,9 @@ fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
          WHERE id=? AND user_id=? AND status='active'",
         &params![&now, &now, &timer_id, user_id],
     )?;
+    if changed != 0 {
+        session.hint_queue_changed();
+    }
     Ok(json!({"changed": changed != 0}))
 }
 
@@ -452,7 +461,7 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {
     use tofu_contracts::timer_management::{
-        evaluation_poll_id, evaluation_refusal, literal_condition, literal_result, LiteralCheck,
+        evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result, LiteralCheck,
     };
     if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check")) {
         return fail("database_protocol_error", "Conflicting literal timer check fields");
@@ -478,10 +487,19 @@ fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) 
     let Some(ready) = literal_condition(&timer) else {
         return Ok(json!({"outcome":"unsupported"}));
     };
+    let now_ms = super::core::records::now_ms() as u64;
+    if request.due && literal_due_at(&timer).is_none_or(|due| due > now_ms) {
+        return Ok(json!({"outcome":"not_due"}));
+    }
     let evaluation = super::worker_jobs::start_literal_timer_check(session, owner, &id, &request)?;
     let (decision, reason) = literal_result(ready);
+    let poll_time = if request.due {
+        tofu_contracts::utc::format_timestamp_millis(now_ms)
+    } else {
+        request.now
+    };
     let body = json!({
-        "timer_id":id, "user_id":owner, "poll_time":request.now,
+        "timer_id":id, "user_id":owner, "poll_time":poll_time,
         "poll_id":evaluation_poll_id(&id, request.poll_count), "decision":decision,
         "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
         "evaluation":{"poll_count":request.poll_count,
@@ -608,6 +626,7 @@ fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         super::worker_jobs::settle_timer_evaluation(session, user_id, &timer_id, &admission, &poll_id)?;
     }
     result["advanced"] = Value::Bool(true);
+    session.hint_queue_changed();
     Ok(result)
 }
 

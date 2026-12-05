@@ -9,6 +9,7 @@ pub(super) async fn check_literal(
     owner: u64,
     timer_id: &str,
     timer: &Value,
+    due: bool,
 ) -> Result<Value, RouteStorageError> {
     let Some(count) = timer["poll_count"]
         .as_i64()
@@ -28,13 +29,14 @@ pub(super) async fn check_literal(
             None,
         )
     })?;
+    let mut check = json!({
+        "poll_count":count, "now":local_iso_now(), "worker_id":format!("timer-check:{nonce}"),
+    });
+    if due {
+        check["due"] = json!(true);
+    }
     let mut payload = timer_identity(owner, timer_id);
-    payload.insert(
-        "literal_check".into(),
-        json!({
-            "poll_count":count, "now":local_iso_now(), "worker_id":format!("timer-check:{nonce}"),
-        }),
-    );
+    payload.insert("literal_check".into(), check);
     routes
         .command(
             "timer.update",

@@ -66,8 +66,8 @@ pub(super) fn execute(
     }
     ToolRun::Finished {
         output: json!({
-            "timer_id":request.timer_id, "status":"active", "readiness":"manual_check",
-            "message":"Saved for this conversation. Use Check to evaluate this timer on demand.",
+            "timer_id":request.timer_id, "status":"active", "readiness":"scheduled",
+            "message":"Saved for this conversation. The server checks this timer on its interval. Use Check for an immediate evaluation.",
         })
         .to_string(),
         is_error: false,

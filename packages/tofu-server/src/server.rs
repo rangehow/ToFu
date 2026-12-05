@@ -9,7 +9,6 @@
 //! `run_check` composes the same graph without binding, so an operator or a
 //! test can inspect the truthful composition report.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -84,11 +83,11 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let lifecycle = Arc::clone(&composition.lifecycle);
-    let stop_timer_recovery = Arc::new(AtomicBool::new(false));
+    let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
     let stopping = Arc::clone(&stop_timer_recovery);
     tokio::spawn(async move {
         shutdown_signal().await;
-        stopping.store(true, Ordering::Release);
+        stopping.cancel();
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
@@ -100,11 +99,11 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_timer_recovery);
         tokio::spawn(async move {
-            composition.recover_saved_ready_timers(&logger, || stopping.load(Ordering::Acquire)).await
+            composition.run_timer_schedule(&logger, stopping).await
         })
     };
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
-    stop_timer_recovery.store(true, Ordering::Release);
+    stop_timer_recovery.cancel();
     let _ = timer_recovery.await;
     served.map_err(|error| ServerError::Serve(error.to_string()))?;
     composition.execution.shutdown();

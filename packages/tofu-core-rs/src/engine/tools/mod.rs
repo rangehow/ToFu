@@ -48,6 +48,7 @@ mod resource_tools;
 pub(crate) mod resource_download;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
+pub(super) mod coordinator_report;
 pub(super) mod device_wait;
 pub(super) mod timer_create;
 pub mod web;
@@ -118,6 +119,7 @@ pub struct ProductionToolPort {
     #[cfg(target_os = "linux")]
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
+    coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
@@ -175,6 +177,7 @@ impl ProductionToolPort {
             #[cfg(target_os = "linux")]
             swarm_sessions: None,
             guidance_turn_id: None,
+            coordinator_report: None,
             device_wait: None,
             timer_creation: None,
             client_tools: HashMap::new(),
@@ -346,6 +349,15 @@ impl ProductionToolPort {
                 tofu_contracts::timer_management::specification()["function"]["parameters"].clone(),
             );
         }
+        self
+    }
+
+    pub(super) fn with_coordinator_report(mut self, binding: coordinator_report::Binding) -> Self {
+        self.tool_schemas.insert(
+            coordinator_report::NAME.into(),
+            coordinator_report::specification()["function"]["parameters"].clone(),
+        );
+        self.coordinator_report = Some(binding);
         self
     }
 
@@ -1024,6 +1036,14 @@ impl ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                coordinator_report::NAME => {
+                    let Some(binding) = &self.coordinator_report else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "report_to_user requires the current bound Coordinator Attempt".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| coordinator_report::execute(ctx, binding, &args, cancel))
+                }
                 device_wait::NAME => {
                     let Some(binding) = &self.device_wait else {
                         return ToolRun::RefusedBeforeEntry {

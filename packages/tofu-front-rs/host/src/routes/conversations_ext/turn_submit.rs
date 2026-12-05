@@ -34,8 +34,7 @@ fn identity_contract() -> &'static IdentityContract {
 
 pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
-
-const COORDINATOR_REPORT_SCOPE: &str = "_coordinatorReportScope";
+use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
 fn coordinator_workspace_matches(settings: &Map<String, Value>, project: &str, stored: bool) -> bool {
     let mut other = settings.clone();

@@ -206,7 +206,8 @@ fn verify(sqlite: bool, publish: bool) {
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
     responder.join().unwrap();
-    let settled = wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+    wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+    let settled = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
     assert_eq!(
         settled["config"]["_coordinatorReportScope"],
         json!({

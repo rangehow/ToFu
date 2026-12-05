@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tofu_contracts::live_guidance::LiveGuidanceTarget;
+use tofu_storage_client::StorageBackend;
 
 use super::super::cancel::CancelToken;
 use super::super::ports::PreparedHumanGuidance;
@@ -157,8 +158,11 @@ impl ProductionToolPort {
         let conversation = self.conversation_id.clone();
         let turn = turn_id.clone();
         let client = Arc::clone(client);
-        let target = client.tenant_id().zip(self.task_id.strip_prefix("conversation-attempt:"))
-            .map(|(tenant_id, attempt)| LiveGuidanceTarget {
+        let tenant_id = client.tenant_id();
+        let target = self.task_id.strip_prefix("conversation-attempt:")
+            .filter(|_| tenant_id.is_some() || (client.backend() == StorageBackend::Sqlite
+                && self.coordinator_report.is_some()))
+            .map(|attempt| LiveGuidanceTarget {
                 tenant_id, conversation_id: conversation.clone(), turn_id: turn.clone(),
                 attempt_id: attempt.to_owned(),
             });

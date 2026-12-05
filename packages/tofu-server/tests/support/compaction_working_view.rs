@@ -414,7 +414,6 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             let marker = read_marker();
             assert_eq!(marker["value"]["requestId"], id);
             assert_eq!(marker["value"]["claim"]["attemptId"], attempt);
-            release.send(()).unwrap();
             let query =
                 json!({"user_id":owner,"task_id":format!("conversation-attempt:{attempt}")});
             loop {
@@ -427,7 +426,12 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
                 assert!(Instant::now() < deadline, "Worker has not finished: {job}");
                 thread::sleep(Duration::from_millis(20));
             }
-            assert_eq!(read_marker(), marker, "the deletion never reached storage");
+            // End the process before the interrupted transport can retry its
+            // exact deletion. The next reply starts with a durable view.
+            worker.child.kill().unwrap();
+            worker.child.wait().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(read_marker(), marker);
         } else {
             while !read_marker().is_null() {
                 assert!(

@@ -3235,6 +3235,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     } else {
         has_resume_source.then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
     };
+    let mut scheduled_retirement = None;
     let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) = adopted_checkpoint {
         match adopted {
             Err(err) => Err(err),
@@ -3441,7 +3442,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         if working_view::WorkingView::stored_scheduled_request(
                                             &ctx.client, &identity, &marker.request_id,
                                         ) {
-                                            marker.retire(&ctx.client);
+                                            scheduled_retirement = Some(marker);
                                         }
                                     }
                                 }
@@ -3485,6 +3486,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 }
             }
             finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            if let Some(marker) = scheduled_retirement {
+                marker.retire(&ctx.client);
+            }
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");

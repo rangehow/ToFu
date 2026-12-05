@@ -499,7 +499,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{endpoint}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -507,15 +507,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         data_dir: root.clone(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !state.exists() {
-        assert!(
-            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
-            "{}",
-            std::fs::read_to_string(&log).unwrap()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    checkpoint_continue::wait_for_resident_ready(&mut resident, &state, &log);
     let response = request_with_body(server.address, "POST", "/api/v4/conversations/research-conversation/turns", None,
         &json!({"commandId":"start-native-research","message":"Start research on the three saved papers",
             "conversation":{"allowCreate":true},"config":{"model":"fixture"}}).to_string());

@@ -22,6 +22,7 @@ use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const FIXTURE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -434,7 +435,7 @@ fn start_server_at_connection(
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     let address = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining) {

@@ -98,6 +98,19 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             Some("foreign-swarm-caller")
         )
         .is_err());
+        let mut stale_launch = launch.clone();
+        stale_launch["parent_claim"]["fencing_token"] =
+            json!(claimed["fencingToken"].as_u64().unwrap() + 1);
+        let stale = call(
+            "swarm.session.save",
+            11,
+            stale_launch,
+            Some("stale-parent-claim"),
+        );
+        assert!(stale.is_err());
+        assert!(call("swarm.session.get", 11, session.clone(), None)
+            .unwrap()
+            .is_null());
 
         let result = call(
             "swarm.session.save",

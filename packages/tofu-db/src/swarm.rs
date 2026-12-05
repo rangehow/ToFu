@@ -555,9 +555,12 @@ pub(crate) fn execute(
                     }
                     session_save(database, tx, request)
                 }
+                Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => {
+                    native_dispatch::launch(database, tx, request)
+                }
                 Some("native_worker_start") => native_dispatch::worker_start(database, tx, request),
-            Some("native_worker_complete") => native_dispatch::worker_complete(database, tx, request),
-            Some("admit") => lifecycle::admit(database, tx, request),
+                Some("native_worker_complete") => native_dispatch::worker_complete(database, tx, request),
+                Some("admit") => lifecycle::admit(database, tx, request),
                 Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
                 Some(_) => lifecycle::session_save_exact(database, tx, request),
             }

@@ -1433,8 +1433,9 @@ age (a guess, and a slow run would read finished).
 Both Rust routes read the resident registry through the authenticated control
 socket. A scoped live response includes the registered run and its roster.
 A conversation Worker or a pending saved spawn assignment alone gives no
-live Swarm evidence. The Rust resident admits one local text Swarm agent when the parent's model
-has an exact zero-price route. Its accepted session, pending agent and
+live Swarm evidence. With TofuDB, the Rust resident admits one local text
+Swarm agent when the parent's model has an exact zero-price route.
+Its accepted session, pending agent and
 Worker job commit together under the parent Attempt's live claim. The
 child uses the shared Session, confirms its exact Worker lease before
 the first model call, and settles its agent, session and Worker together.

@@ -1221,6 +1221,16 @@ impl SwarmSessionRegistry {
             .is_some()
     }
 
+    pub(crate) fn unregister_run(&self, owner_user_id: u64, swarm_id: &str, run: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (owner_user_id, swarm_id.to_owned());
+        if sessions.get(&key).is_some_and(|session| session.swarm_run_id == run) {
+            sessions.remove(&key);
+            return true;
+        }
+        false
+    }
+
     fn find_owned_mut<'a>(
         map: &'a mut HashMap<(u64, String), SwarmSessionState>,
         owner_user_id: u64,

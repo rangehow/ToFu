@@ -297,7 +297,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         },
         &cancel,
     );
-    ctx.swarms.unregister(ctx.owner_user_id, swarm);
+    ctx.swarms.unregister_run(ctx.owner_user_id, swarm, run);
     if !outcome.terminal_committed {
         return Err("The Swarm worker terminal was not acknowledged".into());
     }

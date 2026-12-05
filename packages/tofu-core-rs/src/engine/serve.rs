@@ -1436,6 +1436,7 @@ struct ServeContext {
     data_root: PathBuf,
     provider_base_url: Option<String>,
     research_harvest_available: bool,
+    native_swarm: bool,
     automation_execution: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
@@ -3703,7 +3704,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
-    if authority.backend == StorageBackend::TofuDb {
+    let native_swarm = authority.backend == StorageBackend::TofuDb
+        || (authority.backend == StorageBackend::Sqlite
+            && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
+    if native_swarm {
         kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
     }
     let automation_execution = authority.backend == StorageBackend::TofuDb
@@ -3966,6 +3970,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
         research_harvest_available,
+        native_swarm,
         automation_execution,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,

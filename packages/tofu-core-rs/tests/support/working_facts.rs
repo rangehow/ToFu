@@ -1,11 +1,12 @@
-//! Exact file and historical tool evidence through the public conversation and native resident.
+//! Exact working-fact evidence through the public conversation and native resident.
 
 use super::*;
 
 const QUOTE: &str = "Owned project source retains this exact line.";
+const REQUIREMENT: &str = "Retain exact source evidence.";
 
 #[test]
-fn resident_file_and_tool_quotes_round_trip_on_both_authorities() {
+fn resident_file_tool_and_requirement_quotes_round_trip_on_both_authorities() {
     for sqlite in [true, false] {
         round_trip(sqlite);
     }
@@ -54,6 +55,8 @@ fn round_trip(sqlite: bool) {
     let provider_round = Arc::clone(&round);
     let emitted_source = Arc::new(Mutex::new(Value::Null));
     let source = Arc::clone(&emitted_source);
+    let criterion = Arc::new(Mutex::new(Value::Null));
+    let provider_criterion = Arc::clone(&criterion);
     let (workspace_ready, provider_ready) = mpsc::channel();
     let provider_ready = Mutex::new(provider_ready);
     let provider = MockHttpServer::start(move |mut socket| {
@@ -173,6 +176,17 @@ fn round_trip(sqlite: bool) {
             5 => {
                 let result = tool_result();
                 assert_eq!(result["revision"], 2, "{result}");
+                let requirement = provider_criterion.lock().unwrap().clone();
+                (
+                    sse_tool_call("requirement-proposal", "record_working_fact", &json!({
+                        "revision":2,"kind":"observation","text":REQUIREMENT,"sources":[requirement],
+                    }).to_string()),
+                    "tool_calls",
+                )
+            }
+            6 => {
+                let result = tool_result();
+                assert_eq!(result["revision"], 3, "{result}");
                 (sse_text("Working facts verified."), "stop")
             }
             _ => (
@@ -227,6 +241,22 @@ fn round_trip(sqlite: bool) {
     let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
     let source_file = workspace.join("result.txt");
     fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
+    let review_path = format!("/api/v4/conversations/{conversation}/turns/{turn}/review");
+    let review =
+        |revision: i64, text: &str| {
+            app.request("POST", &review_path, token, Some(json!({
+            "action":"requirements","requirementsRevision":revision,"objective":"Keep evidence",
+            "criteria":[{"id":"source","text":text,"kind":"requirement"}],"outputs":[],
+        })), 200)["data"].clone()
+        };
+    let requirements = review(0, REQUIREMENT);
+    let digest = requirements["criteria"][0]["digest"]
+        .as_str()
+        .expect("Turn requirement digest");
+    *criterion.lock().unwrap() = json!({
+        "kind":"criterion","targetKind":"turn","id":turn,"criterionId":"source",
+        "version":digest,"quote":REQUIREMENT,
+    });
     workspace_ready.send(()).unwrap();
     let final_turn = wait_until("working fact tool settlement", || {
         let row = read_turn_record(&client, OWNER_ID, conversation, turn).ok()?;
@@ -238,11 +268,11 @@ fn round_trip(sqlite: bool) {
         "{final_turn}; {}",
         fs::read_to_string(stderr).unwrap_or_default()
     );
-    assert_eq!(round.load(Ordering::SeqCst), 6);
+    assert_eq!(round.load(Ordering::SeqCst), 7);
     let endpoint = format!("/api/v4/conversations/{conversation}/working-facts");
     let read = || app.request("GET", &endpoint, token, None, 200)["data"].clone();
     let committed = read();
-    assert_eq!(committed["revision"], 2);
+    assert_eq!(committed["revision"], 3);
     assert_eq!(committed["facts"][0]["producerTaskId"], *task);
     assert_eq!(committed["facts"][0]["status"], "observed");
 
@@ -287,6 +317,10 @@ fn round_trip(sqlite: bool) {
     );
 
     fs::write(&source_file, "The file changed after the task settled.\n").unwrap();
+    assert_eq!(
+        review(1, "Use the revised requirement.")["requirementsRevision"],
+        2
+    );
     let changed = read();
     let facts = changed["facts"].as_array().unwrap();
     let status = |kind: &str| {
@@ -297,5 +331,6 @@ fn round_trip(sqlite: bool) {
     };
     assert_eq!(status("file"), "stale");
     assert_eq!(status("tool_result"), "observed");
+    assert_eq!(status("criterion"), "stale");
     child.terminate_and_expect_clean_exit();
 }

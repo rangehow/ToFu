@@ -38,6 +38,17 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     };
     assert_eq!(read(ACCOUNT).unwrap()["owner_user_id"], OWNER);
     assert_eq!(read(NEIGHBOR).unwrap_err().code, "database_forbidden");
+    use tofu_db::account_read::ADMIN_USER_SCOPE_FIELD;
+    for (owner, access) in [(OWNER, "own_account"), (OWNER + 1, "admin")] {
+        let payload = json!({
+            "user_id":NEIGHBOR,
+            (ADMIN_USER_SCOPE_FIELD):{"owner_user_id":owner,"access":access},
+        });
+        let denied = client
+            .query("tenant.user.get", payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -112,11 +123,11 @@ fn verify(root: PathBuf, connection: Value) {
     json_response(&get(missing, Some(ADMIN_TOKEN)), 404);
     let own = json_response(&get(&own, Some(ADMIN_TOKEN)), 200);
     assert_eq!(own["data"]["id"], ACCOUNT);
-    assert_eq!(own["data"]["owner_user_id"], OWNER);
+    assert_eq!(own["data"]["owner_id"], OWNER);
     let other = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
     assert_eq!(other["data"]["id"], NEIGHBOR);
-    assert_eq!(other["data"]["owner_user_id"], OWNER + 1);
+    assert_eq!(other["data"]["owner_id"], OWNER + 1);
     assert!(other["data"].get("password_hash").is_none());
     let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
-    assert_eq!(me["data"]["id"], ACCOUNT);
+    assert_eq!(me["data"]["user"]["id"], ACCOUNT);
 }

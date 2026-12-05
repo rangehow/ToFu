@@ -112,6 +112,14 @@ generic ProxyFix (same problem), or hardcoding the front door's address (breaks
 when it changes). Default-off preserves every direct deployment; enabling it
 without the matching `TOFU_FRONT_PROXY_SECRET` fails closed.
 
+### Administrator account details
+
+`GET /api/v4/users/{user_id}` requires administrator scope and resolves the
+specified opaque account ID through the selected TofuDB or SQLite authority.
+A missing ID returns `404`. SQLite binds this directory read to the authenticated
+administrator and its configured owner. Self-profile and wallet reads use their
+existing account ownership check.
+
 ## Credential lifecycle
 
 `auth_credentials` in the selected storage authority is the sole credential store. Creating a

@@ -12,7 +12,7 @@ mod skill_source;
 #[cfg(target_os = "linux")]
 mod skill_snapshots;
 mod verification;
-pub(super) use agent::AgentProvider;
+pub(super) use agent::{load_skill_material, AgentProvider};
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
 use tofu_business_domains::automations::{

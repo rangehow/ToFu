@@ -3,13 +3,74 @@
 
 use super::*;
 use crate::skills::automation_records::credential_scope;
-use rustix::fs::{open, renameat_with, statvfs, Mode, OFlags, RenameFlags, CWD};
+use rustix::fs::{open, openat, renameat_with, statvfs, Mode, OFlags, RenameFlags, CWD};
 use rustix::io::Errno;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub struct FrozenSkillArtifact {
     pub content_root: PathBuf,
     pub descriptor: Value,
+}
+
+impl FrozenSkillArtifact {
+    /// Return exact UTF-8 package members and the seal metadata for binary members.
+    pub fn model_material(&self) -> StudioResult<Value> {
+        let error = || StudioError::installer_error("A frozen skill member differs from its seal");
+        let files = self.descriptor["seal"]["files"]
+            .as_object()
+            .ok_or_else(error)?;
+        let directory = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root = open(&self.content_root, directory, Mode::empty()).map_err(|_| error())?;
+        let mut members = serde_json::Map::new();
+        for (relative, seal) in files {
+            let size = seal["size"]
+                .as_u64()
+                .filter(|size| *size <= DEFAULT_MAX_BYTES)
+                .ok_or_else(error)?;
+            let mut parts = relative
+                .split('/')
+                .try_fold(Vec::new(), |mut parts, part| {
+                    if matches!(part, "" | "." | "..") {
+                        return Err(error());
+                    }
+                    parts.push(part);
+                    Ok(parts)
+                })?;
+            let name = parts.pop().ok_or_else(error)?;
+            let mut parent = root.try_clone().map_err(|_| error())?;
+            for part in parts {
+                parent = openat(&parent, part, directory, Mode::empty()).map_err(|_| error())?;
+            }
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = openat(&parent, name, flags, Mode::empty()).map_err(|_| error())?;
+            let file = File::from(fd);
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+            {
+                return Err(error());
+            }
+            let mut bytes = Vec::new();
+            file.take(size + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| error())?;
+            if bytes.len() as u64 != size
+                || seal["sha256"] != format!("{:x}", Sha256::digest(&bytes))
+            {
+                return Err(error());
+            }
+            let member = match String::from_utf8(bytes) {
+                Ok(content) if !content.contains('\0') => Value::String(content),
+                _ => seal.clone(),
+            };
+            members.insert(relative.clone(), member);
+        }
+        if members.get("SKILL.md").and_then(Value::as_str).is_none() {
+            return Err(error());
+        }
+        Ok(Value::Object(members))
+    }
 }
 
 pub struct SkillArtifactStore {
@@ -267,6 +328,10 @@ mod tests {
             fs::read(first.content_root.join("reference.txt")).unwrap(),
             reference
         );
+        assert_eq!(
+            first.model_material().unwrap()["reference.txt"],
+            std::str::from_utf8(reference).unwrap(),
+        );
         let scope_directory = first.content_root.parent().unwrap().parent().unwrap();
         assert_eq!(fs::read_dir(scope_directory).unwrap().count(), 1);
         assert!(store.verified(20, Some("design"), digest).is_err());
@@ -280,9 +345,10 @@ mod tests {
         );
         fs::write(
             first.content_root.join("reference.txt"),
-            b"Different bytes\n",
+            b"Distinct reference data\n",
         )
         .unwrap();
+        assert!(first.model_material().is_err());
         assert!(store.verified(19, Some("design"), digest).is_err());
         assert!(store.promote(19, Some("design"), &source, &seal).is_err());
         fs::write(source.join("SKILL.md"), b"Missing skill metadata").unwrap();

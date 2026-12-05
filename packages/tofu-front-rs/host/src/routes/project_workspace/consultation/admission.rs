@@ -9,7 +9,7 @@ use tofu_project::dispatch_repo_core::{
 use tofu_project::dispatch_repo_ext::{seg_build_changes, seg_validate_head};
 
 // limits.casAttempts in contracts/project_dispatch_v1.schema.json.
-const CAS_ATTEMPTS: usize = 8;
+pub(super) const CAS_ATTEMPTS: usize = 8;
 
 fn text(value: &Value, limit: usize) -> bool {
     value.as_str().is_some_and(|value| {
@@ -367,6 +367,7 @@ pub(in crate::routes::project_workspace) async fn authorize(
         }
         let batch = path.ends_with("/batches");
         let proposal = Proposal::new(&dispatch, input, command, batch, auth)?;
+        dispatch.ensure_legacy_cutover().await?;
         dispatch.authorize_proposal(&proposal).await?;
         if batch {
             dispatch.batch(&proposal.command_id).await

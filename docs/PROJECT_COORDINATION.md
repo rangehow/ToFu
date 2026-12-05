@@ -8245,8 +8245,14 @@ authorization is recoverable through the passive command receipt.
 
 New grants use the native consultation profile and finite one-request
 allowance. This path can extend a ready segmented project and initialize
-history for a project without a legacy dispatch snapshot. Projects still
-owned by a legacy snapshot require cutover before receiving a new grant.
+history for a new project. A dispatch mutation on a project with a v1 snapshot
+resumes cutover through its selected storage authority. The route freezes the
+exact source version, copies every collection with its sequence and indexes,
+and retains other owners' fields on the shared head. History reads the frozen
+source through the copy and switches to the complete segmented snapshot once
+the copy is committed. The published transition retains a compact source
+receipt. A failed or racing mutation can resume from its last committed step
+without issuing a new grant or Attempt.
 
 New grants and batches use the existing hashed document identity, sequence
 and record envelope. The HTTP service, both storage authorities and the

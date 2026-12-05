@@ -442,6 +442,8 @@ fn exercise_agent(sqlite: bool) {
         wrong["steps"]["verify"]["output"]["checks"][0]["passed"],
         false
     );
-    assert!(wrong["steps"]["verify"]["output"]["checks"][0]["evidenceRef"].is_null());
+    assert!(wrong["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+        .as_str()
+        .is_some_and(|reference| reference.starts_with("artifact-check:")));
     assert_eq!(calls.load(Ordering::SeqCst), 7);
 }

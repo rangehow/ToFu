@@ -12,7 +12,8 @@ use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
 use tofu_contracts::video_attachments::submitted_video_ids;
 use tofu_conversation_sync::execution_identity::{
-    capture_execution_identity, validate_restore_execution_identity, IdentityContract,
+    capture_execution_identity, validate_restore_execution_identity, CapabilityIssuance,
+    IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
 };
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -314,7 +315,11 @@ pub(super) fn ordinary_config(
         &subject_id,
         tenant,
         &principal.scopes.iter().cloned().collect::<Vec<_>>(),
-        external_account.is_some(),
+        if external_account.is_some() {
+            CapabilityIssuance::Only(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION)
+        } else {
+            CapabilityIssuance::None
+        },
     ) {
         Ok(config) => config,
         Err(_) => return Err(AdmissionError::Unavailable),

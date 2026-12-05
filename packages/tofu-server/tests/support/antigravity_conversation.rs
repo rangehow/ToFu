@@ -194,12 +194,9 @@ done
         format!("oa_{}", "1".repeat(32)),
         "{observed}"
     );
-    assert!(
-        observed["config"]["_conversationExecutionIdentity"]["capabilities"]
-            .as_array()
-            .is_some_and(|capabilities| capabilities.iter().any(|capability| {
-                capability == "external_runtime.local_cli.antigravity"
-            })),
+    assert_eq!(
+        observed["config"]["_conversationExecutionIdentity"]["capabilities"],
+        json!(["external_runtime.local_cli.antigravity"]),
         "{observed}"
     );
     assert_eq!(

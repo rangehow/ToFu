@@ -1485,13 +1485,20 @@ fn flat_memory_revision_is_current(path: &Path, revision: &Metadata) -> bool {
         .is_ok_and(|current| memory_source_revision_matches(revision, &current))
 }
 
+#[derive(Debug)]
+enum VersionedMemoryReadError {
+    Unavailable,
+    Changed,
+}
+
 fn read_versioned_flat_memory_file(
     filepath: &Path,
     scope: &str,
-) -> Option<(FlatFileOutcome, Metadata)> {
-    let entry = std::fs::symlink_metadata(filepath).ok()?;
+) -> Result<(FlatFileOutcome, Metadata), VersionedMemoryReadError> {
+    use VersionedMemoryReadError::{Changed, Unavailable};
+    let entry = std::fs::symlink_metadata(filepath).map_err(|_| Unavailable)?;
     if !entry.is_file() {
-        return None;
+        return Err(Unavailable);
     }
     #[cfg(unix)]
     let mut file = {
@@ -1502,23 +1509,26 @@ fn read_versioned_flat_memory_file(
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .ok()?,
+            .map_err(|_| Unavailable)?,
         )
     };
     #[cfg(not(unix))]
-    let mut file = File::open(filepath).ok()?;
-    let revision = file.metadata().ok()?;
+    let mut file = File::open(filepath).map_err(|_| Unavailable)?;
+    let revision = file.metadata().map_err(|_| Unavailable)?;
     if !memory_source_revision_matches(&entry, &revision) {
-        return None;
+        return Err(Changed);
     }
     let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    file.read_to_string(&mut text).map_err(|_| Unavailable)?;
     if text.len() as u64 != revision.len()
         || !flat_memory_revision_is_current(filepath, &revision)
     {
-        return None;
+        return Err(Changed);
     }
-    Some((project_flat_memory_file(&text, filepath, scope, true, false), revision))
+    Ok((
+        project_flat_memory_file(&text, filepath, scope, true, false),
+        revision,
+    ))
 }
 
 fn project_flat_memory_file(
@@ -3060,6 +3070,7 @@ enum LocatedMemory {
     },
     NotFound,
     Fallback,
+    RevisionConflict,
 }
 
 struct FlatMemoryMergeSource {
@@ -3131,11 +3142,15 @@ fn locate_flat_memory_on_disk(
         if !exists {
             continue;
         }
-        let Some((record, revision)) = read_versioned_flat_memory_file(&filepath, scope) else {
-            return match lookup {
-                FlatMemoryLookup::Ordinary => LocatedMemory::NotFound,
-                FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
-            };
+        let (record, revision) = match read_versioned_flat_memory_file(&filepath, scope) {
+            Ok(snapshot) => snapshot,
+            Err(VersionedMemoryReadError::Changed) => return LocatedMemory::RevisionConflict,
+            Err(VersionedMemoryReadError::Unavailable) => {
+                return match lookup {
+                    FlatMemoryLookup::Ordinary => LocatedMemory::NotFound,
+                    FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+                };
+            }
         };
         return match record {
             // The merge replaces its sources and cannot discard unrecognized fields.
@@ -3209,7 +3224,9 @@ pub(crate) fn find_lesson_by_id(
     }
     match locate_flat_memory(data_dir, project_path, memory_id) {
         LocatedMemory::Flat { record, .. } => Ok(Some(record)),
-        LocatedMemory::Package { .. } | LocatedMemory::NotFound => Ok(None),
+        LocatedMemory::Package { .. }
+        | LocatedMemory::NotFound
+        | LocatedMemory::RevisionConflict => Ok(None),
         LocatedMemory::Fallback => Err(()),
     }
 }
@@ -3425,6 +3442,7 @@ async fn handle_update_memory(
                 }
                 LocatedMemory::NotFound => return UpdateOutcome::NotFound,
                 LocatedMemory::Fallback => return UpdateOutcome::Fallback,
+                LocatedMemory::RevisionConflict => return UpdateOutcome::RevisionConflict,
             };
         let mut touched = false;
         for key in UPDATABLE_KEYS {
@@ -3516,6 +3534,7 @@ async fn handle_delete_memory(
             }
             LocatedMemory::NotFound => DeleteOutcome::NotFound,
             LocatedMemory::Fallback => DeleteOutcome::Fallback,
+            LocatedMemory::RevisionConflict => DeleteOutcome::RevisionConflict,
         }
     })
     .await
@@ -3627,6 +3646,7 @@ async fn handle_toggle_memory(
             }
             LocatedMemory::Fallback => return ToggleOutcome::Fallback,
             LocatedMemory::NotFound => return ToggleOutcome::NotFound,
+            LocatedMemory::RevisionConflict => return ToggleOutcome::RevisionConflict,
         };
         let cur_enabled = target
             .get("enabled")
@@ -3823,7 +3843,9 @@ async fn handle_merge_memories(
                     package.get_or_insert(sid.as_str());
                 }
                 LocatedMemory::NotFound => missing.push(sid.as_str()),
-                LocatedMemory::Fallback => unavailable.push(sid.as_str()),
+                LocatedMemory::Fallback | LocatedMemory::RevisionConflict => {
+                    unavailable.push(sid.as_str());
+                }
             }
         }
         if !unavailable.is_empty() {

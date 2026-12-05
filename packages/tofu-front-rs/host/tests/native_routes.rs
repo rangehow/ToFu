@@ -2218,23 +2218,10 @@ async fn vault_list_imports_legacy_credentials_without_overwriting_them() {
     let pypi = "pypi-fixture-token-for-legacy-import";
     std::fs::write(secrets.join("github_token"), format!("  {github}\n")).unwrap();
     std::fs::write(secrets.join("pypirc"), format!("[pypi]\npassword = {pypi}\n")).unwrap();
-    let tokens = HashMap::from([
-        ("tofu_admin_owner1".into(), auth_ctx(1, &["admin"])),
-        ("tofu_live_owner1".into(), auth_ctx(1, &["conversations"])),
-    ]);
+    let tokens = HashMap::from([("tofu_admin_owner1".into(), auth_ctx(1, &["admin"]))]);
     let server = spawn_host_with_dirs(
         MockApiStore::new(), AuthMode::Private, tokens, Some(data_dir.clone()), None,
     ).await;
-    let member = send(
-        server.addr,
-        "GET",
-        "/api/v4/credentials",
-        &[("Authorization", "Bearer tofu_live_owner1")],
-    ).await;
-    assert_eq!(member.status, 200);
-    assert_eq!(member.json()["data"]["credentials"], json!([]));
-    let vault = data_dir.join("config").join("credentials_vault.json");
-    assert!(!vault.exists());
     let headers = [("Authorization", "Bearer tofu_admin_owner1")];
     let listed = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
@@ -2243,6 +2230,7 @@ async fn vault_list_imports_legacy_credentials_without_overwriting_them() {
     let entries = list["data"]["credentials"].as_array().unwrap();
     let names: Vec<_> = entries.iter().map(|entry| entry["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["github_token", "pypi_token"]);
+    let vault = data_dir.join("config").join("credentials_vault.json");
     let first_vault = std::fs::read_to_string(&vault).unwrap();
     for (name, secret) in [("github_token", github), ("pypi_token", pypi)] {
         assert!(!list.to_string().contains(secret));

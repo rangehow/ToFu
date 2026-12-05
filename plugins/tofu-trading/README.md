@@ -45,6 +45,14 @@ Open **持仓** on the same page to read saved positions and available cash.
 date order. The row IDs are decimal strings, and purchase prices are the
 recorded book amounts. The page loads the portfolio on demand.
 
+Use **新增持仓** to record a position and its purchase journal entry.
+`POST /api/v4/trading/holdings` commits both rows with a durable receipt and
+returns the holding ID as a decimal string. Reuse the same `Idempotency-Key`
+to recover that ID. Reusing the key with different inputs returns a conflict.
+Each accepted addition retains one receipt for the life of the book so a later
+retry can recover the original command. Its compact JSON payload is at most
+203 bytes, excluding the storage key and document envelope.
+
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.
 `POST /api/v4/trading/cash` accepts `amount` and the previously read

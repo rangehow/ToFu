@@ -127,11 +127,7 @@ pub(super) async fn resume(
             Ok(ReviewProgress::Checkpoint(checkpoint)) => {
                 record["checkpoint"]["stages"]["evaluate"] = checkpoint;
             }
-            Ok(progress @ (ReviewProgress::Invoke(_) | ReviewProgress::AwaitingSettlement))
-                if routes
-                    .task_execution()
-                    .is_some_and(|port| port.supports_durable_research_review(owner)) =>
-            {
+            Ok(progress @ (ReviewProgress::Invoke(_) | ReviewProgress::AwaitingSettlement)) => {
                 let queued = |deduped| {
                     v4_json_response(
                         method,
@@ -180,6 +176,20 @@ pub(super) async fn resume(
                         request_id,
                         "The Research review has an intent with unconfirmed usage",
                     );
+                }
+                let availability = match routes.task_execution().cloned() {
+                    Some(port) => tokio::task::spawn_blocking(move || port.research_review_worker_availability(owner))
+                        .await.unwrap_or(DurableJobAvailability::ProbeUnavailable),
+                    None => DurableJobAvailability::Unsupported,
+                };
+                match availability {
+                    DurableJobAvailability::Available => {}
+                    DurableJobAvailability::Unsupported => return unsupported(method, path, request_id),
+                    DurableJobAvailability::ProbeUnavailable => return v4_problem_with_code(
+                        method, StatusCode::SERVICE_UNAVAILABLE, "research_review_runtime_unavailable",
+                        "Cannot confirm the live Research review execution owner. Resume can be retried.",
+                        path, request_id,
+                    ),
                 }
                 let job_id = review_job_id(owner as u64, task, version);
                 let payload = json!({

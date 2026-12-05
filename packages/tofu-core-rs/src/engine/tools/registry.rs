@@ -247,6 +247,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Paper & academic (`tofu-paper-cli`) ───────────────────────────────
+        "paper_build" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",
@@ -407,6 +408,23 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     map.insert(
         "integration_checkpoint".into(),
         json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
+    );
+    map.insert(
+        "paper_build".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["compile", "diagnostics"]},
+                "source": {"type": "string", "enum": ["overleaf"]},
+                "project_id": {"type": "string", "description": "Selected 24-hex Overleaf project ID."},
+                "mcp_server": {"type": "string", "description": "Connected Overleaf MCP server name."},
+                "main_file": {"type": "string", "description": "Main .tex file inside the Overleaf project."},
+                "path": {"type": "string"},
+                "engine": {"type": "string"}
+            },
+            "required": ["project_id", "mcp_server", "main_file"],
+            "additionalProperties": false
+        }),
     );
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());

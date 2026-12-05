@@ -122,6 +122,34 @@ it('opens a page review only for an exact shared-route authorization requirement
   }
 });
 
+it('shows each distinct workspace and service review from one preflight', () => {
+  const workspaceRequest = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,
+    review_request: { operation: 'share_public_page', endpoint: target, follow_delegated_providers: true } });
+  const first = pageReview('https://example.com/first');
+  const second = pageReview('https://example.com/second');
+  const execution = { state: 'approval_required', code: 'workspace_execution_approval_required',
+    review_request: workspaceRequest, service_reviews: [first, second, first] };
+  const result = { evidence: 'authorized_resource_placement', execution, network: second };
+  const placement = { toolName: 'resource_query', status: 'done', roundNum: 1, _deferToolResultBody: true,
+    toolContent: JSON.stringify(result) };
+  const selector = '[data-tool-resource-review]';
+  inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
+    expect(document.querySelector('details')?.open).toBe(false);
+    const buttons = [...document.querySelectorAll(selector)];
+    expect(buttons).toHaveLength(3);
+    expect(buttons.map(button => JSON.parse(button.getAttribute('data-tool-resource-review') || 'null')))
+      .toEqual([workspaceRequest, second.review_request, first.review_request]);
+    expect(document.querySelector('.ptool-artifact-request')?.textContent).toContain(first.target);
+    expect(buttons[1].closest('details')).toBeNull();
+    expect(buttons[1].getAttribute('aria-label')).toContain(second.target);
+  });
+  const runnable = { ...result, execution: { ...execution, run_command: { cwd: workspaceRequest.workspace } } };
+  inspect(presentation.renderGenericResultHtml({ ...placement, toolContent: JSON.stringify(runnable) }, {}, header), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+});
+
 describe('batch edit failure evidence', () => {
   it.each(['text', 'sparse projection'] as const)('keeps a whole-call %s error with six empty summaries', format => {
     const reason = 'Error: write refused before edit outcomes\n<script>unsafe()</script>';

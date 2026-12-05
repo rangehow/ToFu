@@ -604,7 +604,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 let mut header = String::new();
                 let n = proxy_io.read_line(&mut header).await.unwrap();
                 assert_ne!(n, 0);
-                assert!(!header.to_ascii_lowercase().starts_with("x-bridge-secret:"));
+                let header_name = header.split(':').next().unwrap().to_ascii_lowercase();
+                assert!(!matches!(header_name.as_str(), "x-bridge-secret" | "authorization" | "cookie"));
                 if header == "\r\n" {
                     break;
                 }
@@ -627,7 +628,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
                 downloads += 1;
-                if downloads == 2 { break; }
+                if downloads == 2 + usize::from(follows_delegation) { break; }
             }
         }
     });
@@ -853,11 +854,29 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
     drop(closed_proxy);
     let output = Command::new(&binary).args(["fetch", &url])
-        .env("TOFU_DESKTOP_CONFIG", consumer_config)
-        .env("http_proxy", unavailable_proxy).env("no_proxy", "127.0.0.1")
+        .env("TOFU_DESKTOP_CONFIG", &consumer_config)
+        .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, bytes);
+    let mut web_forward = if follows_delegation {
+        let mut child = Command::new(&binary).args(["forward", site])
+            .env("TOFU_DESKTOP_CONFIG", &consumer_config)
+            .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
+            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut url = String::new();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut url)).await.unwrap().unwrap();
+        let loopback = url.trim().strip_prefix("http://").unwrap().strip_suffix('/').unwrap()
+            .parse::<std::net::SocketAddr>().unwrap();
+        assert!(loopback.ip().is_loopback());
+        let (status, body) = read_forwarded_public_file(loopback).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, bytes);
+        Some((child, loopback))
+    } else {
+        None
+    };
     let home_data = directory.0.clone();
     let (length, from_home) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
@@ -914,6 +933,11 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
+        let (mut child, loopback) = web_forward.take().unwrap();
+        let (status, body) = read_forwarded_public_file(loopback).await;
+        assert_eq!(status, 404);
+        assert!(body.is_empty());
+        child.kill().await.unwrap();
     }
     origin.await.unwrap();
     provider.unwrap().kill().await.unwrap();
@@ -922,4 +946,23 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+async fn read_forwarded_public_file(loopback: std::net::SocketAddr) -> (u16, Vec<u8>) {
+    use http_body_util::{BodyExt, Empty};
+    let socket = tokio::net::TcpStream::connect(loopback).await.unwrap();
+    let (mut client, connection) = hyper::client::conn::http1::handshake(
+        hyper_util::rt::TokioIo::new(socket),
+    ).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let request = http::Request::get("/data.bin")
+        .header(http::header::HOST, loopback.to_string())
+        .header(http::header::AUTHORIZATION, "Bearer loopback-only")
+        .header(http::header::COOKIE, "local=value")
+        .body(Empty::<bytes::Bytes>::new()).unwrap();
+    let response = client.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
+    connection.await.unwrap().unwrap();
+    (status, bytes)
 }

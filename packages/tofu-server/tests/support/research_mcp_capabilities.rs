@@ -153,13 +153,15 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
             ["fingerprint"]
     );
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
-    for key in ["different-owner", "different-tenant"] {
-        let denied = request_with_token(server.address, "GET", CAPABILITIES, Some(key));
-        assert_eq!(
-            json_response(&denied, 503)["code"],
-            "mcp_runtime_unavailable"
-        );
-    }
+    let foreign_owner =
+        request_with_token(server.address, "GET", CAPABILITIES, Some("different-owner"));
+    json_response(&foreign_owner, 401);
+    let foreign_tenant =
+        request_with_token(server.address, "GET", CAPABILITIES, Some("different-tenant"));
+    assert_eq!(
+        json_response(&foreign_tenant, 503)["code"],
+        "mcp_runtime_unavailable"
+    );
     json_response(&get(server.address, CAPABILITIES), 401);
     for (owner, tenant) in [(2, json!(1)), (1, json!(2)), (1, json!(null))] {
         assert_eq!(

@@ -59,6 +59,11 @@ fn sqlite_automation_project_put_has_owned_cas_and_replay() {
             .command("automation.project.update", payload.as_object(), None, None)
             .unwrap_err();
         assert_eq!(error.code, "database_forbidden");
+        let record = sidecar.query_fixture(
+            "record.get",
+            json!({"namespace":tofu_db::generated_tofudb_ir::AUTOMATION_TARGET_NAMESPACE,"key":key}),
+        );
+        assert!(record.is_null());
     }
     let canonical = owner_key(1, "");
     let record = sidecar.query_fixture(

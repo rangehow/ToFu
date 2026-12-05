@@ -16,6 +16,7 @@ pub(super) async fn resolve(
     tenant: &str,
     requested_model: Option<&str>,
     preferred_provider: Option<&str>,
+    structured: Option<&NativeModelSelection>,
 ) -> Result<ResolvedProviderTarget, String> {
     let model = requested_model
         .map(str::trim)
@@ -38,42 +39,51 @@ pub(super) async fn resolve(
         now: crate::routes::now_seconds(),
         ..CompileOptions::default()
     };
-    let choices = capability_routes_for_authority(
-        &authority,
-        "text",
-        &options.required_protocols,
-        options.now,
-    )
-    .map_err(|_| unavailable())?;
+    let selections = if let Some(structured) = structured {
+        vec![structured.clone()]
+    } else {
+        let choices = capability_routes_for_authority(
+            &authority,
+            "text",
+            &options.required_protocols,
+            options.now,
+        )
+        .map_err(|_| unavailable())?;
 
-    for choice in choices {
-        let (Some(provider_id), Some(offering_id)) = (
-            choice["provider_id"].as_str(),
-            choice["offering_id"].as_str(),
-        ) else {
-            continue;
-        };
-        if !provider.is_none_or(|preferred| provider_id.eq_ignore_ascii_case(preferred))
-            || !model.is_none_or(|requested| {
-                ["model_id", "wire_model_id", "offering_id"]
-                    .iter()
-                    .any(|&key| {
-                        choice[key]
-                            .as_str()
-                            .is_some_and(|id| id.eq_ignore_ascii_case(requested))
+        choices
+            .into_iter()
+            .filter_map(|choice| {
+                let (Some(provider_id), Some(offering_id)) = (
+                    choice["provider_id"].as_str(),
+                    choice["offering_id"].as_str(),
+                ) else {
+                    return None;
+                };
+                if !provider.is_none_or(|preferred| provider_id.eq_ignore_ascii_case(preferred))
+                    || !model.is_none_or(|requested| {
+                        ["model_id", "wire_model_id", "offering_id"]
+                            .iter()
+                            .any(|&key| {
+                                choice[key]
+                                    .as_str()
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(requested))
+                            })
                     })
+                {
+                    return None;
+                }
+                Some(NativeModelSelection {
+                    model: None,
+                    provider_offering: Some(ProviderOfferingRef {
+                        provider_id: provider_id.to_owned(),
+                        offering_id: offering_id.to_owned(),
+                    }),
+                    preferred_provider_id: provider_id.to_owned(),
+                })
             })
-        {
-            continue;
-        }
-        let selection = NativeModelSelection {
-            model: None,
-            provider_offering: Some(ProviderOfferingRef {
-                provider_id: provider_id.to_owned(),
-                offering_id: offering_id.to_owned(),
-            }),
-            preferred_provider_id: provider_id.to_owned(),
-        };
+            .collect()
+    };
+    for selection in selections {
         let candidates = compile_candidates(&authority, &selection, &options, None)
             .map_err(|_| unavailable())?;
         for candidate in candidates.candidates {
@@ -156,7 +166,10 @@ pub(super) async fn resolve(
                     .as_str()
                     .ok_or_else(unavailable)?
                     .to_owned(),
-                provider_id: provider_id.to_owned(),
+                provider_id: metadata["provider_id"]
+                    .as_str()
+                    .ok_or_else(unavailable)?
+                    .to_owned(),
                 base_url: endpoint.to_owned(),
                 protocol: protocol.to_owned(),
                 api_key: String::new(),

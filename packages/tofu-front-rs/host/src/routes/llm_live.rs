@@ -366,8 +366,12 @@ async fn persist_task_upsert(
     model: &str,
     messages: &[Value],
     provider_id: Option<&str>,
+    sqlite_blocking_completion: bool,
 ) -> Result<TaskJournal, RouteStorageError> {
     let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
+    if sqlite_blocking_completion {
+        journal.scope_sqlite_blocking_completion();
+    }
     let mut details = json!({"model": model});
     if let Some(provider_id) = provider_id {
         details["provider_id"] = json!(provider_id);
@@ -603,12 +607,30 @@ async fn handle_chat_completions(
     let tools = obj.get("tools");
 
     let tenant = tenant_id_str(Some(ctx));
+    let structured = if obj.get("model").is_some_and(|model| !model.is_string()) {
+        let selection = ["model", "routing", "provider"].into_iter()
+            .filter_map(|key| obj.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect();
+        if obj.get("routing").and_then(Value::as_object).is_some_and(|routing| {
+            ["required_context", "price_budget", "cache_affinity_connection_id"]
+                .iter().any(|key| routing.get(*key).is_some_and(|value| !value.is_null()))
+        }) {
+            return v4_bad_request(method, "This chat route supports only preferred_provider_id in routing.", path, request_id);
+        }
+        match tofu_model_routing::domain::parse_native_model_selection(&Value::Object(selection)) {
+            Ok(selection) => Some(selection),
+            Err(_) => return v4_bad_request(method, "Invalid structured model selection.", path, request_id),
+        }
+    } else {
+        None
+    };
     let target = match super::http_client::resolve_owner_chat_target(
         routes,
         owner_id,
         &tenant,
         requested_model,
         preferred_provider,
+        structured.as_ref(),
     )
     .await
     {
@@ -624,6 +646,8 @@ async fn handle_chat_completions(
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
         Some(&target.provider_id),
+        !stream && conv_id.as_deref().is_none_or(str::is_empty)
+            && routes.route_store().bound_sqlite_owner().is_some(),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -923,7 +947,7 @@ async fn handle_agent_run(
         }
     }
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, false,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

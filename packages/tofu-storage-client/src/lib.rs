@@ -38,6 +38,7 @@ pub mod redaction;
 pub mod semantics;
 mod session;
 mod sql_session;
+pub mod swarm_archive;
 mod timed_lock;
 
 pub use cancel::Cancellation;

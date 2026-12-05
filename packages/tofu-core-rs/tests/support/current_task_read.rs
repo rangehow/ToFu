@@ -8,6 +8,72 @@ const CONVERSATION: &str = "current-task-read";
 const PARTIAL: &str = "This task is still running";
 const FOLLOWUP: [&str; 2] = [" and the next delta", " after the first read"];
 
+fn open_task_stream(app: &ComposedHttp, path: &str) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(app.address).unwrap();
+    socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n",
+        app.address,
+    )
+    .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    if !status.starts_with("HTTP/1.1 200 ") {
+        let mut response = String::new();
+        reader.read_to_string(&mut response).unwrap();
+        panic!("GET {path}: {status}{response}");
+    }
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line.to_ascii_lowercase());
+    }
+    assert!(headers.contains("content-type: text/event-stream"));
+    assert!(headers.contains("transfer-encoding: chunked"));
+    reader
+}
+
+fn read_task_stream_event(
+    reader: &mut BufReader<TcpStream>,
+    pending: &mut Vec<u8>,
+) -> Option<Value> {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        if let Some(end) = pending.windows(2).position(|pair| pair == b"\n\n") {
+            let frame: Vec<_> = pending.drain(..end + 2).collect();
+            let text = std::str::from_utf8(&frame).unwrap();
+            if let Some(line) = text.lines().find_map(|line| line.strip_prefix("data: ")) {
+                return Some(serde_json::from_str(line).unwrap());
+            }
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "Timed out waiting for a task SSE event"
+        );
+        reader.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        let mut size = String::new();
+        assert!(reader.read_line(&mut size).unwrap() > 0);
+        let size = usize::from_str_radix(size.trim_end(), 16).unwrap();
+        if size == 0 {
+            return None;
+        }
+        let start = pending.len();
+        pending.resize(start + size, 0);
+        reader.read_exact(&mut pending[start..]).unwrap();
+        let mut end = [0; 2];
+        reader.read_exact(&mut end).unwrap();
+        assert_eq!(&end, b"\r\n");
+    }
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
@@ -107,6 +173,19 @@ fn exercise(
     let cursor = first["next_cursor"].as_u64().unwrap();
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
 
+    let stream_path = format!("{path}/stream");
+    let mut live = open_task_stream(&app, &stream_path);
+    let mut stream_buffer = Vec::new();
+    loop {
+        let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+        if event["type"] == "delta" {
+            assert_eq!(event["content"], PARTIAL);
+            assert!(event["seq"].as_u64().unwrap() < cursor);
+            break;
+        }
+    }
+    drop(live);
+
     release.send(()).unwrap();
     let content = format!("{PARTIAL}{}", FOLLOWUP.concat());
     wait_until("published running Turn after the first read", || {
@@ -149,6 +228,19 @@ fn exercise(
         .clone();
     assert_eq!(empty["events"], json!([]));
     assert_eq!(empty["next_cursor"], caught_up);
+
+    let mut live = open_task_stream(&app, &format!("{stream_path}?cursor={cursor}"));
+    let mut stream_buffer = Vec::new();
+    for expected in FOLLOWUP {
+        loop {
+            let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+            assert!(event["seq"].as_u64().unwrap() >= cursor);
+            if event["type"] == "delta" {
+                assert_eq!(event["content"], expected);
+                break;
+            }
+        }
+    }
 
     if client.backend() == tofu_storage_client::StorageBackend::Sqlite {
         let mut foreign_config = tofu_storage_client::read_connection_file(storage).unwrap();
@@ -193,9 +285,18 @@ fn exercise(
         let foreign_http =
             ComposedHttp::start_for_owner(root, &foreign_storage, None, OWNER_ID + 1);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
     }
 
     release.send(()).unwrap();
+    loop {
+        let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+        if event["type"] == "done" {
+            assert!(event["seq"].as_u64().unwrap() >= caught_up);
+            break;
+        }
+    }
+    assert!(read_task_stream_event(&mut live, &mut stream_buffer).is_none());
     wait_until("completed running-task fixture", || {
         let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
         (turn["status"] == "completed").then_some(())

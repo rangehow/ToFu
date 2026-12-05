@@ -641,6 +641,8 @@ fn verify_paid_headless_tools(
     client: Arc<StorageV2Client>,
     mut routing: Value,
 ) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     const HOLD: i64 = 16384;
     const CALLBACK: &str = "Handoff accepted by its owner.";
     const OTHER_TENANT: &str = "tofu_live_headless_paid_another_tenant";
@@ -681,12 +683,15 @@ fn verify_paid_headless_tools(
         "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
     ).unwrap()["balance_micro"].as_i64().unwrap();
     let provider = Arc::new(provider);
+    let physical_requests = Arc::new(AtomicU64::new(0));
     let respond = |round: u32, held_balance: i64, include_usage: bool, metered: bool| {
         let listener = Arc::clone(&provider);
+        let seen = Arc::clone(&physical_requests);
         let client = Arc::clone(&client);
         let wallet = wallet.to_owned();
         thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
             socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
@@ -764,6 +769,7 @@ fn verify_paid_headless_tools(
     }
     let mut initial = topup;
     for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
+        let earlier = physical_requests.load(Ordering::SeqCst);
         let first = respond(1, initial - HOLD, true, true);
         let (left, right) = thread::scope(|threads| {
             let left = threads.spawn(|| send(server.address, key, &request));
@@ -771,6 +777,10 @@ fn verify_paid_headless_tools(
             (left.join().unwrap(), right)
         });
         first.join().unwrap();
+        assert_eq!(physical_requests.load(Ordering::SeqCst), earlier + 1);
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        provider.set_nonblocking(false).unwrap();
         let admitted = json_response(&left, 202);
         let replay = json_response(&right, 202);
         assert_eq!(admitted["data"], replay["data"]);
@@ -796,6 +806,7 @@ fn verify_paid_headless_tools(
         let terminal_kind = if known { "done" } else { "error" };
         let final_event = wait_event(server.address, task, terminal_kind);
         second.join().unwrap();
+        assert_eq!(physical_requests.load(Ordering::SeqCst), earlier + 2);
         if known {
             assert_eq!(final_event["content"], "Handoff complete.");
             initial -= 800 + 900;
@@ -837,6 +848,7 @@ fn verify_paid_headless_tools(
     json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 200);
     assert_eq!(wait_event(server.address, task, "done")["content"], "Handoff complete.");
     second.join().unwrap();
+    assert_eq!(physical_requests.load(Ordering::SeqCst), 6);
     assert_eq!(balance(&client, wallet), initial);
 
     if use_tofudb {

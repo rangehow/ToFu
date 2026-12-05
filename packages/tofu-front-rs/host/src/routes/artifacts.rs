@@ -128,7 +128,7 @@ async fn render_presentation_page(
     let Some(page_html) = routes.presentation_page_html.clone() else {
         return v4_problem_with_code(
             method, StatusCode::CONFLICT, "preview_render_unavailable",
-            "preview_render_unavailable", path, request_id,
+            "Rendering a presentation page needs the native preview renderer", path, request_id,
         );
     };
     let root = routes.project_root();

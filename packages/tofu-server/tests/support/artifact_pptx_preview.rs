@@ -12,12 +12,24 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 #[test]
 fn native_pptx_preview_accepts_valid_xml_formatting_on_sqlite() {
-    verify_presentation_geometry(true);
+    verify_presentation_geometry(true, false);
 }
 
 #[test]
 fn native_pptx_preview_accepts_valid_xml_formatting_on_tofudb() {
-    verify_presentation_geometry(false);
+    verify_presentation_geometry(false, false);
+}
+
+#[test]
+#[ignore = "requires managed Chromium with local sandbox support"]
+fn native_pptx_selected_page_on_sqlite() {
+    verify_presentation_geometry(true, true);
+}
+
+#[test]
+#[ignore = "requires managed Chromium with local sandbox support"]
+fn native_pptx_selected_page_on_tofudb() {
+    verify_presentation_geometry(false, true);
 }
 
 fn preview_deck(root: &Path) -> Vec<u8> {
@@ -52,7 +64,7 @@ fn storage_at(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {
     client
 }
 
-fn verify_presentation_geometry(sqlite: bool) {
+fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
     let root = scratch(if sqlite { "pptx-preview-sqlite" } else { "pptx-preview-tofudb" });
     let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| {
@@ -110,6 +122,16 @@ fn verify_presentation_geometry(sqlite: bool) {
     let head = request_with_token(server.address, "HEAD", uri, None);
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert!(head.split_once("\r\n\r\n").unwrap().1.is_empty(), "{head}");
+    if selected_page {
+        let page = json_response(&get(server.address, &format!("{uri}/1")), 200);
+        let data = &page["data"];
+        assert_eq!(data["index"], 1);
+        assert_eq!(data["pageCount"], 2);
+        let png = STANDARD.decode(data["image"].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1440);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 810);
+    }
     let other = start_server_at_connection(scratch("pptx-preview-foreign-owner"), foreign, |_, cmd| {
         cmd.env("TOFUDB_OWNER_ID", "2").env("TOFU_AUTH_MODE", "multi-user");
     });

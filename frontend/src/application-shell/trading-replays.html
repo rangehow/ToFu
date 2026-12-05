@@ -14,10 +14,11 @@
       <summary class="ui-disclosure" data-i18n="trading.portfolio">持仓</summary>
       <p id="tradingPortfolioStatus" role="status"></p>
       <div id="tradingPortfolioContent" hidden>
-        <dl>
-          <dt data-i18n="trading.availableCash">可用现金</dt>
-          <dd id="tradingPortfolioCash"></dd>
-        </dl>
+        <form id="tradingPortfolioCashForm" class="trading-portfolio-cash">
+          <label for="tradingPortfolioCash" data-i18n="trading.availableCash">可用现金</label>
+          <input id="tradingPortfolioCash" type="number" step="any" required>
+          <button type="submit" data-i18n="editMsg.save" disabled>保存</button>
+        </form>
         <div class="trading-portfolio-table">
           <table aria-label="持仓" data-i18n-aria-label="trading.portfolio">
             <thead>

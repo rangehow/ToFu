@@ -14,6 +14,12 @@ export interface TradingHolding {
 export interface TradingPortfolio {
   holdings: TradingHolding[];
   available_cash: number;
+  cash_version: string;
+}
+
+export interface TradingCash {
+  cash: number;
+  version: string;
 }
 
 export interface TradingReplayStatus {
@@ -36,6 +42,13 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     base: () => _resolve(_TRADING_BASE),
     holdings: (signal?: AbortSignal) => request<TradingPortfolio>(
       `${_TRADING_BASE}/holdings`, {method: 'GET', parse: 'json', signal},
+    ),
+    cash: (signal?: AbortSignal) => request<TradingCash>(
+      `${_TRADING_BASE}/cash`, {method: 'GET', parse: 'json', signal},
+    ),
+    setCash: (amount: string, expectedVersion: string, signal?: AbortSignal) => request<TradingCash>(
+      `${_TRADING_BASE}/cash`,
+      {method: 'POST', json: {amount, expected_version: expectedVersion}, parse: 'json', signal},
     ),
     replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},

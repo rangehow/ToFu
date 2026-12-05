@@ -580,6 +580,15 @@ async fn audit_endpoint_coverage_inventory() {
     let mut native_reads = 0usize;
     let mut native_writes = 0usize;
     let mut claimed_only_writes = 0usize;
+    let mut streamed_reads = 0usize;
+    let mut observed_statuses = BTreeMap::<u16, usize>::new();
+    let mut availability_refusals = Vec::new();
+    let mut record_status = |method: &str, path: &str, status: u16| {
+        *observed_statuses.entry(status).or_default() += 1;
+        if matches!(status, 501 | 503) {
+            availability_refusals.push((method.to_owned(), path.to_owned(), status));
+        }
+    };
     let mut unmigrated_by_owner: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
 
     for ep in endpoints {
@@ -598,7 +607,9 @@ async fn audit_endpoint_coverage_inventory() {
             && (path == "/api/v4/conversation-events"
                 || path == "/api/v4/conversations/<conversation_id>/events")
         {
+            // FrontHost owns the streaming response outside the mocked NativeRoutes.
             native_reads += 1;
+            streamed_reads += 1;
             continue;
         }
 
@@ -615,7 +626,8 @@ async fn audit_endpoint_coverage_inventory() {
                     "audit-req",
                 )
                 .await;
-            if res.is_some() {
+            if let Some(response) = res {
+                record_status(method_str, path, response.status().as_u16());
                 native_reads += 1;
             } else {
                 unmigrated_by_owner.entry(owner).or_default().push((
@@ -639,7 +651,8 @@ async fn audit_endpoint_coverage_inventory() {
                         "audit-req",
                     )
                     .await;
-                if res.is_some() {
+                if let Some(response) = res {
+                    record_status(method_str, path, response.status().as_u16());
                     native_writes += 1;
                 } else {
                     claimed_only_writes += 1;
@@ -663,6 +676,11 @@ async fn audit_endpoint_coverage_inventory() {
         "\n=== AUDIT: total_v4={total_v4} | native={native_total} ({native_reads}R, {native_writes}W) | claimed_none={claimed_only_writes} | unmigrated={} ===",
         total_v4 - native_total
     );
+    eprintln!("  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}");
+    for (method, path, status) in availability_refusals {
+        eprintln!("    {method:6} {path} [{status} with the inventory fixture]");
+    }
+    assert_eq!(observed_statuses.values().sum::<usize>() + streamed_reads, native_total);
     for (owner, list) in &unmigrated_by_owner {
         eprintln!("  {owner} ({}):", list.len());
         for (m, p, h) in list {

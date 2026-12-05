@@ -76709,6 +76709,199 @@ paths:
         documented: true
         owner: routes/api_v1/paper_builds.py
         handler: start_paper_build
+  /api/v4/trading/replays/{run_id}:
+    get:
+      operationId: getTradingReplay
+      tags: [trading]
+      summary: Read historical trading replay status
+      description: Read requires the trading capability for the authenticated task owner.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Retained owner-scoped replay data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [run_id, status]
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      status: { type: string, enum: [running, complete, cancelled] }
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read historical trading replay status
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
+  /api/v4/trading/replays/{run_id}/days/{date}:
+    get:
+      operationId: getTradingReplayDay
+      tags: [trading]
+      summary: Read an accepted historical trading day
+      description: Read requires the trading capability for the authenticated task owner.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: date
+        in: path
+        required: true
+        schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Retained owner-scoped replay data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [run_id, date, request_id, status, report]
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      status: { type: string, enum: [running, complete] }
+                      date: { type: string, format: date }
+                      request_id: { type: string, format: uuid }
+                      report: { type: object, additionalProperties: true }
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>/days/<date>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read an accepted historical trading day
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
   /api/v4/paper/builds/tasks/{task_id}:
     get:
       operationId: api_v1_paper_builds_v4_paper_task_status_16_get

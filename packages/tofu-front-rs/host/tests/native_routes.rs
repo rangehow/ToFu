@@ -2208,6 +2208,54 @@ async fn credentials_api_keys_full_crud_and_owner_isolation() {
 }
 
 #[tokio::test]
+async fn vault_list_reads_encrypted_entries_with_legacy_files_present() {
+    let root = unique_scratch_dir("legacy-vault");
+    let data_dir = root.join("checkout").join("data");
+    let secrets = root.join(".secrets");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&secrets).unwrap();
+    let github = "github-fixture-token-for-legacy-import";
+    let pypi = "pypi-fixture-token-for-legacy-import";
+    std::fs::write(secrets.join("github_token"), format!("  {github}\n")).unwrap();
+    std::fs::write(secrets.join("pypirc"), format!("[pypi]\npassword = {pypi}\n")).unwrap();
+    let tokens = HashMap::from([("tofu_admin_owner1".into(), auth_ctx(1, &["admin"]))]);
+    let server = spawn_host_with_dirs(
+        MockApiStore::new(), AuthMode::Private, tokens, Some(data_dir.clone()), None,
+    ).await;
+    let headers = [("Authorization", "Bearer tofu_admin_owner1")];
+    let listed = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.json()["data"]["credentials"], json!([]));
+    let vault = data_dir.join("config").join("credentials_vault.json");
+    assert!(!vault.exists());
+    let explicit = "github-fixture-token-saved-explicitly";
+    let request = json!({"name":"github_token","value":explicit}).to_string();
+    let saved = send_body(
+        server.addr, "POST", "/api/v4/credentials",
+        &[headers[0], ("Content-Type", "application/json")], request.as_bytes(),
+    ).await;
+    assert_eq!(saved.status, 200);
+    let stored = std::fs::read_to_string(&vault).unwrap();
+    assert!(!stored.contains(explicit));
+    std::fs::write(secrets.join("github_token"), "new-source-value").unwrap();
+    let repeated = send(server.addr, "GET", "/api/v4/credentials", &headers).await;
+    assert_eq!(repeated.status, 200);
+    let list = repeated.json();
+    let entries = list["data"]["credentials"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "github_token");
+    assert!(!list.to_string().contains(explicit));
+    assert_eq!(std::fs::read_to_string(vault).unwrap(), stored);
+    let revealed = send_body(
+        server.addr, "POST", "/api/v4/credentials/github_token/reveal", &headers, b"",
+    ).await;
+    assert_eq!(revealed.status, 200);
+    assert_eq!(revealed.json()["data"]["value"], explicit);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn folders_read_enforces_owner_isolation_and_normalizes_view() {
     let store = MockApiStore::new();
     let data_dir = unique_scratch_dir("folders");

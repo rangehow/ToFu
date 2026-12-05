@@ -217,11 +217,6 @@ async fn handle_list_vault_credentials(
         return Some(v4_unauthorized(method, instance, request_id));
     }
     let vault_path = routes.config_dir().join("credentials_vault.json");
-    let legacy_secrets_dir = routes
-        .data_dir()
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join(".secrets"));
     let result = tokio::task::spawn_blocking(move || -> Option<Vec<Value>> {
         let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
             Ok(text) => {
@@ -236,18 +231,6 @@ async fn handle_list_vault_credentials(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(_) => return None,
         };
-        // If legacy .secrets/ files exist and have not yet been imported into the vault,
-        // fall through to Python so `_bootstrap()` can Fernet-encrypt and import them.
-        if let Some(secrets_dir) = legacy_secrets_dir {
-            let legacy_gh = secrets_dir.join("github_token");
-            if legacy_gh.is_file() && !entries_map.contains_key("github_token") {
-                return None;
-            }
-            let legacy_pypi = secrets_dir.join("pypirc");
-            if legacy_pypi.is_file() && !entries_map.contains_key("pypi_token") {
-                return None;
-            }
-        }
         let mut rows = Vec::new();
         for (name, raw_row) in &entries_map {
             if is_managed_vault_name(name) {

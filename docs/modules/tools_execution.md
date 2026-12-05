@@ -477,6 +477,12 @@ The catalog read only inspects the cache. An explicit connect to a
 disabled entry returns a conflict. The separate connect-all operation
 remains unavailable when the owner has enabled entries.
 
+`GET /api/v4/mcp/tools` reads the same resident's management inventory
+under one bridge lock. It includes disabled tools with `enabled: false`
+and counts connected servers with zero tools. The exact `server` query
+filters rows and the returned total while preserving the owner-wide
+connection count. The read uses cached data without contacting MCP peers.
+
 ### Antigravity account and prompt
 
 **Settings → Subscription Login → Antigravity** owns the subscription account: it signs in the official [Antigravity ACP CLI](https://antigravity.google/docs/ide/extensions/acp), verifies the CLI's Google session by opening one authenticated ACP session, records a non-secret local-CLI binding, and states that quota is readable only in `agy /usage`. The one-off text prompt is a capability and now lives at **Settings → MCP → Antigravity**; neither surface creates a Gemini model-provider route. The opt-in MCP connector below remains available for chat integrations that explicitly need a model-called tool.

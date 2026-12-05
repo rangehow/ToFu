@@ -111,6 +111,34 @@ impl Bridge {
         Some(catalog_rows(&state).iter().map(catalog_snapshot_row).collect())
     }
 
+    /// The management projection includes disabled rows and servers with zero tools.
+    pub(crate) fn live_tool_inventory(&self) -> Option<Value> {
+        let state = self.lock();
+        if !state.started {
+            return None;
+        }
+        let servers: BTreeMap<_, _> = state.servers.iter()
+            .filter(|(_, handle)| {
+                handle.session.as_ref().is_none_or(|session| !session.is_transport_closed())
+            })
+            .map(|(name, _)| (name.as_str(), disabled_tools(&state.configs, name)))
+            .collect();
+        let tools: Vec<_> = state.tool_index.values().filter_map(|row| {
+            let server = row["server_name"].as_str()?;
+            let name = row["tool_name"].as_str()?;
+            let disabled = servers.get(server)?;
+            Some(json!({
+                "server": server,
+                "name": name,
+                "namespaced_name": row["namespaced_name"],
+                "description": row["description"],
+                "input_schema": row["input_schema"],
+                "enabled": !disabled.contains(name),
+            }))
+        }).collect();
+        Some(json!({"tools": tools, "servers_connected": servers.len()}))
+    }
+
     /// `get_tool_catalog_projection`: the internal rows and their fingerprint.
     pub fn get_tool_catalog_projection(&self) -> (String, Vec<Value>) {
         let rows = catalog_rows(&self.lock());

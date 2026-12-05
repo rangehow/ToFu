@@ -42,6 +42,11 @@ rubric when comparing systems. The resident loopback regressions exercise
 tool discovery, evidence handoff, partial search and focused reading.
 Competitive claims require paired end-to-end runs on the same tasks.
 
+The [native public-source holdout](../evaluations/search_quality/source-probe.md#native-held-out-comparison)
+compares two owner-bound production search hosts with frozen multilingual
+queries and reference targets. An agent follow-up records actual reads and
+checks the delivered facts against those reads.
+
 ## Quality before throughput
 
 **Problem:** faster generation can conceal weaker claims, missed counterevidence,

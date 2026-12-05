@@ -127,6 +127,17 @@ history. Current external/network state, independent acceptance and whole-task
 verification remain outside this contract. Historical tool observations never
 certify that the external state remains unchanged.
 
+## Artifact sources
+
+The native working-facts route accepts an exact artifact version and a quote
+from the same owned conversation. It reads content only to admit a new quote
+and verifies the content digest against the artifact version. Unknown artifacts,
+artifacts from another conversation and changed versions cannot supply evidence.
+Later reads resolve each cited artifact's metadata once for the active graph.
+A replaced version makes dependent facts stale, and a removed artifact makes
+them unavailable. Corrections keep the source seals still referenced by other
+facts in the same document.
+
 ## Physical file sources
 
 Problem: an immutable artifact can remain valid after its originating file has

@@ -328,6 +328,35 @@ fn raw_fixture(id: &str) -> String {
     format!("# {id}\n\n产物原文 <b>retained source</b>\n")
 }
 
+fn verify_working_fact_citation(address: SocketAddr) {
+    use sha2::{Digest, Sha256};
+
+    let quote = "产物原文 <b>retained source</b>";
+    let content = raw_fixture("owner-artifact");
+    let version = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let citation = json!({
+        "action":"record","revision":0,"kind":"observation","text":quote,
+        "sources":[{"kind":"artifact","id":"owner-artifact","version":version,"quote":quote}],
+    });
+    let body = citation.to_string();
+    let wrong_conversation = "/api/v4/conversations/owner-unrelated-conversation/working-facts";
+    json_response(
+        &request_with_body(address, "POST", wrong_conversation, None, &body),
+        409,
+    );
+    let endpoint = "/api/v4/conversations/owner-conversation/working-facts";
+    let recorded = json_response(
+        &request_with_body(address, "POST", endpoint, None, &body),
+        200,
+    );
+    let fact = &recorded["data"]["facts"][0];
+    assert_eq!(fact["status"], "observed");
+    assert_eq!(fact["sourceStates"], json!(["observed"]));
+    assert_eq!(fact["sources"], citation["sources"]);
+    let current = json_response(&get(address, endpoint), 200);
+    assert_eq!(&current["data"]["facts"][0], fact);
+}
+
 fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Path>) {
     let browser_cache = root.join("pdf-browser-cache");
     if let Some(browser) = browser {
@@ -363,6 +392,7 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
                 .env("TOFU_AUTH_MODE", "multi-user");
         },
     );
+    verify_working_fact_citation(server.address);
     let private_files = json_response(
         &get(
             server.address,

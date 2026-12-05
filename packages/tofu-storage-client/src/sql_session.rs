@@ -733,6 +733,18 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn owned_channel_outbox_read(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("u{owner}/outbox/ob");
+    payload.len() == 3
+        && payload.get("namespace").and_then(Value::as_str) == Some("channels.v1")
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && exact_lower_hex(
+            payload.get("key").and_then(Value::as_str)
+                .and_then(|key| key.strip_prefix(&prefix)),
+            32,
+        )
+}
+
 fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
     let prefix = format!("{owner}:");
     payload.get("user_id").and_then(Value::as_u64) == Some(owner)
@@ -2188,6 +2200,7 @@ impl SessionTransport for SqlSession {
                 && router_read != Some(true)
                 && project_coordination_read != Some(true)
                 && !swarm_archive_read
+                && (self.backend != "sqlite" || !owned_channel_outbox_read(self.owner, payload))
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload)
                 && !research_action_resume_record(self.owner, payload))

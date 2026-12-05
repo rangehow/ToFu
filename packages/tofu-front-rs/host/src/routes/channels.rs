@@ -1708,6 +1708,16 @@ async fn handle_outbox_attachment(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    if routes.store.bound_sqlite_owner().is_some()
+        && principal.is_some_and(|actor| actor.tenant_id.is_some())
+    {
+        return Some(v4_forbidden(
+            method,
+            "SQLite outbox images require the default tenant",
+            path,
+            request_id,
+        ));
+    }
     let outbox_key = format!("u{owner_id}/outbox/{item_id}");
     let item = match store_get(routes, &outbox_key).await {
         Ok((Some(val), _)) => val,
@@ -1779,34 +1789,30 @@ async fn handle_outbox_attachment(
         .get("conversationId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut art_payload = Map::new();
-    art_payload.insert(
-        "artifact_id".to_owned(),
-        Value::String(artifact_id.to_owned()),
-    );
-    art_payload.insert("include_content".to_owned(), Value::Bool(true));
-    let art_row = match routes.query("artifact.get", art_payload).await {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => {
-            return Some(channel_error(
-                method,
-                "attachment_not_found",
-                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
-                path,
-                request_id,
-            ));
-        }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-    };
-    let art_conv = art_row.get("conv_id").and_then(Value::as_str).unwrap_or("");
-    if art_conv.is_empty() || (!expected_conv.is_empty() && art_conv != expected_conv) {
-        return Some(channel_error(
+    let missing_artifact = || {
+        channel_error(
             method,
             "attachment_not_found",
             &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
             path,
             request_id,
-        ));
+        )
+    };
+    let mut art_payload = Map::new();
+    art_payload.insert(
+        "artifact_id".to_owned(),
+        Value::String(artifact_id.to_owned()),
+    );
+    art_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    art_payload.insert("include_content".to_owned(), Value::Bool(true));
+    let art_row = match routes.query("artifact.get", art_payload).await {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => return Some(missing_artifact()),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let art_conv = art_row.get("conv_id").and_then(Value::as_str).unwrap_or("");
+    if art_conv.is_empty() || (!expected_conv.is_empty() && art_conv != expected_conv) {
+        return Some(missing_artifact());
     }
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(art_conv.to_owned()));
@@ -1814,28 +1820,48 @@ async fn handle_outbox_attachment(
     conv_payload.insert("include_messages".to_owned(), Value::Bool(false));
     match routes.query("conversation.get", conv_payload).await {
         Ok(Value::Object(_)) => {}
-        Ok(_) => {
+        Ok(_) => return Some(missing_artifact()),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+    let (bytes, actual_sha) = if source.get("store").and_then(Value::as_str) == Some("asset") {
+        if record.get("type").and_then(Value::as_str) != Some("image/png") {
+            return Some(missing_artifact());
+        }
+        let expected_conv = expected_conv.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            tofu_core_utils::artifacts::decode_published_png(
+                &Value::Object(art_row),
+                owner_id,
+                &expected_conv,
+            )
+        })
+        .await;
+        let Ok(Ok(image)) = result else {
+            return Some(missing_artifact());
+        };
+        (image.bytes, image.sha256)
+    } else {
+        let raw_content = art_row.get("content").and_then(Value::as_str).unwrap_or("");
+        let b64 = raw_content
+            .split_once(";base64,")
+            .map_or(raw_content, |(_, rest)| rest);
+        let Some(bytes) = decode_base64_bytes(b64) else {
             return Some(channel_error(
                 method,
-                "attachment_not_found",
-                &format!("Artifact {artifact_id} is not a published artifact of this conversation"),
+                "attachment_unavailable",
+                &format!(
+                    "{} has no readable source",
+                    record.get("name").and_then(Value::as_str).unwrap_or("")
+                ),
                 path,
                 request_id,
             ));
-        }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-    }
-    let raw_content = art_row.get("content").and_then(Value::as_str).unwrap_or("");
-    let b64 = match raw_content.split_once(";base64,") {
-        Some((_, rest)) => rest,
-        None => raw_content,
-    };
-    let Some(bytes) = decode_base64_bytes(b64) else {
-        // Non-base64 / complex artifact encoding falls through cleanly to Python.
-        return None;
+        };
+        let sha256 = sha256_hex(&bytes);
+        (bytes, sha256)
     };
     let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
-    if sha256_hex(&bytes) != expected_sha {
+    if actual_sha != expected_sha {
         return Some(channel_error(
             method,
             "attachment_changed",

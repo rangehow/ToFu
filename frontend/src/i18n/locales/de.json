@@ -7487,5 +7487,7 @@
   "trading.sell": "Verkauf",
   "trading.transactionsEmpty": "Keine Transaktionen",
   "trading.addHolding": "Bestand hinzufügen",
-  "trading.assetName": "Name der Anlage"
+  "trading.assetName": "Name der Anlage",
+  "trading.holdingActions": "Aktionen",
+  "trading.confirmRemoveHolding": "Diese Position entfernen und einen Verkauf im Journal erfassen?"
 }

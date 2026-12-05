@@ -7487,5 +7487,7 @@
   "trading.sell": "Sell",
   "trading.transactionsEmpty": "No transactions",
   "trading.addHolding": "Add holding",
-  "trading.assetName": "Asset name"
+  "trading.assetName": "Asset name",
+  "trading.holdingActions": "Actions",
+  "trading.confirmRemoveHolding": "Remove this holding and record a sale in the journal?"
 }

@@ -37,6 +37,8 @@ fn verify_host_account(sqlite: bool) {
     let acknowledge_and_sign_in = tools.join(".sign-in");
     let attempted_login = tools.join(".attempted-login");
     let pause_login = tools.join(".pause-login");
+    let prompt_receipt = tools.join(".prompt-receipt");
+    let fail_prompt = tools.join(".fail-prompt");
     let cache = root.join("data/runtime-catalog-cache/antigravity_u1.json");
     std::fs::write(
         &cli,
@@ -77,6 +79,17 @@ while IFS= read -r request; do
       : > "${0%/*}/.acknowledged-logout"
       printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
       ;;
+    *'"method":"session/prompt"'*)
+      [ -z "$DISPLAY" ] || exit 73
+      printf '%s\n' "$request" > "${0%/*}/.prompt-receipt"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unexpected"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Native reply."}}}}'
+      if [ -e "${0%/*}/.fail-prompt" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
     *) exit 70 ;;
   esac
 done
@@ -95,11 +108,16 @@ done
     });
 
     let request = |action: &str, origin: &str, data: &str, status| {
+        let suffix = if action.is_empty() {
+            String::new()
+        } else {
+            format!("/{action}")
+        };
         let mut socket = TcpStream::connect(server.address).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
-        write!(socket, "POST /api/v4/oauth/antigravity/{action} HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", server.address, data.len()).unwrap();
+        write!(socket, "POST /api/v4/oauth/antigravity{suffix} HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", server.address, data.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         json_response(&response, status)
@@ -133,6 +151,13 @@ done
     assert_eq!(login["data"]["state"], "login_required");
     assert_ne!(login["data"]["browser_login_available"], true);
     assert!(!attempted_login.exists());
+    let message = r#"{"prompt":"  single CLI prompt  "}"#;
+    request("", "http://foreign.invalid", message, 401);
+    request("", "", message, 403);
+    request("", &origin, r#"{"prompt":"hi","cwd":"/"}"#, 400);
+    let prompt = request("", &origin, message, 200);
+    assert_eq!(prompt["data"]["state"], "login_required");
+    assert!(!prompt_receipt.exists());
     std::fs::write(&advertise_login, "").unwrap();
     let status = json_response(&get(server.address, "/api/v4/oauth/antigravity"), 200);
     assert_eq!(status["data"]["browser_login_available"], true);
@@ -185,6 +210,19 @@ done
     assert_eq!(request("login", &origin, "", 200)["data"]["state"], "ready");
     assert!(!attempted_login.exists());
     std::fs::remove_file(advertise_login).unwrap();
+    let prompt = request("", &origin, message, 200);
+    assert_eq!(prompt["data"]["state"], "ready");
+    assert_eq!(prompt["data"]["text"], "Native reply.");
+    let wire: Value = serde_json::from_slice(&std::fs::read(prompt_receipt).unwrap()).unwrap();
+    assert_eq!(
+        wire["params"],
+        json!({"sessionId":"fixture-session","prompt":[{"type":"text","text":"  single CLI prompt  "}]})
+    );
+    std::fs::write(fail_prompt, "").unwrap();
+    let prompt = request("", &origin, message, 200);
+    assert_eq!(prompt["data"]["state"], "unavailable");
+    assert!(prompt["data"]["text"].is_null());
+    assert!(!cache.exists());
     assert_eq!(
         request("verify", &origin, "", 200)["data"]["state"],
         "ready"

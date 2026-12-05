@@ -131,7 +131,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "docx_read"
         | "doc_extract"
         // Plugin discovery read-only
-        | "plugin_list" => EffectClass::ReadOnly,
+        | "plugin_list" | "poll" | "check_background_command" => EffectClass::ReadOnly,
         _ => EffectClass::Mutating,
     }
 }
@@ -533,6 +533,13 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["command"]
         }),
     );
+    let poll = super::command_background::poll_specification();
+    map.insert("poll".into(), poll["function"]["parameters"].clone());
+    map.insert("check_background_command".into(), json!({
+        "type": "object",
+        "properties": {"command_id":{"type":"string"}},
+        "required": ["command_id"],
+    }));
     let stop = super::command_background::kill_specification();
     for name in ["kill", "kill_background_command"] {
         map.insert(name.into(), stop["function"]["parameters"].clone());

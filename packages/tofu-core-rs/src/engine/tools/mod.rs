@@ -115,6 +115,7 @@ pub struct ProductionToolPort {
     command_stdin: bool,
     command_background_root: Option<PathBuf>,
     command_stop_allowed: bool,
+    command_poll_allowed: bool,
     #[cfg(target_os = "linux")]
     command_background_wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     pub file_mutex: Arc<FileEditMutex>,
@@ -169,6 +170,7 @@ impl ProductionToolPort {
             command_stdin: false,
             command_background_root: None,
             command_stop_allowed: false,
+            command_poll_allowed: false,
             #[cfg(target_os = "linux")]
             command_background_wake: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -872,6 +874,9 @@ impl ProductionToolPort {
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
+                "poll" | "check_background_command" => {
+                    command_background::poll(self, &call.name, &args, cancel)
+                }
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
                     let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);

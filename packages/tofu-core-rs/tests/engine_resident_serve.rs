@@ -2917,9 +2917,12 @@ fn exercise_resident_local_background(
     let (wake_tx, wake_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
-        let stop_id = request["messages"].as_array().unwrap().last()
-            .and_then(|message| message["content"].as_str())
-            .and_then(|content| content.strip_prefix("Stop the detached command "));
+        let prompt = request["messages"].as_array().unwrap().last()
+            .and_then(|message| message["content"].as_str());
+        let stop_id = prompt.and_then(|content| content.strip_prefix("Stop the detached command "));
+        let poll_id = prompt.and_then(|content| content.strip_prefix("Poll the detached command "));
+        let dashboard = prompt.is_some_and(|content| content.starts_with("List the detached command "));
+        let legacy_id = prompt.and_then(|content| content.strip_prefix("Check the detached command "));
         let wake = request["messages"].as_array().unwrap().iter()
             .any(|message| message["content"].as_str().is_some_and(|content|
                 content.contains("The background commands for the previous task have finished")));
@@ -2928,7 +2931,18 @@ fn exercise_resident_local_background(
         let human_first = request["messages"].as_array().unwrap().last().is_some_and(|message|
             message["content"] == "Complete the newer request first.");
         let stopped = result.filter(|result| result["tool_call_id"] == "stop-background");
-        let payload = if stopped.is_some() {
+        let polled = result.filter(|result| result["tool_call_id"] == "poll-background");
+        let payload = if polled.is_some() {
+            sse_text("Command state reviewed.") + &sse_finish("stop")
+        } else if dashboard || poll_id.is_some() {
+            assert!(request["tools"].as_array().is_some_and(|specs| {
+                specs.iter().any(|spec| spec["function"]["name"] == "poll")
+            }), "the resident did not advertise poll to its model");
+            let args = poll_id.map_or(json!({}), |id| json!({"ids":[id,id]}));
+            sse_tool_call("poll-background", "poll", &args.to_string()) + &sse_finish("tool_calls")
+        } else if let Some(id) = legacy_id {
+            sse_tool_call("poll-background", "check_background_command", &json!({"command_id":id}).to_string()) + &sse_finish("tool_calls")
+        } else if stopped.is_some() {
             sse_text("Stop request reviewed.") + &sse_finish("stop")
         } else if let Some(id) = stop_id {
             let arguments = json!({"id": id});
@@ -2946,6 +2960,8 @@ fn exercise_resident_local_background(
                 "printf before-handoff; printf 'launched\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
             } else if stop {
                 "printf 'launched\\n' >> background-started; (trap '' TERM; exec /bin/sleep 120) & printf '%s' \"$!\" > resistant-child; printf captured-before-stop; until test -f background-release; do sleep .05; done"
+            } else if crash {
+                "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; printf '%02400d' 0 >&2; printf outside-preview >&2; exit 7"
             } else {
                 "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
             };
@@ -2994,6 +3010,23 @@ fn exercise_resident_local_background(
         assert!(handoff_clock_started.elapsed() >= Duration::from_secs(120));
     }
     let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
+    let poll_from = |conversation: &str, tool: &str, key: &str| {
+        let (turn, _, _) = enqueue_turn(
+            &client, conversation, &format!("{tool} the detached command {command_id}"),
+            json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
+        );
+        let endpoint = ControlEndpoint::from_file(&control).unwrap();
+        CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+        wait_until("stored background poll model result", || {
+            let turn = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+            if turn["status"] != "completed" {
+                return None;
+            }
+            turn["projection"]["toolRounds"].as_array()?.iter()
+                .find(|round| round["toolCallId"] == "poll-background")?["toolContent"]
+                .as_str().map(str::to_owned)
+        })
+    };
     if let Some(handoff) = handoff {
         assert_eq!(handoff["commandId"], command_id);
     } else {
@@ -3084,6 +3117,14 @@ fn exercise_resident_local_background(
         assert_eq!(recovered[0]["pid"], launches[0]["pid"]);
         assert_eq!(recovered[0]["startedAtMs"], source["started_at_ms"]);
         assert_eq!(recover_activity(OWNER_ID + 1), json!([]));
+        if !stop {
+            let polled = poll_from(conversation, "Poll", "poll-recovered-running");
+            assert!(polled.contains("still running") && polled.contains(command_id), "{polled}");
+            assert_eq!(polled.matches("still running").count(), 1, "{polled}");
+            let dashboard = poll_from(conversation, "List", "poll-recovered-dashboard");
+            assert!(dashboard.contains(command_id) && dashboard.contains("running"), "{dashboard}");
+            assert!(!data.join("background-exit-reached").exists());
+        }
         child.terminate_and_expect_clean_exit();
         let original_pid = launches[0]["pid"].as_u64().unwrap() as u32;
         assert_eq!(
@@ -3212,6 +3253,7 @@ fn exercise_resident_local_background(
     assert_eq!(completion["timedOut"], false);
     let result = completion["resultPreview"].as_str().unwrap();
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
+    assert!(!result.contains("outside-preview"), "{result}");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
     if handoff_enabled {
@@ -3270,9 +3312,13 @@ fn exercise_resident_local_background(
         wait_until("replayed admittance retires the local journal", || (!record_dir.exists()).then_some(()));
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
+        let polled = poll_from(conversation, "Check", "poll-cold-completion");
+        assert!(polled.contains("completed") && polled.contains("[exit code: 7]"), "{polled}");
+        assert!(polled.contains("captured-stdoutcaptured-stderr") && polled.contains("outside-preview"), "{polled}");
         let other = "conv-background-unrelated";
-        let create = json!({"user_id": OWNER_ID, "conv_id": other});
-        client.command("conversation.create", create.as_object(), Some("background-unrelated"), None).unwrap();
+        let denied = poll_from(other, "Poll", "poll-foreign-conversation");
+        assert!(denied.contains("unavailable in this conversation"), "{denied}");
+        assert!(!denied.contains("captured-stdoutcaptured-stderr"), "{denied}");
         let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
         let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
         assert_eq!(unrelated["items"], json!([]));

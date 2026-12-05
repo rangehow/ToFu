@@ -519,6 +519,7 @@ impl Record {
     fn observe_if_live(
         &self,
         registry: &ActiveTurnRegistry,
+        storage: &StorageV2Client,
     ) -> Option<RecoveredBackgroundObservation> {
         if self.logged_exit().is_some() || self.path.join("completion.json").is_file() {
             return None;
@@ -538,6 +539,7 @@ impl Record {
             pid,
             self.source.started_at_ms,
             identity,
+            crate::engine::resident::BackgroundCommandScope::from_storage(storage)?,
         )
     }
 
@@ -557,7 +559,7 @@ impl Record {
                 return false;
             }
         }
-        let observation = self.observe_if_live(registry);
+        let observation = self.observe_if_live(registry, storage);
         while !shutdown.load(Ordering::SeqCst) {
             let finished =
                 self.logged_exit().is_some() || self.path.join("completion.json").is_file();
@@ -585,7 +587,9 @@ impl Record {
                 }
             }
             // Recheck the sentinel after proving the shell exited.
-            drop(observation);
+            if let Some(observation) = &observation {
+                observation.mark_exited();
+            }
             let name = self.source.command_id.clone();
             return match self.publish(storage, None, false) {
                 Ok(()) => true,

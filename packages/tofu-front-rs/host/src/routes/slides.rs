@@ -310,6 +310,9 @@ pub(crate) async fn handle(
                 return Some(v4_not_found(method, "not_found", path, request_id));
             };
             let Some(render) = routes.slide_page_html.clone() else {
+                if !workdir.join("deck/deck.pptd").is_file() {
+                    return Some(v4_not_found(method, "deck_not_ready", path, request_id));
+                }
                 return Some(v4_problem_with_code(
                     method,
                     StatusCode::CONFLICT,

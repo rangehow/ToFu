@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use bytes::Bytes;
@@ -12,6 +12,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_storage_client::contract::{
     trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_GET, TRADING_LIST,
+    TRADING_MANIFEST_GET, TRADING_PUT,
 };
 
 const RUN: &str = "00000000-0000-0000-0000-000000000007";
@@ -314,7 +315,10 @@ async fn trading_reads_treat_only_a_verified_absent_manifest_as_empty() {
     let (status, body) = read(&routes, Method::GET, path, Some(&actor)).await;
     assert_eq!(status, StatusCode::OK);
     let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["data"], json!({"holdings":[],"available_cash":0}));
+    assert_eq!(
+        value["data"],
+        json!({"holdings":[],"available_cash":0,"cash_version":"0"})
+    );
     let (status, _) = read(
         &routes,
         Method::GET,
@@ -331,4 +335,173 @@ async fn trading_reads_treat_only_a_verified_absent_manifest_as_empty() {
     assert!(!status.is_success());
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["code"], "storage_unavailable");
+}
+
+#[derive(Default)]
+struct CashStore {
+    registered: bool,
+    version: u64,
+    row: Value,
+    receipts: HashMap<String, (Map<String, Value>, Value)>,
+}
+
+#[derive(Default)]
+struct CashFixture(Mutex<CashStore>);
+
+impl ApiStoragePort for CashFixture {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        Some(7)
+    }
+
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        assert_eq!(payload["user_id"], 7);
+        let store = self.0.lock().unwrap();
+        if operation == TRADING_MANIFEST_GET {
+            return Ok(if store.registered {
+                tofu_storage_client::contract::trading_storage_manifest().clone()
+            } else {
+                Value::Null
+            });
+        }
+        assert_eq!(operation, TRADING_GET);
+        if !store.registered {
+            return Err(cash_test_error("plugin_storage_incompatible"));
+        }
+        if store.version == 0 {
+            return Ok(Value::Null);
+        }
+        assert_eq!(store.row["key"], payload["key"]);
+        Ok(json!({"document":store.row,"version":store.version}))
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        assert_eq!(payload["user_id"], 7);
+        let mut store = self.0.lock().unwrap();
+        if operation == "plugin.register" {
+            assert_eq!(
+                &payload["manifest"],
+                tofu_storage_client::contract::trading_storage_manifest()
+            );
+            store.registered = true;
+            return Ok(json!({"namespace":"tofu.trading","version":1}));
+        }
+        assert_eq!(operation, TRADING_PUT);
+        if !store.registered {
+            return Err(cash_test_error("plugin_storage_incompatible"));
+        }
+        let id = id.unwrap();
+        if let Some((accepted, receipt)) = store.receipts.get(id) {
+            assert_eq!(accepted, payload);
+            return Ok(receipt.clone());
+        }
+        if payload["expected_version"].as_u64() != Some(store.version) {
+            return Err(cash_test_error("database_conflict"));
+        }
+        store.row = payload["document"].clone();
+        store.version += 1;
+        let receipt = json!({"key":store.row["key"],"version":store.version});
+        store
+            .receipts
+            .insert(id.to_owned(), (payload.clone(), receipt.clone()));
+        Ok(receipt)
+    }
+}
+
+fn cash_test_error(code: &str) -> RouteStorageError {
+    RouteStorageError::new(code, "Cash fixture", false, None, None)
+}
+
+async fn post_cash(routes: &NativeRoutes, actor: &AuthContext, body: Value) -> (StatusCode, Value) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    let response = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/trading/cash",
+            None,
+            &headers,
+            Bytes::from(body.to_string()),
+            Some(actor),
+            "trading-cash-fixture",
+        )
+        .await
+        .expect("native cash update");
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn trading_cash_updates_are_scoped_and_accepted_retries_keep_the_newer_balance() {
+    let store = Arc::new(CashFixture::default());
+    let routes = NativeRoutes::with_store(store.clone());
+    let actor = principal(7, true);
+    let path = "/api/v4/trading/cash";
+    assert!(routes.claims_mutation(&Method::POST, path));
+
+    let (status, empty) = read(&routes, Method::GET, path, Some(&actor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty).unwrap()["data"],
+        json!({"cash":0,"version":"0"})
+    );
+    assert!(!store.0.lock().unwrap().registered);
+
+    let initial = json!({"amount":"125.75","expected_version":"0"});
+    let (status, receipt) = post_cash(&routes, &actor, initial.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"], json!({"cash":125.75,"version":"1"}));
+
+    let (status, updated) = post_cash(
+        &routes,
+        &actor,
+        json!({"amount":251.25,"expected_version":"1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"], json!({"cash":251.25,"version":"2"}));
+
+    let (status, replayed) = post_cash(&routes, &actor, initial.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed["data"], receipt["data"]);
+    assert_eq!(
+        post_cash(&routes, &actor, json!({"amount":1,"expected_version":"0"}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_cash(
+            &routes,
+            &actor,
+            json!({"amount":"NaN","expected_version":"2"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_cash(&routes, &principal(8, true), initial).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, latest) = read(&routes, Method::GET, path, Some(&actor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&latest).unwrap()["data"],
+        updated["data"]
+    );
+    assert_eq!(store.0.lock().unwrap().receipts.len(), 2);
 }

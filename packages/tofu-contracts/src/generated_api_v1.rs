@@ -12411,6 +12411,38 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/cash"),
+        rule: "/api/v4/trading/cash",
+        operation_id: Some("getTradingCash"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/cash"),
+        rule: "/api/v4/trading/cash",
+        operation_id: Some("setTradingCash"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/holdings"),
         rule: "/api/v4/trading/holdings",
         operation_id: Some("getTradingHoldings"),
@@ -13299,11 +13331,35 @@ pub fn operation(method: &str, rule: &str) -> Option<&'static Operation> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingCash {
+    #[serde(rename = "cash")]
+    pub cash: serde_json::Number,
+    #[serde(rename = "version")]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCashUpdate {
+    #[serde(rename = "amount", default)]
+    pub amount: serde_json::Value,
+    #[serde(
+        rename = "expected_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingPortfolio {
     #[serde(rename = "holdings")]
     pub holdings: Vec<TradingHolding>,
     #[serde(rename = "available_cash")]
     pub available_cash: serde_json::Number,
+    #[serde(rename = "cash_version")]
+    pub cash_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58252,6 +58308,71 @@ pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/builds`.
 pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/cash`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingCashResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingCash,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `401` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/cash`.
+pub type GetTradingCashResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/cash`.
+pub type SetTradingCashRequest = TradingCashUpdate;
+
+/// `200` JSON response of `POST /api/v4/trading/cash`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTradingCashResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingCash,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN403 = Problem;
+
+/// `409` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN409 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/cash`.
+pub type SetTradingCashResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/trading/holdings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

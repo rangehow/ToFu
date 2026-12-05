@@ -76709,6 +76709,164 @@ paths:
         documented: true
         owner: routes/api_v1/paper_builds.py
         handler: start_paper_build
+  /api/v4/trading/cash:
+    get:
+      operationId: getTradingCash
+      tags: [trading]
+      summary: Read available trading cash
+      responses:
+        '200':
+          description: Current owner-scoped cash and its retained row version.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingCash'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/cash
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read available trading cash
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_cash.rs
+        handler: handle
+    post:
+      operationId: setTradingCash
+      tags: [trading]
+      summary: Set available trading cash
+      description: Updates the authenticated owner’s retained book amount with a version fence. Supply the previously read version for safe retries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingCashUpdate'
+      responses:
+        '200':
+          description: Current owner-scoped cash and its retained row version.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingCash'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/cash
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Set available trading cash
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_cash.rs
+        handler: handle
   /api/v4/trading/holdings:
     get:
       operationId: getTradingHoldings
@@ -95626,16 +95784,35 @@ components:
       description: API key bearer token. Issued via `POST /api/v4/keys` (admin scope) or the Settings
         UI.
   schemas:
+    TradingCash:
+      type: object
+      additionalProperties: false
+      required: [cash, version]
+      properties:
+        cash: { type: number }
+        version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+    TradingCashUpdate:
+      type: object
+      additionalProperties: false
+      required: [amount]
+      properties:
+        amount:
+          oneOf:
+          - type: number
+          - type: string
+            description: Finite decimal amount.
+        expected_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
     TradingPortfolio:
       type: object
       additionalProperties: false
-      required: [holdings, available_cash]
+      required: [holdings, available_cash, cash_version]
       properties:
         holdings:
           type: array
           items:
             $ref: '#/components/schemas/TradingHolding'
         available_cash: { type: number }
+        cash_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
     TradingHolding:
       type: object
       additionalProperties: false

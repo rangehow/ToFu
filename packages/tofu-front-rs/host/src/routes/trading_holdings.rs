@@ -1,35 +1,20 @@
 //! Owned portfolio book data from the retained trading holdings and cash tables.
 
 use super::trading::{
-    manifest_is_missing, require_trading_owner, retained_row, PLUGIN_INCOMPATIBLE,
+    manifest_is_missing, require_trading_owner, retained_row, ReadError, PLUGIN_INCOMPATIBLE,
 };
-use super::{
-    v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRoutes, RouteStorageError,
-};
+use super::trading_cash::{read_cash, CashSnapshot};
+use super::{v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRoutes};
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
-use serde_json::{json, Map, Number, Value};
+use serde_json::{json, Number, Value};
 use tofu_contracts::generated_api_v1::{TradingHolding, TradingPortfolio};
 use tofu_storage_client::contract::{
-    trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_GET, TRADING_LIST,
+    trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_LIST,
 };
 
 const PATH: &str = "/api/v4/trading/holdings";
 const HOLDINGS: &str = "trading_holdings";
-const CONFIG: &str = "trading_user_config";
-const CASH: &str = "available_cash";
-
-enum ReadError {
-    Storage(RouteStorageError),
-    InvalidReceipt,
-}
-
-impl From<RouteStorageError> for ReadError {
-    fn from(error: RouteStorageError) -> Self {
-        Self::Storage(error)
-    }
-}
-
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -47,7 +32,7 @@ pub(crate) async fn handle(
     let result = match tokio::try_join!(read_holdings(routes, owner), read_cash(routes, owner)) {
         Err(ReadError::Storage(error)) if error.code == PLUGIN_INCOMPATIBLE => {
             match manifest_is_missing(routes, owner).await {
-                Ok(true) => Ok((Vec::new(), Number::from(0))),
+                Ok(true) => Ok((Vec::new(), CashSnapshot::empty())),
                 Ok(false) => Err(ReadError::Storage(error)),
                 Err(probe_error) => Err(ReadError::Storage(probe_error)),
             }
@@ -60,7 +45,8 @@ pub(crate) async fn handle(
             StatusCode::OK,
             &json!(TradingPortfolio {
                 holdings,
-                available_cash: cash
+                available_cash: cash.amount,
+                cash_version: cash.version.to_string()
             }),
             request_id,
         ),
@@ -150,27 +136,4 @@ fn numeric(data: &Value, field: &str) -> Result<Number, ReadError> {
 
 fn text(data: &Value, field: &str) -> String {
     data[field].as_str().unwrap_or_default().to_owned()
-}
-
-async fn read_cash(routes: &NativeRoutes, owner: u64) -> Result<Number, ReadError> {
-    let key = trading_row_key(owner, CONFIG, &[json!(owner), json!(CASH)])
-        .ok_or(ReadError::InvalidReceipt)?;
-    let receipt = routes
-        .query(
-            TRADING_GET,
-            Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]),
-        )
-        .await?;
-    if receipt.is_null() {
-        return Ok(Number::from(0));
-    }
-    let row = retained_row(&receipt, owner, CONFIG, &key).ok_or(ReadError::InvalidReceipt)?;
-    if row["user_id"].as_u64() != Some(owner) || row["key"] != CASH {
-        return Err(ReadError::InvalidReceipt);
-    }
-    row["value"]
-        .as_str()
-        .and_then(|cash| cash.trim().parse::<f64>().ok())
-        .and_then(Number::from_f64)
-        .ok_or(ReadError::InvalidReceipt)
 }

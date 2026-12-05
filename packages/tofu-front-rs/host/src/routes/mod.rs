@@ -86,6 +86,7 @@ pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
 mod trading;
+mod trading_cash;
 mod trading_holdings;
 mod trading_replays;
 pub mod paper_pipeline;
@@ -1159,6 +1160,7 @@ impl NativeRoutes {
             || users::claims_mutation(method, path)
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
+            || trading_cash::claims_mutation(method, path)
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
             || conversations::claims_mutation(method, path)
@@ -1450,6 +1452,11 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_cash::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

@@ -42,28 +42,29 @@
   flex: 1 1 16rem;
 }
 
-.trading-replay-query input, .trading-replay-query button {
+.trading-replay-query :is(input, button),
+.trading-portfolio-cash :is(input, button) {
   min-height: var(--control-h-lg);
   border-radius: var(--radius-xs);
   font: inherit;
   padding-inline: var(--space-3);
 }
 
-.trading-replay-query input {
+.trading-replay-query input, .trading-portfolio-cash input {
   min-width: 0;
   border: 1px solid var(--border);
   background: var(--bg-primary);
   color: var(--text-primary);
 }
 
-.trading-replay-query button {
+.trading-replay-query button, .trading-portfolio-cash button {
   border: 1px solid var(--chat-primary-border);
   background: var(--chat-primary-background);
   color: var(--chat-primary-ink);
   cursor: pointer;
 }
 
-.trading-replay-query button:disabled {
+.trading-replay-query button:disabled, .trading-portfolio-cash button:disabled {
   color: var(--text-secondary);
   cursor: wait;
 }
@@ -94,13 +95,15 @@
   border-radius: var(--radius);
 }
 
-.trading-portfolio dl {
+.trading-portfolio-cash {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-3);
+  margin-block-end: var(--space-4);
 }
 
-.trading-portfolio dd {
-  margin: var(--space-0);
+.trading-portfolio-cash input {
   font-variant-numeric: tabular-nums;
 }
 

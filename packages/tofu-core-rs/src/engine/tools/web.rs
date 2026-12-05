@@ -110,7 +110,7 @@ pub fn advertise_fetch(specs: &mut Vec<Value>) {
     }) {
         specs.push(json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read original public pages in parallel. Use urls for several sources and query for the evidence needed. Read access failures and excerpt markers before claiming a source was verified.",
+            "description":"Read original public pages. Batch distinct URLs and focus query on missing evidence. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
             "parameters":fetch_parameters()
         }}));
     }

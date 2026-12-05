@@ -2402,6 +2402,7 @@ dependencies = [
  "tofu-storage-client",
  "tofu-tasks-core",
  "tofu-tasks-handlers",
+ "tofu-tasks-runtime",
  "tofu-tools",
  "tofu-turn-lifecycle",
  "url",
@@ -2991,6 +2992,17 @@ dependencies = [
  "sha2 0.10.9",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "tofu-tasks-runtime"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

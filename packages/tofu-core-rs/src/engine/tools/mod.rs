@@ -50,6 +50,8 @@ mod web_archive;
 mod web_evidence;
 mod web_records;
 #[cfg(unix)]
+mod working_fact_context;
+#[cfg(unix)]
 mod working_fact_files;
 #[cfg(unix)]
 mod working_fact_tool_sources;
@@ -354,6 +356,18 @@ impl ProductionToolPort {
         self
     }
 
+    #[cfg(unix)]
+    fn working_fact_context(&self) -> Option<StorageToolContext<'_>> {
+        let client = self.storage_client.as_ref()?;
+        Some(StorageToolContext {
+            client,
+            owner_user_id: self.owner_user_id,
+            conversation_id: &self.conversation_id,
+            task_id: &self.task_id,
+            call_id: "",
+        })
+    }
+
     fn run_storage_tool(
         &self,
         call: &ToolCall,
@@ -528,6 +542,26 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    #[cfg(unix)]
+    fn select_working_fact_input(&self, tokens: u64, cancel: &CancelToken) -> Option<super::ports::WorkingFactInput> {
+        working_fact_context::select(&self.working_fact_context()?, self.working_files.as_ref()?, tokens, cancel)
+    }
+
+    #[cfg(unix)]
+    fn prepare_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) -> bool {
+        let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) else {
+            return false;
+        };
+        working_fact_context::prepare(&ctx, task, input, cancel)
+    }
+
+    #[cfg(unix)]
+    fn confirm_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) {
+        if let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) {
+            working_fact_context::confirm(&ctx, task, input, cancel);
+        }
+    }
+
     fn prepare_human_guidance<'a>(
         &'a self,
         call: &ToolCall,

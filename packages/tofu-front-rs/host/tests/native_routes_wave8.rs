@@ -1338,13 +1338,32 @@ async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
 
-    for (status, upstream_body, expected) in [
+    for (protocol, status, upstream_body, expected) in [
         (
+            "openai",
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
-            "Provider stream closed before its completion frame.",
+            Some("Provider stream closed before its completion frame."),
         ),
-        ("503 Service Unavailable", "temporarily unavailable", "Upstream provider returned HTTP 503"),
+        (
+            "openai", "503 Service Unavailable", "temporarily unavailable",
+            Some("Upstream provider returned HTTP 503"),
+        ),
+        (
+            "anthropic",
+            "200 OK",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n",
+            Some("Provider stream closed before its completion frame."),
+        ),
+        (
+            "anthropic",
+            "200 OK",
+            concat!(
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"anthropic complete\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            None,
+        ),
     ] {
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = provider.local_addr().unwrap();
@@ -1352,12 +1371,19 @@ async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
             let (mut socket, _) = provider.accept().await.unwrap();
             let mut request = [0; 4096];
             let count = socket.read(&mut request).await.unwrap();
-            assert!(request[..count].starts_with(b"POST /chat/completions HTTP/1.1\r\n"));
+            let path = if protocol == "anthropic" { "/messages" } else { "/chat/completions" };
+            assert!(request[..count].starts_with(format!("POST {path} HTTP/1.1\r\n").as_bytes()));
             let fixture = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{upstream_body}", upstream_body.len());
             socket.write_all(fixture.as_bytes()).await.unwrap();
         });
         let store = Wave8MockStore::new();
         store.set_mock_provider(&format!("http://{address}"));
+        if protocol == "anthropic" {
+            let mut config = store.model_routing_doc.lock().unwrap();
+            let document = config.as_mut().unwrap();
+            document["providers"][0]["protocol"] = json!(protocol);
+            document["connections"][0]["protocol"] = json!(protocol);
+        }
         let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.0.join("data"));
         let reply = routes.handle(&Method::POST, "/api/v4/chat/stream-direct", None, &headers,
@@ -1369,7 +1395,12 @@ async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
             http_body_util::BodyExt::collect(reply.into_body()))
             .await.unwrap().unwrap().to_bytes();
         let stream = String::from_utf8_lossy(&wire);
-        assert!(stream.contains(expected), "{status}: {stream}");
+        if let Some(expected) = expected {
+            assert!(stream.contains(expected), "{protocol} {status}: {stream}");
+        } else {
+            assert!(stream.contains("anthropic complete"), "{stream}");
+            assert!(!stream.contains("\"error\":"), "{stream}");
+        }
         assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
         assert!(!stream.contains("\"finish_reason\":\"stop\""), "{stream}");
         response.await.unwrap();

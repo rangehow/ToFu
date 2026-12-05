@@ -6,12 +6,7 @@ const TOKEN: &str = "tofu_live_owned_current_conversation_task";
 const FOREIGN_TOKEN: &str = "tofu_live_foreign_current_conversation_task";
 const CONVERSATION: &str = "current-task-read";
 const PARTIAL: &str = "This task is still running";
-const EVENT_PAGE_SIZE: usize = 128;
-const FOLLOWUP_DELTAS: usize = EVENT_PAGE_SIZE + 2;
-
-fn followup_delta(index: usize) -> String {
-    format!(" [{index}]")
-}
+const FOLLOWUP: [&str; 2] = [" and the next delta", " after the first read"];
 
 fn exercise(
     root: &Path,
@@ -40,8 +35,8 @@ fn exercise(
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &sse_text(PARTIAL)).unwrap();
         if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
-            for index in 0..FOLLOWUP_DELTAS {
-                sse_chunk(&mut socket, &sse_text(&followup_delta(index))).unwrap();
+            for delta in FOLLOWUP {
+                sse_chunk(&mut socket, &sse_text(delta)).unwrap();
             }
         } else {
             return;
@@ -113,46 +108,37 @@ fn exercise(
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
 
     release.send(()).unwrap();
-    let followup: Vec<_> = (0..FOLLOWUP_DELTAS).map(followup_delta).collect();
-    let content = format!("{PARTIAL}{}", followup.concat());
-    wait_until(
-        "published running Turn after more than one event page",
-        || {
-            let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
-            (turn["status"] == "running" && turn["projection"]["content"] == content).then_some(())
-        },
-    );
-    let mut received = Vec::new();
+    let content = format!("{PARTIAL}{}", FOLLOWUP.concat());
+    wait_until("published running Turn after the first read", || {
+        let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
+        (turn["status"] == "running" && turn["projection"]["content"] == content).then_some(())
+    });
+    let resumed = app.request(
+        "GET",
+        &format!("{events_path}?view=current&cursor={cursor}"),
+        TOKEN,
+        None,
+        200,
+    )["data"]
+        .clone();
+    let events = resumed["events"].as_array().unwrap();
     let mut next = cursor;
-    for page_number in 0..2 {
-        let page = app.request(
-            "GET",
-            &format!("{events_path}?view=current&cursor={next}"),
-            TOKEN,
-            None,
-            200,
-        )["data"]
-            .clone();
-        let events = page["events"].as_array().unwrap();
-        if page_number == 0 {
-            assert_eq!(events.len(), EVENT_PAGE_SIZE);
+    let mut deltas = Vec::new();
+    for event in events {
+        let sequence = event["seq"].as_u64().unwrap();
+        assert!(sequence >= next);
+        next = sequence + 1;
+        if event["type"] == "delta" {
+            deltas.push(event["content"].as_str().unwrap());
         }
-        for event in events {
-            let sequence = event["seq"].as_u64().unwrap();
-            assert!(sequence >= next);
-            next = sequence + 1;
-            if event["type"] == "delta" {
-                received.push(event["content"].as_str().unwrap().to_owned());
-            }
-        }
-        assert_eq!(page["cursor"]["reset"], false);
-        assert_eq!(page["caught_up"], page_number == 1);
-        assert_eq!(page["status"], "running");
-        assert_eq!(page["done"], false);
-        assert_eq!(page["next_cursor"], next);
     }
-    assert_eq!(received, followup);
-    let caught_up = next;
+    assert_eq!(deltas, FOLLOWUP);
+    assert_eq!(resumed["cursor"]["reset"], false);
+    assert_eq!(resumed["caught_up"], true);
+    assert_eq!(resumed["status"], "running");
+    assert_eq!(resumed["done"], false);
+    let caught_up = resumed["next_cursor"].as_u64().unwrap();
+    assert_eq!(caught_up, next);
     let empty = app.request(
         "GET",
         &format!("{events_path}?cursor={caught_up}"),

@@ -17,6 +17,7 @@ mod api_v1;
 mod events;
 mod json;
 mod names;
+mod native_proof;
 mod output;
 mod python;
 mod wire_fixtures;
@@ -54,8 +55,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     Ok(outputs)
 }
 
-fn parse_args() -> Result<(bool, PathBuf), String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+fn parse_args(args: &[String]) -> Result<(bool, PathBuf), String> {
     let mut check = false;
     let mut root: Option<PathBuf> = None;
     let mut command = false;
@@ -82,7 +82,14 @@ fn parse_args() -> Result<(bool, PathBuf), String> {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let (check, root) = parse_args()?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "native-proof") {
+        return native_proof::run(
+            &args[1..],
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        );
+    }
+    let (check, root) = parse_args(&args)?;
     let outputs = contract_outputs(&root)?;
     let expected: HashSet<String> = outputs
         .iter()

@@ -157,7 +157,7 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
         }
         Request::CommandWebCheck(pages) => {
             let result = tokio::select! {
-                result = routes.check_command_web(owner, None, &pages) => result,
+                result = routes.check_command_web(owner, None, pages) => result,
                 _ = stream.read_u8() => return,
             };
             match result {

@@ -85,19 +85,19 @@ impl NativeRoutes {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn check_command_web<'a>(
+    pub(crate) async fn check_command_web(
         &self,
         owner: i64,
         source: Option<(&NodeId, &str)>,
-        pages: impl IntoIterator<Item = &'a PublicPage>,
+        pages: Vec<PublicPage>,
     ) -> std::io::Result<()> {
         let mut checked = BTreeSet::new();
         let failed = BTreeSet::new();
         for page in pages {
-            if !checked.insert(page.target()) {
+            if !checked.insert(page.target().to_owned()) {
                 continue;
             }
-            if self.select_public_web_provider(owner, "", source, page, WebRead {
+            if self.select_public_web_provider(owner, "", source, &page, WebRead {
                 prefers_stream: true, shared_export: source.is_some(),
             }, &failed).await
                 .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?

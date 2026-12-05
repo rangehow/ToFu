@@ -123,7 +123,8 @@ impl NativeRoutes {
                 super::tcp::authorize_command_services(config, &node, &tcp)?;
             }
             if has_web {
-                self.check_command_web(owner, Some((&node, &link.credential)), services.web().map(|(_, page)| page)).await?;
+                let pages = services.web().map(|(_, page)| page.clone()).collect();
+                self.check_command_web(owner, Some((&node, &link.credential)), pages).await?;
             }
         }
         Ok((path, link))

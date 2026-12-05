@@ -16,13 +16,21 @@ pub(super) fn launch(
     if payload.remove("save_mode").as_ref() != Some(&json!(LAUNCH_MODE)) {
         return Err(invalid_input("Missing native Swarm launch mode"));
     }
+    let owner = tx.owner_user_id();
+    // The storage client injects the session owner at the envelope boundary.
+    // Validate it before decoding the exact launch evidence.
+    if payload.remove("user_id").is_some_and(|value| value.as_u64() != Some(owner)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Native Swarm launch owner differs from the authenticated owner",
+        ));
+    }
     let accepted: NativeSwarmLaunch = serde_json::from_value(Value::Object(payload))
         .map_err(|_| invalid_input("Invalid native Swarm launch"))?;
     if !accepted.valid() {
         return Err(invalid_input("Invalid native Swarm launch"));
     }
 
-    let owner = tx.owner_user_id();
     let tenant = tx.tenant_id().to_string();
     let caller = format!("conversation-attempt:{}", accepted.attempt_id);
     let attempt = crate::turn::swarm_read_attempt_document(database, tx, &accepted.attempt_id)?

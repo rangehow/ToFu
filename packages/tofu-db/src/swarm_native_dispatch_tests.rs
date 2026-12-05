@@ -41,7 +41,7 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             "owner_user_id":11,"tenant_id":"","expected_revision":0,"document":catalog(price),"updated_at":2.0,
         }), Some("swarm-free-route-catalog")).unwrap();
         let mut launch = json!({
-            "save_mode":LAUNCH_MODE,"conversation_id":"owned-swarm-conversation","turn_id":turn,"attempt_id":attempt,
+            "save_mode":LAUNCH_MODE,"user_id":11,"conversation_id":"owned-swarm-conversation","turn_id":turn,"attempt_id":attempt,
             "call_id":"exact-tool-occurrence","agent_id":"one-agent","role":"researcher","objective":"Keep exact text.",
             "parent_claim":{"worker_id":"parent-worker","fencing_token":1},
             "price":{"revision":1,"offering":"local","deployment":"local","model":"local-model","provider":"local",
@@ -97,6 +97,15 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             12,
             launch.clone(),
             Some("foreign-swarm-caller")
+        )
+        .is_err());
+        let mut mismatched_owner = launch.clone();
+        mismatched_owner["user_id"] = json!(12);
+        assert!(call(
+            "swarm.session.save",
+            11,
+            mismatched_owner,
+            Some("foreign-swarm-envelope-owner"),
         )
         .is_err());
         let mut stale_launch = launch.clone();

@@ -50,6 +50,8 @@ pub enum ChangeIntent {
         workspace_root: String,
         #[serde(default, skip_serializing_if = "is_false")]
         workspace_write: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_exec: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         native: Option<NativeShare>,
     },
@@ -551,14 +553,17 @@ impl ChangeIntent {
                 name,
                 workspace_root,
                 workspace_write,
+                workspace_exec,
                 native,
             } => {
+                verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
                 let registration =
                     WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
                 let intent = Self::RegisterWorkspace {
                     name: registration.name,
                     workspace_root: registration.root,
                     workspace_write: *workspace_write,
+                    workspace_exec: *workspace_exec,
                     native: native.clone(),
                 };
                 return Ok(json!({
@@ -623,11 +628,13 @@ impl ChangeIntent {
             name,
             workspace_root,
             workspace_write,
+            workspace_exec,
             native,
         } = self
         {
+            verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
             return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
-                .apply(config, *workspace_write);
+                .apply(config, *workspace_write, *workspace_exec);
         }
         if let Some((scope, endpoint, false)) = self.public_web_request() {
             let share = parse_public_web_share(endpoint, scope)?;
@@ -801,6 +808,7 @@ impl<'a> WorkspaceRegistration<'a> {
         self,
         mut config: Map<String, Value>,
         write: bool,
+        execution: bool,
     ) -> Result<Map<String, Value>, String> {
         let mut root = json!({
             "resource_id": self.resource,
@@ -811,6 +819,34 @@ impl<'a> WorkspaceRegistration<'a> {
         let (node, grant) = if let Some(share) = self.native {
             let mut roots: Vec<crate::registered::NativeRootRegistration> =
                 crate::registered::config_list(&config, "native_roots")?;
+            if execution && roots.iter().any(|existing| {
+                existing.node_id == share.node_id
+                    && existing.root.resource_id.as_ref() == Some(&share.root_id)
+                    && existing.root.path == self.root
+                    && existing.root.filesystem_id.as_deref() == Some(share.filesystem_id.as_str())
+                    && !existing.root.read_only
+            }) {
+                let mut grants: Vec<crate::domain::Grant> =
+                    crate::registered::config_list(&config, "grants")?;
+                let write = crate::capability::capability(WORKSPACE_WRITE);
+                let execute = crate::capability::capability(crate::capability::WORKSPACE_EXEC);
+                let mut found = false;
+                for grant in &mut grants {
+                    if grant.node_id == share.node_id
+                        && grant.resource_id == share.root_id
+                        && !grant.revoked
+                        && grant.capabilities.contains(&write)
+                    {
+                        grant.capabilities.insert(execute.clone());
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err("Approve workspace write access before adding command execution.".into());
+                }
+                config.insert("grants".into(), json!(grants));
+                return Ok(config);
+            }
             if roots.iter().any(|existing| {
                 existing.root.resource_id.as_ref() == Some(&share.root_id)
                     || (existing.node_id == share.node_id && existing.root.path == self.root)
@@ -845,6 +881,9 @@ impl<'a> WorkspaceRegistration<'a> {
         if write {
             capabilities.push(WORKSPACE_WRITE);
         }
+        if execution {
+            capabilities.push(crate::capability::WORKSPACE_EXEC);
+        }
         grants.push(json!({
             "id": grant,
             "node_id": node,
@@ -867,6 +906,13 @@ impl<'a> WorkspaceRegistration<'a> {
         config.insert("grants".into(), json!(grants));
         Ok(config)
     }
+}
+
+fn verify_workspace_exec(execution: bool, write: bool, native: Option<&NativeShare>) -> Result<(), String> {
+    if execution && (!write || native.is_none()) {
+        return Err("Workspace execution requires a paired node and an explicitly writable root.".into());
+    }
+    Ok(())
 }
 
 impl ChangeRecord {

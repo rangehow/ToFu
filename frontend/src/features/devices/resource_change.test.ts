@@ -68,6 +68,29 @@ it('checks whether Colab can reuse a runtime and requires a click to submit paid
   }
 });
 
+it('shows command execution before confirming a writable paired workspace grant', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 5, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'register_workspace', name: 'Project', workspace_root: '/srv/project',
+      workspace_write: true, workspace_exec: true,
+      native: { node_id: 'build-node', root_id: 'build-project', filesystem_id: 'build-volume' },
+    } },
+  };
+  const confirm = vi.fn();
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.tierLong.exec')));
+    expect(document.body.textContent).toContain('/srv/project');
+    expect(document.body.textContent).toContain('build-node');
+    expect(confirm).not.toHaveBeenCalled();
+  } finally {
+    close();
+  }
+});
+
 it('hands a settled Colab allocation to the ordinary chat composer', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'applied',

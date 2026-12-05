@@ -14,6 +14,7 @@ use tofu_resource_fabric::{
     native_workspace::{NativeWorkspaceMutation, MUTATE},
     registered::config_list,
     workspace::{DistributedWorkspace, ResolvedPath},
+    workspace_execution::{WorkspaceExecCommand, WorkspaceExecRequest, WorkspaceExecResult},
     workspace_mutation::{
         FileMutation, MutationReceipt, MutationTicket, RemoteMutation, WRITE_STREAM_NAMESPACE,
     },
@@ -234,12 +235,18 @@ impl Binding<'_> {
             return Ok(None);
         };
         if let Some(provider) = stream.pending.as_ref() {
-            provider.seal(routes, self.owner, &stream.ticket()).await.map_err(|_| {
+            let receipt = provider.seal(routes, self.owner, &stream.ticket()).await.map_err(|_| {
                 io::Error::new(io::ErrorKind::NotConnected, format!(
                     "A previous write is unconfirmed. Reconnect the original workspace provider {} to settle it.",
                     provider.node(),
                 ))
             })?;
+            if receipt.may_still_change_files() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "The previous workspace operation has not settled. The binding cannot change while it may still be running.",
+                ));
+            }
             stream.pending = None;
             version = self.write(routes, &stream, version).await?;
         }
@@ -258,6 +265,54 @@ impl Binding<'_> {
         let _lock = self.lock(routes).await?;
         let previous = self.read_settled(routes).await?;
         let endpoint = Endpoint::select(routes, self.owner, tenant, inventory, &path).await?;
+        let (stream, entered) = self.reserve(routes, previous, endpoint.provider(&path.node_id)).await?;
+        let request = RemoteMutation { ticket: stream.ticket(), relative: path.relative };
+        let receipt = endpoint.mutate(routes, path.resource_id, root, request, operation).await
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
+                "The write on {} is unconfirmed. Read the file at its logical address before retrying.", path.node_id,
+            )))?;
+        self.clear_if_settled(routes, stream, entered, &receipt).await;
+        Ok(receipt)
+    }
+
+    pub(super) async fn execute(
+        &self,
+        routes: &NativeRoutes,
+        link: Link,
+        path: ResolvedPath,
+        root: String,
+        request: WorkspaceExecRequest,
+    ) -> io::Result<WorkspaceExecResult> {
+        let _lock = self.lock(routes).await?;
+        let previous = self.read_settled(routes).await?;
+        let provider = Provider::Native {
+            node: path.node_id.clone(),
+            credential_id: link.credential.clone(),
+            tenant: link.tenant.clone(),
+        };
+        let (stream, entered) = self.reserve(routes, previous, provider).await?;
+        let command = WorkspaceExecCommand {
+            root_id: path.resource_id,
+            root_path: root,
+            operation: RemoteMutation { ticket: stream.ticket(), relative: path.relative },
+            command: request.command,
+            timeout_seconds: request.timeout_seconds,
+        };
+        let result = routes.workspace_bridge.execute(routes, &link, command).await
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
+                "The command on {} has no confirmed result. Inspect {} before issuing another command.",
+                path.node_id, request.uri,
+            )))?;
+        self.clear_if_settled(routes, stream, entered, &result.receipt).await;
+        Ok(result)
+    }
+
+    async fn reserve(
+        &self,
+        routes: &NativeRoutes,
+        previous: Option<(WriteStream, i64)>,
+        provider: Provider,
+    ) -> io::Result<(WriteStream, i64)> {
         let (mut stream, version) = match previous {
             Some(previous) => previous,
             None => (
@@ -273,22 +328,19 @@ impl Binding<'_> {
             .sequence
             .checked_add(1)
             .ok_or_else(|| io::Error::other("The workspace write sequence is exhausted."))?;
-        stream.pending = Some(endpoint.provider(&path.node_id));
+        stream.pending = Some(provider);
         let entered = self.write(routes, &stream, version).await?;
+        Ok((stream, entered))
+    }
 
-        let request = RemoteMutation {
-            ticket: stream.ticket(),
-            relative: path.relative,
-        };
-        let receipt = endpoint.mutate(routes, path.resource_id, root, request, operation).await
-            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
-                "The write on {} is unconfirmed. Read the file at its logical address before retrying.", path.node_id,
-            )))?;
+    async fn clear_if_settled(&self, routes: &NativeRoutes, mut stream: WriteStream, entered: i64, receipt: &MutationReceipt) {
+        if receipt.may_still_change_files() {
+            return;
+        }
         // The provider has stopped this ticket. If clearing the Home record
         // loses its reply, the next operation can seal the same ticket again.
         stream.pending = None;
         let _ = self.write(routes, &stream, entered).await;
-        Ok(receipt)
     }
 }
 

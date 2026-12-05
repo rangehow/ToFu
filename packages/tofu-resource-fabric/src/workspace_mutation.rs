@@ -111,6 +111,14 @@ pub enum MutationReceipt {
     Refused { detail: String },
     NotStarted,
     Unknown,
+    Busy,
+    CommandRunning { boot: String },
+}
+
+impl MutationReceipt {
+    pub fn may_still_change_files(&self) -> bool {
+        matches!(self, Self::Busy | Self::CommandRunning { .. })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,4 +131,4 @@ pub struct RemoteMutation {
 #[cfg(unix)]
 mod checkpoint;
 #[cfg(unix)]
-pub use checkpoint::{apply_remote_mutation, seal_remote_mutation};
+pub use checkpoint::{apply_remote_mutation, execute_remote_command, seal_remote_mutation};

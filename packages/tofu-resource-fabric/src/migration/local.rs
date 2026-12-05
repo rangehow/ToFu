@@ -169,6 +169,11 @@ fn open_relative_directory(root: &Path, relative: &str) -> io::Result<OwnedFd> {
     descend_relative_directory(open_absolute(root)?, relative)
 }
 
+pub fn open_workspace_directory(root: &Path, relative: &str) -> io::Result<OwnedFd> {
+    let relative = normalize_relative(relative).map_err(io::Error::other)?;
+    open_relative_directory(root, &relative)
+}
+
 fn descend_relative_directory(mut directory: OwnedFd, relative: &str) -> io::Result<OwnedFd> {
     for name in relative.split('/').filter(|name| !name.is_empty()) {
         directory = openat(&directory, name, DIRECTORY, Mode::empty())?;

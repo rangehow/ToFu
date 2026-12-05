@@ -114,9 +114,10 @@ fn run(
     let actions = actual["actions"]
         .as_object()
         .ok_or("Automation action contracts are missing")?;
-    if actions.keys().any(|action| !matches!(
-        action.as_str(), "task.show_time" | responsibility::ACTION | tofu_contracts::automation_agent::ACTION
-    ))
+    if actions.keys().any(|action| {
+        !matches!(action.as_str(), "task.show_time" | responsibility::ACTION)
+            && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
+    })
         && actual["deadlineAt"]
             .as_f64()
             .is_some_and(|deadline| deadline > now_secs())

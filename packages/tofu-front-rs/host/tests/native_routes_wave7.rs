@@ -207,7 +207,7 @@ impl ApiStoragePort for Wave7MockStore {
                 let current = guard
                     .get(&(ns.clone(), key.clone()))
                     .map_or(0, |(_, version)| *version);
-                if payload["expected_version"].as_i64().is_some_and(|expected| expected != current) {
+                if payload.get("expected_version").and_then(Value::as_i64).is_some_and(|expected| expected != current) {
                     return Err(RouteStorageError::new(
                         "database_conflict", "Storage record version conflict", false, None, None,
                     ));
@@ -556,6 +556,18 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+#[test]
+fn audit_mock_accepts_an_unversioned_document_write() {
+    let store = Wave7MockStore::new();
+    let identity = json!({"namespace":"audit.test","key":"unversioned"});
+    let mut request = identity.as_object().unwrap().clone();
+    request.insert("value".into(), json!({"document":"persisted"}));
+    let receipt = store.command("record.put", &request, None).unwrap();
+    assert_eq!(receipt["version"], 1);
+    let stored = store.query("record.get", identity.as_object().unwrap()).unwrap();
+    assert_eq!(stored["value"], request["value"]);
+}
+
 #[tokio::test]
 async fn audit_endpoint_coverage_inventory() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -568,7 +580,8 @@ async fn audit_endpoint_coverage_inventory() {
     let endpoints = idx["endpoints"].as_array().unwrap();
 
     let tmp = new_temp_dir("audit");
-    let routes = NativeRoutes::with_store(Wave7MockStore::new())
+    let audit_store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(audit_store.clone())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
@@ -680,6 +693,10 @@ async fn audit_endpoint_coverage_inventory() {
         total_v4 - native_total
     );
     eprintln!("  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}");
+    assert!(
+        !audit_store.records.is_poisoned() && !audit_store.resource_receipts.is_poisoned(),
+        "Route response counts are invalid after a mock storage panic",
+    );
     for (method, path, status) in availability_refusals {
         eprintln!("    {method:6} {path} [{status} with the inventory fixture]");
     }

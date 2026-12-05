@@ -59,21 +59,37 @@ function publicWebReview(value: unknown): ToolResourceReview | null {
   return null;
 }
 
-export function toolResourceReviews(
+export function toolResourceReviewPresentation(
   toolName: unknown, status: string, executionEffect: unknown, content: unknown,
-): ToolResourceReview[] {
+): { reviews: ToolResourceReview[]; resultText?: string } {
   const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
-  const refused = toolName === 'run_command' && toolEffectOutcome(executionEffect, status) === 'not_started';
-  if ((!placement && !refused) || typeof content !== 'string' || !content.includes('review_request')) return [];
+  const effect = toolEffectOutcome(executionEffect, status);
+  const refused = toolName === 'run_command' && effect === 'not_started';
+  const publicRead = (toolName === 'web_fetch' || toolName === 'fetch_url' || toolName === 'download_file')
+    && (status === 'done' || status === 'completed' || status === 'error') && effect === null;
+  if ((!placement && !refused && !publicRead) || typeof content !== 'string' || !content.includes('review_request')) {
+    return { reviews: [] };
+  }
   try {
     const result = JSON.parse(content);
-    if (placement && result?.evidence !== 'authorized_resource_placement') return [];
+    if (placement && result?.evidence !== 'authorized_resource_placement') return { reviews: [] };
     const execution = placement ? result.execution : result;
-    if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return [];
+    if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     const reviews = new Map<string, ToolResourceReview>();
     const add = (review: ToolResourceReview | null) => {
       if (review) reviews.set(JSON.stringify(review.request), review);
     };
+    if (publicRead) {
+      if (result?.code !== 'public_web_approval_required' || result.state !== 'approval_required'
+          || typeof result.output !== 'string' || !Array.isArray(result.service_reviews)) return { reviews: [] };
+      for (const item of result.service_reviews) {
+        const review = publicWebReview(item);
+        if (review?.request.operation === 'share_public_page' && !review.request.paired_nodes && item.consumer === 'home') {
+          add(review);
+        }
+      }
+      return reviews.size ? { reviews: [...reviews.values()], resultText: result.output } : { reviews: [] };
+    }
     if (execution?.code === 'workspace_execution_approval_required'
         && (!placement || execution.state === 'approval_required')) {
       const request = reviewRequest(execution.review_request);
@@ -87,8 +103,8 @@ export function toolResourceReviews(
     if ((placement || reviewRefusal) && execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
       for (const item of execution.service_reviews) add(publicWebReview(item));
     }
-    return [...reviews.values()];
+    return { reviews: [...reviews.values()] };
   } catch {
-    return [];
+    return { reviews: [] };
   }
 }

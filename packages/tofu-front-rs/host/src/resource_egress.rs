@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::http_service;
-use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
+use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebRead, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
     WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME, COMMAND_NETWORK_FRAME,
-    WorkspaceDispatch,
+    WorkspaceDispatch, PUBLIC_STREAM_REVIEW_STATUS,
 };
 use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
@@ -147,7 +147,7 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
     match request {
         Request::PublicPage(page) => {
             let reply = tokio::select! {
-                reply = routes.read_shared_public_page(owner, "", &page) => reply.ok().flatten(),
+                reply = routes.read_shared_public_page(owner, &page) => reply.unwrap_or(PublicWebRead::Unavailable),
                 _ = stream.read_u8() => return,
             };
             if let Ok(bytes) = serde_json::to_vec(&reply) {
@@ -158,7 +158,9 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             send_web_stream(stream, routes.open_shared_public_page(owner, &page)).await;
         }
         Request::HttpService(id) => {
-            send_web_stream(stream, routes.open_shared_http_service(owner, &id)).await;
+            send_web_stream(stream, async {
+                routes.open_shared_http_service(owner, &id).await.map(PublicWebRead::from)
+            }).await;
         }
         Request::CommandTcp(ids) => {
             command_tcp::serve(stream, owner, routes, command_tcp::Bindings::LegacyTcp(ids)).await;
@@ -268,12 +270,18 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
 
 async fn send_web_stream(
     stream: tokio::net::UnixStream,
-    open: impl std::future::Future<Output = io::Result<Option<crate::BoxBody>>>,
+    open: impl std::future::Future<Output = io::Result<PublicWebRead<crate::BoxBody>>>,
 ) {
     let (mut incoming, mut outgoing) = stream.into_split();
     let send = async {
-        let Some(mut body) = open.await? else {
-            return outgoing.write_u8(0).await;
+        let mut body = match open.await? {
+            PublicWebRead::Unavailable => return outgoing.write_u8(0).await,
+            PublicWebRead::Response(body) => body,
+            PublicWebRead::ApprovalRequired { review } => {
+                let encoded = serde_json::to_vec(&review).map_err(io::Error::other)?;
+                outgoing.write_u8(PUBLIC_STREAM_REVIEW_STATUS).await?;
+                return outgoing.write_all(&encoded).await;
+            }
         };
         outgoing.write_u8(1).await?;
         while let Some(frame) = body.frame().await {

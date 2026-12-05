@@ -154,6 +154,7 @@ pub mod prefetch;
 mod project_brain;
 mod project_brain_migration;
 pub mod protocol;
+pub use tofu_contracts::swarm_result_watch;
 mod provider;
 mod queue;
 mod queue_migration;

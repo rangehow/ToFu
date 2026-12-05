@@ -963,7 +963,9 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Web => match call.name.as_str() {
-                "web_fetch" | "fetch_url" => web::tool_web_fetch(&self.web_config, &args, cancel),
+                "web_fetch" | "fetch_url" => web::tool_web_fetch(
+                    &self.web_config, &args, cancel, self.exposes_resource_reviews(),
+                ),
                 resource_download::NAME => self.download_file(&args, cancel),
                 "web_search" => {
                     let managed_search = self
@@ -1401,12 +1403,15 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::os::unix::net::UnixListener;
+        use tofu_storage_client::ClientConfig;
         use tofu_resource_fabric::{
+            changes::{PublicWebReview, PublicWebReviewReason},
             network::{
-                public_page::PublicPageHead,
-                relay_socket::{socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_UPLOAD_FRAME},
+                public_page::{PublicPage, PublicPageHead},
+                relay_socket::{socket_address, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS, WORKSPACE_UPLOAD_FRAME},
             },
             workspace_mutation::WorkspaceUploadRequest,
+            NodeId,
         };
 
         let root = temp_workspace("shared-download");
@@ -1419,6 +1424,10 @@ mod tests {
         let payload: Vec<u8> = (0..2_500_000).map(|position| (position % 251) as u8).collect();
         let shared = payload.clone();
         let uri = "tofu://workspace/project/files/data.bin";
+        let pending = "http://assets.example/pending.bin";
+        let home = NodeId::parse("home").unwrap();
+        let review = PublicWebReview::new(&PublicPage::parse(pending).unwrap(), &home, &home, PublicWebReviewReason::ShareMissing);
+        let expected = review.advice();
 
         let peer = thread::spawn(move || {
             for (address, bytes, complete, content_type) in [
@@ -1466,8 +1475,20 @@ mod tests {
             assert!(body == shared);
             socket.write_all(&[0]).unwrap();
             write!(socket, "wrote {} bytes to {uri}", body.len()).unwrap();
+            drop(socket);
+            let (mut socket, _) = relay.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket.read_exact(&mut prefix).unwrap();
+            let mut frame = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
+            socket.read_exact(&mut frame).unwrap();
+            assert_eq!(frame[0], PUBLIC_STREAM_FRAME);
+            assert_eq!(&frame[1..], pending.as_bytes());
+            socket.write_all(&[PUBLIC_STREAM_REVIEW_STATUS]).unwrap();
+            serde_json::to_writer(socket, &review).unwrap();
         });
-        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        let client = StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, &[7; 32], 7, None)).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None)
+            .with_storage(Arc::new(client), "conv").with_resource_tools();
         port.web_config.proxy_url = Some(proxy);
         port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
         assert_eq!(port.effect_class("download_file"), EffectClass::Mutating);
@@ -1492,6 +1513,14 @@ mod tests {
         };
         assert!(matches!(port.run(&registered, &cancel), ToolRun::Finished { output, is_error: false }
             if output == format!("wrote {} bytes to {uri}", payload.len())));
+        let missing = ToolCall {
+            id: "download-pending".into(), name: "download_file".into(),
+            arguments: json!({"url":pending,"path":"pending.bin"}).to_string(),
+        };
+        let ToolRun::Finished { output, is_error: true } = port.run(&missing, &cancel)
+        else { panic!("expected a download awaiting approval"); };
+        assert_eq!(serde_json::from_str::<Value>(&output).unwrap()["service_reviews"], json!([expected]));
+        assert!(!root.join("pending.bin").exists());
         peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }

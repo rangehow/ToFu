@@ -1562,7 +1562,17 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
         }).to_string();
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{wire}",wire.len()).unwrap();
     });
-    seed_sql_fixture_model_route(&sidecar.backend, &root.join("data/config"), &provider.base_url());
+    let mut catalog = fixture_model_routing(&provider.base_url(), "");
+    catalog["credentials"][0]["kind"] = json!("local_identity");
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "model_routing.commit",
+        "free-agent-catalog",
+        json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 0,
+            "updated_at": 11.0, "document": catalog,
+        }),
+    );
     let change_price = |input, key| {
         let scope = json!({"owner_user_id":OWNER_ID,"tenant_id":""});
         let current = client.query("model_routing.get", scope.as_object(), None,None).unwrap();
@@ -1575,12 +1585,14 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
             "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":current["revision"],"updated_at":12.0,"document":document,
         }));
     };
-    change_price(0, "free-agent-text-pricing");
     let request = json!({
         "model":{"creator_id":"openai","model_id":"gpt-4.1"},"max_tokens":64,
         "messages":[{"role":"user","content":"Make a deliverable."}],
     });
     let app = ComposedHttp::start(&root, &storage);
+    app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 503);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    change_price(0, "free-agent-text-pricing");
     let result = app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 200);
     assert_eq!(result["data"]["status"], "done");
     assert_eq!(result["data"]["output"], OUTPUT);

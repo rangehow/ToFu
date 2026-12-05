@@ -113,6 +113,7 @@ impl SessionConnector for SqlConnector {
             blocking_chat_events: false,
             chat_stream_checkpoint: false,
             chat_stream_stop: false,
+            free_agent_checkpoint: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -187,6 +188,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
         session.chat_stream_stop = session.chat_stream_checkpoint
             && health[tofu_db::headless_completion_sqlite::STOP_CAPABILITY] == 1;
+        session.free_agent_checkpoint = session.blocking_chat_events
+            && health[tofu_db::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -239,6 +242,7 @@ struct SqlSession {
     blocking_chat_events: bool,
     chat_stream_checkpoint: bool,
     chat_stream_stop: bool,
+    free_agent_checkpoint: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -857,6 +861,8 @@ impl SessionTransport for SqlSession {
         }
         let streaming_chat_checkpoint = blocking_chat_checkpoint
             && payload.get("value").is_some_and(|record| record[blocking_chat::STREAM_RECORD_SCOPE] == true);
+        let free_agent_checkpoint = blocking_chat_checkpoint
+            && payload.get("value").is_some_and(|record| record[blocking_chat::FREE_AGENT_RECORD_SCOPE] == true);
         let streaming_chat_delta = operation == "event.append" && payload.contains_key(blocking_chat::DELTA_SCOPE);
         if streaming_chat_delta && !blocking_chat::delta(payload, self.owner) {
             return Ok(refusal("database_forbidden", "Invalid owner-scoped streaming completion delta"));
@@ -1230,7 +1236,11 @@ impl SessionTransport for SqlSession {
             chat_stop_kind
         } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint {
             Some("command")
-        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && self.blocking_chat_completion {
+        } else if free_agent_checkpoint && self.free_agent_checkpoint {
+            Some("command")
+        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && !free_agent_checkpoint
+            && self.blocking_chat_completion
+        {
             Some("command")
         } else if blocking_chat_replay || blocking_chat_event_read {
             Some("query")

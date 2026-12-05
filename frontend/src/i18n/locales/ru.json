@@ -7489,5 +7489,11 @@
   "trading.addHolding": "Добавить позицию",
   "trading.assetName": "Название актива",
   "trading.holdingActions": "Действия",
-  "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?"
+  "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?",
+  "trading.marketHistory": "Архив котировок",
+  "trading.startDate": "Дата начала",
+  "trading.endDate": "Дата окончания",
+  "trading.navOrClose": "Цена закрытия или СЧА",
+  "trading.openPrice": "Цена открытия",
+  "trading.historyEmpty": "За этот период архивных котировок нет"
 }

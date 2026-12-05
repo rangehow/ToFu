@@ -7489,5 +7489,11 @@
   "trading.addHolding": "보유 자산 추가",
   "trading.assetName": "자산 이름",
   "trading.holdingActions": "작업",
-  "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?"
+  "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?",
+  "trading.marketHistory": "시세 기록",
+  "trading.startDate": "시작일",
+  "trading.endDate": "종료일",
+  "trading.navOrClose": "종가 또는 순자산가치",
+  "trading.openPrice": "시가",
+  "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다"
 }

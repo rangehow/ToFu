@@ -13,6 +13,8 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use tofu_storage_client::contract::{canonical_trading_run_id, trading_row_key, TRADING_GET};
 
+use tofu_storage_client::trading_archive::valid_trading_date;
+
 const PREFIX: &str = "/api/v4/trading/replays/";
 
 pub(crate) async fn handle(
@@ -46,7 +48,7 @@ pub(crate) async fn handle(
         ));
     };
     let day = match day {
-        Some(day) => match percent_decode_segment(day).filter(|date| valid_date(date)) {
+        Some(day) => match percent_decode_segment(day).filter(|date| valid_trading_date(date)) {
             Some(day) => Some(day),
             None => {
                 return Some(v4_bad_request(
@@ -144,14 +146,4 @@ fn project_status(run_id: &str, row: &Value) -> Option<Value> {
         return None;
     }
     Some(json!({"run_id": run_id, "status": status}))
-}
-
-fn valid_date(date: &str) -> bool {
-    date.bytes().enumerate().all(|(index, byte)| {
-        if matches!(index, 4 | 7) {
-            byte == b'-'
-        } else {
-            byte.is_ascii_digit()
-        }
-    }) && super::usage::parse_iso_date_to_day_num(date).is_some()
 }

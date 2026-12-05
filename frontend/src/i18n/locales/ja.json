@@ -7489,5 +7489,11 @@
   "trading.addHolding": "保有銘柄を追加",
   "trading.assetName": "銘柄名",
   "trading.holdingActions": "操作",
-  "trading.confirmRemoveHolding": "この保有銘柄を削除し、取引履歴に売却を記録しますか？"
+  "trading.confirmRemoveHolding": "この保有銘柄を削除し、取引履歴に売却を記録しますか？",
+  "trading.marketHistory": "相場アーカイブ",
+  "trading.startDate": "開始日",
+  "trading.endDate": "終了日",
+  "trading.navOrClose": "終値または基準価額",
+  "trading.openPrice": "始値",
+  "trading.historyEmpty": "この期間の相場データはありません"
 }

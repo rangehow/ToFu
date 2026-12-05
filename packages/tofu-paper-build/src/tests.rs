@@ -8,6 +8,46 @@ fn tex(path: &Path, body: &str) {
 
 const DOCUMENT: &str = "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n";
 
+#[cfg(unix)]
+#[test]
+fn cancellation_waits_for_the_started_compiler_process_to_exit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let argv = [
+                "/bin/sh", "-c", "printf '%s\\n' \"$$\" > compiler.pid; exec /bin/sleep 30",
+            ].map(str::to_owned);
+            process::run_command(
+                &argv, root, &[], &root.join("build.log"),
+                process::Bounds { timeout: Some(Duration::from_secs(15)), log_bytes: None, inspect_output: None },
+                &|| cancelled.load(Ordering::Acquire),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(contents) = fs::read_to_string(root.join("compiler.pid")) {
+                if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "compiler never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            worker.join().unwrap(),
+            Err(Fault::build("cancelled", "Paper build cancelled")),
+        );
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    });
+}
+
 #[test]
 fn containment_refuses_escapes_and_outside_symlinks() {
     let dir = tempfile::tempdir().unwrap();

@@ -17,7 +17,7 @@ fn digest(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
-fn locked_record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
+pub(super) fn locked_record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     session.lock_key("record", &format!("{namespace}:{key}"));
     record_get(session, namespace, key)
 }

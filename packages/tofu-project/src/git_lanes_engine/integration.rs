@@ -19,6 +19,8 @@ pub use candidate::{update_integration_refs, CandidatePreparation, CandidateTran
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 pub use create::{create_assignment_writer, create_integration_writer};
 pub use managed_folder::{prepare_managed_folder, ManagedFolderOptions};
+pub(super) use managed_folder::stage_managed_input;
+pub(crate) use managed_folder::refresh_managed_exclude;
 pub use managed_references::{managed_references, ManagedReferences};
 
 pub(crate) fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> ProjectResult<bool> {

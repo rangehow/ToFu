@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
+pub(crate) use integration::refresh_managed_exclude;
 pub(crate) use integration::linear_checkpoint;
 pub use integration::{
     create_assignment_writer, create_integration_writer, integration_checkpoint_diff, integration_porcelain,
@@ -713,20 +714,21 @@ pub fn lanes_capture_working_tree(
     checkout: &str,
     caller_env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
-    capture_working_tree(checkout, caller_env, false)
+    capture_working_tree(checkout, caller_env, None)
 }
 
 pub(crate) fn capture_managed_input(
     checkout: &str,
     caller_env: &HashMap<String, String>,
+    manifest: &mut Value,
 ) -> ProjectResult<Value> {
-    capture_working_tree(checkout, caller_env, true)
+    capture_working_tree(checkout, caller_env, Some(manifest))
 }
 
 fn capture_working_tree(
     checkout: &str,
     caller_env: &HashMap<String, String>,
-    from_head: bool,
+    manifest: Option<&mut Value>,
 ) -> ProjectResult<Value> {
     let checkout_p = Path::new(checkout);
     let head = lanes_git(
@@ -759,7 +761,7 @@ fn capture_working_tree(
     let private = tmp.path().join("index");
     let priv_str = private.to_string_lossy().into_owned();
     let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
-    if from_head {
+    if manifest.is_some() {
         lanes_git(
             checkout_p, &["read-tree", &head], caller_env, &extra, "", None, true,
         )?;
@@ -808,25 +810,23 @@ fn capture_working_tree(
             )?;
         }
     }
-    let unversioned = unversioned_paths_rust(checkout_p, caller_env, &extra)?;
-    let excludes_txt = excludes_file_text(&unversioned, &[]);
-    let excludes_path_str = if let Some(txt) = excludes_txt {
-        let ep = tmp.path().join("exclude");
-        fs::write(&ep, txt.as_bytes())
-            .map_err(|e| ProjectError::os(format!("cannot write excludes file: {e}")))?;
-        ep.to_string_lossy().into_owned()
+    if let Some(manifest) = manifest {
+        integration::stage_managed_input(checkout_p, caller_env, &extra, manifest)?;
     } else {
-        String::new()
-    };
-    lanes_git(
-        checkout_p,
-        &["add", "-A"],
-        caller_env,
-        &extra,
-        &excludes_path_str,
-        None,
-        true,
-    )?;
+        let unversioned = unversioned_paths_rust(checkout_p, caller_env, &extra)?;
+        let excludes_txt = excludes_file_text(&unversioned, &[]);
+        let excludes_path_str = if let Some(txt) = excludes_txt {
+            let ep = tmp.path().join("exclude");
+            fs::write(&ep, txt.as_bytes())
+                .map_err(|e| ProjectError::os(format!("cannot write excludes file: {e}")))?;
+            ep.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+        lanes_git(
+            checkout_p, &["add", "-A"], caller_env, &extra, &excludes_path_str, None, true,
+        )?;
+    }
     let tree = lanes_git(
         checkout_p,
         &["write-tree"],

@@ -3199,6 +3199,9 @@ target execution authority. See
   bounded observation, not a liveness probe or a `repair_project` decision.
   It uses owner-scoped attempt identities and Turn metadata only: no transcript,
   error detail or live model settings, and no work is started or resumed.
+  The directory also reads the latest Coordinator report for the current
+  binding and returns its title, kind, Turn ID, creation time and unread state.
+  Both authorities use the existing report head and owned Turn metadata.
 - Browser (R8): `frontend/src/features/global-router.ts` renders the main
   coordinator card (总负责人 / Main coordinator) with the project coordinator
   card's classes into `#globalRouterEntry`, the leader slot just above

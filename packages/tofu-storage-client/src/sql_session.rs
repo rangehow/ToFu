@@ -600,8 +600,10 @@ fn project_coordination_read_scope(
     let namespace = payload.get("namespace")?;
     let contract = crate::contract::project_coordination();
     let progress = &contract["taskProgress"];
-    let report_links = &contract["reporting"]["linkNamespace"];
+    let reporting = &contract["reporting"];
+    let report_links = &reporting["linkNamespace"];
     let head = namespace == &progress["namespace"]
+        || namespace == &reporting["headNamespace"]
         || namespace == crate::contract::project_shared_files_namespace();
     if !head && namespace != &progress["historyNamespace"] && namespace != report_links {
         return None;

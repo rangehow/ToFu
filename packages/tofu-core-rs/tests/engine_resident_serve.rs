@@ -6588,6 +6588,96 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
 }
 
 #[test]
+fn scheduled_automation_publishes_the_owned_clock_for_an_iana_timezone() {
+    let root = unique_test_dir("native-automation-clock-publication");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let token = "tofu_live_owned_automation_clock_fixture";
+    client.command("credential.create", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"clock-owner","name":"clock-owner",
+        "prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read"],
+        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    }).as_object(), Some("clock-owner"), None).unwrap();
+
+    let app = ComposedHttp::start(&root, &storage);
+    let endpoint = "/api/v4/automations/definitions/iana-clock";
+    let request = json!({
+        "requestId":"publish-iana-clock","expectedRevision":0,"definition":{
+            "schemaVersion":1,"id":"iana-clock","name":"Scheduled skill inventory","enabled":true,
+            "trigger":{"kind":"schedule","schedule":"30 1 * * *","timezone":"America/New_York","catchUp":"skip"},
+            "steps":[{"id":"inventory","action":"skills.check","after":[],
+                "arguments":{"provider":"mtskills","names":["fixture"],"initialize":"baseline"}}],
+            "policy":{"maxRuntimeSeconds":120,"maxModelTokens":0,"overlap":"serialize",
+                "permissionMode":"auto","maxStepAttempts":1},
+        }
+    });
+    let first = app.request("PUT", endpoint, token, Some(request.clone()), 200);
+    assert_eq!(first["data"]["revision"], 1);
+    assert_eq!(first["data"]["definition"]["trigger"]["timezone"], "America/New_York");
+    assert_eq!(app.request("PUT", endpoint, token, Some(request), 200)["data"], first["data"]);
+    let prefix = format!("{OWNER_ID}:{}:", &format!("{:x}", sha2::Sha256::digest(b""))[..32]);
+    let record = client.query("record.get", json!({
+        "user_id":OWNER_ID,"namespace":"automation.definitions.v1","key":format!("{prefix}iana-clock"),
+    }).as_object(), None, None).unwrap();
+    let clock_id = record["value"]["triggerState"]["clockJobId"].as_str().unwrap();
+    let job = read_worker_job(&client, clock_id);
+    assert_eq!(job["taskKind"], "automation-clock");
+    assert_eq!(job["payload"]["definitionRevision"], 1);
+    assert_eq!(job["availableAtMs"], job["payload"]["firstDueMs"]);
+    assert!(job["availableAtMs"].as_u64().unwrap() > job["payload"]["publishedAtMs"].as_u64().unwrap());
+    assert_eq!(job["payload"]["definitionDigest"], record["value"]["compiled"]["digest"]);
+
+    // A past publication exercises catch-up with a real worker lease without
+    // waiting for a wall-clock boundary.
+    let now = now_unix_ms() as i64;
+    let cron = "0 9 * * 1";
+    let zone = tofu_scheduler::calendar::parse_zone("America/New_York").unwrap();
+    let fields = tofu_scheduler::calendar::validate_calendar_schedule(cron, "America/New_York").unwrap();
+    let due = fields.due_slot_ms(zone, now - 8 * 86_400_000, now, "latest").unwrap().unwrap();
+    let mut definition = record["value"]["definition"].clone();
+    definition["id"] = json!("overdue-clock");
+    definition["trigger"]["schedule"] = json!(cron);
+    definition["trigger"]["catchUp"] = json!("latest");
+    let actions = record["value"]["compiled"]["actions"].clone();
+    let definition_json = serde_json::to_string(&definition).unwrap();
+    let actions_json = serde_json::to_string(&actions).unwrap();
+    let digest = format!("{:x}", sha2::Sha256::digest(format!("{definition_json}\n{actions_json}")));
+    let mut principal = record["value"]["grant"]["principal"].clone();
+    principal["subject_id"] = json!(format!("automation:{OWNER_ID}:overdue-clock"));
+    let promoted = client.command("automation.definition.update", json!({
+        "user_id":OWNER_ID,"tenant_id":"","definition_key":format!("{prefix}overdue-clock"),
+        "expected_version":0,"request_id":"publish-overdue-clock","actor_subject_id":"clock-owner",
+        "mode":"publish","definition_json":definition_json,"actions_json":actions_json,
+        "record":{"definition":definition,"grant":{"principal":principal,"approvedBy":"clock-owner"},
+            "compiled":{"digest":digest,"actions":actions,"stepOrder":["inventory"]}},
+        "first_due_ms":due,"now_ms":due-1,
+    }).as_object(), None, None).unwrap();
+    let overdue = promoted["value"]["triggerState"]["clockJobId"].as_str().unwrap();
+    let child = ResidentChild::spawn(
+        &storage, &root.join("data"), &root.join("control.json"), "",
+        "native-calendar-worker", root.join("engine.stderr"),
+    );
+    let deferred = wait_until("clock settles a missed slot and schedules the next one", || {
+        let job = read_worker_job(&client, overdue);
+        (job["status"] == "suspended" && job["replayCursor"] == due).then_some(job)
+    });
+    assert_eq!(deferred["availableAtMs"].as_i64(), fields.next_after_ms(zone, now).unwrap());
+    let runs = app.request("GET", "/api/v4/automations/definitions/overdue-clock/runs", token, None, 200);
+    let runs = runs["data"]["items"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["trigger"]["occurredAt"].as_f64(), Some(due as f64 / 1000.0));
+    assert_eq!(runs[0]["trigger"]["kind"], "schedule");
+
+    drop(app);
+    child.terminate_and_expect_clean_exit();
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn task_start_presentation_reaches_the_normal_resident_and_owned_http_projection() {
     let root = unique_test_dir("native-automation-task-start");
     let storage = root.join("storage.json");

@@ -2,7 +2,9 @@
 
 use super::*;
 
+mod clock;
 mod event;
+pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
 use tofu_business_domains::automations::{
     contract_and_conditions::storage_schema,
@@ -15,6 +17,7 @@ use tofu_business_domains::automations::{
 
 pub(super) const RUN_KIND: &str = "automation-run";
 pub(super) const EVENT_KIND: &str = "automation-event";
+pub(super) const CLOCK_KIND: &str = "automation-clock";
 fn namespace(name: &str) -> &'static Value {
     &storage_schema()["x-namespaces"][name]
 }
@@ -238,6 +241,55 @@ impl Run<'_> {
             .map_err(|error| error.message)?;
         if reply["ok"] != true {
             return Err("Automation wait lost its worker lease".into());
+        }
+        Ok(())
+    }
+}
+
+struct TriggerProducer<'a> {
+    ctx: &'a ServeContext,
+    claim: &'a WorkerClaim,
+    id: &'a str,
+    tenant: &'a str,
+    prefix: String,
+}
+
+impl TriggerProducer<'_> {
+    fn admit_occurrence(&self, key: &str, row: &Value, event: &Value) -> Result<(), String> {
+        let owner = self.ctx.owner_user_id;
+        let definition = &row["value"];
+        let id = definition["id"]
+            .as_str()
+            .ok_or("Automation definition identity is missing")?;
+        let mut run = new_run_op(&json!({
+            "definition_id":id,"definition_version":row["version"],
+            "stored":definition,"trigger":event,"now":now_secs(),
+        }))
+        .map_err(|error| error.message)?;
+        let run_id = run["id"]
+            .as_str()
+            .ok_or("Automation occurrence identity is missing")?;
+        let run_key = format!("{}{run_id}", self.prefix);
+        run["ownerId"] = json!(owner);
+        run["tenantId"] = definition["tenantId"].clone();
+        run["jobId"] = json!(format!(
+            "automation-run:{:x}",
+            Sha256::digest(run_key.as_bytes())
+        ));
+        run["principal"] = definition["grant"]["principal"].clone();
+        let request = json!({
+            "user_id":owner,"tenant_id":self.tenant,"run_key":run_key,"run":run,
+            "now_ms":now_unix_ms(),"definition_key":key,"definition_revision":row["version"],
+            "definition_digest":definition["compiled"]["digest"],
+            "producer_fence":{"jobId":self.id,"workerId":self.claim.worker_id,"token":self.claim.fencing_token},
+        });
+        let receipt = self
+            .ctx
+            .client
+            .command("automation.run.admit", request.as_object(), None, None)
+            .map_err(|error| error.message)?;
+        if receipt["run"]["value"]["id"] != run["id"] || receipt["job"]["taskId"] != run["jobId"] {
+            return Err("Automation occurrence admission receipt differs".into());
         }
         Ok(())
     }

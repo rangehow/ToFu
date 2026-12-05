@@ -603,6 +603,14 @@ Verify with `tests/providers/test_plan_quota.py`,
 browser journey.
 
 ## Billing flow
+
+`GET /api/v4/billing/payments` lists the authenticated billing account.
+A request without an account receives `403`. An administrator can select
+one account using `user_id`. `GET /api/v4/billing/redeem-codes` requires
+administrator scope, including when filtering by batch or redemption status.
+The SQLite sidecar verifies its configured owner and the account binding for
+ordinary payment reads before applying status filters and pagination.
+
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
 cost projection. Model rates come from `lib/pricing/`; do not add a second live
 rate table under billing. Static pricing import does not initialize the shared

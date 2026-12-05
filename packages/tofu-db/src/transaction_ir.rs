@@ -785,6 +785,7 @@ pub enum TransactionIrStep {
         fencing_token: u64,
         now_ms: u64,
         available_at_ms: u64,
+        automation_clock: bool,
         replay_cursor: u64,
         observed_cancel_sequence: u64,
         observed_wake_sequence: u64,
@@ -4180,6 +4181,7 @@ impl TransactionIr {
                     fencing_token,
                     now_ms,
                     available_at_ms,
+                    automation_clock,
                     slot,
                     ..
                 } => {
@@ -4187,7 +4189,7 @@ impl TransactionIr {
                     if !valid_worker_job_text(task_id,256,false) || !valid_worker_job_text(worker_id,256,false)
                         || *fencing_token==0 || *now_ms>MAX_WORKER_JOB_CLOCK_MILLISECONDS
                         || *available_at_ms < *now_ms || *available_at_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
-                        || available_at_ms.saturating_sub(*now_ms)>crate::generated_tofudb_ir::MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS {
+                        || (!*automation_clock && available_at_ms.saturating_sub(*now_ms)>crate::generated_tofudb_ir::MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS) {
                         return Err(invalid_input("invalid worker suspension step"));
                     }
                     literal_bytes = literal_bytes
@@ -7899,6 +7901,7 @@ fn prepare_transaction_ir_mode(
                 fencing_token,
                 now_ms,
                 available_at_ms,
+                automation_clock,
                 replay_cursor,
                 observed_cancel_sequence,
                 observed_wake_sequence,
@@ -7913,6 +7916,7 @@ fn prepare_transaction_ir_mode(
                         fence: *fencing_token,
                         now_ms: *now_ms,
                         available_at_ms: *available_at_ms,
+                        automation_clock: *automation_clock,
                         replay_cursor: *replay_cursor,
                         observed_cancel_sequence: *observed_cancel_sequence,
                         observed_wake_sequence: *observed_wake_sequence,

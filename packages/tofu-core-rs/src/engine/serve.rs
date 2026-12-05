@@ -2246,6 +2246,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == automation::CLOCK_KIND {
+        automation::execute_clock(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == automation::EVENT_KIND {
         automation::execute_event(ctx, &job, task_id, &claim);
         return;
@@ -3462,7 +3466,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
     if authority.backend == StorageBackend::TofuDb {
-        kinds.extend([automation::EVENT_KIND, automation::RUN_KIND]);
+        kinds.extend([automation::CLOCK_KIND, automation::EVENT_KIND, automation::RUN_KIND]);
     }
     let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
     if research_harvest_available {

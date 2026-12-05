@@ -62,6 +62,18 @@ async fn read_rounds(
         return Ok(None);
     }
 
+    read_owned_rounds(routes, owner, task_id, selected_round)
+        .await
+        .map(Some)
+}
+
+/// Read receipts after the caller verifies this exact task and Attempt.
+pub(super) async fn read_owned_rounds(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+    selected_round: Option<u64>,
+) -> Result<BTreeMap<u64, Value>, RouteStorageError> {
     let (_, base_cursor, next_cursor) = read_event_bounds(routes, task_id).await?;
     let mut after = base_cursor - 1;
     let mut receipts = BTreeMap::new();
@@ -125,5 +137,5 @@ async fn read_rounds(
             }
         }
     }
-    Ok(Some(receipts))
+    Ok(receipts)
 }

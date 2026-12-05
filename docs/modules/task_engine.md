@@ -426,10 +426,20 @@ commands in the owner's saved conversation with TofuDB or SQLite. It tracks
 the actual child through the execution registry and returns a pending command
 ID. The reaper publishes the exit status and captured output as a passive
 receipt in that conversation through the selected storage authority. Receipts
-that have committed survive reopening the authority. Source records for
-restart reattachment and a retry after the resident dies before publication,
-automatic continuation, registered-workspace detachment, and pull-only
-delivery for child invocations remain migration gaps.
+that have committed survive reopening the authority. On Linux, explicit
+starts also persist an owner-scoped source record before releasing the
+child's launch gate. The wrapper preserves stdout, stderr and the actual
+shell exit code under `data/background_commands/`. A replacement resident
+checks the former launcher's kernel identity, reads the same child's result
+after exit, and retries the existing queue identity. The command stays
+single-execution even if its original resident is killed. The two SIGKILL
+resident fixtures measured 733 and 736 bytes of launch metadata. Stream
+files grow with command output and publication reads at most 512 KiB per
+stream. Once the selected authority commits the receipt, the resident
+removes that launch directory. An absent exit
+sentinel never supplies a guessed exit code. Automatic continuation,
+restored activity and kill controls, registered-workspace detachment, and
+pull-only delivery for child invocations remain migration gaps.
 
 The Rust API forwards swarm abort and agent stop to the configured resident
 execution process after checking the caller's `agents:swarm` scope. A missing

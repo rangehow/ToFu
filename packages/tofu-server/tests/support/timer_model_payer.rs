@@ -18,15 +18,25 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 
 #[test]
 fn sqlite_timer_model_check_pins_the_same_active_payer() {
-    exercise(true);
+    exercise(true, false);
 }
 
 #[test]
 fn tofudb_timer_model_check_pins_the_same_active_payer() {
-    exercise(false);
+    exercise(false, false);
 }
 
-fn exercise(sqlite: bool) {
+#[test]
+fn sqlite_paid_timer_check_publishes_verified_provider_result_over_http() {
+    exercise(true, true);
+}
+
+#[test]
+fn tofudb_paid_timer_check_publishes_verified_provider_result_over_http() {
+    exercise(false, true);
+}
+
+fn exercise(sqlite: bool, public_check: bool) {
     let root = scratch("native-timer-model-payer");
     let owner = 2;
     let token = "tofu_live_timer_model_payer_fixture";
@@ -131,6 +141,26 @@ fn exercise(sqlite: bool) {
         }),
         "model-only-timer",
     );
+    if public_check {
+        seed(
+            "conversation.create",
+            json!({
+                "conv_id":"model-check-conversation","user_id":owner,"settings":{"model":"local/timer-poll"},
+            }),
+            "model-check-conversation",
+        );
+        seed(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"topup","amount_micro":100_000,"ref_type":"test",
+                "ref_id":"public-paid-timer-credit","ledger_id":"public-paid-timer-credit",
+            }),
+            "public-paid-timer-credit",
+        );
+        let config = root.join("data/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
+    }
     let start_api = || {
         start_server_at_connection(root.clone(), connection.clone(), |_, command| {
             command
@@ -141,6 +171,41 @@ fn exercise(sqlite: bool) {
         })
     };
     let mut server = start_api();
+    if public_check {
+        let listener = provider_listener.try_clone().unwrap();
+        let endpoint = thread::spawn(move || {
+            serve_model_response(
+                listener,
+                json!({"prompt_tokens":10,"completion_tokens":2}),
+                json!({"ready":false,"reason":"Condition is still waiting"}),
+            );
+        });
+        let reply = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/timer/model-only/check",
+            Some(token),
+            "{}",
+        );
+        let result = json_response(&reply, 200);
+        endpoint.join().unwrap();
+        assert_eq!(result["decision"], "wait");
+        assert_eq!(result["reason"], "Condition is still waiting");
+        let payload = json!({"timer_id":"model-only","user_id":owner});
+        let saved = query("timer.get", payload.clone());
+        assert_eq!(saved["poll_count"], 1);
+        let log = query("timer.poll.log", payload);
+        assert_eq!(log.as_array().unwrap().len(), 1);
+        assert_eq!(log[0]["decision"], "wait");
+        let debit = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"debit","ref_type":"task","ref_id":"timer-model-check:2:0:model-only",
+            }),
+        );
+        assert_eq!(debit["amount_micro"], -12);
+        return;
+    }
     let check = request_with_body(
         server.address,
         "POST",
@@ -735,57 +800,8 @@ fn read_provider_response(
     usage: Value,
 ) -> Value {
     let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
     let endpoint = thread::spawn(move || {
-        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => {
-                    panic!("Timer model fixture did not accept a provider request: {error}")
-                }
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("POST /v1/chat/completions "));
-        let mut length = None;
-        loop {
-            line.clear();
-            assert!(reader.read_line(&mut line).unwrap() != 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-        }
-        let mut bytes = vec![0; length.unwrap()];
-        reader.read_exact(&mut bytes).unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(request["model"], "timer-wire");
-        assert_eq!(request["stream_options"]["include_usage"], true);
-        let chunk = json!({
-            "choices":[{"index":0,"delta":{"content":"{\"ready\":true}"},"finish_reason":"stop"}],
-            "usage":usage,
-        });
-        let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-        write!(reader.get_mut(),
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
-            stream.len()).unwrap();
+        serve_model_response(listener, usage, json!({"ready":true}));
     });
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, max_tokens);
@@ -825,4 +841,56 @@ fn read_provider_response(
         }
         outcome => panic!("Unexpected timer fixture outcome: {outcome:?}"),
     }
+}
+
+fn serve_model_response(listener: TcpListener, usage: Value, readiness: Value) {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                panic!("Timer model fixture did not accept a provider request: {error}")
+            }
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("POST /v1/chat/completions "));
+    let mut length = None;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() != 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+    }
+    let mut bytes = vec![0; length.unwrap()];
+    reader.read_exact(&mut bytes).unwrap();
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(request["model"], "timer-wire");
+    assert_eq!(request["stream_options"]["include_usage"], true);
+    let chunk = json!({
+        "choices":[{"index":0,"delta":{"content":readiness.to_string()},"finish_reason":"stop"}],
+        "usage":usage,
+    });
+    let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    write!(reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+            stream.len()).unwrap();
 }

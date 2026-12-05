@@ -249,6 +249,14 @@ pub(super) fn compile(
                         version,
                     });
                 }
+                if payload.contains_key(tofu_contracts::coordinator_deadline::DUE_WITNESS) {
+                    let proposal = tofu_contracts::coordinator_deadline::ProposedWake::from_dispatch(
+                        &payload, owner, project, |value| format!("{:x}", Sha256::digest(value)),
+                    ).ok_or(SemanticExecutionError::InvalidPayload)?;
+                    steps.push(TransactionIrStep::VerifyCoordinatorDueWitness {
+                        proposal, observed_at_ms: now.max(1),
+                    });
+                }
                 let mut linked_rework_rows = 0;
                 if let Some(witnesses) = payload.get("turn_witnesses") {
                     let witnesses = witnesses

@@ -9,17 +9,43 @@ const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
 #[test]
 fn native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(false);
+    exercise_compaction_view(false, None);
 }
 
 #[test]
 fn sqlite_native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(true);
+    exercise_compaction_view(true, None);
 }
 
-fn exercise_compaction_view(sqlite: bool) {
+#[test]
+fn native_scheduled_compaction_consumes_the_registered_free_route() {
+    exercise_compaction_view(false, Some(0));
+}
+
+#[test]
+fn sqlite_scheduled_compaction_consumes_the_registered_free_route() {
+    exercise_compaction_view(true, Some(0));
+}
+
+#[test]
+fn native_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
+    exercise_compaction_view(false, Some(1));
+}
+
+#[test]
+fn sqlite_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
+    exercise_compaction_view(true, Some(1));
+}
+
+fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>) {
     let root = scratch("compaction-working-view");
     let owner = 2;
+    let ordinary_reply = "Reply after the compaction opportunity";
+    let model = if scheduled_price.is_some() {
+        "registered-reply"
+    } else {
+        "gpt-4.1"
+    };
     let sqlite_authority = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native_authority = (!sqlite).then(|| {
         authority_with_owner(
@@ -73,10 +99,42 @@ fn exercise_compaction_view(sqlite: bool) {
         }),
         "working-view-key",
     );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    if let Some(price) = scheduled_price {
+        let catalog = json!({
+            "contract_version":"tofu.model-routing/v2","revision":1,
+            "creators":[{"creator_id":"local","name":"Local"}],
+            "models":[{"creator_id":"local","model_id":model,"display_name":"Local reply",
+                "capabilities":["text"],"context_window":32000}],
+            "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
+            "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"local","provider_access_id":"local",
+                "base_url":format!("http://{address}/v1"),"protocol":"local_serve","priority":1,"enabled":true}],
+            "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity",
+                "enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],
+                    "models":[{"creator_id":"local","model_id":model}]},"quota_policy":{}}],
+            "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed",
+                "model":{"creator_id":"local","model_id":model},"capabilities":["text"],"context_window":8000,
+                "enabled":true,"stale":false,"priority":1,"actual_pricing":{"currency":"USD",
+                    "unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":price}}],
+            "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local",
+                "wire_model_id":"exact-registered-wire","priority":1,"max_output_tokens":2048,
+                "identity_confidence":"high","probe_status":"passed"}],
+            "revocation_history":[],
+        });
+        seed(
+            "model_routing.commit",
+            json!({
+                "owner_user_id":owner,"tenant_id":"","expected_revision":0,"document":catalog,"updated_at":11.0,
+            }),
+            "working-view-registered-route",
+        );
+    }
     seed(
         "conversation.create",
         json!({
-            "user_id":owner, "conv_id":CONVERSATION,"settings":{"model":"gpt-4.1"},
+            "user_id":owner, "conv_id":CONVERSATION,"settings":{"model":model},
         }),
         "create-working-view-conversation",
     );
@@ -90,8 +148,10 @@ fn exercise_compaction_view(sqlite: bool) {
         } else {
             "Prior settled history"
         };
-        let content = if index == 0 {
+        let content = if index == 0 && scheduled_price.is_none() {
             format!("{source} {index}: {}", "settled evidence ".repeat(2500))
+        } else if index == 1 && scheduled_price.is_some() {
+            format!("Old assistant detail: {}", "settled evidence ".repeat(700))
         } else {
             format!("{source} {index}")
         };
@@ -124,30 +184,59 @@ fn exercise_compaction_view(sqlite: bool) {
     };
     // The resident accepts a context budget from trusted dispatch. A
     // public Turn cannot set its own model context capacity.
-    let pair = seed(
-        "turn.create_pair",
-        json!({
-            "conversation_id":CONVERSATION,"user_id":owner,"command_id":"trusted-working-view-turn",
-            "parent_turn_id":"prior-3","input_projection":{"content":"Please write the next reply."},
-            "config":{"model":"gpt-4.1","contextWindow":8000,"maxTokens":200},
-        }),
-        "trusted-working-view-turn",
-    );
+    let pair = if scheduled_price.is_some() {
+        post(
+            &format!("/api/v4/conversations/{CONVERSATION}/turns"),
+            json!({"commandId":"public-working-view-birth","parentTurnId":"prior-3",
+                "message":"Please write the next reply.","config":{"model":model,"maxTokens":200}}),
+        )["data"]
+            .clone()
+    } else {
+        let pair = seed(
+            "turn.create_pair",
+            json!({
+                "conversation_id":CONVERSATION,"user_id":owner,"command_id":"trusted-working-view-turn",
+                "parent_turn_id":"prior-3","input_projection":{"content":"Please write the next reply."},
+                "config":{"model":model,"contextWindow":8000,"maxTokens":200},
+            }),
+            "trusted-working-view-turn",
+        );
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        tofu_core_rs::engine::storage_v2::dispatch_attempt_worker(
+            &client,
+            owner,
+            attempt,
+            now,
+            "trusted-working-view-dispatch",
+        )
+        .unwrap();
+        pair
+    };
     let attempt = pair["attempt"]["attemptId"].as_str().unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    tofu_core_rs::engine::storage_v2::dispatch_attempt_worker(
-        &client,
-        owner,
-        attempt,
-        now,
-        "trusted-working-view-dispatch",
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+    let marker_selector = json!({"namespace":"conversation.working_view_compaction.v1",
+        "key":format!("{owner}:{:x}", Sha256::digest(CONVERSATION)),
+        "conversation_id":CONVERSATION,"user_id":owner,
+    });
+    let read_marker = || {
+        client
+            .query("record.get", marker_selector.as_object(), None, None)
+            .unwrap()
+    };
+    let scheduled_request = scheduled_price.map(|_| {
+        let scheduled = post(
+            &format!("/api/v4/conversations/{CONVERSATION}/compact"),
+            json!({}),
+        );
+        assert_eq!(scheduled["data"]["scheduled"], true);
+        assert_eq!(scheduled["data"]["appliesAt"], "next_reply");
+        let id = scheduled["data"]["requestId"].as_str().unwrap().to_owned();
+        assert_eq!(read_marker()["value"]["requestId"], id);
+        id
+    });
     let (sender, requests) = mpsc::channel();
     let serving = thread::spawn(move || {
         let mut replies = 0;
@@ -177,7 +266,7 @@ fn exercise_compaction_view(sqlite: bool) {
             let text = if summary_request {
                 "Condensed owner history"
             } else {
-                "Reply after the automatic summary"
+                ordinary_reply
             };
             let event = json!({
                 "choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],
@@ -187,7 +276,7 @@ fn exercise_compaction_view(sqlite: bool) {
             write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",sse.len()).unwrap();
             if !summary_request {
                 replies += 1;
-                if replies == 2 {
+                if replies == if scheduled_price == Some(1) { 1 } else { 2 } {
                     break;
                 }
             }
@@ -195,8 +284,9 @@ fn exercise_compaction_view(sqlite: bool) {
     });
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident.stderr");
-    let spawn = || RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
+    let spawn = || {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -204,15 +294,20 @@ fn exercise_compaction_view(sqlite: bool) {
                 "--nocapture",
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.clone(),
-        stderr: Arc::new(Mutex::new(String::new())),
+            .stderr(std::fs::File::create(&log_path).unwrap());
+        if scheduled_price.is_none() {
+            command.env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"));
+        } else {
+            command.env_remove("TOFU_CHECKPOINT_MOCK");
+        }
+        RunningServer {
+            child: command.spawn().unwrap(),
+            address,
+            data_dir: root.clone(),
+            stderr: Arc::new(Mutex::new(String::new())),
+        }
     };
     let mut worker = spawn();
     wait_for_resident_ready(&mut worker, &state, &log_path);
@@ -228,15 +323,45 @@ fn exercise_compaction_view(sqlite: bool) {
             None,
         )
         .unwrap();
+    if scheduled_price == Some(1) {
+        serving.join().unwrap();
+        let observed: Vec<_> = requests.try_iter().collect();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0]["model"], "exact-registered-wire");
+        assert!(request_contains(&observed[0], "Old assistant detail"));
+        assert!(!request_contains(
+            &observed[0],
+            "Summarize the following conversation segment:"
+        ));
+        assert!(checkpoint.is_null(), "{checkpoint}");
+        let marker = read_marker();
+        assert_eq!(marker["version"], 1);
+        assert_eq!(
+            marker["value"]["requestId"],
+            scheduled_request.as_deref().unwrap()
+        );
+        return;
+    }
     assert!(
         !checkpoint.is_null(),
         "the settled Turn should install the compressed view"
     );
     assert_eq!(checkpoint["turns"][0][0], pair["turn"]["turnId"]);
-    assert_eq!(
-        checkpoint["messages"].as_array().unwrap()[0]["content"],
-        "Condensed owner history"
-    );
+    assert!(request_contains(&checkpoint, "Condensed owner history"));
+    if let Some(id) = scheduled_request.as_deref() {
+        assert_eq!(checkpoint["scheduledRequestId"], id);
+        // Terminal publication and request-specific deletion are two observable
+        // commands. Wait for the Worker join, which occurs after retirement.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !read_marker().is_null() {
+            assert!(
+                Instant::now() < deadline,
+                "scheduled marker retained: {}",
+                read_marker()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     let canonical = client
         .query(
             "turn.get",
@@ -259,7 +384,7 @@ fn exercise_compaction_view(sqlite: bool) {
         json!({
             "commandId":"cold-working-view-reply","parentTurnId":pair["turn"]["turnId"],
             "message":"Follow up after restart.",
-            "config":{"model":"gpt-4.1","maxTokens":200},
+            "config":{"model":model,"maxTokens":200},
         }),
     );
     let next_attempt = next["data"]["attempt"]["attemptId"].as_str().unwrap();
@@ -284,15 +409,25 @@ fn exercise_compaction_view(sqlite: bool) {
     ));
     assert!(request_contains(&observed[1], "Condensed owner history"));
     assert!(request_contains(&observed[2], "Condensed owner history"));
-    assert!(request_contains(
-        &observed[2],
-        "Reply after the automatic summary"
-    ));
+    assert!(request_contains(&observed[2], ordinary_reply));
     assert!(request_contains(&observed[2], "Follow up after restart."));
-    assert!(!request_contains(
-        &observed[2],
-        "Prior owner history sentinel"
-    ));
+    if scheduled_price.is_some() {
+        assert!(observed
+            .iter()
+            .all(|request| request["model"] == "exact-registered-wire"));
+        assert!(observed[0]["tools"].as_array().is_none_or(Vec::is_empty));
+        assert!(request_contains(&observed[2], "<retained_user_messages>"));
+        assert!(request_contains(
+            &observed[2],
+            "Prior owner history sentinel"
+        ));
+        assert!(!request_contains(&observed[2], "Old assistant detail"));
+    } else {
+        assert!(!request_contains(
+            &observed[2],
+            "Prior owner history sentinel"
+        ));
+    }
 }
 
 fn request_contains(payload: &Value, text: &str) -> bool {

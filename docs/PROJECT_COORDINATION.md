@@ -4527,13 +4527,12 @@ report: a `completion` item projected from its task history record (final
 progress note, completion time), read at request time, so it costs the lead no
 call and cannot fail. A delivery report naming the task replaces it. Reports
 published before tasks could be named are attached afterwards by report links
-(`coordinator_report_links.py`, `reportLink`, namespace
-`reporting.linkNamespace`): durable, idempotent, one report to any number of
-tasks, never editing the report. The owner (or an agent acting for the owner)
-links them by title through `POST /api/v4/project/coordination/report-links`;
-only canonical report Turns of the lead's own conversation are linked, with the
-same lenient title rule. The main lead's earlier reports are linked this way by
-an agent's judgement over their titles and the task history.
+through `POST /api/v4/project/coordination/report-links`. The Rust route links
+canonical report Turns in the bound lead conversation by task title using the
+same lenient title rule. Both storage backends use the canonical project path
+and an insert-only compare-and-swap for each report and task pair. The SQLite
+authority checks the current binding and owned report Turn before inserting a
+`reportLink` under `reporting.linkNamespace`.
 
 Alternatives rejected: refusing `update_task_progress` to complete a task
 without a delivery report (repeated tool failures and wasted rounds, the

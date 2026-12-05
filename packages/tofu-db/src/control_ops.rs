@@ -221,6 +221,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
         (tofu_contracts::coordinator_board::CAPABILITY): 1,
         (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
+        (tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY): 1,
         (tofu_contracts::router_report_notice::CAPABILITY): 1,
         (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
         "ownerScopedOrchestrationRoleChain": 1,

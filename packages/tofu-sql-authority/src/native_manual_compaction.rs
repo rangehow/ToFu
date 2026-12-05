@@ -1,6 +1,7 @@
 //! SQLite owner binding for the Rust manual compaction bridge.
 
 use serde_json::Value;
+use tofu_contracts::direct_model_pricing::{direct_chat_request_owner, DIRECT_CHAT_REQUEST_PREFIX};
 
 use crate::error::{fail, OpResult};
 use crate::ops::{billing, identity};
@@ -57,7 +58,14 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     }
     let Some(request) = text("ref_id") else { return forbidden() };
     use tofu_contracts::timer_management::{model_check_request_owner, MODEL_CHECK_REQUEST_PREFIX};
-    if request.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+    let direct_chat = request.starts_with(DIRECT_CHAT_REQUEST_PREFIX);
+    if direct_chat {
+        if direct_chat_request_owner(request) != Some(owner as u64)
+            || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+        {
+            return forbidden();
+        }
+    } else if request.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
         if !matches!(operation, "billing.ledger.find" | "billing.wallet.settle")
             || model_check_request_owner(request) != Some(owner as u64)
         {
@@ -95,6 +103,13 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
             }
         }
         "billing.wallet.settle" => {
+            if direct_chat
+                && payload.get("actual_micro").and_then(Value::as_i64)
+                    .zip(payload.get("reserved_micro").and_then(Value::as_i64))
+                    .is_some_and(|(actual, reserved)| actual > reserved)
+            {
+                return fail("database_conflict", "Direct chat settlement exceeds its wallet hold");
+            }
             billing::verify_compaction_settlement(session, payload, owner, wallet, request)?;
         }
         _ => return forbidden(),

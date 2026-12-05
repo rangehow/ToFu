@@ -2,6 +2,54 @@
 //! There is no saved-conversation or built-in-tool authority in these ports.
 
 use super::*;
+use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest, StreamItem};
+use tofu_core_rs::engine::storage_v2::{owns_sqlite_headless_tool_record, paid_headless_round_id, PAID_CONTEXT};
+use tofu_core_rs::engine::cancel::CancelToken;
+use tofu_core_rs::engine::types::ProviderOutcome;
+
+struct PaidHeadlessProvider {
+    provider: Arc<dyn ProviderPort>,
+    admit: Arc<PaidHeadlessAdmitter>,
+    route: PaidHeadlessRoute,
+    task_id: String,
+}
+
+impl ProviderPort for PaidHeadlessProvider {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        let Some(request_id) = paid_headless_round_id(self.route.owner, &self.task_id, request.round) else {
+            return ProviderOutcome::Internal { detail: "headless_billing_identity_invalid".into() };
+        };
+        if request.model != self.route.price.model {
+            return ProviderOutcome::Internal { detail: "headless_billing_route_changed".into() };
+        }
+        let mut settlement = None;
+        let (outcome, evidence) = self.provider.stream_authorized_metered_chat(
+            request, on_item, cancel, self.route.price.output_tokens,
+            &mut || {
+                settlement = Some((self.admit)(&self.route, &request_id)?);
+                Ok(())
+            },
+        );
+        if !evidence.entered_transport {
+            return outcome;
+        }
+        // Unknown wire evidence retains this round's original hold and must
+        // prevent the Session from publishing a tool request or resending.
+        let Some((settle, usage)) = settlement.zip(evidence.usage) else {
+            return ProviderOutcome::Internal { detail: "billing_pending_usage".into() };
+        };
+        match settle(usage) {
+            Ok(()) => outcome,
+            Err(detail) => ProviderOutcome::Internal { detail },
+        }
+    }
+}
+
 
 impl NativeEnginePortsFactory {
     pub(super) fn headless_ports(&self, task: &StartRequest) -> Result<EnginePorts, HostError> {
@@ -42,7 +90,24 @@ impl NativeEnginePortsFactory {
             ClientOnlyToolPort::new(registry, owner, id, specs)
                 .map_err(|detail| HostError::InvalidRequest { field: "tools", detail })?
         };
-        Ok(self.headless_engine_ports(self.provider(&routed)?, Arc::new(tools), Arc::new(store)))
+        let provider: Arc<dyn ProviderPort> = if let Some(value) = task.context.get(PAID_CONTEXT) {
+            let unavailable = || HostError::LaunchFailed { detail: "Invalid paid Headless route binding".into() };
+            let price: PaidHeadlessRoute = serde_json::from_value(value.clone()).map_err(|_| unavailable())?;
+            let admit = self.paid_headless_admitter.as_ref().ok_or_else(unavailable)?;
+            if price.owner != owner || price.wallet.is_empty() || !price.price.tenant_label.is_empty()
+                || price.price.model != task.model || !price.price.valid()
+                || task.fallback_model.is_some() || paid_headless_round_id(owner, id, 1).is_none()
+                || !owns_sqlite_headless_tool_record(&checkpoint["record"], id, owner)
+                || task.context["headlessRoute"].is_object()
+            {
+                return Err(unavailable());
+            }
+            let provider = self.provider(&routed)?;
+            Arc::new(PaidHeadlessProvider { provider, admit: Arc::clone(admit), route: price, task_id: id.clone() })
+        } else {
+            self.provider(&routed)?
+        };
+        Ok(self.headless_engine_ports(provider, Arc::new(tools), Arc::new(store)))
     }
 
     pub(super) fn owner_wire_targets(

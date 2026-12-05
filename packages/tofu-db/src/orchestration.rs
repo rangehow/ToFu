@@ -1335,7 +1335,7 @@ fn run_create(
             .as_str()
             .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
         let events = core.definition.as_object()
-            .and_then(|definition| completed_control_events(definition, &completed["events"]))
+            .and_then(|definition| completed_control_events(definition, &core.input, final_text, &completed["events"]))
             .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
         let finish = events.last().expect("validated control flow has a finish");
         if core.created_by == GOAL_CREATED_BY

@@ -20,7 +20,7 @@ import {
   KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
-import { renderResourceCatalog, type ResourceCatalogState } from './resource_catalog';
+import { renderResourceCatalog, type ResourceCatalogSelection, type ResourceCatalogState } from './resource_catalog';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 
@@ -31,7 +31,7 @@ export interface DevicesPagePorts {
   openResourceChange?(id: string): void;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
-  askResources?(resource?: { id: string; name: string }): void;
+  askResources?(resource?: ResourceCatalogSelection): void;
   now?(): number;
 }
 

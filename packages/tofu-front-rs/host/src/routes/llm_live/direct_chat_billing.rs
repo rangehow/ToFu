@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
+use tofu_contracts::headless_client_sqlite::{PaidRoute, TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
@@ -46,23 +47,7 @@ pub(super) fn prepare(
         .ok()
         .filter(|owner| *owner > 0)
         .ok_or_else(unavailable)?;
-    let identity = if let Some(key) = headers.get("idempotency-key") {
-        let key = key
-            .to_str()
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(|| {
-                TaskExecutionFailure::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_idempotency_key",
-                    "Invalid Idempotency-Key",
-                    "The idempotency key must be nonempty text.",
-                )
-            })?;
-        ["client", key]
-    } else {
-        ["request", request_id]
-    };
+    let identity = request_identity(headers, request_id)?;
     let wallet = auth.account_user_id.clone();
     let scope = json!([owner, tenant, wallet, identity]).to_string();
     let request = DirectChatAdmission {
@@ -70,18 +55,60 @@ pub(super) fn prepare(
         wallet,
         request_id: direct_chat_request_id(owner, &sha256_hex(scope.as_bytes()))
             .ok_or_else(unavailable)?,
-        price: DirectModelPriceWitness {
-            revision: offer.revision,
-            offering: offer.offering.clone(),
-            deployment: offer.deployment.clone(),
-            model: target.model_id.clone(),
-            provider: target.provider_id.clone(),
-            tenant_label: tenant.to_owned(),
-            output_tokens,
-            margin: billing::read_default_margin(&routes.data_dir()),
-        },
+        price: price_witness(routes, tenant, target, offer, output_tokens),
     };
     Ok(PreparedAdmission { execution, request })
+}
+
+
+pub(super) fn sqlite_headless_birth(
+    owner: i64, auth: &AuthContext, headers: &HeaderMap,
+) -> Result<(String, String), TaskExecutionFailure> {
+    let nonce = crate::routes::random_hex(16).map_err(|_| unavailable())?;
+    let key = request_identity(headers, &nonce)?;
+    let scope = json!(["headless-client-tools", owner, auth.account_user_id, auth.key_id, key]);
+    let digest = sha256_hex(scope.to_string().as_bytes());
+    Ok((format!("{TASK_PREFIX}{}", &digest[..24]), nonce))
+}
+
+pub(super) fn paid_headless_route(
+    routes: &NativeRoutes, auth: &AuthContext, owner: i64, target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute, output_tokens: u64,
+) -> Option<PaidRoute> {
+    let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)?;
+    Some(PaidRoute {
+        owner, wallet: auth.account_user_id.clone(),
+        price: price_witness(routes, "", target, offer, output_tokens),
+    })
+}
+
+fn request_identity<'a>(headers: &'a HeaderMap, fallback: &'a str) -> Result<[&'a str; 2], TaskExecutionFailure> {
+    let Some(key) = headers.get("idempotency-key") else { return Ok(["request", fallback]); };
+    let key = key.to_str().ok().filter(|key| !key.trim().is_empty()).ok_or_else(|| {
+        TaskExecutionFailure::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Invalid Idempotency-Key",
+            "The idempotency key must be nonempty text.",
+        )
+    })?;
+    Ok(["client", key])
+}
+
+fn price_witness(
+    routes: &NativeRoutes, tenant: &str, target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute, output_tokens: u64,
+) -> DirectModelPriceWitness {
+    DirectModelPriceWitness {
+        revision: offer.revision,
+        offering: offer.offering.clone(),
+        deployment: offer.deployment.clone(),
+        model: target.model_id.clone(),
+        provider: target.provider_id.clone(),
+        tenant_label: tenant.to_owned(),
+        output_tokens,
+        margin: billing::read_default_margin(&routes.data_dir()),
+    }
 }
 
 pub(super) fn unavailable() -> TaskExecutionFailure {

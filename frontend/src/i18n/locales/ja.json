@@ -7432,5 +7432,13 @@
   "convTools.footerAllEnabled": "すべてのツールが有効です · /tools または /mcp で素早く開けます",
   "convTools.toastDisabled": "この会話で {name} を無効化しました（キャッシュ維持）",
   "convTools.toastEnabled": "この会話で {name} を復元しました",
-  "convTools.toastRestoredAll": "この会話のすべてのツールを復元しました"
+  "convTools.toastRestoredAll": "この会話のすべてのツールを復元しました",
+  "devicesPage.resources.publicPage": "共有ページ",
+  "devicesPage.resources.publicSite": "共有サイト",
+  "devicesPage.resources.homeWebRead": "Home からのウェブ読み取り",
+  "devicesPage.resources.pairedWebRead": "許可済みペアノードからのウェブ読み取り",
+  "devicesPage.resources.homeCommandTcp": "Home コマンドからの TCP 接続",
+  "devicesPage.resources.pairedTcp": "許可済みペアノードからの TCP 接続",
+  "devicesPage.resources.onlineProviders": "オンライン提供ノード · {n}",
+  "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。"
 }

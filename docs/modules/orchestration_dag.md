@@ -65,12 +65,21 @@ window. The existing orchestration push channel carries completion events.
 Both starts also follow the first authored edge at a control branch
 without a classifier, or its sole edge when only one is declared. A replay records
 each actual `branch_pick` between flow start and completion. An effect on
-the unselected path is left untouched. Effects, loops, parallel controls and
-multi-exit classifiers on the selected path still require dedicated execution.
+the unselected path is left untouched. Effects, loops and multi-exit
+classifiers on the selected path still require dedicated execution.
 Durable completion expands the saved inline definition and verifies its
 first-edge path before committing the journal. Branches inside an inline
 child keep the authored exit order, including edges that splice through the
 child's stop. Their replay uses the scoped node IDs from expansion.
+
+Both starts accept one top-level parallel node with passive barrier paths
+that converge at an explicit common barrier. Replay includes
+`parallel_start` with the authored branch count. Each passive branch
+returns the starting context, and the existing merge appends those outputs
+in graph order. Both authorities verify the fork event and the merged bytes
+before committing a durable completion. Parallel graphs with effects,
+nested forks, subflows or implicit joins require their dedicated executor.
+
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an
 empty tool list. The ordinary headless execution owner uses the authenticated

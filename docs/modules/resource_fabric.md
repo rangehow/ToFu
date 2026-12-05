@@ -5,14 +5,13 @@ crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
 chat, `resource_query` reads registered resource identities and
 `resource_change` prepares reviews. Approved Colab allocations support isolated
-execution and transfers through `resource_execute`. Workspace bindings whose
-source and target are registered directories mounted on Home can be moved
-through the same resource review. A registered external HTTP service can
+execution and transfers through `resource_execute`. The same review can
+move a workspace binding between registered Home, paired POSIX, and pinned
+SSH roots while keeping its logical address. A registered external HTTP service can
 switch to a prepared endpoint and roll back under this review. The same
 review can move an existing model deployment between authorized
 OpenAI-compatible connections through its model-routing authority. Approved
-stateless OCI images can run on Home. Native-node workspace transfer still
-requires a remote staging adapter.
+stateless OCI images can run on Home.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -666,10 +665,17 @@ Deployment, Credential}` (`contracts/model_routing_v2.schema.json`).
   Observations do not grant operational capabilities.
 
 The main workspace remains reachable at `#/devices`. Its default view is a
-searchable catalog. Connection settings and topology open on demand. Chat
-handoff preserves the existing draft and requires the user to send it.
-`resource_query` returns registration identities without credentials,
-or configuration bodies. It is advertised in ordinary owner conversations
+searchable catalog. The API supplies reviewed network resources in
+`resource_center.network_resources`. Search by public URL, named service
+address, provider, or protocol. Each entry shows the approved uses.
+Expanding it reveals the providers, each provider’s approved uses when they
+differ, and the latest reachability state. Online means the provider is
+connected. Reachability comes from recorded evidence for that scope. A
+confirmed site or page can stay visible while waiting for a delegated node.
+Connection settings and topology open on demand. Open in Chat puts the URL
+or `tofu://service/<id>` in the existing draft for the user to send.
+`resource_query` uses the same registration projection and omits live route
+evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
 The optional `placement` request resolves a workspace, execution
 requirements, model service, dependency service, and an observed network

@@ -8,10 +8,11 @@
  */
 import { t } from '../../i18n';
 import { createButton, createDisclosureSummary, createField, toast } from '../../ui';
+import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import { el } from './dom';
 import type { DevicesStore } from './live';
 import type {
-  FabricNodeSummary, FabricReachabilityState, FabricResourceCenter, FabricSnapshot,
+  FabricNodeSummary, FabricResourceCenter, FabricSnapshot,
 } from './model';
 
 export type FabricTab = 'nodes' | 'models' | 'workspaces' | 'network';
@@ -33,30 +34,6 @@ function networkTargetLabel(target: string): string {
   return target.startsWith(sitePrefix)
     ? `${t('devicesPage.change.publicSiteUrl')} · ${target.slice(sitePrefix.length)}`
     : target;
-}
-
-function reachabilityBadgeClass(state: FabricReachabilityState): string {
-  switch (state) {
-    case 'reachable': return 'ui-badge ui-badge--success';
-    case 'degraded':
-    case 'auth_required':
-    case 'stale': return 'ui-badge ui-badge--warning';
-    case 'unavailable':
-    case 'policy_denied': return 'ui-badge devices-fabric__badge--danger';
-    default: return 'ui-badge';
-  }
-}
-
-function reachabilityLabel(state: FabricReachabilityState): string {
-  switch (state) {
-    case 'reachable': return t('devicesPage.fabric.reach.reachable');
-    case 'auth_required': return t('devicesPage.fabric.reach.authRequired');
-    case 'unavailable': return t('devicesPage.fabric.reach.unavailable');
-    case 'policy_denied': return t('devicesPage.fabric.reach.policyDenied');
-    case 'degraded': return t('devicesPage.fabric.reach.degraded');
-    case 'stale': return t('devicesPage.fabric.reach.stale');
-    default: return t('devicesPage.fabric.reach.unknown');
-  }
 }
 
 function metricCard(label: string, value: string): HTMLElement {

@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
-import { renderResourceCatalog } from './resource_catalog';
-import { t } from '../../i18n';
+import { renderResourceCatalog, resourceChatPrompt } from './resource_catalog';
+import { prefillWorkUnitComposer } from '../../conversation/ui/work-unit/composer';
+import { setLanguage, t } from '../../i18n';
+import en from '../../i18n/generated/en.generated.json';
 import type { DevicesStore } from './live';
 import type { FabricSnapshot } from './model';
 
@@ -282,4 +284,78 @@ it('finds reviewed network assets by address or provider and sends the logical a
   expect(catalog.textContent).not.toContain('public-site:');
   catalog.querySelector<HTMLButtonElement>('button')!.click();
   expect(ask.mock.calls.at(-1)?.[0].address).toBe('https://later.example/');
+});
+
+it('opens discovery requests and existing workspace bindings in the same catalog', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => en })));
+  try { await setLanguage('en'); } finally { vi.unstubAllGlobals(); }
+  const center = sampleFabric().resource_center!;
+  center.workspaces = [{
+    id: 'reports-space', name: 'Reports workspace',
+    bindings: [
+      { alias: 'archive', node_id: 'gpu-01', resource_id: 'already-registered', mode: 'read_only',
+        uri: 'tofu://workspace/reports-space/archive/' },
+      { alias: 'files', node_id: 'gpu-01', resource_id: 'primary-root', mode: 'read_write',
+        uri: 'tofu://workspace/reports-space/files/', primary: true },
+    ],
+  }];
+  center.discovered = {
+    workspaces: [{ node_id: 'gpu-01', directory_id: 'new-directory', name: 'New Reports' }],
+    services: [
+      { id: 'new-service', address: 'tofu://service/new-service', providers: [{ node_id: 'gpu-01', protocol: 'http' }] },
+      { id: 'existing', address: 'tofu://service/existing', providers: [{ node_id: 'gpu-01', protocol: 'tcp' }] },
+    ],
+  };
+  center.network_resources = [{
+    id: 'existing', address: 'tofu://service/existing', name: 'existing', kind: 'service',
+    access: ['home_web_read'], follows_delegation: false,
+    providers: [{ node_id: 'gpu-01', protocol: 'http', online: true, reachability: 'reachable', access: ['home_web_read'] }],
+  }];
+  const ask = vi.fn();
+  const catalog = renderResourceCatalog(center, { query: '', expanded: new Set() }, ask);
+  const input = catalog.querySelector<HTMLInputElement>('input[type=search]')!;
+  const find = (query: string) => {
+    input.value = query;
+    input.dispatchEvent(new Event('input'));
+    expect(catalog.querySelectorAll('details')).toHaveLength(1);
+    return catalog.querySelector('details')!;
+  };
+  const directory = find('New Reports');
+  expect(directory.querySelector('summary')?.textContent).toContain(t('devicesPage.fabric.discovered'));
+  directory.querySelector('button')!.click();
+  let selection = ask.mock.lastCall?.[0];
+  expect(selection.registration).toEqual({ kind: 'workspace', node: 'gpu-01' });
+  expect(resourceChatPrompt(selection)).toContain('new-directory');
+  expect(resourceChatPrompt(selection)).not.toContain('New Reports');
+  const composer = document.createElement('textarea');
+  composer.id = 'userInput';
+  composer.value = 'Existing draft';
+  document.body.append(composer);
+  const prompt = resourceChatPrompt(selection);
+  prefillWorkUnitComposer(document, prompt, vi.fn());
+  prefillWorkUnitComposer(document, prompt, vi.fn());
+  expect(composer.value).toBe(`Existing draft\n\n${prompt}`);
+  composer.remove();
+
+  const unreviewed = find('tofu://service/new-service');
+  expect(unreviewed.querySelector('summary')?.textContent).toContain(t('devicesPage.fabric.discovered'));
+  unreviewed.querySelector('button')!.click();
+  selection = ask.mock.lastCall?.[0];
+  expect(selection.registration).toEqual({ kind: 'service' });
+  expect(resourceChatPrompt(selection)).toContain(t('devicesPage.resources.chatAdd').trim());
+
+  const reviewed = find('tofu://service/existing');
+  expect(reviewed.querySelectorAll('li')).toHaveLength(2);
+  expect(reviewed.textContent).toContain(t('devicesPage.resources.homeWebRead'));
+  reviewed.querySelector('button')!.click();
+  expect(ask.mock.lastCall?.[0].registration).toBeUndefined();
+
+  const workspace = find('Reports workspace');
+  workspace.querySelector('button')!.click();
+  selection = ask.mock.lastCall?.[0];
+  expect(selection.address).toBe('tofu://workspace/reports-space/files/');
+  expect(resourceChatPrompt(selection)).toContain(selection.address);
+  const archive = find('tofu://workspace/reports-space/archive/');
+  archive.querySelector('button')!.click();
+  expect(ask.mock.lastCall?.[0].address).toBe('tofu://workspace/reports-space/archive/');
 });

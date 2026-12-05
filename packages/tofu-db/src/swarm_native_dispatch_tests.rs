@@ -19,7 +19,16 @@ fn catalog(pricing: u64) -> Value {
 
 #[test]
 fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_worker_job() {
-    for (price, dependent_count) in [(0, 0), (1, 0), (0, 1), (0, 2)] {
+    verify_native_admission_and_recovery(&[(0, 0), (1, 0), (0, 1)]);
+}
+
+#[test]
+fn native_swarm_fanout_rolls_back_late_archive_fault_and_reads_both_cold_workers() {
+    verify_native_admission_and_recovery(&[(0, 2)]);
+}
+
+fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
+    for &(price, dependent_count) in cases {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let mut call = |operation, owner, payload, command| {

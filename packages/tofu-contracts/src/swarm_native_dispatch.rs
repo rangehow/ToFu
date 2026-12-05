@@ -72,6 +72,7 @@ impl NativeSwarmLaunch {
 
     fn is_direct_dependent_of(&self, root: &Self) -> bool {
         self.depends_on.as_slice() == [root.agent_id.as_str()]
+            && self.agent_id != root.agent_id
             && self.additional_agents.is_empty()
             && root.depends_on.is_empty()
             && self.conversation_id == root.conversation_id

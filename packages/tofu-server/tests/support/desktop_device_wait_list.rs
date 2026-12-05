@@ -2,7 +2,7 @@
 
 use super::knowledge_batch_upload::json_response;
 use super::*;
-use tofu_contracts::desktop_device_waits::{PENDING, WAITS};
+use tofu_db::desktop_device_waits::{self as waits, PENDING, WAITS};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 const LIST: &str = "/api/v4/desktop/device-waits";
@@ -25,15 +25,10 @@ fn desktop_device_wait_list_scopes_pending_and_closed_sqlite_rows() {
     let lists = observed.iter().filter(|(name, _)| name == "record.list");
     let mut namespaces = std::collections::BTreeSet::new();
     for (_, payload) in lists {
-        if let Some(namespace) =
-            tofu_contracts::desktop_device_waits::namespace(payload.as_object().unwrap())
-        {
+        if let Some(namespace) = waits::namespace(payload.as_object().unwrap()) {
             assert_eq!(payload["prefix"], "1:");
             assert_eq!(payload["owner_user_id"], 1);
-            assert_eq!(
-                payload[tofu_contracts::desktop_device_waits::NATIVE_SCOPE],
-                true
-            );
+            assert_eq!(payload[waits::NATIVE_SCOPE], true);
             namespaces.insert(namespace);
         }
     }

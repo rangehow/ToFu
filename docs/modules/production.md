@@ -578,6 +578,14 @@ deck-local images and serves the canvas with private no-store caching. The
 iframe keeps the same origin for editor DOM access. Its content policy blocks
 scripts, forms and external resource loads.
 
+`POST /api/v4/slides/{task_id}/pages/{n}/patch` applies the existing
+deterministic patch operations to an owned deck on Linux. It serializes edits
+for a deck, stages the source change, retained version snapshot, PNG preview
+and validated editable PPTX, then publishes all of them together. A failed
+preview or export leaves the previous generation in place. Decks requiring
+embedded font export remain unavailable for this path. The receipt reports
+`layout_checked: false` when no measured layout comparison runs.
+
 ### Slide motion
 
 **Problem:** every exported slide got the same fade transition and nothing

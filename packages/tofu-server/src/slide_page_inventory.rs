@@ -21,22 +21,35 @@ pub(crate) fn read(workdir: PathBuf, page_number: u32) -> io::Result<Option<Valu
 }
 
 pub(crate) fn html(workdir: PathBuf, page_number: u32) -> io::Result<Option<String>> {
-    let Some(mut page) = read_page(workdir, page_number)? else {
+    let Some(page) = read_page(workdir, page_number)? else {
         return Ok(None);
     };
-    let elements = tofu_media_studio::slides::components::expand_page_components(&page.page)
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    page.page["elements"] = Value::Array(elements);
-    let root = page.deck.to_str().ok_or(io::ErrorKind::InvalidData)?;
-    inline_image_sources(&mut page.page, root);
-    crate::presentation_preview::render_page(
-        page.size[0],
-        page.size[1],
-        root,
+    render_editor_html(
+        &page.deck,
+        page.size,
         &page.theme,
-        &page.page,
+        rendered_page(&page.page)?,
     )
     .map(Some)
+}
+
+pub(crate) fn render_editor_html(
+    deck: &Path,
+    size: [i64; 2],
+    theme: &Value,
+    mut page: Value,
+) -> io::Result<String> {
+    let root = deck.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    inline_image_sources(&mut page, root);
+    crate::presentation_preview::render_page(size[0], size[1], root, theme, &page)
+}
+
+pub(crate) fn rendered_page(page: &Value) -> io::Result<Value> {
+    let elements = tofu_media_studio::slides::components::expand_page_components(page)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut page = page.clone();
+    page["elements"] = Value::Array(elements);
+    Ok(page)
 }
 
 struct SelectedPage {
@@ -47,6 +60,20 @@ struct SelectedPage {
 }
 
 fn read_page(workdir: PathBuf, page_number: u32) -> io::Result<Option<SelectedPage>> {
+    let deck = owned_deck(&workdir)?;
+    let snapshot = DeckSnapshot::open(deck)?;
+    let Some((_, page)) = snapshot.page(page_number)? else {
+        return Ok(None);
+    };
+    Ok(Some(SelectedPage {
+        deck: snapshot.root,
+        size: snapshot.size,
+        theme: snapshot.theme,
+        page,
+    }))
+}
+
+pub(crate) fn owned_deck(workdir: &Path) -> io::Result<PathBuf> {
     let jobs = workdir
         .parent()
         .ok_or(io::ErrorKind::InvalidInput)?
@@ -60,41 +87,64 @@ fn read_page(workdir: PathBuf, page_number: u32) -> io::Result<Option<SelectedPa
     if !deck.starts_with(&workdir) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let manifest_path = deck.join("deck.pptd").canonicalize()?;
-    if !manifest_path.starts_with(&deck) {
-        return Err(io::ErrorKind::InvalidData.into());
+    Ok(deck)
+}
+
+pub(crate) struct DeckSnapshot {
+    pub root: PathBuf,
+    pub size: [i64; 2],
+    pub theme: Value,
+    pages: Vec<Value>,
+}
+
+impl DeckSnapshot {
+    pub(crate) fn open(root: PathBuf) -> io::Result<Self> {
+        let manifest_path = root.join("deck.pptd").canonicalize()?;
+        if !manifest_path.starts_with(&root) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut manifest = yaml_mapping(&manifest_path)?;
+        if manifest["version"] != "v2" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let size = match &manifest["size"] {
+            Value::Null => [DEFAULT_WIDTH, DEFAULT_HEIGHT],
+            Value::Array(size) if size.len() == 2 => [dimension(&size[0])?, dimension(&size[1])?],
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let Value::Array(pages) = manifest["pages"].take() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        if pages.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            root,
+            size,
+            theme: manifest["theme"].take(),
+            pages,
+        })
     }
-    let mut manifest = yaml_mapping(&manifest_path)?;
-    if manifest["version"] != "v2" {
-        return Err(io::ErrorKind::InvalidData.into());
+
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
     }
-    let size = match &manifest["size"] {
-        Value::Null => [DEFAULT_WIDTH, DEFAULT_HEIGHT],
-        Value::Array(size) if size.len() == 2 => [dimension(&size[0])?, dimension(&size[1])?],
-        _ => return Err(io::ErrorKind::InvalidData.into()),
-    };
-    let pages = manifest["pages"]
-        .as_array()
-        .filter(|pages| !pages.is_empty())
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let index = page_number
-        .checked_sub(1)
-        .ok_or(io::ErrorKind::InvalidInput)? as usize;
-    let Some(relative) = pages.get(index) else {
-        return Ok(None);
-    };
-    let page_path = safe_rel(deck.to_str().ok_or(io::ErrorKind::InvalidData)?, relative)
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    let page = yaml_mapping(Path::new(&page_path))?;
-    if !page["elements"].is_null() && !page["elements"].is_array() {
-        return Err(io::ErrorKind::InvalidData.into());
+
+    pub(crate) fn page(&self, number: u32) -> io::Result<Option<(PathBuf, Value)>> {
+        let index = number.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)? as usize;
+        let Some(relative) = self.pages.get(index) else {
+            return Ok(None);
+        };
+        let root = self.root.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        let path = safe_rel(root, relative)
+            .map(PathBuf::from)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let page = yaml_mapping(&path)?;
+        if !page["elements"].is_null() && !page["elements"].is_array() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some((path, page)))
     }
-    Ok(Some(SelectedPage {
-        deck,
-        size,
-        theme: manifest["theme"].take(),
-        page,
-    }))
 }
 
 fn inline_image_sources(value: &mut Value, root: &str) {

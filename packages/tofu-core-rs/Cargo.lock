@@ -2823,6 +2823,7 @@ dependencies = [
  "base64 0.22.1",
  "fs2",
  "http",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

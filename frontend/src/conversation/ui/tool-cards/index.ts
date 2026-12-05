@@ -20,7 +20,7 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
-import { isWorkspaceBindingAddress, workspaceExecutionApprovalAddress } from '../../presentation/workspace-execution-approval';
+import { parseToolResourceReviewRequest, toolResourceReview, type ToolResourceReviewRequest } from '../../presentation/resource-review';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -197,7 +197,7 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
     renderGenericCardHtml(round, chrome) {
       const view = readToolView(round);
       if (presenter(view) || !SETTLED.has(view.status) || !view.result || view.partial) return '';
-      if (view.name === 'resource_query' && workspaceExecutionApprovalAddress(
+      if (view.name === 'resource_query' && toolResourceReview(
         view.name, view.status, view.round.executionEffect, view.round.toolContent,
       )) return '';
       const fields = genericFieldsHtml(view.result, context.t, context.markdown);
@@ -211,13 +211,13 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
 export function handleToolCardClick(
   event: Event,
   openConversation: (conversationId: string) => void,
-  openExecutionReview?: (workspace: string, isCurrent: () => boolean) => Promise<void>,
+  openResourceReview?: (request: ToolResourceReviewRequest, isCurrent: () => boolean) => Promise<void>,
 ): void {
   const target = event.target as Partial<Element> | null;
   if (!target || typeof target.closest !== 'function') return;
-  const review = (target as Element).closest<HTMLButtonElement>('button[data-tool-workspace-execution-review]');
-  const workspace = review?.dataset.toolWorkspaceExecutionReview;
-  if (review && openExecutionReview && isWorkspaceBindingAddress(workspace)) {
+  const review = (target as Element).closest<HTMLButtonElement>('button[data-tool-resource-review]');
+  const request = parseToolResourceReviewRequest(review?.dataset.toolResourceReview);
+  if (review && request && openResourceReview) {
     event.preventDefault();
     event.stopPropagation();
     if (review.disabled) return;
@@ -225,7 +225,7 @@ export function handleToolCardClick(
     const route = location?.hash;
     review.disabled = true;
     const restore = () => { review.disabled = false; };
-    void openExecutionReview(workspace, () => location?.hash === route).then(restore, restore);
+    void openResourceReview(request, () => location?.hash === route).then(restore, restore);
     return;
   }
   const button = (target as Element).closest<HTMLElement>('[data-tool-open-conversation]');

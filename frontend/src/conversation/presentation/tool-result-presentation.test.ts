@@ -47,9 +47,9 @@ it('renders a review action only for a command proven to have stopped before ent
     toolName: 'run_command', status: 'error', roundNum: 1, toolContent: JSON.stringify(envelope),
     executionEffect: { operationId: 'a'.repeat(32), state: 'not_started', recovery: 'reconcile', scope: 'attempt' },
   };
-  const selector = '[data-tool-workspace-execution-review]';
+  const selector = '[data-tool-resource-review]';
   inspect(presentation.renderGenericResultHtml(command, {}, header), document => {
-    expect(document.querySelector(selector)?.getAttribute('data-tool-workspace-execution-review')).toBe(workspace);
+    expect(JSON.parse(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || 'null')).toEqual(envelope.review_request);
     expect(document.querySelector(selector)?.textContent).toBe('devicesPage.change.review');
   });
   for (const other of [
@@ -79,9 +79,9 @@ it('opens the same review from a completed placement check that requires executi
     toolName: 'resource_query', status: 'done', roundNum: 1,
     toolContent: JSON.stringify({ evidence, execution }),
   };
-  const selector = '[data-tool-workspace-execution-review]';
+  const selector = '[data-tool-resource-review]';
   inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
-    expect(document.querySelector(selector)?.getAttribute('data-tool-workspace-execution-review')).toBe(workspace);
+    expect(JSON.parse(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || 'null')).toEqual(execution.review_request);
   });
   for (const other of [
     { ...placement, toolName: 'read_files' },
@@ -91,6 +91,32 @@ it('opens the same review from a completed placement check that requires executi
     { ...placement, toolContent: '', _snapshotToolResult: { preview: placement.toolContent, chars: 100 } },
   ]) {
     inspect(presentation.renderGenericResultHtml(other, {}, header), document => {
+      expect(document.querySelector(selector)).toBeNull();
+    });
+  }
+});
+
+it('opens a page review only for an exact shared-route authorization requirement', () => {
+  const endpoint = 'https://example.com/assets/install';
+  const request = { operation: 'share_public_page', endpoint, paired_nodes: true, follow_delegated_providers: true };
+  const network = { state: 'approval_required', reason: 'paired_audience_missing', target: endpoint, review_request: request };
+  const result = { evidence: 'authorized_resource_placement', network };
+  const placement = { toolName: 'resource_query', status: 'done', roundNum: 1, toolContent: JSON.stringify(result) };
+  const selector = '[data-tool-resource-review]';
+  inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
+    expect(JSON.parse(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || 'null')).toEqual(request);
+    expect(document.querySelector('summary')?.textContent).toContain('tool.publicWebAudienceApprovalRequired');
+  });
+  for (const ineligible of [
+    { ...network, state: 'network_unavailable' },
+    { ...network, provider: 'paired' },
+    { ...network, review_request: { ...request, operation: 'share_public_site' } },
+    { ...network, target: 'javascript:alert(1)', review_request: { ...request, endpoint: 'javascript:alert(1)' } },
+    { ...network, target: endpoint + '?token=query', review_request: { ...request, endpoint: endpoint + '?token=query' } },
+    { ...network, review_request: { ...request, paired_nodes: undefined } },
+    { ...network, target: 'https://example.com/other' },
+  ]) {
+    inspect(presentation.renderGenericResultHtml({ ...placement, toolContent: JSON.stringify({ ...result, network: ineligible }) }, {}, header), document => {
       expect(document.querySelector(selector)).toBeNull();
     });
   }

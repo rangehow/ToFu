@@ -201,6 +201,52 @@ fn verify_projects(
         })
     );
     assert!(!directory.to_string().contains("private full report body"));
+
+    let mut board = json!({
+        "scope":{"owner":1,"projectPath":project,"coordinatorId":"project-router-conv-1","bindingRevision":2},
+        "board":{"summary":"Review the prototype","revision":7,"updatedAt":2,"tasks":[]},
+        "commitments":[
+            {"title":"Reviewed after wake","state":"open","firstDueAt":1,"dueAt":1,"createdAt":0,"slips":0,
+                "wake":{"dueAt":1,"at":2,"via":"notice","commandId":"board-wake"}},
+            {"title":"Due without a wake","state":"open","firstDueAt":1,"dueAt":1,"createdAt":0,"slips":0},
+            {"title":"Future deliverable","state":"open","firstDueAt":4_102_444_800_000_i64,
+                "dueAt":4_102_444_800_000_i64,"createdAt":0,"slips":0},
+            {"title":"Completed deliverable","state":"kept","firstDueAt":1,"dueAt":1,
+                "createdAt":0,"slips":0,"closedAt":1},
+        ],
+    });
+    let write_board = |board: &Value, version: i64, id| {
+        seed(
+            "record.put",
+            json!({
+                "namespace":"project.coordinator.progress.v1","user_id":1,
+                "key":format!("1:{key}"),"expected_version":version,"value":board,
+            }),
+            id,
+        )
+    };
+    write_board(&board, 0, "router-progress-stale");
+    let stale = json_response(&get(server.address, path), 200);
+    assert!(stale["data"]["projects"][0].get("boardSummary").is_none());
+    assert!(stale["data"]["projects"][0]
+        .get("openCommitments")
+        .is_none());
+    board["scope"]["bindingRevision"] = json!(1);
+    write_board(&board, 1, "router-progress-current");
+
+    let progress_path = format!("/api/v4/project/coordination/progress?path={encoded_path}");
+    let detailed = json_response(&get(server.address, &progress_path), 200);
+    assert_eq!(
+        detailed["data"]["board"]["summary"],
+        "Review the prototype"
+    );
+    let directory = json_response(&get(server.address, path), 200);
+    let summary = &directory["data"]["projects"][0];
+    assert_eq!(summary["boardSummary"], "Review the prototype");
+    assert_eq!(summary["boardRevision"], 7);
+    assert_eq!(summary["openCommitments"], 3);
+    assert_eq!(summary["overdueCommitments"], 1);
+    assert_eq!(summary["overdueTitles"], json!(["Reviewed after wake"]));
 }
 
 #[test]

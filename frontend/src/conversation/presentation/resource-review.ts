@@ -1,0 +1,77 @@
+/** Read reviewed resource intents from Home tool results and delegated clicks. */
+import { toolEffectOutcome } from './tool-effect-presentation';
+import type { ResourceChangeIntent } from '../../features/devices/model';
+
+export type ToolResourceReviewRequest = Extract<ResourceChangeIntent,
+  { operation: 'enable_workspace_execution' | 'share_public_page' }>;
+
+type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
+  | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired';
+
+function isWorkspaceBindingAddress(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const match = /^tofu:\/\/workspace\/[A-Za-z0-9_.-]{1,128}\/([A-Za-z0-9_.-]{1,128})\/$/.exec(value);
+  return Boolean(match && match[0] === value && match[1] !== '.' && match[1] !== '..');
+}
+
+function isPublicPageAddress(value: unknown): value is string {
+  if (typeof value !== 'string' || /[?#\\\x00-\x20\x7f]/u.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.href === value && (url.protocol === 'https:' || url.protocol === 'http:')
+      && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
+  if (!value || typeof value !== 'object') return null;
+  const request = value as Record<string, unknown>;
+  if (request.operation === 'enable_workspace_execution' && isWorkspaceBindingAddress(request.workspace)) {
+    return { operation: request.operation, workspace: request.workspace };
+  }
+  if (request.operation === 'share_public_page' && isPublicPageAddress(request.endpoint)
+      && request.follow_delegated_providers === true
+      && (request.paired_nodes === undefined || request.paired_nodes === true)) {
+    return { operation: request.operation, endpoint: request.endpoint, follow_delegated_providers: true,
+      ...(request.paired_nodes ? { paired_nodes: true } : {}) };
+  }
+  return null;
+}
+
+export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {
+  if (!encoded) return null;
+  try { return reviewRequest(JSON.parse(encoded)); } catch { return null; }
+}
+
+export function toolResourceReview(
+  toolName: unknown, status: string, executionEffect: unknown, content: unknown,
+): { request: ToolResourceReviewRequest; label: ReviewLabel } | null {
+  const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
+  const refused = toolName === 'run_command' && toolEffectOutcome(executionEffect, status) === 'not_started';
+  if ((!placement && !refused) || typeof content !== 'string' || !content.includes('review_request')) return null;
+  try {
+    const result = JSON.parse(content);
+    if (placement && result?.evidence !== 'authorized_resource_placement') return null;
+    const execution = placement ? result.execution : result;
+    if (execution?.code === 'workspace_execution_approval_required'
+        && (!placement || (execution.state === 'approval_required' && !('run_command' in execution)))) {
+      const request = reviewRequest(execution.review_request);
+      if (request?.operation === 'enable_workspace_execution') {
+        return { request, label: 'tool.workspaceExecutionApprovalRequired' };
+      }
+    }
+    const network = placement ? result.network : null;
+    if (network?.state !== 'approval_required' || 'provider' in network) return null;
+    const request = reviewRequest(network.review_request);
+    if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
+    if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };
+    if (network.reason === 'paired_audience_missing' && request.paired_nodes === true) {
+      return { request, label: 'tool.publicWebAudienceApprovalRequired' };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

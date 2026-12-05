@@ -13,8 +13,8 @@ free text only through `context.freeText` (display translation), and IDs only
 through `debug()`, which renders in debug mode only. `enrichment.ts` owns the
 facts that settle after paint (an assignment's conversation, translations) and
 notifies subscribed blocks to repaint. Presenters avoid DOM, transport, timers
-and durable state. `handleToolCardClick` opens conversations and workspace
-execution reviews through injected ports. The resource change UI owns the
+and durable state. `handleToolCardClick` opens conversations and resource
+reviews through injected ports. The resource change UI owns the
 review request and approval dialog.
 Keep the lazy-result markup contract that `../renderers/tool-blocks.ts` binds.
 

@@ -7,10 +7,11 @@ use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
 use std::io;
 use tofu_resource_fabric::{
+    changes::{public_web_approval, ChangeIntent, PublicWebApproval},
     error::{codes, FabricError, Result},
-    network::{http_service, tcp_service, NetworkPlacementMode},
+    network::{http_service, public_page::PublicPage, tcp_service, NetworkPlacementMode, NetworkTopology, ReachabilityState},
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
-    NodeId,
+    Inventory, NodeId,
 };
 
 impl NativeRoutes {
@@ -75,9 +76,15 @@ impl NativeRoutes {
             }
         }
         if let Some(route) = advice.shared_route {
-            advice.summary["network"] = self
-                .advise_shared_route(owner, &inventory.home.node_id, &config, route)
+            let network = self
+                .advise_shared_route(owner, &inventory, &config, route)
                 .await?;
+            if network["state"] == "approval_required" {
+                if let Some(execution) = advice.summary.get_mut("execution").and_then(Value::as_object_mut) {
+                    execution.remove("run_command");
+                }
+            }
+            advice.summary["network"] = network;
         }
         Ok(advice.summary)
     }
@@ -85,12 +92,12 @@ impl NativeRoutes {
     async fn advise_shared_route(
         &self,
         owner: i64,
-        home: &NodeId,
+        inventory: &Inventory,
         config: &Map<String, Value>,
         route: SharedRouteAdvice,
     ) -> Result<Value> {
         let SharedRouteAdvice { consumer, target } = route;
-        let link = if consumer == *home {
+        let link = if consumer == inventory.home.node_id {
             None
         } else {
             let link = registered_resource_node_link(self, owner, "", consumer.as_str())
@@ -105,8 +112,11 @@ impl NativeRoutes {
         let route_error = |error: io::Error| network_unavailable(error.to_string());
         let (address, provider, protocol) = match target {
             SharedRouteTarget::PublicPage(page) => {
-                let provider = self.command_web_provider(owner, source, &page)
-                    .await.map_err(route_error)?;
+                let Some(provider) = self.command_web_provider_in_config(owner, source, &page, config)
+                    .await.map_err(|_| network_unavailable("The shared webpage inventory is unavailable."))?
+                else {
+                    return public_route_requirement(inventory, config, &consumer, &page);
+                };
                 (page.target().to_owned(), provider, page.protocol().to_owned())
             }
             SharedRouteTarget::NamedService(id) => {
@@ -139,6 +149,46 @@ impl NativeRoutes {
             "protocol": protocol,
         }))
     }
+}
+
+fn public_route_requirement(
+    inventory: &Inventory, config: &Map<String, Value>, consumer: &NodeId, page: &PublicPage,
+) -> Result<Value> {
+    let now = now_millis() as f64 / 1000.0;
+    let target = page.target();
+    match NetworkTopology::build(inventory, now)?.state(consumer, target, now) {
+        ReachabilityState::PolicyDenied => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("Network policy denies {target} from {consumer}."),
+        )),
+        ReachabilityState::AuthRequired => return Err(FabricError::new(
+            codes::AUTH_REQUIRED, format!("The site requires authentication for {target} from {consumer}."),
+        )),
+        _ => {}
+    }
+    let home = &inventory.home.node_id;
+    let reason = match public_web_approval(config, home, consumer, page, now)
+        .map_err(|_| network_unavailable("The shared webpage permissions are unavailable."))?
+    {
+        PublicWebApproval::Approved => return Err(network_unavailable(format!(
+            "The public webpage is approved for {consumer}, but no provider is currently eligible for {target}."
+        ))),
+        PublicWebApproval::Restricted => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
+        )),
+        PublicWebApproval::Missing => "share_missing",
+        PublicWebApproval::HomeOnly => "paired_audience_missing",
+    };
+    Ok(json!({
+        "state": "approval_required",
+        "reason": reason,
+        "consumer": consumer,
+        "target": target,
+        "protocol": page.protocol(),
+        "review_request": ChangeIntent::SharePublicPage {
+            endpoint: target.into(), paired_nodes: consumer != home, follow_delegated_providers: true,
+        },
+        "next_action": "Use resource_change with review_request to open the owner review for this public webpage.",
+    }))
 }
 
 fn network_unavailable(message: impl Into<String>) -> FabricError {

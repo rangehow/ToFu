@@ -158,9 +158,9 @@ impl SearchProviderKind {
     }
 }
 
-/// The paired-node queue for the authenticated Home of this Turn.
+/// The private resource endpoint for the authenticated Home of this Turn.
 #[derive(Clone)]
-pub struct PublicPageEgress {
+pub struct HomeResourceEndpoint {
     pub data_dir: PathBuf,
     pub owner: u64,
 }
@@ -183,7 +183,7 @@ pub struct WebToolConfig {
     pub max_redirects: usize,
     pub max_body_bytes: usize,
     pub max_output_chars: usize,
-    pub public_page_egress: Option<PublicPageEgress>,
+    pub home_resources: Option<HomeResourceEndpoint>,
 }
 
 impl Default for WebToolConfig {
@@ -201,7 +201,7 @@ impl Default for WebToolConfig {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
-            public_page_egress: None,
+            home_resources: None,
         }
     }
 }
@@ -648,7 +648,7 @@ fn read_shared_public_page(
         use tofu_resource_fabric::network::public_page::PublicPage;
         use tofu_resource_fabric::network::relay_socket;
 
-        let Some(egress) = &config.public_page_egress else {
+        let Some(egress) = &config.home_resources else {
             return Ok(None);
         };
         let Some(page) = PublicPage::parse(url) else {

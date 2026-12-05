@@ -588,20 +588,36 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        if routes.has_recent_mcp_activity() {
-            return None;
-        }
-        let config = load_config(routes, owner)?;
-        if has_any_enabled_server(&config) {
-            return None;
-        }
+        let inventory = match (load_config(routes, owner), principal, routes.task_execution()) {
+            (Some(config), _, _) if !has_any_enabled_server(&config) => {
+                Some(crate::routes::execution::McpToolInventory::default())
+            }
+            (Some(_), Some(principal), Some(port)) => {
+                let principal = principal.clone();
+                let port = port.clone();
+                tokio::task::spawn_blocking(move || port.mcp_tool_inventory(&principal))
+                    .await.ok().flatten()
+            }
+            _ => None,
+        };
+        let Some(inventory) = inventory else {
+            return Some(crate::routes::v4_problem_with_code(
+                method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+                "The owner MCP tool inventory is unavailable.", path, request_id,
+            ));
+        };
+        let server = query_param(query, "server").unwrap_or_default();
+        let server = server.trim();
+        let tools: Vec<_> = inventory.tools.into_iter()
+            .filter(|tool| server.is_empty() || tool.server == server)
+            .collect();
         return Some(v4_conditional_read_response(
             method,
             headers,
             &json!({
-                "tools": [],
-                "total": 0,
-                "servers_connected": 0,
+                "tools": tools,
+                "total": tools.len(),
+                "servers_connected": inventory.servers_connected,
             }),
             request_id,
         ));

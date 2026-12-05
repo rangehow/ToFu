@@ -158,9 +158,9 @@ startBootSplash({
   translate: t,
 });
 
-// One bounded self-heal for lazy-chunk load failures: the browser module map
-// caches a failed dynamic import for the document's lifetime, so only a
-// reload can clear it. The pending feature is re-invoked once after boot.
+// A failed asset can stay cached in the document's module map. Offer reload
+// without interrupting the shell or leaving the feature's caller pending.
+let featureRecoveryNotice: ToastHandle | undefined;
 const featureLoadRecovery = createFeatureLoadRecovery({
   now: () => Date.now(),
   readValue: (key: string) => window.sessionStorage.getItem(key),
@@ -168,6 +168,13 @@ const featureLoadRecovery = createFeatureLoadRecovery({
     window.sessionStorage.setItem(key, value);
   },
   removeValue: (key: string) => { window.sessionStorage.removeItem(key); },
+  offerReload: (onClick) => {
+    if (featureRecoveryNotice?.el.isConnected) return;
+    featureRecoveryNotice = toast(t('feature.loadFailed'), {
+      variant: 'warning', duration: 0,
+      action: { label: t('boot.reload'), onClick },
+    });
+  },
   reload: () => { window.location.reload(); },
   onError: (error: unknown) => {
     console.warn('[modules] feature load recovery error', error);
@@ -175,18 +182,14 @@ const featureLoadRecovery = createFeatureLoadRecovery({
 });
 
 const loadFeatureModule = createFeatureModuleCache();
-// Child route graphs share the shell's single bounded reload/replay authority.
+// Child route graphs share the shell's reload and replay authority.
 installFeatureLoadRecovery(featureLoadRecovery);
 
 const loadDomain = async (name: string): Promise<DomainModule> => {
   try {
     return await loadFeatureModule(domainLoader(name));
   } catch (error: unknown) {
-    if (featureLoadRecovery.attemptRecovery(name, error)) {
-      // The reload owns the recovery now; never settle so the caller's
-      // failure toast cannot race the navigation.
-      return new Promise<DomainModule>(() => {});
-    }
+    featureLoadRecovery.offerRecovery(name, error);
     throw error;
   }
 };

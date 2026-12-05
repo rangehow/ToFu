@@ -91,16 +91,21 @@ struct IsolatedTofuDb {
     lease: Option<UnixStream>,
     worker: Option<JoinHandle<()>>,
     port: u16,
+    owner_id: u64,
 }
 
 impl IsolatedTofuDb {
     fn open_or_init(db_dir: PathBuf) -> Self {
+        Self::open_or_init_for_owner(db_dir, OWNER_ID)
+    }
+
+    fn open_or_init_for_owner(db_dir: PathBuf, owner_id: u64) -> Self {
         if !db_dir.exists() {
             drop(Engine::initialize(&db_dir).unwrap());
         }
         let config = DaemonConfig::new(
             &db_dir,
-            OWNER_ID,
+            owner_id,
             Some(TENANT_ID),
             &mut AUTH_SECRET.to_vec(),
         )
@@ -118,6 +123,7 @@ impl IsolatedTofuDb {
             lease: Some(lease),
             worker: Some(worker),
             port: readiness["port"].as_u64().unwrap() as u16,
+            owner_id,
         }
     }
 
@@ -126,7 +132,7 @@ impl IsolatedTofuDb {
             "backend": "tofudb",
             "host": "127.0.0.1",
             "port": self.port,
-            "owner_user_id": OWNER_ID,
+            "owner_user_id": self.owner_id,
             "tenant_id": TENANT_ID,
             "token": std::str::from_utf8(AUTH_SECRET).unwrap(),
             "authority_id": format!("tofudb:127.0.0.1:{}", self.port),
@@ -140,7 +146,7 @@ impl IsolatedTofuDb {
                 "127.0.0.1",
                 self.port,
                 AUTH_SECRET,
-                OWNER_ID,
+                self.owner_id,
                 Some(TENANT_ID),
             ))
             .unwrap(),

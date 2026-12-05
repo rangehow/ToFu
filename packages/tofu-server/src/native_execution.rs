@@ -25,6 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::auth::AuthContext;
+use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
@@ -101,6 +102,22 @@ impl NativeExecution {
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
         self.resident_control = Some(path);
         self
+    }
+
+    fn mcp_control(&self, principal: &AuthContext) -> Option<(ControlEndpoint, u64, Option<u64>)> {
+        let owner = u64::try_from(principal.owner_user_id?).ok().filter(|owner| *owner > 0)?;
+        let (storage, _) = self.compaction_storage.as_ref()?;
+        if owner != storage.owner_id() {
+            return None;
+        }
+        let tenant = storage.tenant_id();
+        let bound_tenant = tenant.map(|tenant| tenant.to_string());
+        let local_scope = principal.via_open_mode && principal.tenant_id.is_none();
+        if !local_scope && principal.tenant_id != bound_tenant {
+            return None;
+        }
+        let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
+        Some((endpoint, owner, tenant))
     }
 
     fn remote_control(
@@ -650,6 +667,19 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn check_paid_timer(
+        &self,
+        request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
+            "Timer readiness unavailable", "The owned model transport is unavailable.",
+        );
+        let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
+        let transport = self.compaction_transport().ok_or_else(unavailable)?;
+        crate::timer_model_check::check(storage, config_dir, request, transport)
+    }
+
     fn refresh_codex_token(
         &self,
         owner: i64,
@@ -758,18 +788,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn mcp_catalog_snapshot(&self, principal: &AuthContext) -> Option<Vec<Value>> {
-        let owner = u64::try_from(principal.owner_user_id?).ok().filter(|owner| *owner > 0)?;
-        let (storage, _) = self.compaction_storage.as_ref()?;
-        if owner != storage.owner_id() {
-            return None;
-        }
-        let tenant = storage.tenant_id();
-        let bound_tenant = tenant.map(|tenant| tenant.to_string());
-        let local_scope = principal.via_open_mode && principal.tenant_id.is_none();
-        if !local_scope && principal.tenant_id != bound_tenant {
-            return None;
-        }
-        let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
+        let (endpoint, owner, tenant) = self.mcp_control(principal)?;
         let value = CommandControlClient::call(
             &endpoint, "mcp_catalog_snapshot", "", owner, json!({"tenantId": tenant}), None,
         ).ok()?;
@@ -777,6 +796,45 @@ impl TaskExecutionPort for NativeExecution {
             Value::Array(rows) if rows.iter().all(Value::is_object) => Some(rows),
             _ => None,
         }
+    }
+
+    fn mcp_tool_inventory(&self, principal: &AuthContext) -> Option<McpToolInventory> {
+        let (endpoint, owner, tenant) = self.mcp_control(principal)?;
+        let value = CommandControlClient::call(
+            &endpoint, "mcp_catalog_snapshot", "", owner,
+            json!({"tenantId": tenant, "view": "management"}), None,
+        ).ok()?;
+        serde_json::from_value(value).ok()
+    }
+
+    fn connect_configured_mcp(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
+            "The resident MCP owner could not confirm a connection.",
+        );
+        let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let result = CommandControlClient::call(
+            &endpoint, "mcp_connect_configured", "", owner,
+            json!({"tenantId": tenant, "server": server}), None,
+        ).map_err(|_| unavailable())?;
+        if let Some(error) = result["error"].as_str() {
+            let (status, detail) = match error {
+                "mcp_server_not_found" => (StatusCode::NOT_FOUND, "The server is absent from the owner's MCP settings."),
+                "mcp_server_disabled" => (StatusCode::CONFLICT, "The saved MCP server is disabled."),
+                "mcp_connect_config_changed" => (StatusCode::CONFLICT, "The live server uses a different configuration."),
+                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved MCP configuration is unavailable."),
+                "mcp_connect_failed" => (StatusCode::BAD_GATEWAY, "The MCP connector could not establish a session."),
+                _ => return Err(unavailable()),
+            };
+            return Err(TaskExecutionFailure::new(status, error, "MCP connection unavailable", detail));
+        }
+        let tools = result["tools"].as_array().filter(|rows| rows.iter().all(Value::is_string))
+            .ok_or_else(unavailable)?;
+        let reused = result["reused"].as_bool().ok_or_else(unavailable)?;
+        Ok(json!({
+            "server": server, "tools_count": tools.len(), "tool_names": tools,
+            "execution": {"state": "connected", "reused": reused},
+        }))
     }
 
     fn supports_durable_research_review(&self, owner: i64) -> bool {

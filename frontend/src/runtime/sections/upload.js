@@ -187,7 +187,7 @@ async function uploadImageToServer(imgObj) {
   }
 }
 
-async function _ensureComposerImageAttachment(image, signal) {
+async function _ensureOwnedImageAttachment(image, signal) {
   if (!image.attachmentId) {
     const extension = {
       'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -582,7 +582,7 @@ async function _processPendingImage(f, imgObj) {
     }
     imgObj.preview = d.preview;   // canonical data URL (survives reload)
     renderImagePreviews();
-    const attachment = await _ensureComposerImageAttachment(imgObj);
+    const attachment = await _ensureOwnedImageAttachment(imgObj);
     if (!_composerImageStillPending(imgObj)) {
       void Api.media.remove(attachment.attachmentId).catch((error) => {
         debugLog('Image attachment cleanup failed: ' + error.message, 'warn');

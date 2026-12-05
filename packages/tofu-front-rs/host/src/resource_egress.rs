@@ -1,4 +1,4 @@
-//! Accepts owner-local webpage requests and dispatches them to the paired node queue.
+//! Owner-local resource access for the authenticated execution processes.
 
 use crate::routes::NativeRoutes;
 use std::io;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::socket_address;
+use tofu_resource_fabric::workspace_file::{WorkspaceFileRequest, HARD_READ_MAX_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -50,30 +51,78 @@ impl Drop for Listener {
     }
 }
 
-async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<PublicPage> {
+enum Request {
+    PublicPage(PublicPage),
+    WorkspaceFile(WorkspaceFileRequest),
+}
+
+async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
     let requested_owner = stream.read_u64().await?;
     let size = usize::from(stream.read_u16().await?);
-    if requested_owner != owner as u64 || size > MAX_TARGET_BYTES {
+    if requested_owner != owner as u64 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
+    if bytes.first() == Some(&b'{') {
+        let request: WorkspaceFileRequest =
+            serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if !(1..=HARD_READ_MAX_BYTES).contains(&request.max_bytes) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        return Ok(Request::WorkspaceFile(request));
+    }
+    if size > MAX_TARGET_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    PublicPage::parse(text).ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    PublicPage::parse(text)
+        .map(Request::PublicPage)
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
 async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<NativeRoutes>) {
     let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
-    let Ok(Ok(page)) = tokio::time::timeout(ttl, receive(&mut stream, owner)).await else {
+    let Ok(Ok(request)) = tokio::time::timeout(ttl, receive(&mut stream, owner)).await else {
         return;
     };
     // The currently authenticated execution authority is a personal Home.
     // Tenant-bound pairings need a trusted tenant on this process port.
-    let reply = tokio::select! {
-        reply = routes.read_shared_public_page(owner, "", &page) => reply.ok().flatten(),
-        _ = stream.read_u8() => return,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&reply) {
-        let _ = stream.write_all(&bytes).await;
+    match request {
+        Request::PublicPage(page) => {
+            let reply = tokio::select! {
+                reply = routes.read_shared_public_page(owner, "", &page) => reply.ok().flatten(),
+                _ = stream.read_u8() => return,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                let _ = stream.write_all(&bytes).await;
+            }
+        }
+        Request::WorkspaceFile(request) => {
+            let read = routes.read_workspace_file(owner, "", request);
+            let reply = tokio::select! {
+                reply = tokio::time::timeout(ttl, read) => {
+                    reply.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                }
+                _ = stream.read_u8() => return,
+            };
+            let _ = match reply {
+                Ok(prefix) => {
+                    async {
+                        stream.write_u8(0).await?;
+                        stream.write_all(&prefix.header()).await?;
+                        stream.write_all(&prefix.bytes).await
+                    }
+                    .await
+                }
+                Err(error) => {
+                    async {
+                        stream.write_u8(1).await?;
+                        stream.write_all(error.to_string().as_bytes()).await
+                    }
+                    .await
+                }
+            };
+        }
     }
 }

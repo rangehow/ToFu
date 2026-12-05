@@ -21,6 +21,10 @@ pub fn protocol_features() -> Value {
     use tofu_resource_fabric::network::public_page::{FEATURE, SITE_FEATURE};
     features[FEATURE] = json!(1);
     features[SITE_FEATURE] = json!(1);
+    #[cfg(unix)]
+    {
+        features[tofu_resource_fabric::native_workspace::READ_FEATURE] = json!(1);
+    }
     features
 }
 
@@ -34,7 +38,9 @@ fn manifest_protocol_features() -> Value {
         "execution_receipt": 1,
     });
     #[cfg(unix)]
-    { features[tofu_resource_fabric::native_workspace::FEATURE] = json!(1); }
+    {
+        features[tofu_resource_fabric::native_workspace::FEATURE] = json!(1);
+    }
     features
 }
 

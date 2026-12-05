@@ -62,5 +62,8 @@ sha2 = "0.10"
 hex = "0.4"
 fs2 = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1.51", features = ["process"] }
+
 [lints.rust]
 unsafe_code = "forbid"

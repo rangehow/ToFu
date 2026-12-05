@@ -2,6 +2,7 @@
 //! The source is preserved and the target is published as one directory rename.
 
 use super::TreeVersion;
+use crate::workspace_file::{validate_limit, FilePrefix, FileRead};
 
 mod stream;
 use rustix::fs::{
@@ -13,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, Permissions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::OwnedFd,
         unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -131,6 +132,40 @@ fn open_absolute(path: &Path) -> io::Result<OwnedFd> {
         directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
     }
     Ok(directory)
+}
+
+/// Open from the registered root descriptor. Every component is confined even
+/// if another process replaces a directory or file during the walk.
+pub fn read_file_prefix(root: &Path, request: &FileRead) -> io::Result<FilePrefix> {
+    validate_limit(request.max_bytes)?;
+    let path = crate::path::normalize_relative(&request.relative).map_err(io::Error::other)?;
+    if path.is_empty() {
+        return Err(invalid("A workspace file path is required."));
+    }
+    let mut directory = open_absolute(root)?;
+    let mut components = path.split('/').peekable();
+    let filename = loop {
+        let name = components.next().expect("nonempty relative path");
+        if components.peek().is_none() {
+            break name;
+        }
+        directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
+    };
+    let file = File::from(openat(
+        &directory,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("The workspace path must name a regular file."));
+    }
+    let total_bytes = metadata.len();
+    let size = total_bytes.min(request.max_bytes as u64) as usize;
+    let mut bytes = vec![0; size];
+    (&file).read_exact(&mut bytes)?;
+    Ok(FilePrefix { total_bytes, bytes })
 }
 
 fn names(directory: &OwnedFd) -> io::Result<Vec<CString>> {
@@ -361,6 +396,34 @@ fn file_digest(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn bounded_read_refuses_symlink_components_and_special_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let subtree = root.join("docs");
+        fs::create_dir(&subtree).unwrap();
+        fs::write(subtree.join("text"), b"read this").unwrap();
+        symlink(&subtree, root.join("shortcut")).unwrap();
+        symlink(subtree.join("text"), root.join("link")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join("fifo"),
+            FileType::Fifo,
+            Mode::RUSR,
+            0,
+        ).unwrap();
+        let read = |relative: &str| {
+            read_file_prefix(&root, &FileRead { relative: relative.into(), max_bytes: 4 })
+        };
+        let prefix = read("docs/text").unwrap();
+        assert_eq!(prefix.total_bytes, 9);
+        assert_eq!(prefix.bytes, b"read");
+        assert_eq!(FilePrefix::read(prefix.into_reader(), 4).unwrap().bytes, b"read");
+        for invalid in ["shortcut/text", "link", "docs", "fifo", "../outside"] {
+            assert!(read(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn verifies_the_copied_tree_and_keeps_both_sides_after_replay() {

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
+const { runInNewContext } = require('node:vm');
 const ts = require('typescript');
 const ownerPath = path.resolve(__dirname, '../frontend/src/features/settings/restart-preparation.ts');
 const compiled = ts.transpileModule(fs.readFileSync(ownerPath, 'utf8'), {
@@ -39,6 +40,31 @@ async function withTimers(run) {
 }
 
 const response = (phase, updatedAt = 10) => ({ record: { preparation: { phase, updatedAt, elapsedSeconds: 20 } } });
+
+test('confirmed restart restores the shell once even when the progress card is absent', () => {
+  const file = 'frontend/src/runtime/sections/update.js';
+  const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+  const succeed = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === '_restartSucceed');
+  assert.ok(succeed);
+  const order = [];
+  const window = new EventTarget();
+  window.addEventListener('tofu:boot-ready', () => order.push('ready'));
+  const complete = runInNewContext(`(${succeed.getText(source)})`, {
+    window, Event,
+    document: { getElementById: () => null },
+    _restartDone: false, _restartActive: true,
+    _restartStopTimers: () => {},
+    _restartEndAvailabilityScope: reachable => order.push(reachable),
+    _restartSetControlsBusy: () => {},
+    _restartCodeVerdict: () => 'unknown',
+    recordRestartDiagnostic: () => {},
+    offerRestartReload: () => {},
+    t: key => key,
+  });
+  complete('', {});
+  complete('', {});
+  assert.deepEqual(order, [true, 'ready']);
+});
 
 test('stopping an attempt ignores its slow response and leaves no timer', async () => {
   await withTimers(async timers => {

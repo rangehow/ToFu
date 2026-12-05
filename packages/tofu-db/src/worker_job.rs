@@ -954,11 +954,13 @@ fn claim_job(
     Ok(job)
 }
 
-pub(crate) fn start_literal_timer_check(
+pub(crate) fn start_timer_check(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     timer: &str,
-    request: &tofu_contracts::timer_management::LiteralCheck,
+    poll_count: i64,
+    worker_id: &str,
+    payer: Option<tofu_contracts::timer_management::ModelCheckPayer>,
     now_ms: u64,
 ) -> io::Result<tofu_contracts::timer_management::EvaluationAdmission> {
     use tofu_contracts::timer_management::{
@@ -966,8 +968,11 @@ pub(crate) fn start_literal_timer_check(
         EVALUATION_WORKER_LEASE_MS,
     };
     let owner = transaction.owner_user_id();
-    let task_id = evaluation_job_id(owner, timer, request.poll_count);
-    let payload = json!({"timerId":timer,"pollCount":request.poll_count});
+    let task_id = evaluation_job_id(owner, timer, poll_count);
+    let mut payload = json!({"timerId":timer,"pollCount":poll_count});
+    if let Some(payer) = &payer {
+        payload["payer"] = json!(payer);
+    }
     let digest = crate::semantic_executor::worker_job_request_digest("", EVALUATION_JOB_KIND, &payload)
         .map_err(|_| invalid_input("Invalid timer evaluation Worker request"))?;
     let receipt = enqueue(database, transaction, EnqueueRequest {
@@ -983,17 +988,17 @@ pub(crate) fn start_literal_timer_check(
     remove_queued_index(database, transaction, &job)?;
     let now = database.worker_lease_now_ms()?;
     let job = claim_job(
-        database, transaction, job, &request.worker_id, now, EVALUATION_WORKER_LEASE_MS,
+        database, transaction, job, worker_id, now, EVALUATION_WORKER_LEASE_MS,
     )?;
     let admission = EvaluationAdmission {
-        poll_count: request.poll_count,
+        poll_count,
         worker_claim: EvaluationClaim {
-            worker_id: request.worker_id.clone(),
+            worker_id: worker_id.to_owned(),
             fencing_token: job.fencing_token,
         },
-        payer: None,
+        payer,
     };
-    if !admit_timer_evaluation(database, transaction, timer, &admission)? {
+    if admission.payer.is_none() && !admit_timer_evaluation(database, transaction, timer, &admission)? {
         return Err(crate::semantic_executor::conflict_fence("Timer evaluation was already admitted"));
     }
     Ok(admission)

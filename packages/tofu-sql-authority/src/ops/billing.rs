@@ -419,6 +419,11 @@ fn reject_timer_wallet_mutation(request: &str) -> OpResult<()> {
 }
 
 /// Use the existing wallet ledger under the timer transaction's live claim.
+pub(crate) fn timer_check_has_funds(session: &Session<'_>, wallet: &str, amount: i64) -> OpResult<bool> {
+    session.lock_key("billing.wallet", wallet);
+    Ok(current_wallet(session, wallet)?["balance_micro"].as_i64().unwrap_or_default() >= amount)
+}
+
 pub(crate) fn apply_model_check_hold(
     session: &Session<'_>,
     payer: &tofu_contracts::timer_management::ModelCheckPayer,

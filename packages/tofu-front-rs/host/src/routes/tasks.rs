@@ -25,6 +25,7 @@
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
 mod current_attempt;
+mod round_receipt;
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
@@ -3427,6 +3428,22 @@ async fn handle_task_requests(
         return v4_unauthorized(method, path, request_id);
     };
 
+    if let Some(attempt_id) = tofu_contracts::conversation_task_read::attempt_id(task_id)
+        .filter(|attempt| !attempt.contains("#agent:"))
+    {
+        return match round_receipt::list(routes, owner, task_id, attempt_id).await {
+            Ok(Some(evidence)) => {
+                v4_conditional_read_response(method, headers, &evidence, request_id)
+            }
+            Ok(None) => v4_not_found(method, "Task not found", path, request_id),
+            Err(_) => crate::routes::v4_service_unavailable(
+                method,
+                "Round evidence temporarily unavailable",
+                path,
+                request_id,
+            ),
+        };
+    }
     let accessible = if let Some((parent, _)) = task_id.split_once("#agent:") {
         persisted_task_accessible(routes, parent, owner).await
             && inspector_child_belongs_to_parent(routes, task_id, parent).await
@@ -3672,15 +3689,32 @@ async fn handle_task_request_payload(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let task_id = inspector_task_path(raw_task_id);
+    let kind = query_param(query, "kind").unwrap_or_else(|| "request".to_owned());
+    let turn = inspector_turn_query(&query_param(query, "turn").unwrap_or_default());
+    if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(&task_id)
+        .filter(|attempt| !attempt.contains("#agent:"))
+    {
+        let round = round_num.parse::<u64>().ok()
+            .filter(|round| *round > 0 && round.to_string() == round_num);
+        if let Some(round) = round.filter(|_| kind == "request" && turn.is_empty()) {
+            match round_receipt::read(routes, owner, &task_id, attempt, round).await {
+                Ok(Some(evidence)) => {
+                    return Some(v4_conditional_read_response(method, headers, &evidence, request_id));
+                }
+                Ok(None) => {}
+                Err(_) => return Some(crate::routes::v4_service_unavailable(
+                    method, "Round evidence temporarily unavailable", path, request_id,
+                )),
+            }
+        }
+        return Some(v4_not_found(method, "Round snapshot not found", path, request_id));
+    }
     if has_active_worker_for_task(routes, owner, &task_id).await {
         return None;
     }
     if !request_inspector_task_accessible(routes, &task_id, owner).await {
         return Some(v4_not_found(method, "Task not found", path, request_id));
     }
-
-    let kind = query_param(query, "kind").unwrap_or_else(|| "request".to_owned());
-    let turn = inspector_turn_query(&query_param(query, "turn").unwrap_or_default());
     let fold_raw = query_param(query, "fold").unwrap_or_default();
     let fold = matches!(fold_raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
 

@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 22] = [
+pub const METHODS: [&str; 23] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -71,6 +71,7 @@ pub const METHODS: [&str; 22] = [
     "client_tool_result",
     "mcp_reconcile",
     "mcp_catalog_snapshot",
+    "mcp_connect_configured",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -81,11 +82,12 @@ pub const METHODS: [&str; 22] = [
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 11] = [
+pub const OWNER_METHODS: [&str; 12] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
     "mcp_catalog_snapshot",
+    "mcp_connect_configured",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -1996,21 +1998,27 @@ impl ControlHandler for ResidentControlHandler {
             "storage_rpc_metrics" => Ok(json!({
                 "histograms": self.storage_metrics.snapshot(),
             })),
-            "mcp_catalog_snapshot" => {
+            "mcp_catalog_snapshot" | "mcp_connect_configured" => {
                 let storage = self.storage_client.get().ok_or("control_unavailable")?;
                 let tenant = request.params.get("tenantId").and_then(Value::as_u64);
                 if closing || request.owner_id != storage.owner_id() || tenant != storage.tenant_id() {
                     return Err("control_unavailable".to_owned());
                 }
-                let budget = Duration::from_millis(
-                    request.deadline_unix_ms.saturating_sub(now_unix_ms()).min(ACKNOWLEDGEMENT_MS),
-                );
+                let max_budget = Duration::from_millis(ACKNOWLEDGEMENT_MS) + reply_work_budget(&request.method);
+                let budget = Duration::from_millis(request.deadline_unix_ms.saturating_sub(now_unix_ms()))
+                    .min(max_budget);
                 if budget.is_zero() {
                     return Err("control_unavailable".to_owned());
                 }
-                self.mcp_catalog.get().ok_or("control_unavailable")?
-                    .live_catalog_snapshot(request.owner_id, budget)
-                    .map_err(|_| "control_unavailable".to_owned())
+                let mcp = self.mcp_catalog.get().ok_or("control_unavailable")?;
+                let result = if request.method == "mcp_connect_configured" {
+                    let name = request.params["server"].as_str().ok_or("control_refused")?;
+                    mcp.connect_configured(request.owner_id, name, budget)
+                } else {
+                    let management = request.params.get("view").and_then(Value::as_str) == Some("management");
+                    mcp.live_catalog_snapshot(request.owner_id, budget, management)
+                };
+                result.map_err(|_| "control_unavailable".to_owned())
             }
             "mcp_reconcile" => {
                 if closing {
@@ -2227,10 +2235,17 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                         !r.trim().is_empty() && r.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
                     })
         }
-        "mcp_catalog_snapshot" => {
-            params.len() == 1 && params.get("tenantId").is_some_and(|tenant| {
+        "mcp_catalog_snapshot" | "mcp_connect_configured" => {
+            let tenant_valid = params.get("tenantId").is_some_and(|tenant| {
                 tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
-            })
+            });
+            tenant_valid && if method == "mcp_catalog_snapshot" {
+                params.len() == 1 || (params.len() == 2
+                    && params.get("view").and_then(Value::as_str) == Some("management"))
+            } else {
+                params.len() == 2 && params.get("server").and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty() && name.trim() == name)
+            }
         }
         "mcp_reconcile" => {
             params.len() == 2
@@ -2662,6 +2677,12 @@ impl std::error::Error for ControlClientError {}
 fn reply_work_budget(method: &str) -> Duration {
     match method {
         "browser_poll" => tofu_browser::bridge::POLL_WAIT,
+        "mcp_connect_configured" => {
+            let contract: Value = serde_json::from_str(include_str!(
+                "../../../../contracts/command_control_v1.json"
+            )).expect("valid command control contract");
+            Duration::from_millis(contract["mcpConnectWorkMilliseconds"].as_u64().expect("MCP connect confirmation budget"))
+        }
         "channel_github_account_probe" => {
             let schema: Value = serde_json::from_str(include_str!(
                 "../../../../contracts/channels_v1.schema.json"

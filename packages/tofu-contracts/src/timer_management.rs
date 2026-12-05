@@ -222,13 +222,33 @@ pub fn recovery_projection(timer: &Value) -> Value {
 }
 
 /// The live Worker must own this exact timer and committed poll frontier.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationAdmission {
     pub poll_count: i64,
     pub worker_claim: EvaluationClaim,
     #[serde(default)]
     pub payer: Option<ModelCheckPayer>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidTimerCheck {
+    pub poll_count: i64,
+    pub worker_id: String,
+    pub payer: ModelCheckPayer,
+    pub instruction: String,
+}
+
+impl PaidTimerCheck {
+    pub fn valid(&self, owner: u64, timer: &str) -> bool {
+        (0..i64::MAX).contains(&self.poll_count)
+            && self.worker_id.starts_with("timer-check:")
+            && self.worker_id.len() <= 256
+            && !self.instruction.trim().is_empty()
+            && self.payer.matches(owner, timer, self.poll_count)
+            && self.payer.price.as_ref().is_some_and(|price| price.valid())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -248,6 +268,7 @@ pub enum ModelTransportAction {
     Observe,
     RecoverObservation,
     SettleObservation,
+    PublishObservation,
 }
 
 /// Complete stop response and the original Chat usage counters. Incomplete
@@ -342,7 +363,7 @@ impl ModelCheckPayer {
         !self.wallet.is_empty()
             && self.wallet.trim() == self.wallet
             && self.wallet.chars().count() <= 256
-            && self.request_id == format!("{MODEL_CHECK_REQUEST_PREFIX}{owner}:{poll_count}:{timer}")
+            && self.request_id == model_check_request_id(owner, poll_count, timer)
     }
 
     pub fn wallet_entries(
@@ -447,6 +468,42 @@ impl ModelCheckPayer {
     }
 }
 
+pub fn model_check_request_id(owner: u64, poll_count: i64, timer: &str) -> String {
+    format!("{MODEL_CHECK_REQUEST_PREFIX}{owner}:{poll_count}:{timer}")
+}
+
+/// Derive the poll only from the exact paid observation. A malformed
+/// readiness statement can incur a bill but does not advance the timer.
+pub fn paid_model_poll(
+    observation: &Value,
+    timer: &str,
+    admission: &EvaluationAdmission,
+    now: String,
+) -> Option<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Verdict {
+        ready: bool,
+        reason: String,
+    }
+    let observation: TimerModelObservation = serde_json::from_value(observation.clone()).ok()?;
+    if !observation.valid() {
+        return None;
+    }
+    let verdict: Verdict = serde_json::from_str(&observation.text).ok()?;
+    if verdict.reason.chars().count() > 500 {
+        return None;
+    }
+    let model = &admission.payer.as_ref()?.price.as_ref()?.model;
+    let tokens = observation.usage["prompt_tokens"].as_i64()?
+        .checked_add(observation.usage["completion_tokens"].as_i64()?)?;
+    Some(json!({
+        "timer_id":timer,"poll_id":evaluation_poll_id(timer, admission.poll_count)?,"poll_time":now,
+        "decision":if verdict.ready { "ready" } else { "wait" },"reason":verdict.reason,
+        "model":model,"tier":"llm","tokens_used":tokens,
+    }))
+}
+
 pub fn model_check_request_owner(request: &str) -> Option<u64> {
     let mut fields = request.strip_prefix(MODEL_CHECK_REQUEST_PREFIX)?.splitn(3, ':');
     let raw_owner = fields.next()?;
@@ -469,7 +526,7 @@ pub fn model_check_instruction(timer: &Value) -> Option<&str> {
     timer["check_instruction"].as_str().filter(|text| !text.trim().is_empty())
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvaluationClaim {
     pub worker_id: String,

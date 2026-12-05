@@ -120,6 +120,10 @@ enum Exit {
     TaskAbort,
 }
 
+fn inspection_status(body: &Value) -> u64 {
+    body["status"].as_u64().unwrap_or(200)
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
@@ -127,7 +131,7 @@ fn exercise(
     seed_credential: impl Fn(&str, Value),
     seed_model: impl FnOnce(&Path, &str),
     exit: Exit,
-) {
+) -> Option<String> {
     seed_credential(
         "current-task-reader",
         json!({
@@ -155,7 +159,12 @@ fn exercise(
             return;
         }
         if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
-            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+            let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}});
+            sse_chunk(
+                &mut socket,
+                &(sse_finish("stop") + &format!("data: {usage}\n\n") + "data: [DONE]\n\n"),
+            )
+            .unwrap();
             socket.write_all(b"0\r\n\r\n").unwrap();
         }
     });
@@ -219,6 +228,20 @@ fn exercise(
     assert_eq!(first["done"], false);
     let cursor = first["next_cursor"].as_u64().unwrap();
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
+
+    let inspector_list_path = format!("{path}/requests");
+    let inspector_path = format!("{inspector_list_path}/1");
+    let live_inspection_list = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &inspector_list_path, "", None, &[401]);
+        app.request_one_of("GET", &inspector_list_path, TOKEN, None, &[200, 404, 503])
+    });
+    let live_inspection = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &inspector_path, "", None, &[401]);
+        assert!(first_events
+            .iter()
+            .any(|event| event["type"] == "round_start" && event["roundNum"] == 1));
+        app.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503])
+    });
 
     let stream_path = format!("{path}/stream");
     let mut live = open_task_stream(&app, &stream_path);
@@ -304,7 +327,7 @@ fn exercise(
         assert_eq!(summary[0]["status"], "interrupted");
         assert_eq!(summary[0]["content"], PARTIAL);
         assert!(summary[0]["seq"].is_null());
-        return;
+        return None;
     }
 
     release.send(()).unwrap();
@@ -392,6 +415,32 @@ fn exercise(
         let foreign_http = foreign_task_reader(root, storage, &seed_credential);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &inspector_list_path, FOREIGN_TOKEN, None, 404);
+        let foreign_rounds = foreign
+            .query(
+                "event.list",
+                json!({"task_id":task_id,"types":["round_start","round_usage"]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(foreign_rounds, json!([]));
+        assert!(client
+            .query(
+                "event.list",
+                json!({"task_id":task_id,"types":["messages_snapshot"]}).as_object(),
+                None,
+                None,
+            )
+            .is_err());
+        let refused = foreign_http.request_one_of(
+            "GET",
+            &inspector_path,
+            FOREIGN_TOKEN,
+            None,
+            &[200, 404, 503],
+        );
+        assert_eq!(inspection_status(&refused), 404);
     }
 
     release.send(()).unwrap();
@@ -434,6 +483,87 @@ fn exercise(
         .iter()
         .any(|event| { event["type"] == "done" && event["seq"].as_u64().unwrap() >= caught_up }));
     assert!(replay["next_cursor"].as_u64().unwrap() > caught_up);
+    assert!(replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "round_usage" && event["roundNum"] == 1));
+    let settled_inspection =
+        reopened.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503]);
+    let live_inspection = live_inspection.unwrap();
+    let settled_inspection_list = reopened.request_one_of(
+        "GET",
+        &inspector_list_path,
+        TOKEN,
+        None,
+        &[200, 404, 503],
+    );
+    let live_inspection_list = live_inspection_list.unwrap();
+    assert_eq!(
+        (
+            inspection_status(&live_inspection_list),
+            inspection_status(&settled_inspection_list)
+        ),
+        (200, 200),
+        "owned request list status while live and after reopening"
+    );
+    for (list, round) in [
+        (&live_inspection_list["data"], &live_inspection["data"]),
+        (&settled_inspection_list["data"], &settled_inspection["data"]),
+    ] {
+        assert_eq!(list["taskId"], task_id);
+        assert_eq!(list["requestCount"], 1);
+        assert_eq!(list["eventsAvailable"], true);
+        assert_eq!(list["coverage"], "full");
+        assert!(list["requests"]
+            .as_array()
+            .is_some_and(|rows| rows.as_slice() == std::slice::from_ref(round)));
+    }
+    assert_eq!(
+        (
+            inspection_status(&live_inspection),
+            inspection_status(&settled_inspection)
+        ),
+        (200, 200),
+        "owned request inspection status while live and after reopening"
+    );
+    assert_eq!(settled_inspection["data"]["tokensIn"].as_u64(), Some(12));
+    assert_eq!(settled_inspection["data"]["tokensOut"].as_u64(), Some(4));
+    assert!(settled_inspection["data"]["model"]
+        .as_str()
+        .is_some_and(|model| !model.is_empty()));
+    for response in [live_inspection, settled_inspection] {
+        let content = &response["data"];
+        assert_eq!(content["roundNum"].as_u64(), Some(1));
+        assert_eq!(content["kind"].as_str(), Some("request"));
+        assert_eq!(content["metadataOnly"].as_bool(), Some(true));
+        assert!(content.get("headers").is_none());
+        assert!(content.get("body").is_none());
+        assert!(content
+            .get("params")
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty));
+        assert!(content
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty));
+        assert!(!content.to_string().contains("Show the live owned task."));
+    }
+    reopened.request("GET", &format!("{path}/requests/2"), TOKEN, None, 404);
+    reopened.request(
+        "GET",
+        &format!("{inspector_path}?kind=state"),
+        TOKEN,
+        None,
+        404,
+    );
+    reopened.request(
+        "GET",
+        &format!("{inspector_path}?turn=unrelated"),
+        TOKEN,
+        None,
+        404,
+    );
     let completed = reopened.request("GET", &format!("{path}?view=durable"), TOKEN, None, 200);
     assert_eq!(completed["data"]["content"], content);
     assert_eq!(completed["data"]["status"], "done");
@@ -482,6 +612,18 @@ fn exercise(
     let successor = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).unwrap();
     assert_eq!(successor["currentAttemptId"], successor_id);
     assert_ne!(successor["projection"]["content"], content);
+    let predecessor_list = reopened.request("GET", &inspector_list_path, TOKEN, None, 200);
+    assert!(predecessor_list["data"] == settled_inspection_list["data"]);
+    let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
+    let successor_list = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{successor_task_id}/requests"),
+        TOKEN,
+        None,
+        200,
+    );
+    assert_eq!(successor_list["data"]["requestCount"], 0);
+    assert!(successor_list["data"]["requests"].as_array().is_some_and(Vec::is_empty));
 
     // A legacy snapshot may still be present for the predecessor. If served,
     // its content must stay bound to the predecessor after regeneration.
@@ -506,13 +648,14 @@ fn exercise(
         assert_eq!(data["taskId"], task_id);
         assert_eq!(data["content"], content);
     }
+    Some(task_id.to_owned())
 }
 
 fn exercise_sqlite(exit: Exit) {
     let root = unique_test_dir("current-task-read-sqlite");
     let storage = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage);
-    exercise(
+    let _ = exercise(
         &root,
         &storage,
         &sidecar.client(&storage),
@@ -530,7 +673,7 @@ fn exercise_tofudb(exit: Exit) {
     let backend = IsolatedTofuDb::open_or_init(root.join("db"));
     backend.write_storage_config(&storage);
     let client = backend.client();
-    exercise(
+    let completed_task_id = exercise(
         &root,
         &storage,
         &client,
@@ -543,7 +686,21 @@ fn exercise_tofudb(exit: Exit) {
         exit,
     );
     drop(client);
-    drop(backend);
+    let db_dir = backend.shutdown();
+    if let Some(task_id) = completed_task_id {
+        let foreign_owner = OWNER_ID + 1;
+        let backend = IsolatedTofuDb::open_or_init_for_owner(db_dir, foreign_owner);
+        backend.write_storage_config(&storage);
+        let client = backend.client();
+        let foreign_http = foreign_task_reader(&root, &storage, &|id, body| {
+            client
+                .command("credential.create", body.as_object(), Some(id), None)
+                .unwrap();
+        });
+        let path = format!("/api/v4/tasks/{task_id}/requests");
+        foreign_http.request("GET", &path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &format!("{path}/1"), FOREIGN_TOKEN, None, 404);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

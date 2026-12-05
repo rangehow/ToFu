@@ -589,7 +589,10 @@ impl ProductionToolPort {
         match route {
             ToolRoute::Native => match call.name.as_str() {
                 "read_file" | "read_files" => {
-                    let (output, is_error) = fs_ops::tool_read_file(&self.workspace, &args);
+                    let (output, is_error) =
+                        fs_ops::tool_read_file_with(&self.workspace, &args, |uri, max_bytes| {
+                            self.read_workspace_file(uri, max_bytes, cancel)
+                        });
                     ToolRun::Finished { output, is_error }
                 }
                 "write_file" => {
@@ -1037,6 +1040,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_files_accepts_local_and_registered_ranges_in_one_call() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::socket_address,
+            workspace_file::{FilePrefix, WorkspaceFileRequest, HARD_READ_MAX_BYTES},
+        };
+
+        let root = temp_workspace("registered-file");
+        fs::write(root.join("local.txt"), "local").unwrap();
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let uri = "tofu://workspace/project/docs/notes.txt";
+        let arguments = json!({"reads": [
+            {"path": "local.txt"},
+            {"path": uri, "start_line": 2, "end_line": 2},
+        ]}).to_string();
+        let call = ToolCall { id: "read".into(), name: "read_files".into(), arguments };
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        let cancel = CancelToken::new();
+        assert!(matches!(
+            port.run(&call, &cancel),
+            ToolRun::Finished { is_error: true, output }
+                if output.contains("This conversation cannot read registered workspaces.")
+        ));
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let peer = thread::spawn(move || {
+            let (mut connection, _) = relay.accept().unwrap();
+            connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            connection.read_exact(&mut header).unwrap();
+            assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            connection.read_exact(&mut payload).unwrap();
+            let request: WorkspaceFileRequest = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(request.uri, uri);
+            assert_eq!(request.max_bytes, HARD_READ_MAX_BYTES);
+            let bytes = b"first\nsecond\nthird\n".to_vec();
+            let prefix = FilePrefix { total_bytes: bytes.len() as u64, bytes };
+            connection.write_all(&[0]).unwrap();
+            std::io::copy(&mut prefix.into_reader(), &mut connection).unwrap();
+        });
+        let output = port.run(&call, &cancel);
+        peer.join().unwrap();
+        assert_eq!(
+            output,
+            ToolRun::Finished {
+                output: format!("=== local.txt ===\nlocal\n=== {uri} ===\n   2\tsecond\n"),
+                is_error: false,
+            },
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -268,7 +268,6 @@
   "browserExt.protocolMismatch": "Die Browsererweiterung verwendet ein veraltetes Protokoll (v{old} → v{new}), daher hat das Backend Befehle sicherheitshalber abgelehnt. Laden Sie die ZIP-Datei der Erweiterung herunter und entpacken Sie sie in den ursprünglich geladenen Ordner (vorhandene Dateien überschreiben) — die Erweiterung lädt sich selbst neu und funktioniert wieder:",
   "browserExt.stranded": "Eine ältere Erweiterung ist wegen ungültiger Zugangsdaten ausgesperrt und kann sich nicht selbst wiederherstellen — laden Sie die ZIP-Datei der Erweiterung herunter (bereits gekoppelt, keine Konfiguration nötig) und entpacken Sie sie in den ursprünglich geladenen Ordner (vorhandene Dateien überschreiben). Sie lädt sich selbst neu und funktioniert wieder:",
   "browserExt.unreachable": "Server nicht erreichbar",
-  "buildWatch.body": "Eine neue Version wurde bereitgestellt. Der Tab wird automatisch neu geladen, um sie zu übernehmen, sobald alle Aufgaben abgeschlossen sind und das Eingabefeld leer ist.",
   "buildWatch.title": "Neue Version verfügbar",
   "cc.captured": "Anmeldesitzung für {domain} gespeichert — zum Abrufen erneut versuchen",
   "chat.bilingualOriginal": "Original",

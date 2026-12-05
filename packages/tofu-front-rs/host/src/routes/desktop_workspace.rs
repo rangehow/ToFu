@@ -5,6 +5,7 @@ use crate::{auth::AuthContext, BoxBody, BoxError};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
+use serde_json::Value;
 use std::{
     collections::HashMap,
     io,
@@ -15,10 +16,14 @@ use std::{
 };
 use tofu_resource_fabric::{
     migration::TreeVersion,
-    native_workspace::{valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, VERSION},
+    native_workspace::{
+        valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceRead, EXPORT, IMPORT, READ,
+        VERSION,
+    },
+    workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -61,6 +66,49 @@ impl WorkspaceBridge {
         params: NativeWorkspaceCommand,
         stream: Option<LocalStream>,
     ) -> io::Result<Option<TreeVersion>> {
+        let params = serde_json::to_value(params).map_err(io::Error::other)?;
+        let result = self.offer(routes, link, command, params, stream).await?;
+        if command == VERSION && result["missing"] == true {
+            return Ok(None);
+        }
+        serde_json::from_value(result["version"].clone())
+            .map(Some)
+            .map_err(|_| unavailable())
+    }
+
+    pub(crate) async fn read(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        params: NativeWorkspaceRead,
+    ) -> io::Result<FilePrefix> {
+        let max_bytes = params.file.max_bytes;
+        let params = serde_json::to_value(params).map_err(io::Error::other)?;
+        let (reader, writer) = LocalStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let mut reader = UnixStream::from_std(reader)?;
+        let command = async {
+            let receipt = self.offer(routes, link, READ, params, Some(writer)).await?;
+            if receipt["read"] == true {
+                Ok(())
+            } else if let Some(detail) = receipt["file_error"].as_str() {
+                Err(io::Error::other(detail.to_owned()))
+            } else {
+                Err(unavailable())
+            }
+        };
+        let (_, prefix) = tokio::try_join!(command, read_file_prefix(&mut reader, max_bytes))?;
+        Ok(prefix)
+    }
+
+    async fn offer(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        command: &'static str,
+        params: Value,
+        stream: Option<LocalStream>,
+    ) -> io::Result<Value> {
         let mut nonce = [0; 16];
         use ring::rand::SecureRandom;
         ring::rand::SystemRandom::new()
@@ -72,7 +120,7 @@ impl WorkspaceBridge {
         };
         if let Some(stream) = stream {
             let method = match command {
-                EXPORT => Method::PUT,
+                EXPORT | READ => Method::PUT,
                 IMPORT => Method::GET,
                 _ => return Err(unavailable()),
             };
@@ -85,18 +133,11 @@ impl WorkspaceBridge {
                 },
             );
         }
-        let params = serde_json::to_value(params).map_err(io::Error::other)?;
-        let result = routes
+        routes
             .desktop_commands
             .workspace_command(link, command, active.id.clone(), params)
             .await
-            .ok_or_else(unavailable)?;
-        if command == VERSION && result["missing"] == true {
-            return Ok(None);
-        }
-        serde_json::from_value(result["version"].clone())
-            .map(Some)
-            .map_err(|_| unavailable())
+            .ok_or_else(unavailable)
     }
 
     fn claim(&self, method: &Method, id: &str, principal: &AuthContext) -> Option<StreamOffer> {
@@ -113,6 +154,21 @@ impl WorkspaceBridge {
         let _ = offer;
         offers.remove(id)
     }
+}
+
+pub(crate) async fn read_file_prefix(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_bytes: usize,
+) -> io::Result<FilePrefix> {
+    let mut header = [0; PREFIX_HEADER_BYTES];
+    reader.read_exact(&mut header).await?;
+    let (total_bytes, size) = FilePrefix::decode_header(header, max_bytes)?;
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes).await?;
+    if reader.read(&mut [0]).await? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(FilePrefix { total_bytes, bytes })
 }
 
 pub(crate) async fn stream<B>(
@@ -135,8 +191,12 @@ where
     };
     match super::devices::resource_node_link(routes, principal, &offer.link.node).await {
         Ok(Some((link, ceilings)))
-            if link == offer.link && (offer.method != Method::GET || ceilings["write"] == true) => {
-        }
+            if link == offer.link
+                && ceilings[if offer.method == Method::GET {
+                    "write"
+                } else {
+                    "read"
+                }] == true => {}
         Ok(_) => return empty(StatusCode::NOT_FOUND),
         Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
     }

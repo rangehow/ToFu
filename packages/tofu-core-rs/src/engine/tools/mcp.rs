@@ -347,6 +347,7 @@ impl McpHostClient {
         &self,
         owner: u64,
         budget: Duration,
+        management: bool,
     ) -> Result<Value, McpCallError> {
         let process = self
             .process
@@ -358,10 +359,77 @@ impl McpHostClient {
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
         self.request_on_process(
             &process,
-            "catalog.live_snapshot",
+            if management {
+                "catalog.live_management"
+            } else {
+                "catalog.live_snapshot"
+            },
             json!({"owner_user_id": owner}),
             None,
             Some(Instant::now() + budget),
+        )
+    }
+
+    pub(crate) fn connect_configured(
+        &self,
+        owner: u64,
+        name: &str,
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        let deadline = Instant::now() + budget;
+        let launch = self
+            .native_network
+            .as_ref()
+            .filter(|launch| launch.owner == owner)
+            .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
+        let path = launch
+            .config_dir
+            .join("mcp_servers")
+            .join(format!("{owner}.json"));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"error":"mcp_server_not_found"}));
+            }
+            Err(_) => return Ok(json!({"error":"mcp_config_unavailable"})),
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Ok(json!({"error":"mcp_config_unavailable"}));
+        }
+        let Ok(rows) = serde_json::from_reader::<_, serde_json::Map<String, Value>>(file) else {
+            return Ok(json!({"error":"mcp_config_unavailable"}));
+        };
+        let Some(row) = rows.get(name) else {
+            return Ok(json!({"error":"mcp_server_not_found"}));
+        };
+        if !row.is_object() {
+            return Ok(json!({"error":"mcp_config_unavailable"}));
+        }
+        match row.get("enabled") {
+            Some(Value::Bool(false)) => return Ok(json!({"error":"mcp_server_disabled"})),
+            None | Some(Value::Bool(true)) => {}
+            Some(_) => return Ok(json!({"error":"mcp_config_unavailable"})),
+        }
+        if Instant::now() >= deadline {
+            return Err(McpCallError::new(
+                "unavailable",
+                "MCP connection acknowledgement timed out",
+            ));
+        }
+        let process = self.ensure_started()?;
+        self.request_on_process(
+            &process,
+            "connect_saved_server",
+            json!({"owner_user_id":owner,"name":name,"config":row}),
+            None,
+            Some(deadline),
         )
     }
 

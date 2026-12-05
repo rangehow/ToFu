@@ -16,7 +16,7 @@ import { renderSendAgentMessageHtml } from './send-agent-message-presentation';
 import { renderToolArtifactHeaderHtml, renderToolArtifactRequestHtml } from './tool-artifact-presentation';
 import { toolFailureText } from './tool-failure-presentation';
 import { toolEffectOutcome } from './tool-effect-presentation';
-import { toolResourceReviews, type ToolResourceReviewRequest } from './resource-review';
+import { toolResourceReviewPresentation, type ToolResourceReviewRequest } from './resource-review';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
 import { resolveToolResultText, toolResultSurfacePolicy } from './tool-result-surfaces';
 import type { Translator } from '../../i18n';
@@ -1151,7 +1151,7 @@ export function createToolResultPresentation(
     const legacyResult = failed && Array.isArray(round.results) ? record(round.results[0]) : {};
     const legacyAuthority = Object.prototype.hasOwnProperty.call(legacyResult, 'content')
       ? authoritativeResultText({ result: legacyResult }) : null;
-    const authoritative = (isDeferred
+    let authoritative = (isDeferred
       ? { source: 'deferred', text: String(deferred.preview) }
       : authoritativeResultText(round) || legacyAuthority) || (requestHtml || failed ? { source: 'request', text: '' } : null);
     if (!authoritative || (!failed && !isDeferred && !authoritative.text.trim() && !requestHtml)) return '';
@@ -1170,9 +1170,10 @@ export function createToolResultPresentation(
     const awaitScopeBadgeHtml = renderAwaitScopeBadgeHtml(round, translate);
     const queryHtml = renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const effectOutcome = toolEffectOutcome(round.executionEffect, stringField(round, 'status'));
-    const reviews = isDeferred ? [] : toolResourceReviews(
+    const { reviews, resultText } = isDeferred ? { reviews: [] } : toolResourceReviewPresentation(
       round.toolName, stringField(round, 'status'), round.executionEffect, round.toolContent,
     );
+    if (resultText !== undefined) authoritative = { ...authoritative, text: resultText };
     const [review] = reviews;
     const grouped = reviews.length > 1;
     // An unknown effect is named by the header chip and explained by the

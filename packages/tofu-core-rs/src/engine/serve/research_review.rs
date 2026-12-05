@@ -193,6 +193,7 @@ fn run(
             return Err("research_review_deadline_elapsed".into());
         }
         let request = ProviderRequest {
+            allow_tools: true,
             model: judge.model.clone(),
             messages,
             round: 1,

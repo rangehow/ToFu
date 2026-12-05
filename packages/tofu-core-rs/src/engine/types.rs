@@ -104,6 +104,7 @@ pub struct Message {
     pub videos: Vec<MessageVideo>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    pub(crate) retained_user_history: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +135,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            retained_user_history: Vec::new(),
         }
     }
 
@@ -145,6 +147,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            retained_user_history: Vec::new(),
         }
     }
 }

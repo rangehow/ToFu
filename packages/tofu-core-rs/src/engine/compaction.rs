@@ -849,6 +849,7 @@ mod tests {
         let mut receipt_history = vec![
             Message::text(Role::User, "task"),
             Message {
+                retained_user_history: Vec::new(),
                 images: Vec::new(),
                 videos: Vec::new(),
                 role: Role::Assistant,

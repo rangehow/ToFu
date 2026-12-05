@@ -17,6 +17,7 @@ use tofu_db::router_report_notice;
 use tofu_db::live_guidance::{
     SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE, SQLITE_MANAGED_CAPABILITY, SQLITE_MANAGED_SCOPE,
 };
+use tofu_db::pending_guidance::{SQLITE_MANAGED_LATE_CAPABILITY, SQLITE_MANAGED_LATE_SCOPE};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -104,6 +105,7 @@ impl SessionConnector for SqlConnector {
             coordinator_board_write: false,
             coordinator_live_guidance: false,
             managed_live_guidance: false,
+            managed_late_guidance: false,
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
@@ -116,6 +118,7 @@ impl SessionConnector for SqlConnector {
             billing_read: false,
             wallet_ledger_read: false,
             admin_user_read: false,
+            admin_user_directory: false,
             admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
@@ -181,6 +184,8 @@ impl SessionConnector for SqlConnector {
             && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
         session.managed_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
             && health[SQLITE_MANAGED_CAPABILITY] == 1;
+        session.managed_late_guidance = self.backend == "sqlite" && session.worker_owner_scope
+            && health[SQLITE_MANAGED_LATE_CAPABILITY] == 1;
         session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
@@ -202,6 +207,8 @@ impl SessionConnector for SqlConnector {
         session.wallet_ledger_read = self.backend == "sqlite"
             && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_directory = self.backend == "sqlite"
+            && health[tofu_db::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
@@ -264,6 +271,7 @@ struct SqlSession {
     coordinator_board_write: bool,
     coordinator_live_guidance: bool,
     managed_live_guidance: bool,
+    managed_late_guidance: bool,
     router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
@@ -276,6 +284,7 @@ struct SqlSession {
     billing_read: bool,
     wallet_ledger_read: bool,
     admin_user_read: bool,
+    admin_user_directory: bool,
     admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
@@ -1104,18 +1113,21 @@ impl SessionTransport for SqlSession {
             None
         };
         use tofu_db::account_read::{
-            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
+            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
         let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
-        let admin_user_read = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
+        let admin_user_directory = operation == ADMIN_USER_LIST;
+        let admin_user_detail = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
+        let admin_user_read = admin_user_detail || admin_user_directory;
         let wallet_ledger_read = matches!(operation, WALLET_GET | LEDGER_LIST)
             && payload.contains_key(BILLING_SCOPE_FIELD);
         let scoped_read = billing_read || wallet_ledger_read || admin_user_read;
-        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_read;
+        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_detail;
         if scoped_read {
             let (available, scope_field) = if admin_user_read {
-                (self.admin_user_read, ADMIN_USER_SCOPE_FIELD)
+                let available = if admin_user_directory { self.admin_user_directory } else { self.admin_user_read };
+                (available, ADMIN_USER_SCOPE_FIELD)
             } else {
                 let available = if wallet_ledger_read { self.wallet_ledger_read } else { self.billing_read };
                 (available, BILLING_SCOPE_FIELD)
@@ -1133,12 +1145,13 @@ impl SessionTransport for SqlSession {
                 LEDGER_LIST => &["user_id", "limit", "offset", "kinds", BILLING_SCOPE_FIELD],
                 PAYMENT_LIST => &["user_id", "provider", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 REDEEM_CODE_LIST => &["user_id", "batch", "status", "limit", "offset", BILLING_SCOPE_FIELD],
+                ADMIN_USER_LIST => &["user_id", "limit", "offset", "status", ADMIN_USER_SCOPE_FIELD],
                 _ => &["user_id", ADMIN_USER_SCOPE_FIELD],
             };
             let valid_selector = if account_selector_read {
                 payload.get("user_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
             } else {
-                // StorageV2Client supplies the configured numeric owner for redemption codes.
+                // Directory and redemption reads carry the configured numeric requester.
                 payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             };
             if !valid_scope || !valid_selector || !payload.keys().all(|key| allowed_fields.contains(&key.as_str())) {
@@ -1734,6 +1747,13 @@ impl SessionTransport for SqlSession {
                 (false, true) => Some(SQLITE_COORDINATOR_SCOPE),
                 _ => None,
             }).flatten();
+        let managed_late_guidance = self.managed_late_guidance && operation == "turn.attempt.create"
+            && payload.get("operation").and_then(Value::as_str) == Some("answer_guidance")
+            && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|conversation| {
+                payload.get("config").and_then(Value::as_object).is_some_and(|config| {
+                    tofu_db::live_guidance::managed_source(config, self.owner, conversation)
+                })
+            });
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1826,7 +1846,7 @@ impl SessionTransport for SqlSession {
                 Some("regenerate") => true,
                 Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
                     || coordinator_checkpoint_attempt(self.owner, payload),
-                Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
+                Some("answer_guidance") => (managed_late_guidance || coordinator_checkpoint_attempt(self.owner, payload))
                     && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
                     && payload.get("config")
                         .and_then(|config| config.get("_humanGuidanceAnswer"))
@@ -2050,6 +2070,9 @@ impl SessionTransport for SqlSession {
         let mut body = payload.clone();
         if let Some(scope) = live_guidance {
             body.insert(scope.into(), Value::Bool(true));
+        }
+        if managed_late_guidance {
+            body.insert(SQLITE_MANAGED_LATE_SCOPE.into(), Value::Bool(true));
         }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);

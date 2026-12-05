@@ -1934,8 +1934,11 @@ mod tests {
         headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
         // This canary launches the installed compiler and waits for durable
         // settlement, including a cold toolchain and filesystem reads.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let settlements = routes.paper_build_settlements();
         loop {
+            // Register before reading so a settlement between the read and the
+            // await still leaves the notification permit available.
+            let notified = settlements.notified();
             let response = routes
                 .handle(
                     &Method::GET,
@@ -1955,11 +1958,14 @@ mod tests {
             if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
                 return body["data"].clone();
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "paper task {task_id} did not settle: {body}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // The durable record is the deadline-free settlement signal; this
+            // guard only keeps a broken worker from hanging the test binary.
+            if tokio::time::timeout(std::time::Duration::from_secs(300), notified)
+                .await
+                .is_err()
+            {
+                panic!("paper task {task_id} produced no settlement signal: {body}");
+            }
         }
     }
 

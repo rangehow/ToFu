@@ -51,7 +51,19 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     };
     assert_eq!(read(ACCOUNT).unwrap()["owner_user_id"], OWNER);
     assert_eq!(read(NEIGHBOR).unwrap_err().code, "database_forbidden");
-    use tofu_db::account_read::ADMIN_USER_SCOPE_FIELD;
+    use tofu_db::account_read::{ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD};
+    for (scope_owner, access, requester) in [
+        (OWNER, "own_account", OWNER),
+        (OWNER + 1, "admin", OWNER),
+        (OWNER, "admin", OWNER + 1),
+    ] {
+        let payload = json!({
+            "user_id":requester,"limit":1,"offset":0,"status":"active",
+            (ADMIN_USER_SCOPE_FIELD):{"owner_user_id":scope_owner,"access":access},
+        });
+        let denied = client.query(ADMIN_USER_LIST, payload.as_object(), None, None).unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
     for (owner, access) in [(OWNER, "own_account"), (OWNER + 1, "admin")] {
         let payload = json!({
             "user_id":NEIGHBOR,
@@ -156,6 +168,29 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(other["data"].get("password_hash").is_none());
     let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
     assert_eq!(me["data"]["user"]["id"], ACCOUNT);
+
+    let directory = "/api/v4/users?status=active&limit=1";
+    json_response(&get(directory, None), 401);
+    json_response(&get(directory, Some(USER_TOKEN)), 403);
+    let first = json_response(&get(directory, Some(ADMIN_TOKEN)), 200);
+    let second = json_response(
+        &get("/api/v4/users?status=active&limit=1&offset=1", Some(ADMIN_TOKEN)),
+        200,
+    );
+    assert_eq!(first["data"]["users"].as_array().unwrap().len(), 1);
+    assert_eq!(second["data"]["users"].as_array().unwrap().len(), 1);
+    let records = [&first["data"]["users"][0], &second["data"]["users"][0]];
+    for (record, (account, owner)) in records.into_iter().zip([(ACCOUNT, OWNER), (NEIGHBOR, OWNER + 1)]) {
+        assert_eq!(record["id"], account);
+        assert_eq!(record["owner_id"], owner);
+        assert!(record.get("password_hash").is_none());
+    }
+    assert_eq!(second["data"]["offset"], 1);
+    let empty = json_response(
+        &get("/api/v4/users?status=suspended", Some(ADMIN_TOKEN)),
+        200,
+    );
+    assert_eq!(empty["data"]["users"], json!([]));
 
     let patch = |token, body| {
         request_with_body(server.address, "PATCH", &neighbor, Some(token), body)

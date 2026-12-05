@@ -214,8 +214,13 @@ approved route with unknown or stale evidence. The node checks its local
 declaration or current pairing's delegation before reading the page with
 its outbound route. A serving node reporting a DNS or
 TCP connection failure lets Home select another currently authorized node
-for the same URL. Home attempts each provider at most once per read. Older
-nodes return a generic failure, which ends placement.
+for the same URL. Home also changes providers if the previous node goes
+offline before its poll claims the queued read. It uses the existing desktop
+liveness window and withdraws the command under the same lock used to
+deliver it. If the delivery deadline expires, the same withdrawal can
+prove that the command was never claimed. Home attempts each provider at
+most once per read. A claimed command without a definitive connection
+failure receipt ends placement.
 
 Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
 no query, fragment, or credentials. A page share covers one canonical URL.
@@ -392,8 +397,8 @@ advertising fresh reachable evidence for the precise ID and URL. The node
 checks its current local offer again before dispatch. The relay makes one
 HTTP GET using the provider's outbound policy. It sends no caller headers,
 request body, query, or credentials and follows no redirects. The stream
-uses the same credential-bound transfer and terminal receipt as public
-downloads. This path requires a personal Linux Home with a POSIX provider
+uses the same credential-bound transfer, provider withdrawal before pickup,
+and terminal receipt as public downloads. This path requires a personal Linux Home with a POSIX provider
 that supports the named service feature. The review can replace the approved
 endpoint and providers for the same ID without changing callers' address.
 Revoke it by ID in chat, or withdraw the exact node offer with

@@ -1659,6 +1659,12 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let acknowledged = later_turn_discard_acknowledgement(payload)?;
     let raw_config = get(payload, "config");
     let dispatch_principal = payload.get("dispatch_principal");
+    let managed_late_guidance = get(payload, tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_SCOPE) == &Value::Bool(true);
+    if managed_late_guidance && (session.sqlite_connection().is_none() || operation != "answer_guidance"
+        || dispatch_principal.is_none())
+    {
+        return fail("database_protocol_error", "Managed late guidance requires an attended SQLite Attempt");
+    }
     let attended_admission = if let Some(principal) = dispatch_principal {
         let identity = &raw_config["_conversationExecutionIdentity"];
         let regenerate = operation == "regenerate";
@@ -1880,6 +1886,19 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let source_config = current.as_ref()
         .map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    if managed_late_guidance {
+        let managed = |config: &Value| {
+            config.as_object().is_some_and(|config| {
+                tofu_contracts::live_guidance::managed_source(config, user_id as u64, &conv_id)
+            })
+        };
+        let workspace = raw_config.get("_conversationWorkspace");
+        if public["laneId"] != "main" || !managed(raw_config) || !source_config.as_ref().is_some_and(|source| {
+            managed(source) && source.get("_conversationWorkspace") == workspace
+        }) {
+            return fail("database_conflict", "Checkpoint workspace differs from the source Attempt.");
+        }
+    }
     let scope = tofu_contracts::coordinator_report::successor_scope(
         source_config.as_ref(),
         raw_config,

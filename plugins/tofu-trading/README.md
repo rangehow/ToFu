@@ -1,7 +1,7 @@
 # tofu-trading
 
-> **Rust migration status.** Native historical fee, fill accounting and equity
-> calculations live in `src/`. Run `make test-trading` for executable
+> **Rust migration status.** Native historical replay, order admission, risk
+> exits, fee and equity calculations live in `src/`. Run `make test-trading` for executable
 > specifications. Connecting the retained browser UI and `trading-sim` task
 > runtime remains part of the coverage gap in
 > [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json).

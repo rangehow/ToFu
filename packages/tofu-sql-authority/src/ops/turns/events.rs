@@ -428,7 +428,10 @@ fn record_with_scope(
         // already crossed `projection_with_stable_segments`.
         next_has_stable_segments = !projection_patch.is_null() && segments_stable;
     }
-    let preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
+    let mut preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
+    if let Some(previous) = wire_previous.as_object() {
+        tofu_contracts::turn_steer::preserve_omitted_records(previous, &mut preserved);
+    }
     if !py_eq(&Value::Object(preserved.clone()), &Value::Object(next.clone())) {
         next = preserved;
         projection = Value::Object(next.clone());

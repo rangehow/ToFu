@@ -254,7 +254,7 @@ impl TcpAdmission {
             biased;
             _ = cancelled.wait_for(|value| *value) => return Err(unavailable()),
             () = expired(self.expires) => return Err(unavailable()),
-            result = open => result.ok_or_else(unavailable)?,
+            result = open => result.map_err(|_| unavailable())?,
         };
         if result["connected"] != true {
             return Err(unavailable());

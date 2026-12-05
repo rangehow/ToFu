@@ -1334,20 +1334,19 @@ fn run_create(
         let final_text = completed["final"]
             .as_str()
             .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
-        let events = core.definition.as_object()
+        let completion = core.definition.as_object()
             .and_then(|definition| completed_control_events(definition, &core.input, final_text, &completed["events"]))
             .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
-        let finish = events.last().expect("validated control flow has a finish");
-        if core.created_by == GOAL_CREATED_BY
-            || finish["lifecycle_status"] != "done"
-            || finish["ok"] != true
-        {
+        if core.created_by == GOAL_CREATED_BY {
             return Err(invalid_input("invalid completed control flow outcome"));
         }
-        state.status = "done".into();
+        state.status = completion.status.into();
         state.finished_at = now;
         state.final_text = final_text.into();
-        for (index, event) in events.iter().enumerate() {
+        if let Some(reason) = completion.error {
+            state.error = json!(reason);
+        }
+        for (index, event) in completion.events.iter().enumerate() {
             append_event(
                 database,
                 tx,

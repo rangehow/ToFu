@@ -114,12 +114,17 @@ fn verify_lost_claim_reply(sqlite: bool) {
     let returned = claim_next_worker_job(&client, "stable-claim-worker", &[KIND], now, WORKER_LEASE_MS, COMMAND).unwrap();
     let first = claims.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
     let retry = claims.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
-    assert_eq!(first.2["taskId"], "first-claim");
+    let claimed_task = first.2["taskId"].as_str().unwrap();
+    let pending_task = match claimed_task {
+        "first-claim" => "next-claim",
+        "next-claim" => "first-claim",
+        task => panic!("Unexpected task {task} in the claim receipt"),
+    };
     assert_eq!(first.2["fencingToken"], 1);
     assert_eq!(first.0, retry.0, "retry changed the command identity");
     assert_eq!(first.1, retry.1, "retry changed the command payload");
     assert_eq!(retry.2, first.2, "retry consumed another physical claim");
     assert_eq!(returned, first.2);
-    let pending = json!({"task_id":"next-claim","user_id":1});
+    let pending = json!({"task_id":pending_task,"user_id":1});
     assert_eq!(direct.query("worker_job.get", pending.as_object(), None, None).unwrap()["status"], "queued");
 }

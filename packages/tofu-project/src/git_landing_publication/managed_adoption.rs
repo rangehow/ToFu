@@ -42,7 +42,7 @@ impl AdminFile {
         })
     }
 
-    fn read(self, index: &Path) -> ProjectResult<Option<(Vec<u8>, u32)>> {
+    pub(super) fn read(self, index: &Path) -> ProjectResult<Option<(Vec<u8>, u32)>> {
         let path = self.path(index)?;
         let mut input = match open(
             &path,
@@ -74,7 +74,7 @@ pub(super) struct AdminWrite {
 }
 
 impl AdminWrite {
-    fn new(file: AdminFile, original: Option<&[u8]>, prepared: &[u8]) -> Self {
+    pub(super) fn new(file: AdminFile, original: Option<&[u8]>, prepared: &[u8]) -> Self {
         Self {
             file,
             before: original.map(hash),
@@ -105,7 +105,7 @@ pub(super) fn prepare_admin(
         .collect::<BTreeSet<_>>();
     if writes.len() != 3 || kinds.len() != 3 {
         return Err(landing_err(
-            "Managed adoption has invalid administrative writes",
+            "Managed publication has invalid administrative writes",
         ));
     }
     let lock = OwnedGitLock::acquire(&AdminFile::Config.path(index)?, "config")?;
@@ -118,12 +118,12 @@ pub(super) fn prepare_admin(
         }
         if current_hash != write.before {
             return Err(ProjectError::workspace_busy(
-                "Git administration changed during managed adoption",
+                "Git administration changed during managed publication",
             ));
         }
         let bytes = decode_b64(&write.prepared)?;
         if hash(&bytes) != write.after {
-            return Err(landing_err("Managed adoption metadata checksum changed"));
+            return Err(landing_err("Managed publication metadata checksum changed"));
         }
         prepared.push(PreparedAdmin {
             file: write.file,
@@ -141,7 +141,7 @@ pub(super) fn install_admin(index: &Path, prepared: Vec<PreparedAdmin>) -> Proje
         let current = add.file.read(index)?.map(|(bytes, _)| hash(&bytes));
         if current != add.before {
             return Err(ProjectError::workspace_busy(
-                "Git administration changed during managed adoption",
+                "Git administration changed during managed publication",
             ));
         }
         let parent = add.path.parent().expect("admin path parent");
@@ -315,6 +315,7 @@ impl UnbornRepository {
         let _lease = IndexLock::acquire(&self.index)?;
         let journal = journal_path(&self.index);
         if pending_path(&self.index).exists()
+            || input_snapshot::policy_journal_path(&self.index).exists()
             || pending(root)
             || unborn_branch(root, env)? != self.branch
             || read_index(&self.index, true)? != self.index_bytes
@@ -432,25 +433,12 @@ pub(crate) fn recover(
     if !pending(root) {
         return Ok(None);
     }
-    if pending_path(&index).exists() {
+    if pending_path(&index).exists() || input_snapshot::policy_journal_path(&index).exists() {
         return Err(ProjectError::workspace_busy(
             "Another Git publication is pending",
         ));
     }
-    let fd = open(
-        &journal,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    let file = File::from(fd);
-    if !file.metadata()?.is_file() {
-        return Err(landing_err(
-            "Managed adoption receipt must be an ordinary file",
-        ));
-    }
-    let record: PendingLanding = serde_json::from_reader(file)
-        .map_err(|error| landing_err(format!("Invalid managed adoption receipt: {error}")))?;
+    let record = read_record(&journal)?;
     before_apply()?;
     let finished = complete(&top, &index, &journal, &record, env)?;
     Ok(Some(string(&finished, "commit")?.to_owned()))

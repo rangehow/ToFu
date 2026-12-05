@@ -4,8 +4,7 @@
 //! (mirrors `routes/api_v1/tasks.py` + `lib/tasks_pkg/{durable_chat_replay,
 //! request_inspector,turn_trace,event_log}.py` + `lib/task_replay/task_replay.py`):
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
-//! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}` (empty/settled fast-path;
-//!   active workers or populated task rows fall through to Python)
+//! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/events`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/trace`
@@ -20,10 +19,11 @@
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
 //! - `GET /api/v4/tasks/{id}/stream` (live SSE replay over `TaskRuntime`)
-//! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/proof`
+//! - `GET /api/v4/tasks/{task_id}/proof`
 //! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
+mod conversation_wire;
 mod current_attempt;
 mod native_trace;
 mod round_receipt;
@@ -838,17 +838,6 @@ fn parse_error_envelope(val: Option<&Value>) -> Result<Option<Value>, ()> {
 
 const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 
-async fn has_active_worker_for_conv(routes: &NativeRoutes, owner: i64, conv_id: &str) -> bool {
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
-    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
-        return false;
-    };
-    rows.iter()
-        .any(|row| row.get("conversationId").and_then(Value::as_str) == Some(conv_id))
-}
-
 async fn has_active_worker_for_task(routes: &NativeRoutes, owner: i64, task_id: &str) -> bool {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner));
@@ -1189,65 +1178,9 @@ async fn handle_conv_wire(
         }
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
-    if has_active_worker_for_conv(routes, owner, conv_id).await {
-        return None;
-    }
-
-    let mut trace_payload = Map::new();
-    trace_payload.insert(
-        "conversation_id".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
-    trace_payload.insert("user_id".to_owned(), Value::from(owner));
-    trace_payload.insert("limit".to_owned(), Value::from(50));
-    let Ok(trace_res) = routes.query("turn.timing_trace.list", trace_payload).await else {
-        return None;
-    };
-    let trace_records = trace_res
-        .get("records")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if trace_records > 0 {
-        return None;
-    }
-
-    let mut summary_payload = Map::new();
-    summary_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    summary_payload.insert("limit".to_owned(), Value::from(200));
-    summary_payload.insert("user_id".to_owned(), Value::from(owner));
-    summary_payload.insert("scan_limit".to_owned(), Value::from(10_000));
-    summary_payload.insert(
-        "order_by".to_owned(),
-        Value::String("created_at_desc".to_owned()),
-    );
-    let Ok(summary_res) = routes
-        .query("task_results.summary_list", summary_payload)
-        .await
-    else {
-        return None;
-    };
-    let legacy_records = summary_res
-        .get("records")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if legacy_records > 0 {
-        return None;
-    }
-
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "convId": conv_id,
-            "messages": [],
-            "sections": [],
-            "turns": [],
-            "coverage": "full",
-        }),
-        request_id,
-    ))
+    let page = read_conversation_task_page(routes, owner, conv_id, 100, None).await;
+    let wire = conversation_wire::project(routes, owner, conv_id, &page).await;
+    Some(v4_conditional_read_response(method, headers, &wire, request_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1311,6 +1244,17 @@ async fn handle_by_conv(
         },
     };
 
+    let page = read_conversation_task_page(routes, owner, conv_id, limit, before).await;
+    Some(v4_conditional_read_response(method, headers, &page, request_id))
+}
+
+async fn read_conversation_task_page(
+    routes: &NativeRoutes,
+    owner: i64,
+    conv_id: &str,
+    limit: i64,
+    before: Option<i64>,
+) -> Value {
     let mut rows: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut persisted_ids: HashSet<String> = HashSet::new();
     let mut read_error = false;
@@ -1412,7 +1356,7 @@ async fn handle_by_conv(
                 .and_then(|o| o.get("records"))
                 .and_then(Value::as_array)
             {
-                legacy_has_more = (records.len() as i64) >= fetch_limit;
+                legacy_has_more = val["capped"] == true || (records.len() as i64) >= fetch_limit;
                 for row in records {
                     let Some(row_obj) = row.as_object() else {
                         continue;
@@ -1471,7 +1415,10 @@ async fn handle_by_conv(
         .collect();
 
     if !parent_ids.is_empty() {
-        let mut ev_payload = Map::new();
+        let mut ev_payload = Map::from_iter([
+            ("conversation_id".to_owned(), json!(conv_id)),
+            ("user_id".to_owned(), json!(owner)),
+        ]);
         ev_payload.insert(
             "task_ids".to_owned(),
             Value::Array(parent_ids.iter().cloned().map(Value::String).collect()),
@@ -1610,12 +1557,7 @@ async fn handle_by_conv(
         out.insert("readError".to_owned(), Value::Bool(true));
     }
 
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &Value::Object(out),
-        request_id,
-    ))
+    Value::Object(out)
 }
 
 // ── 2. GET /api/v4/tasks/{task_id} ───────────────────────────────────

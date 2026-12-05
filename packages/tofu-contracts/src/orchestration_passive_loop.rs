@@ -1,6 +1,7 @@
 //! Authored topology and journal proof for one bounded, effect-free loop.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
@@ -20,6 +21,7 @@ pub struct PassiveLoop<'a> {
     pub iterations: i64,
     pub branch: Option<PassiveBranch<'a>>,
     pub entry_fork: Option<PassiveFork<'a>>,
+    pub body_fork: Option<PassiveFork<'a>>,
     pub exit_fork: Option<PassiveFork<'a>>,
     start: &'a Value,
     node_count: usize,
@@ -38,6 +40,24 @@ impl PassiveBranch<'_> {
 }
 
 impl PassiveLoop<'_> {
+    /// The existing persisted Run state envelope bounds the escaped final field.
+    /// Check the repeated byte count before allocating any merged context.
+    pub fn body_context_fits(&self, context: &str) -> bool {
+        let Some(fork) = &self.body_fork else {
+            return true;
+        };
+        if context.is_empty() {
+            return true;
+        }
+        let quoted = serde_json::to_string(context).expect("strings serialize");
+        let escaped_bytes = quoted.len() - 2;
+        fork.repeated_copies(self.iterations as u32)
+            .and_then(|copies| (escaped_bytes + 4).checked_mul(copies))
+            // Each separator is encoded as two escaped line breaks. The final
+            // string itself requires two JSON quote bytes and no leading separator.
+            .is_some_and(|bytes| bytes - 2 < maximum_run_state_bytes())
+    }
+
     pub fn verify_completion(
         &self,
         input: &str,
@@ -47,13 +67,17 @@ impl PassiveLoop<'_> {
         finish: &Value,
     ) -> bool {
         let context = start_context(input, self.start);
-        let matches_final = self
-            .entry_fork
-            .as_ref()
-            .or(self.exit_fork.as_ref())
-            .map_or(final_text == context, |fork| {
-                fork.matches_context(context, final_text)
-            });
+        let matches_final = if let Some(fork) = &self.body_fork {
+            self.body_context_fits(context)
+                && fork.matches_repeated_context(context, self.iterations as u32, final_text)
+        } else {
+            self.entry_fork
+                .as_ref()
+                .or(self.exit_fork.as_ref())
+                .map_or(final_text == context, |fork| {
+                    fork.matches_context(context, final_text)
+                })
+        };
         if !matches_final
             || flow_start["nodes"] != self.node_count
             || finish["status"] != "completed"
@@ -95,7 +119,9 @@ impl PassiveLoop<'_> {
                         "type":"loop_iteration","node_id":self.loop_id,
                         "iteration":iteration,"max":self.iterations
                     });
-                    std::iter::once(start).chain(self.branch.as_ref().map(PassiveBranch::event))
+                    std::iter::once(start)
+                        .chain(self.branch.as_ref().map(PassiveBranch::event))
+                        .chain(self.body_fork.as_ref().map(PassiveFork::event))
                 })
                 .chain(self.exit_fork.as_ref().map(PassiveFork::event))
                 .eq(iterations.iter().cloned())
@@ -175,14 +201,51 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     };
     let (entry_end, _) = walk(start, &[cycle, fork.unwrap_or(cycle)], false)?;
     let at_entry = entry_end != cycle;
-    let exit_end = if at_entry { stop } else { fork.unwrap_or(stop) };
-    let (first_end, first_path) = walk(first, &[cycle, exit_end], true)?;
-    let (second_end, second_path) = walk(second, &[cycle, exit_end], true)?;
-    let (body_id, exit_id, body_path) = match (first_end == cycle, second_end == cycle) {
+    // A fork inside either successor is only a continuation when its
+    // explicit shared barrier leads to one of the original boundaries.
+    let fork_region = fork.map(|fork| {
+        let returning = fork_region(&by_id, &forward, fork, cycle);
+        if at_entry {
+            returning.map(|region| (cycle, region))
+        } else {
+            match (returning, fork_region(&by_id, &forward, fork, stop)) {
+                (Some(region), None) => Some((cycle, region)),
+                (None, Some(region)) => Some((stop, region)),
+                _ => None,
+            }
+        }
+    });
+    let fork_region = match fork_region {
+        Some(region) => Some(region?),
+        None => None,
+    };
+    let mut ends = vec![cycle, stop];
+    if !at_entry {
+        ends.extend(fork);
+    }
+    let (first_end, first_path) = walk(first, &ends, true)?;
+    let (second_end, second_path) = walk(second, &ends, true)?;
+    let returns = |end| {
+        end == cycle
+            || (!at_entry
+                && Some(end) == fork
+                && fork_region
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target == cycle))
+    };
+    let (body_id, exit_id, body_path) = match (returns(first_end), returns(second_end)) {
         (true, false) => (*first, *second, first_path),
         (false, true) => (*second, *first, second_path),
         _ => return None,
     };
+    let body_has_fork = !at_entry
+        && fork_region
+            .as_ref()
+            .is_some_and(|(target, _)| *target == cycle);
+    if body_has_fork && branch.is_some() {
+        // A combined branch and fork needs a separate proof of alternative joins.
+        return None;
+    }
     let branch = if let Some(node_id) = branch {
         let selected = body_path.iter().position(|id| *id == node_id)?;
         let [chosen, alternatives @ ..] = forward.get(node_id)?.as_slice() else {
@@ -204,20 +267,23 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     } else {
         None
     };
-    let (entry_fork, exit_fork) = if let Some(fork) = fork {
-        let end = if at_entry { cycle } else { stop };
-        let (proof, region) = fork_region(&by_id, &forward, fork, end)?;
-        if region.iter().any(|id| !visit.insert(*id)) {
+    let mut entry_fork = None;
+    let mut body_fork = None;
+    let mut exit_fork = None;
+    if let Some((_, (proof, region))) = fork_region {
+        if (!at_entry && Some(first_end) != fork && Some(second_end) != fork)
+            || region.iter().any(|id| !visit.insert(*id))
+        {
             return None;
         }
         if at_entry {
-            (Some(proof), None)
+            entry_fork = Some(proof);
+        } else if body_has_fork {
+            body_fork = Some(proof);
         } else {
-            (None, Some(proof))
+            exit_fork = Some(proof);
         }
-    } else {
-        (None, None)
-    };
+    }
     visit.insert(cycle);
     visit.insert(stop);
     if visit.len() != nodes.len() {
@@ -232,8 +298,25 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         iterations,
         branch,
         entry_fork,
+        body_fork,
         exit_fork,
         start: by_id[start],
         node_count: nodes.len(),
+    })
+}
+
+fn maximum_run_state_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../contracts/tofudb_ir_v1.json"))
+                .expect("valid storage contract");
+        contract["logicalTables"]
+            .as_array()
+            .expect("storage logical tables")
+            .iter()
+            .find(|table| table["name"] == "orchestration_runs")
+            .and_then(|table| table["maximumRunStateBytes"].as_u64())
+            .expect("orchestration run state byte limit") as usize
     })
 }

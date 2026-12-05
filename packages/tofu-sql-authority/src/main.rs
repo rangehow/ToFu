@@ -8,7 +8,7 @@
 //! - `tofu-sql-authority unported`
 //! - `tofu-sql-authority status [--root <project_root>] [--json]`
 //! - `tofu-sql-authority preflight [--root <project_root>] [--json]`
-//! - `tofu-sql-authority preflight-import-source --db <offline_snapshot> [--json]`
+//! - `tofu-sql-authority preflight-import-source --db <offline_snapshot> [--record-namespace <namespace> --record-key <key> | --conversation-id <id> --conversation-owner-id <owner>] [--json]`
 //! - `tofu-sql-authority backup [--root <project_root>] [--json]`
 //! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
@@ -73,6 +73,8 @@ enum Command {
     },
     PreflightImportSource {
         db: PathBuf,
+        record: Option<(String, String)>,
+        conversation: Option<(String, i64)>,
         json_output: bool,
     },
     SettleSource {
@@ -312,11 +314,24 @@ where
         }
         operation @ ("init-sqlite" | "preflight-import-source") => {
             let mut db = None;
+            let mut record_namespace = None;
+            let mut record_key = None;
+            let mut conversation_id = None;
+            let mut conversation_owner = None;
             let mut json_output = false;
             let mut index = 1usize;
             while index < items.len() {
                 if let Some(v) = parse_flag_value(&items, &mut index, "--db")? {
                     db = Some(PathBuf::from(v));
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--record-namespace")? {
+                    record_namespace = Some(v);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--record-key")? {
+                    record_key = Some(v);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--conversation-id")? {
+                    conversation_id = Some(v);
+                } else if let Some(v) = parse_flag_value(&items, &mut index, "--conversation-owner-id")? {
+                    conversation_owner = Some(v.parse::<i64>().ok().filter(|owner| *owner > 0)
+                        .ok_or("--conversation-owner-id requires a positive SQLite user id")?);
                 } else if items[index] == "--json" {
                     json_output = true;
                     index += 1;
@@ -327,10 +342,27 @@ where
             let Some(db) = db else {
                 return Err(format!("{operation} requires --db"));
             };
+            if operation == "init-sqlite" && (record_namespace.is_some() || record_key.is_some()) {
+                return Err("record witness arguments require preflight-import-source".into());
+            }
+            if record_namespace.is_some() != record_key.is_some() {
+                return Err("preflight-import-source requires --record-namespace and --record-key together".into());
+            }
+            if conversation_id.is_some() != conversation_owner.is_some() {
+                return Err("preflight-import-source requires --conversation-id and --conversation-owner-id together".into());
+            }
+            if conversation_id.is_some() && (operation == "init-sqlite" || record_namespace.is_some()) {
+                return Err("conversation witness arguments require preflight-import-source without record selectors".into());
+            }
             return Ok(if operation == "init-sqlite" {
                 Command::InitSqlite { db, json_output }
             } else {
-                Command::PreflightImportSource { db, json_output }
+                Command::PreflightImportSource {
+                    db,
+                    record: record_namespace.zip(record_key),
+                    conversation: conversation_id.zip(conversation_owner),
+                    json_output,
+                }
             });
         }
         "settle-source" => {
@@ -1296,8 +1328,14 @@ fn main() {
             emit_maintenance_result(outcome, json_output)
         }
         Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
-        Command::PreflightImportSource { db, json_output } => {
-            emit_maintenance_result(maintenance::preflight_import_source(&db), json_output)
+        Command::PreflightImportSource { db, record, conversation, json_output } => {
+            let outcome = match (record, conversation) {
+                (Some((namespace, key)), None) => maintenance::preflight_import_record(&db, &namespace, &key),
+                (None, Some((id, owner))) => maintenance::preflight_import_conversation(&db, &id, owner),
+                (None, None) => maintenance::preflight_import_source(&db),
+                (Some(_), Some(_)) => unreachable!("selector conflict was rejected by the parser"),
+            };
+            emit_maintenance_result(outcome, json_output)
         }
         Command::SettleSource { db, execute, max_rows, json_output } => {
             emit_maintenance_result(maintenance::settle_source(&db, execute, max_rows), json_output)

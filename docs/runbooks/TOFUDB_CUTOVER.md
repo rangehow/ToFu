@@ -72,6 +72,43 @@ receipt. Owners within the same target tenant share the binding. The receipt
 establishes provenance for subsequent verification and contains no row coverage
 or completion evidence.
 
+For one point check in the v29 generic records domain, add both source record
+selectors to preflight.
+
+```bash
+tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
+  --record-namespace "$namespace" --record-key "$record_key" --json
+```
+
+The resulting `record` is the exact `migration.record.restore` payload. It
+preserves the JSON string, version and timestamp under the same offline source
+lease and fingerprint. Namespaces that require dedicated adapters are refused.
+In particular, `model.continuation.v1` uses the dedicated continuation replay
+operations and its owner-bound record key. The native
+`migration.import.doc.continuation_restore_payload` transform supplies the
+canonical projection expected by that adapter.
+Use the explicit, verified target tenant and owner mapping, then compare the
+whole record with `migration.record.get`. This point check covers one key.
+The generic SQLite record table has no owner column. Owner-attributed
+enumeration requires a separately verified source ownership mapping.
+Namespace catalog and complete domain verification remain separate steps.
+
+For one v29 conversation header, provide both the conversation ID and its
+persisted SQLite owner ID.
+
+```bash
+tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
+  --conversation-id "$conversation_id" --conversation-owner-id "$owner_id" --json
+```
+
+The `conversation` result contains the seven v29 source columns from the same
+fingerprinted snapshot. Pass the row through the native
+`migration.import.doc.conversation` transform before restoring it under the
+matching explicit target owner. The native
+`migration.import.doc.conversation_from_target` transform normalizes the
+`conversation.get` result for comparison. This witness covers one header.
+Turn history and independent catalog coverage require separate checks.
+
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 

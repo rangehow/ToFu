@@ -1314,6 +1314,23 @@ impl SessionTransport for SqlSession {
                 key.as_str(),
                 "conversation_id" | "user_id" | "limit" | "before_created_at" | "include_request_counts"
             ));
+        let conversation_wire_read = match operation {
+            "event.inspector_summary" => payload.keys().all(|field| {
+                matches!(field.as_str(), "conversation_id" | "user_id" | "task_ids")
+            }),
+            "event.list" => payload.get("types") == Some(&json!(tofu_db::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+                && payload.keys().all(|field| matches!(
+                    field.as_str(), "conversation_id" | "user_id" | "task_id" | "types" | "after_sequence" | "limit"
+                )),
+            _ => false,
+        } && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty());
+        let conversation_result_list = operation == "task_results.summary_list"
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("conv_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+            && payload.keys().all(|field| matches!(
+                field.as_str(), "conv_id" | "user_id" | "limit" | "scan_limit" | "order_by"
+            ));
         let mailbox_transport = project_mailbox_transport(self.owner, operation, payload);
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
@@ -1352,7 +1369,8 @@ impl SessionTransport for SqlSession {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
-        } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
+        } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
+            || conversation_wire_read || conversation_result_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1568,6 +1586,9 @@ impl SessionTransport for SqlSession {
         }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));
+        }
+        if conversation_wire_read {
+            body.insert(tofu_db::conversation_task_read::NATIVE_WIRE_SCOPE.into(), Value::Bool(true));
         }
         if device_wait_kind.is_some() || desktop_observation {
             body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));

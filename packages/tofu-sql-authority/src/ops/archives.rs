@@ -22,6 +22,8 @@ mod invocations;
 mod task_result_codec;
 mod worker_process;
 
+pub(crate) use continuation::NAMESPACE as CONTINUATION_RECORD_NAMESPACE;
+
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 const MAX_MESSAGES_BYTES: usize = 8 * 1024 * 1024;
 

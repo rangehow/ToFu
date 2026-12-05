@@ -548,6 +548,21 @@ sample embeds 124 glyphs in 28,968 font bytes (50,097-byte PPTX). Both pass real
 Chromium layout/label containment and native-package checks. These samples do
 not establish native Office rendering or model-generated deck quality.
 
+### Imported slide templates
+
+`POST /api/v4/slides/import-template` accepts an authenticated multipart PPTX
+upload as `file`, with an optional `title`. The response includes
+`template_id`, `title`, `theme`, `size`, `source_pages` and
+`font_substitutions`. The native importer reads the slide list, dimensions,
+palette and text styles, then resolves their fonts through the licensed
+registry without downloading fonts. An unknown serif family falls back to
+Noto Serif SC and other unknown families fall back to MiSans.
+
+The source and normalized template record are published together under
+`data/slides/templates/<template_id>`. The record carries the authenticated
+owner and, when available, tenant. It reuses the imported palette and styles
+without expanding the original deck's media into a second copy.
+
 ### Slide motion
 
 **Problem:** every exported slide got the same fade transition and nothing

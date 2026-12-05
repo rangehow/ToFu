@@ -48,6 +48,8 @@ mod orchestration_control;
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
 mod project_lead_deliverables;
+#[path = "support/conversation_wire.rs"]
+mod conversation_wire;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/router_reads.rs"]
@@ -74,6 +76,8 @@ mod research_analysis_resume;
 mod research_discovery_birth;
 #[path = "support/knowledge_batch_upload.rs"]
 mod knowledge_batch_upload;
+#[path = "support/slides_template_import.rs"]
+mod slides_template_import;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]
@@ -124,6 +128,9 @@ mod scheduler_creator_view;
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
+#[cfg(target_os = "linux")]
+#[path = "support/project_shared_files.rs"]
+mod project_shared_files;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
 #[path = "support/research_protocol_draft.rs"]

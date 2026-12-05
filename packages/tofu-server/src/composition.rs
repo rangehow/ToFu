@@ -213,6 +213,11 @@ pub fn compose_with_resident(
         config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
+    let routes = routes.with_presentation_page_html(Arc::new(crate::presentation_preview::page_html));
+    let template_data_dir = config.data_dir.clone();
+    let routes = routes.with_slide_template_import(Arc::new(move |upload| {
+        crate::slide_templates::import(&template_data_dir, upload)
+    }));
     let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
     ));

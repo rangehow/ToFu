@@ -985,7 +985,7 @@ pub use crate::maintenance_cutover::cutover_check;
 pub use crate::maintenance_deep_clean::{
     analyze as deep_clean_analyze, offline_compact as deep_clean_offline, retire_rollback as deep_clean_retire_rollback,
 };
-pub use crate::maintenance_import_source::preflight_import_source;
+pub use crate::maintenance_import_source::{preflight_import_conversation, preflight_import_record, preflight_import_source};
 pub use crate::maintenance_inspect::inspect_conversation;
 
 /// Read-only `integration.status` projection from the persisted SQLite

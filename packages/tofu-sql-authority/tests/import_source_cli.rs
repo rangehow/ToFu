@@ -26,6 +26,140 @@ fn preflight(path: &Path) -> Output {
         .unwrap()
 }
 
+fn record_witness(path: &Path, namespace: &str, key: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tofu-sql-authority"))
+        .args(["preflight-import-source", "--db"])
+        .arg(path)
+        .args(["--record-namespace", namespace, "--record-key", key, "--json"])
+        .output()
+        .unwrap()
+}
+
+fn conversation_witness(path: &Path, id: &str, owner: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tofu-sql-authority"))
+        .args(["preflight-import-source", "--db"])
+        .arg(path)
+        .args(["--conversation-id", id, "--conversation-owner-id", owner, "--json"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn conversation_witness_requires_the_persisted_owner_and_keeps_the_raw_v29_row() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(root.path(), "conversations.sqlite");
+    let connection = Connection::open(&path).unwrap();
+    let settings = "{ \"z\": \"💡\", \"a\": 1.00 }\n";
+    connection
+        .execute(
+            "INSERT INTO storage_conversations
+          (id,user_id,title,settings_json,created_at_ms,updated_at_ms,rev)
+          VALUES ('conv-owner-11',11,'first',?1,15,21,9),
+                 ('conv-owner-12',12,'second',?2,16,23,8)",
+            rusqlite::params![settings.as_bytes(), settings],
+        )
+        .unwrap();
+    drop(connection);
+    let before = fs::read(&path).unwrap();
+    let preflight_report: Value = serde_json::from_slice(&preflight(&path).stdout).unwrap();
+    for (id, owner, title, created, updated, revision) in
+        [("conv-owner-11", 11, "first", 15, 21, 9), ("conv-owner-12", 12, "second", 16, 23, 8)]
+    {
+        let output = conversation_witness(&path, id, &owner.to_string());
+        assert!(output.status.success(), "{output:?}");
+        let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let witness = report.as_object_mut().unwrap().remove("conversation").unwrap();
+        assert_eq!(
+            witness,
+            serde_json::json!({
+                "id": id, "user_id": owner, "title": title, "settings_json": settings,
+                "created_at_ms": created, "updated_at_ms": updated, "rev": revision,
+            })
+        );
+        assert_eq!(report, preflight_report);
+    }
+    for (id, owner) in [("conv-owner-11", "12"), ("conv-owner-12", "11"), ("missing", "11")] {
+        let output = conversation_witness(&path, id, owner);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"], "FileNotFoundError");
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!path.with_extension("sqlite-wal").exists());
+    assert!(!path.with_extension("sqlite-shm").exists());
+}
+
+#[test]
+fn record_witness_preserves_text_and_blob_json_with_the_preflight_fingerprint() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(root.path(), "source.sqlite");
+    let connection = Connection::open(&path).unwrap();
+    let raw = "{ \"emoji\": \"💡\", \"n\": 1.00, \"duplicate\": 1, \"duplicate\": 2 }\n";
+    connection
+        .execute(
+            "INSERT INTO storage_records VALUES ('prefs', 'text', ?1, 41, 501), ('prefs', 'blob', ?2, 52, 602)",
+            rusqlite::params![raw, raw.as_bytes()],
+        )
+        .unwrap();
+    drop(connection);
+    let before = fs::read(&path).unwrap();
+    let plain = preflight(&path);
+    assert!(plain.status.success(), "{plain:?}");
+    let plain: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain.get("record").is_none());
+    for (key, version, updated_at_ms) in [("text", 41, 501), ("blob", 52, 602)] {
+        let output = record_witness(&path, "prefs", key);
+        assert!(output.status.success(), "{output:?}");
+        let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let witness = report.as_object_mut().unwrap().remove("record").unwrap();
+        assert_eq!(
+            witness,
+            serde_json::json!({
+                "namespace": "prefs", "key": key, "value_json": raw, "version": version,
+                "updated_at_ms": updated_at_ms,
+            })
+        );
+        assert_eq!(report, plain);
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!path.with_extension("sqlite-wal").exists());
+    assert!(!path.with_extension("sqlite-shm").exists());
+}
+
+#[test]
+fn record_witness_refuses_missing_excluded_and_invalid_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(root.path(), "source.sqlite");
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO storage_records VALUES
+            ('task_results', 'present', '{}', 1, 1),
+            ('model.continuation.v1', 'present', '{}', 1, 1),
+            ('prefs', 'bad-json', 'oops', 1, 1),
+            ('prefs', 'bad-version', '{}', 0, 1),
+            ('prefs', 'wide', zeroblob(8388609), 1, 1);",
+        )
+        .unwrap();
+    drop(connection);
+    for (namespace, key, error_name, message) in [
+        ("prefs", "absent", "FileNotFoundError", "was not found"),
+        ("task_results", "present", "ValueError", "requires its domain migration adapter"),
+        ("model.continuation.v1", "present", "ValueError", "requires its domain migration adapter"),
+        ("prefs", "bad-json", "RuntimeError", "invalid JSON or metadata"),
+        ("prefs", "bad-version", "RuntimeError", "invalid JSON or metadata"),
+        ("prefs", "wide", "RuntimeError", "invalid storage, encoding or size"),
+    ] {
+        let output = record_witness(&path, namespace, key);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"], error_name, "{namespace}/{key}: {error}");
+        assert!(error["message"].as_str().unwrap().contains(message), "{error}");
+    }
+}
+
 fn refused(path: &Path, message: &str) {
     let output = preflight(path);
     assert_eq!(output.status.code(), Some(2), "{output:?}");

@@ -16,6 +16,7 @@ import { openColab } from './devices/colab';
 import { openResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
+import { resourceChatPrompt } from './devices/resource_catalog';
 import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings } from './devices/navigation';
 import { ensureRelay } from './devices/relay';
 import { getDevicesStore } from './devices/shell';
@@ -94,13 +95,7 @@ export function _mountDevicesPage(): void {
     backToChat: () => goToWorkspace('chat'),
     askResources: resource => {
       goToWorkspace('chat');
-      let message = t('devicesPage.resources.chatAdd');
-      if (resource?.address) {
-        message = t('devicesPage.resources.chatAboutAddress', { address: resource.address });
-      } else if (resource) {
-        message = t('devicesPage.resources.chatAbout', { name: resource.name, id: resource.id });
-      }
-      prefillWorkUnitComposer(document, message, () => {});
+      prefillWorkUnitComposer(document, resourceChatPrompt(resource), () => {});
     },
     openColab: () => openChild('devices/colab', 'colab'),
     openResourceChange: id => openChild(`devices/changes/${id}`, 'add'),

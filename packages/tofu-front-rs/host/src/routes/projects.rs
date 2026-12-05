@@ -37,7 +37,7 @@
 //! - `GET` / `HEAD` `/api/v4/project/coordination/scope-changes` (empty-dispatch fast-path)
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities/read`
-//! - `GET` / `HEAD` `/api/v4/project/coordination/shared-files` (empty fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/shared-files`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/batches`
 //!
 //! Intentionally kept proxied to Python:
@@ -63,6 +63,7 @@ use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 
 mod lead_deliverables;
 pub(super) mod scope_change_history;
+mod shared_files;
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
@@ -800,12 +801,9 @@ pub(crate) async fn handle(
             )
             .await
         }
-        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSharedFiles) => {
-            handle_coordination_shared_files(
-                routes, method, path, query, headers, principal, request_id,
-            )
-            .await
-        }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSharedFiles) => Some(
+            shared_files::handle(routes, method, path, query, headers, principal, request_id).await,
+        ),
         (&Method::POST, ProjectsRoute::CoordinationSharedFilesRead) => {
             handle_coordination_shared_files_read(
                 routes, method, path, headers, body, principal, request_id,
@@ -6118,83 +6116,6 @@ async fn handle_coordination_responsibilities_read(
         return v4_forbidden(method, "forbidden", path, request_id);
     }
     v4_conditional_read_response(method, headers, &view, request_id)
-}
-
-// ── Wave 5.13: GET/HEAD /api/v4/project/coordination/shared-files ────
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_coordination_shared_files(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    headers: &HeaderMap,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
-        Ok(id) => id,
-        Err(resp) => return Some(*resp),
-    };
-    let q = match parse_continuity_query(query, &["path", "cursor"], &["path"]) {
-        Ok(m) => m,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-    };
-    let project = normalize_project_path(&q["path"]);
-    if project.is_empty() {
-        return Some(v4_bad_request(method, "path is required", path, request_id));
-    }
-    if q.contains_key("cursor") {
-        // Cursor validation + offset probing handled in Python.
-        return None;
-    }
-
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(SHARED_FILES_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    match routes.query("record.get", gp).await {
-        Ok(Value::Null) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "projectPath": project,
-                "revision": 0,
-                "entries": [],
-                "nextCursor": Value::Null,
-            }),
-            request_id,
-        )),
-        Ok(Value::Object(row)) => {
-            let entries_empty = row
-                .get("value")
-                .and_then(|v| v.get("entries"))
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty);
-            if !entries_empty {
-                return None;
-            }
-            let version = row.get("version").and_then(is_strict_int).unwrap_or(0);
-            Some(v4_conditional_read_response(
-                method,
-                headers,
-                &json!({
-                    "projectPath": project,
-                    "revision": version,
-                    "entries": [],
-                    "nextCursor": Value::Null,
-                }),
-                request_id,
-            ))
-        }
-        Ok(_) => None,
-        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
 }
 
 // ── Wave 5.14: GET/HEAD /api/v4/project/coordination/batches ─────────

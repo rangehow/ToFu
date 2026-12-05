@@ -788,6 +788,20 @@ standard searches do not pay its extra requests or latency. A Wikidata claim is
 a routing hint, never a factual verdict; the dossier still requires a passage
 that supports a query facet.
 
+Unverified search rows are discovery hints, not discarded rows: when the
+established list is shorter than the caller's existing result allowance, the
+resident tool reads those candidates too and labels their evidence `Source:
+search candidate`. Explicit dates become their own facets, and query locators
+keep related text together: a version/section heading such as `2.5.8` retains
+its whole section, an `Article 50` / `Artículo 14` label opens a plain-text
+section on a page whose title or URL matches the document identifier, and a
+heading whose normalized text is contained in the query is read as a section.
+This is what keeps a definition and its exception, or an article and its
+application dates, in the same dossier. When the closest Wayback capture is a
+202 anti-bot page, a CDX query filtered to `statuscode:200` supplies a readable
+snapshot instead. See the model-free [live depth cases](../../../evaluations/search_quality/live-depth-cases.md)
+for one recorded run and its failures.
+
 **Alternatives rejected:** a global cross-owner page cache would leak private
 sources and create an unbounded shared state authority. Re-downloading every
 page preserves freshness but spends the same bytes and turns forever. Using the

@@ -111,9 +111,12 @@ freshness/atomic project publication and aggregate fork-tree memory/PID/disk bou
 
 An ordinary x86-64 Linux user can build the required runtime into an explicit
 private prefix. No system package manager, Docker daemon, `sudo`, setuid
-helper, or write outside that prefix is used:
+helper, or write outside that prefix is used by the bootstrap. Install the
+native verification CLI first and make it available on `PATH`.
 
 ```bash
+cargo install --locked --path packages/tofu-runtime-ops
+
 # Run from the DolphinFS checkout; do not substitute host /tmp.
 export TOFU_EVAL_ROOT="$PWD/.eval-runs/benchmarks"
 export TOFU_QEMU_ROOT="$TOFU_EVAL_ROOT/rootless-qemu"
@@ -137,6 +140,17 @@ runtime search path for the private libraries, and the script finishes by
 running the real QMP/seccomp `doctor` probe. A verified completion marker makes
 subsequent invocations skip package relinking and compilation while still
 repeating that live probe.
+
+`tofu-runtime-ops-cli rootless-vm doctor --qemu PATH --qemu-img PATH --json`
+checks real user, network, PID, IPC and UTS namespaces and an empty chroot.
+It verifies the executable's seccomp and restricted user networking probes,
+then confirms capabilities, stopped TCG state and clean shutdown through QMP.
+The diskless subprocess must have zero effective capabilities and
+`no_new_privs`. A fixed deadline and the supervisor own the probe lifetime.
+Bootstrap requires the user networking check to pass before marking the runtime
+installed. Runtime builds retain their pinned upstream build dependencies.
+Guest disk preparation, interactive session launch and Harbor still need native
+entry points and independent live qualification.
 
 The bootstrap needs network access while acquiring/building the trusted
 runtime. A benchmark can then run offline or use the explicit public proxy.

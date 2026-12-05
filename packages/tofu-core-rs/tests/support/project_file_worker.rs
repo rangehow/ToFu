@@ -29,6 +29,7 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
     const DOWNSTREAM: &str = "Read the delivered prerequisite result";
     const CONTENT: &str = "Native file-grant delivery\n";
     const REFERENCE: &str = "Source marked as a shared reference\n";
+    const NEW_REFERENCE: &str = "Source discovered by the next preflight\n";
     const UPDATED_INPUT: &str = "User changes captured by the next file grant\n";
     const TOKEN: &str = "tofu_live_native_file_grant_fixture";
     const ENDPOINT: &str = "/api/v4/project/coordination/assignments";
@@ -58,7 +59,7 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
     let prepare = !matches!(setup, ProjectSetup::Ordinary);
     let already_managed = matches!(setup, ProjectSetup::Managed);
     let (read_path, read_text) = if already_managed {
-        ("readme.txt", UPDATED_INPUT)
+        ("new-reference/note.txt", NEW_REFERENCE)
     } else {
         ("reference/note.txt", REFERENCE)
     };
@@ -86,6 +87,10 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
             &ManagedFolderOptions { apply: true, ..Default::default() },
             || Ok(()),
         ).unwrap();
+        fs::write(project.join("readme.txt"), UPDATED_INPUT).unwrap();
+        fs::OpenOptions::new().append(true).open(project.join(".git/info/exclude"))
+            .unwrap().write_all(b"new-reference/\n").unwrap();
+        fs::create_dir(project.join("new-reference")).unwrap();
         fs::write(project.join(read_path), read_text).unwrap();
     }
 
@@ -314,10 +319,12 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
         if already_managed {
             assert_ne!(manifest["baseline"], staged["base_sha"]);
             git(&["merge-base", "--is-ancestor", manifest["baseline"].as_str().unwrap(), staged["base_sha"].as_str().unwrap()]);
+            git(&["diff", "--exit-code", staged["base_sha"].as_str().unwrap(), "--", "readme.txt"]);
+            assert_eq!(manifest["shared"], json!(["new-reference", "reference"]));
         } else {
             assert_eq!(manifest["baseline"], staged["base_sha"]);
+            assert_eq!(manifest["shared"], json!(["reference"]));
         }
-        assert_eq!(manifest["shared"], json!(["reference"]));
         assert!(project.join("AGENTS.md").is_file());
         assert_eq!(
             fs::read_to_string(project.join("readme.txt")).unwrap(),

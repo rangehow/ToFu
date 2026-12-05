@@ -38,6 +38,7 @@ tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-desktop = { path = "../../tofu-desktop" }
 tofu-storage-client = { path = "../../tofu-storage-client" }
 tofu-turn-lifecycle = { path = "../../tofu-turn-lifecycle" }
+tofu-tasks-core = { path = "../../tofu-tasks-core" }
 tofu-scheduler = { path = "../../tofu-scheduler" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-llm = { path = "../../tofu-llm" }

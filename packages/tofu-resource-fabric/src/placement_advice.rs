@@ -1,18 +1,19 @@
 //! Ask the existing Resource Fabric planners for compact, read-only advice.
 use crate::{
-    capability::WORKSPACE_WRITE,
+    capability::{WORKSPACE_EXEC, WORKSPACE_WRITE},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
     joint_placement::{check_runtime_requirements, place_joint, JointPlacementRequest},
     network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
-    workspace::{locate, logical_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceSelector},
+    workspace::{locate, logical_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceMode, WorkspaceSelector},
     workspace_execution::WorkspaceExecutionApproval,
     Inventory, NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 pub fn schema() -> Value {
     json!({
@@ -21,6 +22,13 @@ pub fn schema() -> Value {
         "properties":{
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
+            "workspace_candidates":{
+                "description":"With execute, find a runnable workspace only when the command may use any of these alternatives. Supply workspace names, IDs or exact binding addresses in preference order, or use registered to find an already-approved workspace. Omit workspace, workspace_id and path.",
+                "anyOf":[
+                    {"type":"array","minItems":1,"items":{"type":"string"}},
+                    {"type":"string","enum":["registered"]}
+                ]
+            },
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
             "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to tofu://service addresses or public HTTP(S) URLs. For each execution.service_reviews item, use its review_request with resource_change to open the owner review."},
@@ -41,27 +49,48 @@ pub fn schema() -> Value {
     })
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdviceRequest {
     workspace: Option<String>,
     workspace_id: Option<WorkspaceId>,
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_candidates: Option<WorkspaceCandidates>,
     #[serde(default)]
     execute: bool,
     services: Option<Value>,
     #[serde(default)]
-    runtimes: std::collections::BTreeSet<String>,
+    runtimes: BTreeSet<String>,
     model_resource_id: Option<ResourceId>,
     service_id: Option<ServiceId>,
     network: Option<Network>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Network {
     Address(String),
     Observed { target: String, protocol: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum WorkspaceCandidates {
+    Explicit(Vec<String>),
+    Scope(WorkspaceCandidateScope),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceCandidateScope {
+    Registered,
+}
+
+pub struct WorkspaceAlternatives {
+    pub addresses: Vec<String>,
+    pub unresolved: Vec<String>,
+    pub may_review: bool,
 }
 
 fn placement(
@@ -97,6 +126,68 @@ impl AdviceRequest {
             .map_err(|_| FabricError::invalid("Invalid resource placement requirements."))
     }
 
+    pub fn take_workspace_alternatives(
+        &mut self, inventory: &Inventory, now: f64,
+    ) -> Result<Option<WorkspaceAlternatives>> {
+        let Some(candidates) = self.workspace_candidates.take() else { return Ok(None); };
+        if !self.execute || self.workspace.is_some() || self.workspace_id.is_some() || self.path.is_some() {
+            return Err(FabricError::invalid(
+                "Use workspace_candidates with execute in place of workspace, workspace_id, and path.",
+            ));
+        }
+        match candidates {
+            WorkspaceCandidates::Explicit(references) => {
+                if references.is_empty() {
+                    return Err(FabricError::invalid("Provide at least one workspace candidate."));
+                }
+                let mut seen = BTreeSet::new();
+                let mut addresses = Vec::new();
+                let mut unresolved = Vec::new();
+                for reference in references {
+                    let (id, alias, relative) = match WorkspaceSelector::resolve_reference(
+                        &reference, None, &inventory.workspaces,
+                    ) {
+                        Ok(location) => location,
+                        Err(error) => {
+                            unresolved.push(format!("{reference:?}: {error}"));
+                            continue;
+                        }
+                    };
+                    let address = logical_workspace_uri(&id, &alias, &relative);
+                    if seen.insert(address.clone()) {
+                        addresses.push(address);
+                    }
+                }
+                Ok(Some(WorkspaceAlternatives { addresses, unresolved, may_review: true }))
+            }
+            WorkspaceCandidates::Scope(WorkspaceCandidateScope::Registered) => {
+                let mut candidates = Vec::new();
+                for workspace in &inventory.workspaces {
+                    for binding in &workspace.bindings {
+                        if binding.mode != WorkspaceMode::ReadWrite {
+                            continue;
+                        }
+                        let address = logical_workspace_uri(&workspace.id, &binding.alias, "");
+                        if resolve_workspace_uri_for(inventory, &address, WORKSPACE_EXEC, now).is_ok() {
+                            candidates.push((
+                                binding.node_id != inventory.home.node_id, !binding.primary, address,
+                            ));
+                        }
+                    }
+                }
+                candidates.sort_unstable();
+                let addresses = candidates.into_iter().map(|(_, _, address)| address).collect();
+                Ok(Some(WorkspaceAlternatives { addresses, unresolved: Vec::new(), may_review: false }))
+            }
+        }
+    }
+
+    pub fn for_workspace_candidate(&self, address: String) -> Self {
+        let mut fixed = self.clone();
+        fixed.workspace = Some(address);
+        fixed
+    }
+
     fn locate_workspace(&self, inventory: &Inventory) -> Result<Option<(LocatedPath, String)>> {
         if self.workspace.is_some() && self.workspace_id.is_some() {
             return Err(FabricError::invalid("Use workspace or workspace_id."));
@@ -130,7 +221,7 @@ impl AdviceRequest {
 pub struct CommandAdvice {
     pub cwd: String,
     pub services: CommandServices,
-    pub runtimes: std::collections::BTreeSet<String>,
+    pub runtimes: BTreeSet<String>,
 }
 
 impl CommandAdvice {
@@ -166,6 +257,9 @@ pub enum SharedRouteTarget {
 }
 
 pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result<Advice> {
+    if request.workspace_candidates.is_some() {
+        return Err(FabricError::invalid("Workspace alternatives need live Home placement checks."));
+    }
     if request.workspace.is_none()
         && request.workspace_id.is_none()
         && (request.execute || request.path.is_some())
@@ -319,6 +413,65 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 mod tests {
     use super::*;
     use crate::registered;
+
+    #[test]
+    fn alternatives_preserve_explicit_scope_and_require_existing_grants_for_automatic_selection() {
+        let config = json!({
+            "home_roots":[
+                {"resource_id":"approved","name":"Approved","path":"/approved"},
+                {"resource_id":"writable","name":"Writable","path":"/writable"},
+                {"resource_id":"inspect","name":"Inspect","path":"/inspect","read_only":true}
+            ],
+            "grants":[
+                {"id":"approved-exec","node_id":"home","resource_id":"approved",
+                    "capabilities":["workspace.read","workspace.write","workspace.exec"]},
+                {"id":"writable-only","node_id":"home","resource_id":"writable",
+                    "capabilities":["workspace.read","workspace.write"]},
+                {"id":"inspect-only","node_id":"home","resource_id":"inspect","capabilities":["workspace.read"]}
+            ],
+            "workspaces":[
+                {"id":"approved","name":"First project","bindings":[
+                    {"alias":"files","node_id":"home","resource_id":"approved","mode":"read_write"}
+                ]},
+                {"id":"writable","name":"Second project","bindings":[
+                    {"alias":"files","node_id":"home","resource_id":"writable","mode":"read_write"}
+                ]},
+                {"id":"inspect","name":"Inspection","bindings":[
+                    {"alias":"files","node_id":"home","resource_id":"inspect","mode":"read_only"}
+                ]}
+            ]
+        });
+        let inventory = registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
+        let approved = "tofu://workspace/approved/files/";
+        let pending = "tofu://workspace/writable/files/";
+        let mut explicit = AdviceRequest::parse(&json!({
+            "workspace_candidates":["Removed project", "Second project", pending, "First project"], "execute":true
+        })).unwrap();
+        let candidates = explicit.take_workspace_alternatives(&inventory, 1.0).unwrap().unwrap();
+        assert_eq!(candidates.addresses, [pending, approved]);
+        assert!(candidates.may_review);
+        assert_eq!(candidates.unresolved.len(), 1);
+        assert!(candidates.unresolved[0].contains(codes::UNKNOWN_WORKSPACE));
+        let fixed = explicit.for_workspace_candidate(approved.into());
+        let plan = advise(&inventory, fixed, 1.0).unwrap();
+        assert_eq!(plan.command.unwrap().cwd, approved);
+
+        let mut automatic = AdviceRequest::parse(&json!({
+            "workspace_candidates":"registered", "execute":true
+        })).unwrap();
+        let candidates = automatic.take_workspace_alternatives(&inventory, 1.0).unwrap().unwrap();
+        assert_eq!(candidates.addresses, [approved]);
+        assert!(!candidates.may_review);
+        for input in [
+            json!({"workspace_candidates":[], "execute":true}),
+            json!({"workspace_candidates":"registered"}),
+            json!({"workspace_candidates":"registered", "workspace":"First project", "execute":true}),
+            json!({"workspace_candidates":["First project"], "path":"files/src", "execute":true}),
+        ] {
+            assert_eq!(AdviceRequest::parse(&input).unwrap()
+                .take_workspace_alternatives(&inventory, 1.0).err().unwrap().code, codes::INVALID);
+        }
+    }
 
     #[test]
     fn writable_binding_keeps_pending_execution_requirements_for_live_home_checks() {

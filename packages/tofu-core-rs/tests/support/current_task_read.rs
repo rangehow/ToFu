@@ -93,12 +93,18 @@ fn completed_stream_events(app: &ComposedHttp, path: &str) -> Vec<Value> {
         .collect()
 }
 
+enum Exit {
+    Completed,
+    Interrupted,
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
     client: &StorageV2Client,
     seed_credential: impl Fn(&str, Value),
     seed_model: impl FnOnce(&Path, &str),
+    exit: Exit,
 ) {
     seed_credential(
         "current-task-reader",
@@ -204,6 +210,62 @@ fn exercise(
         }
     }
     drop(live);
+
+    if matches!(exit, Exit::Interrupted) {
+        let attempt_id = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
+        let stopped = app.request(
+            "POST",
+            &format!("/api/v4/attempts/{attempt_id}/abort"),
+            TOKEN,
+            None,
+            200,
+        );
+        assert_eq!(stopped["status"], "abort_signaled");
+        assert_eq!(stopped["attemptId"], attempt_id);
+        let turn = wait_until("interrupted current task", || {
+            let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
+            (turn["status"] == "interrupted").then_some(turn)
+        });
+        assert_eq!(
+            turn["currentAttemptId"],
+            accepted["data"]["attempt"]["attemptId"]
+        );
+        assert_eq!(turn["projection"]["content"], PARTIAL);
+        wait_until("settled interrupted task worker", || {
+            (read_worker_job(client, task_id)["status"] == "cancelled").then_some(())
+        });
+        drop(release);
+        child.terminate_and_expect_clean_exit();
+        drop(app);
+
+        let reopened = ComposedHttp::start(root, storage);
+        let event_path = format!("{events_path}?view=durable&cursor={cursor}");
+        let replay = reopened.request("GET", &event_path, TOKEN, None, 200);
+        let replay = &replay["data"];
+        assert_eq!(replay["taskId"], task_id);
+        assert_eq!(replay["done"], true);
+        assert_eq!(replay["status"], "interrupted");
+        assert_eq!(replay["content"], PARTIAL);
+        let rows = replay["events"].as_array().unwrap();
+        assert!(rows.iter().any(|event| {
+            matches!(event["type"].as_str(), Some("aborted" | "done"))
+                && event["seq"].as_u64().unwrap() >= cursor
+        }));
+        let detail = reopened.request("GET", &format!("{path}?view=durable"), TOKEN, None, 200);
+        assert_eq!(detail["data"]["status"], "interrupted");
+        assert_eq!(detail["data"]["content"], PARTIAL);
+
+        let replayed =
+            completed_stream_events(&reopened, &format!("{stream_path}?cursor={cursor}"));
+        assert_eq!(replayed.last().unwrap()["seq"], rows.last().unwrap()["seq"]);
+        let tail = replay["next_cursor"].as_u64().unwrap();
+        let summary = completed_stream_events(&reopened, &format!("{stream_path}?cursor={tail}"));
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0]["status"], "interrupted");
+        assert_eq!(summary[0]["content"], PARTIAL);
+        assert!(summary[0]["seq"].is_null());
+        return;
+    }
 
     release.send(()).unwrap();
     let content = format!("{PARTIAL}{}", FOLLOWUP.concat());
@@ -421,8 +483,7 @@ fn exercise(
     }
 }
 
-#[test]
-fn public_current_owned_sqlite_conversation_task() {
+fn exercise_sqlite(exit: Exit) {
     let root = unique_test_dir("current-task-read-sqlite");
     let storage = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage);
@@ -432,13 +493,13 @@ fn public_current_owned_sqlite_conversation_task() {
         &sidecar.client(&storage),
         |id, body| sqlite_fixture_command(&sidecar.backend, "credential.create", id, body),
         |data, url| seed_sql_fixture_model_route(&sidecar.backend, data, url),
+        exit,
     );
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn public_current_owned_tofudb_conversation_task() {
+fn exercise_tofudb(exit: Exit) {
     let root = unique_test_dir("current-task-read-tofudb");
     let storage = root.join("storage.json");
     let backend = IsolatedTofuDb::open_or_init(root.join("db"));
@@ -454,8 +515,29 @@ fn public_current_owned_tofudb_conversation_task() {
                 .unwrap();
         },
         |data, url| seed_orchestration_role_model_route(&client, data, url),
+        exit,
     );
     drop(client);
     drop(backend);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_current_owned_sqlite_conversation_task() {
+    exercise_sqlite(Exit::Completed);
+}
+
+#[test]
+fn public_current_owned_tofudb_conversation_task() {
+    exercise_tofudb(Exit::Completed);
+}
+
+#[test]
+fn public_interrupted_owned_sqlite_conversation_task() {
+    exercise_sqlite(Exit::Interrupted);
+}
+
+#[test]
+fn public_interrupted_owned_tofudb_conversation_task() {
+    exercise_tofudb(Exit::Interrupted);
 }

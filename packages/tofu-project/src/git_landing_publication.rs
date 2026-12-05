@@ -14,20 +14,24 @@ mod assignment;
 pub use assignment::{deliver_assignment_delta, AssignmentDelta};
 #[path = "git_landing_publication/input_snapshot.rs"]
 mod input_snapshot;
+#[path = "git_landing_publication/managed_adoption.rs"]
+pub(crate) mod managed_adoption;
 pub(crate) use input_snapshot::record_working_input;
 
 const PENDING: &str = "tofu-landing-pending.json";
 
 struct IndexLock {
+    _index: OwnedGitLock,
+    _lease: File,
+}
+
+struct OwnedGitLock {
     path: PathBuf,
     owner: PathBuf,
-    _lease: File,
 }
 
 impl IndexLock {
     fn acquire(index: &Path) -> ProjectResult<Self> {
-        let path = index.with_file_name("index.lock");
-        let owner = index.with_file_name("tofu-landing-index-owner");
         let lease = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -41,7 +45,19 @@ impl IndexLock {
                 error.into()
             }
         })?;
-        // The kernel releases the lease on process exit. Matching inodes prove
+        let lock = OwnedGitLock::acquire(index, "index")?;
+        Ok(Self {
+            _index: lock,
+            _lease: lease,
+        })
+    }
+}
+
+impl OwnedGitLock {
+    fn acquire(target: &Path, name: &str) -> ProjectResult<Self> {
+        let path = target.with_file_name(format!("{name}.lock"));
+        let owner = target.with_file_name(format!("tofu-landing-{name}-owner"));
+        // The kernel releases the publication lease on process exit. Matching inodes prove
         // that any surviving Git lock came from this publisher.
         if Self::owns(&path, &owner) {
             fs::remove_file(&path)?;
@@ -56,15 +72,11 @@ impl IndexLock {
             .create_new(true)
             .mode(0o600)
             .open(&owner)?;
-        let lock = Self {
-            path,
-            owner,
-            _lease: lease,
-        };
+        let lock = Self { path, owner };
         fs::hard_link(&lock.owner, &lock.path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ProjectError::WorkspaceBusy(format!(
-                    "Git index lock exists at {}",
+                    "Git {name} lock exists at {}",
                     lock.path.display()
                 ))
             } else {
@@ -87,7 +99,7 @@ impl IndexLock {
     }
 }
 
-impl Drop for IndexLock {
+impl Drop for OwnedGitLock {
     fn drop(&mut self) {
         if Self::owns(&self.path, &self.owner) {
             let _ = fs::remove_file(&self.path);
@@ -108,6 +120,8 @@ struct PendingLanding {
     steps: Vec<Value>,
     #[serde(default)]
     input_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    managed_admin: Vec<managed_adoption::AdminWrite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_ref: Option<String>,
     #[serde(default, skip_serializing_if = "DeliveryMode::is_working_tree")]
@@ -116,6 +130,22 @@ struct PendingLanding {
 
 fn read(path: &Path) -> ProjectResult<Vec<u8>> {
     fs::read(path).map_err(|error| landing_err(format!("reading {}: {error}", path.display())))
+}
+
+fn read_record(path: &Path) -> ProjectResult<PendingLanding> {
+    use rustix::fs::{open, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(landing_err("Publication receipt must be an ordinary file"));
+    }
+    serde_json::from_reader(file)
+        .map_err(|error| landing_err(format!("Invalid publication receipt: {error}")))
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -270,7 +300,12 @@ fn finish(
                 return Ok(conflicts(Vec::new()));
             }
             let receipt = assignment::delivery_receipt(
-                root, record.delivery_mode, &record.commit, &record.head, &record.source, env,
+                root,
+                record.delivery_mode,
+                &record.commit,
+                &record.head,
+                &record.source,
+                env,
             )?;
             fs::remove_file(record_path)?;
             sync(record_path.parent().expect("recovery record has a parent"))?;
@@ -299,6 +334,8 @@ fn finish(
     } else {
         None
     };
+    let (_config_lock, pending_admin) =
+        managed_adoption::prepare_admin(index, &record.managed_admin)?;
 
     let mut current_steps = Vec::new();
     let mut changed = Vec::new();
@@ -335,7 +372,11 @@ fn finish(
         if !still_missing && observed["fingerprint"] != expected["fingerprint"] {
             return Ok(conflicts(vec![path.into()]));
         }
-        cl_apply_steps(top, std::slice::from_ref(step), std::process::id())?;
+        if step["create_only"] == true {
+            managed_adoption::install_guidance(root, step)?;
+        } else {
+            cl_apply_steps(top, std::slice::from_ref(step), std::process::id())?;
+        }
     }
 
     let mut parents = BTreeSet::new();
@@ -364,10 +405,13 @@ fn finish(
     for parent in parents.iter().rev() {
         sync(parent)?;
     }
+    managed_adoption::install_admin(index, pending_admin)?;
     if let Some(bytes) = prepared_index {
         let mode = match fs::metadata(index) {
             Ok(metadata) => metadata.permissions().mode(),
-            Err(error) if record.input_snapshot && error.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(error) if record.input_snapshot && error.kind() == std::io::ErrorKind::NotFound => {
+                0o600
+            }
             Err(error) => return Err(landing_err(error.to_string())),
         };
         write_atomic(index, &bytes, mode)?;
@@ -375,22 +419,29 @@ fn finish(
     if let Some(reference) = &record.delivery_ref {
         assignment::publish_delivery_ref(root, record, reference, env)?;
     } else if head != record.commit {
-        cl_git(
-            root,
-            &[
-                "update-ref",
-                "--no-deref",
-                "-m",
-                if record.input_snapshot { "tofu record project input" } else { "tofu land" },
-                &record.branch_ref,
-                &record.commit,
-                &record.head,
-            ],
-            env,
-            &[],
-            None,
-            true,
-        )?;
+        let mut args = Vec::new();
+        if record.head.is_empty() {
+            args.extend(["-c", "core.fsync=reference"]);
+        }
+        let previous = if record.head.is_empty() {
+            "0".repeat(record.commit.len())
+        } else {
+            record.head.clone()
+        };
+        args.extend([
+            "update-ref",
+            "--no-deref",
+            "-m",
+            if record.input_snapshot {
+                "tofu record project input"
+            } else {
+                "tofu land"
+            },
+            &record.branch_ref,
+            &record.commit,
+            &previous,
+        ]);
+        cl_git(root, &args, env, &[], None, true)?;
     }
     fs::remove_file(record_path).map_err(|error| landing_err(error.to_string()))?;
     sync(record_path.parent().expect("recovery record has a parent"))?;
@@ -402,21 +453,26 @@ fn finish(
         .collect();
     if record.delivery_ref.is_some() {
         let mut receipt = assignment::delivery_receipt(
-            root, record.delivery_mode, &record.commit, &record.head, &record.source, env,
+            root,
+            record.delivery_mode,
+            &record.commit,
+            &record.head,
+            &record.source,
+            env,
         )?;
         receipt["carried_paths"] = json!(carried);
         return Ok(receipt);
     }
-    Ok(
-        json!({"status": "landed", "commit": record.commit,
-        "previous_head": record.head, "source": record.source, "carried_paths": carried}),
-    )
+    Ok(json!({"status": "landed", "commit": record.commit,
+        "previous_head": record.head, "source": record.source, "carried_paths": carried}))
 }
 
 fn read_index(index: &Path, allow_missing: bool) -> ProjectResult<Vec<u8>> {
     match fs::read(index) {
         Ok(bytes) => Ok(bytes),
-        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Vec::new())
+        }
         Err(error) => Err(landing_err(format!("reading {}: {error}", index.display()))),
     }
 }
@@ -672,7 +728,10 @@ fn publish(
     }
     let (top, index) = checkout(start, env)?;
     let record_path = pending_path(&index);
-    if record_path.exists() {
+    if record_path.exists()
+        || managed_adoption::pending(Path::new(&top))
+        || input_snapshot::policy_journal_path(&index).exists()
+    {
         return Ok(refused_json(
             "an interrupted landing is pending",
             Vec::new(),
@@ -942,7 +1001,10 @@ fn publish(
         ));
     }
     let _lock = IndexLock::acquire(&index)?;
-    if record_path.exists() {
+    if record_path.exists()
+        || managed_adoption::pending(Path::new(&top))
+        || input_snapshot::policy_journal_path(&index).exists()
+    {
         return Ok(refused_json(
             "an interrupted landing is pending",
             Vec::new(),
@@ -975,6 +1037,7 @@ fn publish(
         prepared_index: encode_b64(&index_bytes),
         steps,
         input_snapshot: false,
+        managed_admin: Vec::new(),
         delivery_ref: None,
         delivery_mode: DeliveryMode::WorkingTree,
     };
@@ -988,16 +1051,37 @@ fn publish(
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
     let (top, index) = checkout(start, env)?;
-    let record_path = pending_path(&index);
-    if !record_path.exists() {
+    if managed_adoption::pending(Path::new(&top)) {
+        return Ok(
+            match managed_adoption::recover(Path::new(&top), env, || Ok(()))? {
+                Some(commit) => json!({"status":"landed","commit":commit,"previous_head":""}),
+                None => json!({"status":"no_pending_landing"}),
+            },
+        );
+    }
+    let landing_path = pending_path(&index);
+    let policy_path = input_snapshot::policy_journal_path(&index);
+    if !landing_path.exists() && !policy_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
     let _lock = IndexLock::acquire(&index)?;
+    if landing_path.exists() && policy_path.exists() {
+        return Err(ProjectError::workspace_busy(
+            "Two publications need recovery",
+        ));
+    }
+    let record_path = if policy_path.exists() {
+        policy_path
+    } else {
+        landing_path
+    };
     if !record_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
-    let record: PendingLanding = serde_json::from_slice(&read(&record_path)?)
-        .map_err(|error| landing_err(format!("invalid landing recovery record: {error}")))?;
+    let record = read_record(&record_path)?;
+    if record_path == input_snapshot::policy_journal_path(&index) {
+        input_snapshot::validate_policy_record(&record)?;
+    }
     finish(&top, &index, &record_path, &record, env)
 }
 
@@ -1021,10 +1105,16 @@ mod tests {
         let (top, index) = checkout(root, &env).unwrap();
         let head = cl_rev(root, "HEAD", &env).unwrap();
         fs::write(root.join("one.txt"), b"current managed input\n").unwrap();
-        let snapshot = crate::git_lanes_engine::capture_managed_input(&top, &env).unwrap();
+        let mut manifest = json!({"shared":[],"skipped":[]});
+        let snapshot =
+            crate::git_lanes_engine::capture_managed_input(&top, &env, &mut manifest).unwrap();
         let tree = snapshot["tree"].as_str().unwrap();
-        let commit = git(root, &["commit-tree", tree, "-p", &head, "-m", "fixture input"])
-            .trim().to_owned();
+        let commit = git(
+            root,
+            &["commit-tree", tree, "-p", &head, "-m", "fixture input"],
+        )
+        .trim()
+        .to_owned();
         let scratch = TempDirGuard::new("fixture-input-index-").unwrap();
         let temporary = scratch.path().join("index");
         cl_git(
@@ -1034,7 +1124,8 @@ mod tests {
             &[("GIT_INDEX_FILE", temporary.to_str().unwrap())],
             None,
             true,
-        ).unwrap();
+        )
+        .unwrap();
         let before = read(&index).unwrap();
         let after = read(&temporary).unwrap();
         let record = PendingLanding {
@@ -1047,6 +1138,7 @@ mod tests {
             prepared_index: encode_b64(&after),
             steps: Vec::new(),
             input_snapshot: true,
+            managed_admin: Vec::new(),
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };
@@ -1057,7 +1149,10 @@ mod tests {
         assert_eq!(cl_rev(root, "HEAD", &env).unwrap(), head);
         assert_eq!(record_working_input(root, &env, || Ok(())).unwrap(), commit);
         assert_eq!(cl_rev(root, "HEAD", &env).unwrap(), commit);
-        assert_eq!(fs::read(root.join("one.txt")).unwrap(), b"current managed input\n");
+        assert_eq!(
+            fs::read(root.join("one.txt")).unwrap(),
+            b"current managed input\n"
+        );
         assert_eq!(read(&index).unwrap(), after);
         assert!(!journal.exists());
     }
@@ -1555,6 +1650,7 @@ mod tests {
             prepared_index: encode_b64(&index_bytes),
             steps,
             input_snapshot: false,
+            managed_admin: Vec::new(),
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };

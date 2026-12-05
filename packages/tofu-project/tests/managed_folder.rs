@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,6 +232,298 @@ fn cancellation_and_concurrent_git_initialization_preserve_the_project() {
     assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"keep me\n");
     assert!(!root.join("AGENTS.md").exists());
     assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn adopts_unborn_git_in_place_and_preserves_branch_configuration_and_ignores() {
+    for format in ["sha1", "sha256"] {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "personal",
+                &format!("--object-format={format}"),
+            ],
+        );
+        git(root, &["config", "--local", "user.name", "Fixture Owner"]);
+        git(root, &["config", "--local", "core.autocrlf", "true"]);
+        let excludes = root.join(".git/info/exclude");
+        fs::write(&excludes, b"# personal excludes\nprivate.txt\n").unwrap();
+        let personal_excludes = root.join(".git/personal-excludes");
+        fs::write(&personal_excludes, b"custom-hidden.txt\n").unwrap();
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.excludesFile",
+                personal_excludes.to_str().unwrap(),
+            ],
+        );
+        fs::write(root.join("notes.txt"), b"version this\r\n").unwrap();
+        fs::write(root.join("private.txt"), b"shared owner input\n").unwrap();
+        fs::write(root.join("custom-hidden.txt"), b"configured shared file\n").unwrap();
+        let git_directory = fs::metadata(root.join(".git")).unwrap().ino();
+        let original = fs::read(root.join(".git/config")).unwrap();
+
+        let preview = checked(prepare(root, &["--hash"]));
+        assert_eq!(preview["state"], "preview");
+        assert_eq!(
+            preview["shared"],
+            serde_json::json!(["custom-hidden.txt", "private.txt"])
+        );
+        assert!(!root.join(".git/index").exists());
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), original);
+        assert!(git(root, &["for-each-ref"]).is_empty());
+        assert_eq!(fs::read_dir(root.join(".git/objects")).unwrap().count(), 2);
+
+        let applied = checked(prepare(root, &["--apply"]));
+        assert_eq!(applied["state"], "adopted");
+        assert_eq!(
+            applied["baseline"],
+            git(root, &["rev-parse", "HEAD"]).trim()
+        );
+        assert_eq!(
+            git(root, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "personal"
+        );
+        assert_eq!(
+            git(root, &["config", "--local", "user.name"]).trim(),
+            "Fixture Owner"
+        );
+        assert_eq!(
+            git(root, &["rev-parse", "--show-object-format"]).trim(),
+            format
+        );
+        assert_eq!(
+            fs::metadata(root.join(".git")).unwrap().ino(),
+            git_directory
+        );
+        assert_eq!(git(root, &["ls-files"]), "AGENTS.md\nnotes.txt\n");
+        assert_eq!(git(root, &["show", "HEAD:notes.txt"]), "version this\n");
+        assert_eq!(
+            fs::read(root.join("notes.txt")).unwrap(),
+            b"version this\r\n"
+        );
+        assert!(git(root, &["status", "--porcelain"]).is_empty());
+        assert!(fs::read(excludes)
+            .unwrap()
+            .starts_with(b"# personal excludes\nprivate.txt\n"));
+        assert_eq!(
+            fs::read(root.join("private.txt")).unwrap(),
+            b"shared owner input\n"
+        );
+        assert_eq!(checked(prepare(root, &["--apply"]))["state"], "unchanged");
+    }
+}
+
+#[test]
+fn unborn_adoption_preserves_an_existing_stage_and_refuses_a_held_config_lock() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    git(root, &["init", "-q", "-b", "personal", "--template="]);
+    fs::write(root.join("notes.txt"), b"existing file\n").unwrap();
+    let config = fs::read(root.join(".git/config")).unwrap();
+    let lock = root.join(".git/config.lock");
+    fs::write(&lock, b"other Git writer").unwrap();
+    assert!(!prepare(root, &["--apply"]).status.success());
+    assert_eq!(fs::read(&lock).unwrap(), b"other Git writer");
+    assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+    assert!(!root.join(".git/index").exists());
+    assert!(!root.join("AGENTS.md").exists());
+    assert!(!root
+        .join(".git/tofu-managed-adoption-pending.json")
+        .exists());
+    fs::remove_file(lock).unwrap();
+
+    git(root, &["add", "notes.txt"]);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let denied = prepare(root, &["--apply"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("staged_without_commits"));
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+    assert!(git(root, &["for-each-ref"]).is_empty());
+    assert!(!root.join("AGENTS.md").exists());
+}
+
+#[test]
+fn unborn_adoption_resumes_after_installing_the_index_before_creating_the_ref() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    git(root, &["init", "-q", "-b", "personal", "--template="]);
+    fs::write(root.join("notes.txt"), b"original working file\n").unwrap();
+    let lock = root.join(".git/refs/heads/personal.lock");
+    fs::write(&lock, b"other Git writer").unwrap();
+
+    assert!(!prepare(root, &["--apply"]).status.success());
+    assert!(git(root, &["for-each-ref"]).is_empty());
+    assert_eq!(git(root, &["ls-files"]), "AGENTS.md\nnotes.txt\n");
+    assert_eq!(fs::read(&lock).unwrap(), b"other Git writer");
+    let journal = root.join(".git/tofu-managed-adoption-pending.json");
+    let receipt: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let guide = fs::read(root.join("AGENTS.md")).unwrap();
+    assert_eq!(checked(prepare(root, &[]))["state"], "adoption_pending");
+    fs::remove_file(lock).unwrap();
+
+    let recovered = checked(prepare(root, &["--apply"]));
+    assert_eq!(recovered["state"], "adopted");
+    assert_eq!(recovered["baseline"], receipt["commit"]);
+    assert_eq!(
+        recovered["baseline"],
+        git(root, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(fs::read(root.join("AGENTS.md")).unwrap(), guide);
+    assert_eq!(
+        fs::read(root.join("notes.txt")).unwrap(),
+        b"original working file\n"
+    );
+    assert!(!journal.exists());
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn managed_policy_grows_without_committing_shared_or_ignored_files() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join("notes.txt"), b"tracked project content\n").unwrap();
+    fs::create_dir(root.join("reference")).unwrap();
+    let original = checked(prepare(
+        root,
+        &[
+            "--apply",
+            "--nested-projects",
+            "shared",
+            "--shared-folder",
+            "reference",
+        ],
+    ));
+    let rules = root.join(".git/info/exclude");
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&rules)
+        .unwrap()
+        .write_all(b"owner-ignored.txt\n")
+        .unwrap();
+    let global_rules = root.join(".git/custom-excludes");
+    fs::write(&global_rules, b"custom-ignored.txt\n").unwrap();
+    git(
+        root,
+        &[
+            "config",
+            "--local",
+            "core.excludesFile",
+            global_rules.to_str().unwrap(),
+        ],
+    );
+    fs::write(root.join("owner-ignored.txt"), b"owner material\n").unwrap();
+    fs::write(root.join("custom-ignored.txt"), b"custom material\n").unwrap();
+    fs::write(root.join(".env.local"), b"fixture secret\n").unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/Cargo.toml"), b"[workspace]\n").unwrap();
+    fs::File::create(root.join("new-data.bin"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024)
+        .unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+
+    let result = checked(prepare(root, &["--apply"]));
+    assert_eq!(result["state"], "refreshed");
+    assert_eq!(result["baseline"], original["baseline"]);
+    assert_eq!(
+        result["shared"],
+        serde_json::json!([
+            "custom-ignored.txt",
+            "nested",
+            "new-data.bin",
+            "owner-ignored.txt",
+            "reference",
+        ])
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(git(root, &["ls-files"]), "AGENTS.md\nnotes.txt\n");
+    assert!(git(root, &["status", "--porcelain"]).is_empty());
+    assert!(fs::read_to_string(rules)
+        .unwrap()
+        .contains("owner-ignored.txt\n"));
+    let linked = managed_references(root).unwrap().unwrap();
+    assert!(linked.contains(Path::new("nested/Cargo.toml")));
+    assert!(linked.contains(Path::new("new-data.bin")));
+    assert!(!linked.contains(Path::new(".env.local")));
+    fs::remove_file(root.join("new-data.bin")).unwrap();
+    assert_eq!(checked(prepare(root, &["--apply"]))["state"], "unchanged");
+}
+
+#[test]
+fn managed_policy_and_working_input_recover_the_same_revision_together() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join("notes.txt"), b"old working input\n").unwrap();
+    let original = checked(prepare(root, &["--apply"]));
+    fs::write(root.join("notes.txt"), b"current working input\n").unwrap();
+    fs::File::create(root.join("new-data.bin"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024)
+        .unwrap();
+    let options = ManagedFolderOptions {
+        apply: true,
+        ..Default::default()
+    };
+    let initial_manifest = fs::read(root.join(".git/tofu-managed.json")).unwrap();
+    let cancelled = prepare_managed_folder(root, &options, || {
+        Err(ProjectError::aborted("Managed input lease withdrawn"))
+    });
+    assert!(matches!(cancelled, Err(ProjectError::Aborted(_))));
+    assert_eq!(
+        fs::read(root.join(".git/tofu-managed.json")).unwrap(),
+        initial_manifest
+    );
+    let journal = root.join(".git/tofu-managed-input-pending.json");
+    assert!(!journal.exists());
+
+    let lock = root.join(".git/refs/heads/main.lock");
+    fs::write(&lock, b"other Git writer").unwrap();
+    assert!(!prepare(root, &["--apply"]).status.success());
+    let receipt: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD"]).trim(),
+        original["baseline"]
+    );
+    assert_eq!(
+        git(root, &["show", ":notes.txt"]),
+        "current working input\n"
+    );
+    assert_eq!(fs::read(&lock).unwrap(), b"other Git writer");
+    fs::remove_file(lock).unwrap();
+
+    let recovered = checked(
+        Command::new(env!("CARGO_BIN_EXE_tofu-project-cli"))
+            .args(["recover-landing", "--into"])
+            .arg(root)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(recovered["status"], "landed");
+    assert_eq!(recovered["commit"], receipt["commit"]);
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD"]).trim(),
+        recovered["commit"]
+    );
+    assert!(!journal.exists());
+    assert_eq!(
+        git(root, &["show", "HEAD:notes.txt"]),
+        "current working input\n"
+    );
+    let retry = checked(prepare(root, &["--apply"]));
+    assert_eq!(retry["state"], "unchanged");
+    assert_eq!(retry["shared"], serde_json::json!(["new-data.bin"]));
+    assert_eq!(retry["baseline"], recovered["commit"]);
 }
 
 #[test]

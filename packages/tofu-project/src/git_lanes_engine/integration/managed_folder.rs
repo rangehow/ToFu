@@ -1,18 +1,21 @@
-//! Prepare a plain local folder for registered isolated Git writers.
-//! Preview uses a private candidate repository. Apply installs that same
-//! repository with an exclusive rename after its baseline is durable.
+//! Prepare a local folder for isolated Git writers through a private candidate.
+//! Plain folders install a new repository exclusively. Unborn repositories
+//! retain their Git metadata and publish through the native recovery journal.
 
 use super::{lane_err, lanes_git, linear_checkpoint, project_identity};
 use crate::deep_retire_core::mr_validate_repo_layout;
 use crate::deep_retire_part4::mr_build_manifest;
 use crate::error::{ProjectError, ProjectResult};
-use crate::git_landing_engine::publication::record_working_input;
+use crate::git_landing_engine::publication::{
+    managed_adoption::{self, PreparedAdoption, UnbornRepository},
+    record_working_input,
+};
 use crate::git_lanes_engine::{
     read_managed_manifest, TempDirGuard, BULK_DIRECTORY_FILES, LARGE_FILE_BYTES,
 };
 use crate::managed_repo_core::{
-    ambiguous_payload, anchored_pattern, hidden_candidates, outermost, plan_content, runtime_path,
-    safe_relative_str, validate_shared_folders, write_exclude,
+    ambiguous_payload, anchored_pattern, hidden_candidates, managed_exclude_bytes, outermost,
+    plan_content, runtime_path, safe_relative_str, validate_shared_folders, write_exclude,
 };
 use fs2::FileExt;
 use rustix::fs::{linkat, renameat_with, AtFlags, RenameFlags, CWD};
@@ -128,12 +131,14 @@ struct Candidate<'a> {
     root: &'a Path,
     directory: PathBuf,
     env: HashMap<String, String>,
+    shared_object_store: Option<PathBuf>,
 }
 
 impl<'a> Candidate<'a> {
-    fn initialize(root: &'a Path, staging: &Path) -> ProjectResult<Self> {
+    fn initialize(root: &'a Path, staging: &Path, format: Option<&str>) -> ProjectResult<Self> {
         let directory = staging.join("git");
         let env = git_environment();
+        let format = format!("--object-format={}", format.unwrap_or("sha1"));
         lanes_git(
             root,
             &[
@@ -142,6 +147,7 @@ impl<'a> Candidate<'a> {
                 "--bare",
                 "--template=",
                 "--initial-branch=main",
+                &format,
                 path_text(&directory)?,
             ],
             &env,
@@ -154,6 +160,7 @@ impl<'a> Candidate<'a> {
             root,
             directory,
             env,
+            shared_object_store: None,
         };
         for (key, value) in [
             ("core.bare", "false"),
@@ -175,16 +182,13 @@ impl<'a> Candidate<'a> {
             "--work-tree",
             path_text(self.root)?,
         ];
+        let mut environment = GIT_CONFIGURATION.to_vec();
+        if let Some(objects) = &self.shared_object_store {
+            environment.push(("GIT_OBJECT_DIRECTORY", path_text(objects)?));
+            args.extend(["-c", "core.fsync=loose-object"]);
+        }
         args.extend_from_slice(words);
-        let result = lanes_git(
-            self.root,
-            &args,
-            &self.env,
-            GIT_CONFIGURATION,
-            "",
-            input,
-            true,
-        )?;
+        let result = lanes_git(self.root, &args, &self.env, &environment, "", input, true)?;
         Ok(result.stdout)
     }
 
@@ -196,11 +200,7 @@ impl<'a> Candidate<'a> {
     }
 
     fn excludes(&self, shared: &[String], skipped: &[String]) -> ProjectResult<()> {
-        let parts = RUNTIME_PARTS
-            .iter()
-            .chain([&".env", &".env.*"])
-            .map(|s| (*s).into())
-            .collect::<Vec<_>>();
+        let parts = managed_exclude_parts();
         let roots = RUNTIME_ROOTS
             .iter()
             .map(|s| (*s).into())
@@ -265,14 +265,188 @@ fn credential_path(path: &str) -> bool {
         .any(|part| part == ".env" || part.starts_with(".env."))
 }
 
+fn managed_exclude_parts() -> Vec<String> {
+    RUNTIME_PARTS
+        .iter()
+        .chain([&".env", &".env.*"])
+        .map(|part| (*part).into())
+        .collect()
+}
+
+fn recorded_paths(manifest: &Value, field: &str) -> Vec<String> {
+    manifest[field]
+        .as_array()
+        .expect("validated folder manifest")
+        .iter()
+        .map(|entry| entry.as_str().expect("validated path").to_owned())
+        .collect()
+}
+
+pub(crate) fn refresh_managed_exclude(current: &[u8], manifest: &Value) -> Vec<u8> {
+    managed_exclude_bytes(
+        current,
+        &recorded_paths(manifest, "shared"),
+        &recorded_paths(manifest, "skipped"),
+        ARTIFACT_PREFIX,
+        ".tofu*",
+        &managed_exclude_parts(),
+        &RUNTIME_ROOTS
+            .iter()
+            .map(|path| (*path).into())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Classify untracked content against the captured HEAD index. Explicit adds
+/// keep Git's own ignore rules in force and never stage a directory by name.
+pub(in crate::git_lanes_engine) fn stage_managed_input(
+    root: &Path,
+    env: &HashMap<String, String>,
+    index_env: &[(&str, &str)],
+    manifest: &mut Value,
+) -> ProjectResult<()> {
+    let git = |args: &[&str], input: Option<&[u8]>| {
+        lanes_git(root, args, env, index_env, "", input, true)
+    };
+    let paths = |args: &[&str]| -> ProjectResult<Vec<String>> {
+        let result = git(args, None)?;
+        Ok(std::str::from_utf8(&result.stdout)
+            .map_err(|_| lane_err("Managed project contains a path that is not UTF-8"))?
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect())
+    };
+    let parts = RUNTIME_PARTS.iter().map(|path| (*path).into()).collect();
+    let roots = RUNTIME_ROOTS.iter().map(|path| (*path).into()).collect();
+    let mut shared = recorded_paths(manifest, "shared");
+    let mut skipped = recorded_paths(manifest, "skipped");
+    let old: HashSet<&str> = shared.iter().chain(&skipped).map(String::as_str).collect();
+    let already_excluded = |entry: &str| {
+        Path::new(entry)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|parent| old.contains(parent))
+    };
+    let mut untracked = paths(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    untracked.retain(|path| {
+        let entry = path.trim_end_matches('/');
+        safe_relative_str(entry)
+            && !credential_path(entry)
+            && !runtime_path(entry, ARTIFACT_PREFIX, &parts, &roots)
+            && !already_excluded(entry)
+    });
+    let tracked = paths(&["ls-files", "-z"])?;
+    let plan = plan_content(
+        path_text(root)?,
+        &untracked,
+        &tracked,
+        manifest["policy"]["largeFileBytes"]
+            .as_u64()
+            .unwrap_or(LARGE_FILE_BYTES),
+        manifest["policy"]["bulkDirectoryFiles"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(BULK_DIRECTORY_FILES),
+        manifest["nestedProjects"].as_str(),
+        &PROJECT_MANIFESTS
+            .iter()
+            .map(|path| (*path).into())
+            .collect(),
+    );
+    shared.extend(
+        plan["shared"]
+            .as_object()
+            .expect("content selection")
+            .keys()
+            .cloned(),
+    );
+    skipped.extend(recorded_paths(&plan, "skipped"));
+    let known = shared.iter().chain(&skipped).cloned().collect();
+    let occupied: HashSet<&Path> = tracked
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .collect();
+    let ignored = paths(&[
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ])?;
+    shared.extend(
+        hidden_candidates(&ignored, &known, ARTIFACT_PREFIX, &parts, &roots)
+            .into_iter()
+            .filter(|path| !credential_path(path) && !occupied.contains(Path::new(path))),
+    );
+    let shared = outermost(&shared);
+    skipped.sort_unstable();
+    skipped.dedup();
+    let versioned = recorded_paths(&plan, "versioned");
+    let references = shared.iter().map(String::as_str).collect::<HashSet<_>>();
+    if versioned.iter().any(|path| {
+        Path::new(path)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|parent| references.contains(parent))
+    }) {
+        return Err(ProjectError::workspace_busy(
+            "Managed ignore rules changed during discovery",
+        ));
+    }
+    git(&["add", "-u"], None)?;
+    if !versioned.is_empty() {
+        let mut selected = versioned.join("\0").into_bytes();
+        selected.push(0);
+        git(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            Some(&selected),
+        )?;
+        let added = paths(&[
+            "diff",
+            "--cached",
+            "--diff-filter=A",
+            "--raw",
+            "--no-renames",
+            "-z",
+        ])?;
+        let allowed: HashSet<&str> = versioned.iter().map(String::as_str).collect();
+        let mut entries = added.chunks_exact(2);
+        if entries.any(|entry| {
+            !allowed.contains(entry[1].as_str())
+                || !matches!(
+                    entry[0].split_ascii_whitespace().nth(1),
+                    Some("100644" | "100755" | "120000")
+                )
+        }) || !entries.remainder().is_empty()
+        {
+            return Err(ProjectError::workspace_busy(
+                "A managed source changed during staging",
+            ));
+        }
+    }
+    manifest["shared"] = json!(shared);
+    manifest["skipped"] = json!(skipped);
+    Ok(())
+}
+
 fn content_plan(
     candidate: &Candidate<'_>,
     nested: Option<&str>,
     named: &[String],
+    existing: Option<&UnbornRepository>,
 ) -> ProjectResult<Content> {
     candidate.excludes(named, &[])?;
     let mut paths = candidate.paths(&["ls-files", "--others", "--exclude-standard", "-z"])?;
     paths.retain(|path| !credential_path(path));
+    if let Some(existing) = existing {
+        paths.retain(|path| existing.allowed_paths().contains(path));
+    }
     let manifests: HashSet<String> = PROJECT_MANIFESTS
         .iter()
         .map(|item| (*item).to_owned())
@@ -315,7 +489,7 @@ fn content_plan(
     let skipped: Vec<String> =
         serde_json::from_value(plan["skipped"].clone()).expect("managed content plan");
     let known: HashSet<String> = shared.iter().chain(&skipped).cloned().collect();
-    let ignored = candidate.paths(&[
+    let mut ignored = candidate.paths(&[
         "ls-files",
         "--others",
         "--ignored",
@@ -323,6 +497,9 @@ fn content_plan(
         "--directory",
         "-z",
     ])?;
+    if let Some(existing) = existing {
+        ignored.extend_from_slice(existing.ignored_paths());
+    }
     shared.extend(
         hidden_candidates(
             &ignored,
@@ -391,12 +568,7 @@ fn sync_repository(directory: &Path) -> ProjectResult<()> {
         .map_err(os_error)
 }
 
-fn install(
-    root: &Path,
-    root_handle: &File,
-    candidate: &Path,
-    guide: Option<&Path>,
-) -> ProjectResult<()> {
+fn validate_root_identity(root: &Path, root_handle: &File) -> ProjectResult<()> {
     let identity = root_handle.metadata().map_err(os_error)?;
     let current = root.symlink_metadata().map_err(os_error)?;
     if (identity.dev(), identity.ino()) != (current.dev(), current.ino()) {
@@ -404,6 +576,16 @@ fn install(
             "Managed project folder moved during preparation",
         ));
     }
+    Ok(())
+}
+
+fn install(
+    root: &Path,
+    root_handle: &File,
+    candidate: &Path,
+    guide: Option<&Path>,
+) -> ProjectResult<()> {
+    validate_root_identity(root, root_handle)?;
     let relative = candidate
         .strip_prefix(root)
         .map_err(|_| lane_err("Managed repository candidate is outside the project folder"))?;
@@ -471,9 +653,7 @@ fn existing_repository(
         if report["ok"] != true {
             return Err(refusal(&report));
         }
-        return Err(lane_err(
-            "Unborn repository requires native adoption before worker preparation",
-        ));
+        return Ok(None);
     }
     let baseline = commit.stdout_str().trim().to_owned();
     let managed = git(&[
@@ -528,28 +708,61 @@ pub fn prepare_managed_folder(
             "The managed project root must be a directory",
         ));
     }
-    if let Some(report) = existing_repository(&root, options)? {
-        if !options.apply || report["state"] != "unchanged" {
-            return Ok(report);
+    if managed_adoption::pending(&root) {
+        if !options.apply {
+            return Ok(json!({"state":"adoption_pending","root":root}));
+        }
+    } else {
+        if let Some(report) = existing_repository(&root, options)? {
+            if !options.apply || report["state"] != "unchanged" {
+                return Ok(report);
+            }
         }
     }
     let root_handle = File::open(&root).map_err(os_error)?;
+    let env = git_environment();
     if options.apply {
         root_handle.try_lock_exclusive().map_err(|error| {
             ProjectError::workspace_busy(format!("Managed folder preparation is held: {error}"))
         })?;
+        if managed_adoption::pending(&root) {
+            let commit = managed_adoption::recover(&root, &env, || {
+                validate_root_identity(&root, &root_handle)?;
+                before_apply()
+            })?
+            .ok_or_else(|| lane_err("Managed adoption disappeared during recovery"))?;
+            let mut report = existing_repository(&root, options)?
+                .ok_or_else(|| lane_err("Recovered managed repository is unavailable"))?;
+            if report["baseline"] != commit {
+                return Err(lane_err("Recovered managed repository revision changed"));
+            }
+            report["state"] = json!("adopted");
+            return Ok(report);
+        }
         if let Some(mut report) = existing_repository(&root, options)? {
-            let env = git_environment();
             if report["state"] == "unchanged" && linear_checkpoint(&root, &env)? {
-                let baseline = record_working_input(&root, &env, before_apply)?;
-                if report["baseline"] != baseline {
+                let baseline = record_working_input(&root, &env, || {
+                    validate_root_identity(&root, &root_handle)?;
+                    before_apply()
+                })?;
+                let refreshed = existing_repository(&root, options)?
+                    .ok_or_else(|| lane_err("Refreshed managed repository is unavailable"))?;
+                if refreshed["baseline"] != baseline {
+                    return Err(ProjectError::workspace_busy(
+                        "Managed revision changed after input capture",
+                    ));
+                }
+                if report != refreshed {
+                    report = refreshed;
                     report["state"] = json!("refreshed");
-                    report["baseline"] = json!(baseline);
                 }
             }
             return Ok(report);
         }
     }
+    let unborn = exists(&root.join(".git"))?
+        .then(|| UnbornRepository::open(&root, &env))
+        .transpose()?;
     let shared_folders = validate_shared_folders(path_text(&root)?, &options.shared_folders)?;
     if shared_folders["ok"] != true {
         return Err(refusal(&shared_folders));
@@ -580,8 +793,25 @@ pub fn prepare_managed_folder(
     } else {
         TempDirGuard::new("tofu-folder-preview-")?
     };
-    let candidate = Candidate::initialize(&root, temp.path())?;
-    let content = content_plan(&candidate, nested, &shared_folders)?;
+    let mut candidate = Candidate::initialize(
+        &root,
+        temp.path(),
+        unborn.as_ref().map(UnbornRepository::object_format),
+    )?;
+    if let Some(repository) = &unborn {
+        for (key, value) in repository.checkout_config() {
+            candidate.git(&["config", "--local", key, value], None)?;
+        }
+        if let Some(exclude) = repository.exclude() {
+            let info = candidate.directory.join("info");
+            fs::create_dir_all(&info).map_err(os_error)?;
+            fs::write(info.join("exclude"), exclude).map_err(os_error)?;
+        }
+        if options.apply {
+            candidate.shared_object_store = Some(root.join(".git/objects"));
+        }
+    }
+    let content = content_plan(&candidate, nested, &shared_folders, unborn.as_ref())?;
     let guide = generated_guidance(&root, temp.path())?;
     let baseline = if options.apply || options.hash {
         Some(candidate.baseline(&content.versioned, guide.as_deref())?)
@@ -600,8 +830,38 @@ pub fn prepare_managed_folder(
         );
         let bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|error| lane_err(error.to_string()))?;
-        fs::write(candidate.directory.join("tofu-managed.json"), bytes).map_err(os_error)?;
+        fs::write(candidate.directory.join("tofu-managed.json"), &bytes).map_err(os_error)?;
         sync_repository(&candidate.directory)?;
+        if let Some(repository) = unborn.as_ref() {
+            prepare_adoption_config(&candidate, repository)?;
+        }
+        if let Some(repository) = unborn {
+            let preserved_config = candidate.directory.join("tofu-adoption-config");
+            let index = fs::read(candidate.directory.join("index")).map_err(os_error)?;
+            let config = fs::read(preserved_config).map_err(os_error)?;
+            let exclude = fs::read(candidate.directory.join("info/exclude")).map_err(os_error)?;
+            let guide_bytes = guide.as_ref().map(fs::read).transpose().map_err(os_error)?;
+            repository.publish(
+                PreparedAdoption {
+                    commit: baseline.as_deref().expect("adoption has a commit"),
+                    index: &index,
+                    config: &config,
+                    exclude: &exclude,
+                    manifest: &bytes,
+                    guide: guide_bytes.as_deref(),
+                },
+                &env,
+                || {
+                    validate_root_identity(&root, &root_handle)?;
+                    before_apply()
+                },
+            )?;
+            return Ok(json!({
+                "state":"adopted","root":root,"baseline":baseline,"shared":content.shared,
+                "skipped":content.skipped,"versioned":content.versioned,"versionedBytes":content.bytes,
+                "guidance":guide.map(|_| GUIDANCE),
+            }));
+        }
         before_apply()?;
         install(&root, &root_handle, &candidate.directory, guide.as_deref())?;
     }
@@ -611,4 +871,20 @@ pub fn prepare_managed_folder(
         "versioned":content.versioned,"versionedBytes":content.bytes,
         "guidance":guide.map(|_| GUIDANCE),
     }))
+}
+
+fn prepare_adoption_config(
+    candidate: &Candidate<'_>,
+    repository: &UnbornRepository,
+) -> ProjectResult<()> {
+    let file = candidate.directory.join("tofu-adoption-config");
+    fs::write(&file, repository.config()).map_err(os_error)?;
+    let path = path_text(&file)?;
+    for key in ["tofu.managedRepository", "tofu.linearCheckpoint"] {
+        candidate.git(
+            &["config", "--file", path, "--replace-all", key, "true"],
+            None,
+        )?;
+    }
+    Ok(())
 }

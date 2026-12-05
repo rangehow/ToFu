@@ -2,7 +2,25 @@
 //! The landing journal owns index installation, branch CAS and crash recovery.
 
 use super::*;
-use crate::git_lanes_engine::capture_managed_input;
+use crate::git_lanes_engine::{capture_managed_input, refresh_managed_exclude};
+use crate::managed_repo_core::validate_manifest;
+use managed_adoption::{AdminFile, AdminWrite};
+
+pub(super) fn policy_journal_path(index: &Path) -> PathBuf {
+    index.with_file_name("tofu-managed-input-pending.json")
+}
+
+pub(super) fn validate_policy_record(record: &PendingLanding) -> ProjectResult<()> {
+    if !record.input_snapshot
+        || record.head.is_empty()
+        || record.managed_admin.is_empty()
+        || record.delivery_ref.is_some()
+        || !record.steps.is_empty()
+    {
+        return Err(landing_err("Invalid managed input publication"));
+    }
+    Ok(())
+}
 
 pub(crate) fn record_working_input(
     start: &Path,
@@ -11,21 +29,36 @@ pub(crate) fn record_working_input(
 ) -> ProjectResult<String> {
     let (top, index) = checkout(start, env)?;
     let root = Path::new(&top);
-    let journal = pending_path(&index);
-    if journal.exists() {
+    let snapshot_journal = pending_path(&index);
+    let policy_journal = policy_journal_path(&index);
+    if managed_adoption::pending(root) {
+        return Err(ProjectError::workspace_busy(
+            "Managed adoption recovery is pending",
+        ));
+    }
+    if snapshot_journal.exists() || policy_journal.exists() {
         let _lock = IndexLock::acquire(&index)?;
+        if snapshot_journal.exists() && policy_journal.exists() {
+            return Err(ProjectError::workspace_busy(
+                "Two managed input publications need recovery",
+            ));
+        }
+        let journal = if policy_journal.exists() {
+            &policy_journal
+        } else {
+            &snapshot_journal
+        };
         if journal.exists() {
-            let record: PendingLanding =
-                serde_json::from_slice(&read(&journal)?).map_err(|error| {
-                    landing_err(format!("invalid landing recovery record: {error}"))
-                })?;
-            if !record.input_snapshot {
+            let record: PendingLanding = read_record(journal)?;
+            if journal == &policy_journal {
+                validate_policy_record(&record)?;
+            } else if !record.input_snapshot {
                 return Err(ProjectError::workspace_busy(
                     "Another Git publication is pending",
                 ));
             }
             before_publish()?;
-            return finish_snapshot(&top, &index, &journal, &record, env);
+            return finish_snapshot(&top, &index, journal, &record, env);
         }
     }
     let branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, true)?
@@ -40,7 +73,34 @@ pub(crate) fn record_working_input(
             "Project has a Git operation in progress",
         ));
     }
-    let snapshot = capture_managed_input(&top, env)?;
+    let config = AdminFile::Config
+        .read(&index)?
+        .ok_or_else(|| landing_err("Managed repository has no local Git configuration"))?
+        .0;
+    let exclude = AdminFile::Exclude.read(&index)?.map(|(bytes, _)| bytes);
+    let original = AdminFile::Manifest
+        .read(&index)?
+        .ok_or_else(|| landing_err("Managed repository has no policy manifest"))?
+        .0;
+    let mut manifest: Value = serde_json::from_slice(&original)
+        .map_err(|error| landing_err(format!("Invalid managed repository policy: {error}")))?;
+    if !validate_manifest(&manifest) {
+        return Err(landing_err("Invalid managed repository policy"));
+    }
+    let previous = manifest.clone();
+    let snapshot = capture_managed_input(&top, env, &mut manifest)?;
+    let admin = if manifest == previous {
+        Vec::new()
+    } else {
+        let updated =
+            serde_json::to_vec_pretty(&manifest).map_err(|error| landing_err(error.to_string()))?;
+        let rules = refresh_managed_exclude(exclude.as_deref().unwrap_or_default(), &manifest);
+        vec![
+            AdminWrite::new(AdminFile::Config, Some(&config), &config),
+            AdminWrite::new(AdminFile::Exclude, exclude.as_deref(), &rules),
+            AdminWrite::new(AdminFile::Manifest, Some(&original), &updated),
+        ]
+    };
     let head = string(&snapshot, "head")?;
     let tree = string(&snapshot, "tree")?;
     let head_tree = cl_git(
@@ -51,32 +111,36 @@ pub(crate) fn record_working_input(
         None,
         true,
     )?;
-    if head_tree.stdout_str().trim() == tree {
-        return Ok(head.into());
-    }
-    let commit = cl_git(
-        root,
-        &[
-            "commit-tree",
-            tree,
-            "-p",
-            head,
-            "-m",
-            "Record managed project input",
-        ],
-        env,
-        &[
-            ("GIT_AUTHOR_NAME", "Tofu Integration"),
-            ("GIT_AUTHOR_EMAIL", "integration@tofu.local"),
-            ("GIT_COMMITTER_NAME", "Tofu Integration"),
-            ("GIT_COMMITTER_EMAIL", "integration@tofu.local"),
-        ],
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let commit = if head_tree.stdout_str().trim() == tree {
+        if admin.is_empty() {
+            return Ok(head.into());
+        }
+        head.to_owned()
+    } else {
+        cl_git(
+            root,
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                head,
+                "-m",
+                "Record managed project input",
+            ],
+            env,
+            &[
+                ("GIT_AUTHOR_NAME", "Tofu Integration"),
+                ("GIT_AUTHOR_EMAIL", "integration@tofu.local"),
+                ("GIT_COMMITTER_NAME", "Tofu Integration"),
+                ("GIT_COMMITTER_EMAIL", "integration@tofu.local"),
+            ],
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned()
+    };
     let diff = cl_git(
         root,
         &[
@@ -100,7 +164,9 @@ pub(crate) fn record_working_input(
 
     let _lock = IndexLock::acquire(&index)?;
     let current_branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?;
-    if journal.exists()
+    if snapshot_journal.exists()
+        || policy_journal.exists()
+        || managed_adoption::pending(root)
         || current_branch.stdout_str().trim() != branch
         || cl_rev(root, &branch, env)? != head
         || !cl_operations_in_progress(root, env)?.is_empty()
@@ -110,7 +176,9 @@ pub(crate) fn record_working_input(
         ));
     }
     let before = read_index(&index, true)?;
-    let index_bytes = if before.is_empty() {
+    let index_bytes = if commit == head {
+        before.clone()
+    } else if before.is_empty() {
         let scratch = TempDirGuard::new("project-input-index-")?;
         let private = scratch.path().join("index");
         let private_path = private
@@ -138,9 +206,19 @@ pub(crate) fn record_working_input(
         prepared_index: encode_b64(&index_bytes),
         steps: Vec::new(),
         input_snapshot: true,
+        managed_admin: admin,
         delivery_ref: None,
         delivery_mode: DeliveryMode::WorkingTree,
     };
+    let journal = if record.managed_admin.is_empty() {
+        snapshot_journal
+    } else {
+        policy_journal
+    };
+    drop(managed_adoption::prepare_admin(
+        &index,
+        &record.managed_admin,
+    )?);
     before_publish()?;
     write_atomic(
         &journal,

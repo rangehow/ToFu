@@ -494,6 +494,7 @@ impl Server {
                     if !self.read_only_preview {
                         health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
+                        health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::password_session::HEALTH_FIELD] = json!(1);
                         health["ownerScopedAutomationExecution"] = json!(1);
                         health["ownerScopedDesktopPairing"] = json!(1);
@@ -579,12 +580,16 @@ impl Server {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
         use tofu_contracts::account_patch::{
-            AccountPatch, AdminUserKeyMint, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+            AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
+            ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
             ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
         };
         use tofu_contracts::password_session::{self, PasswordSessionMint};
         let account_proof_field = match operation.as_str() {
             ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
+            ADMIN_USER_CREATE if payload.contains_key(ADMIN_USER_CREATE_PROOF_FIELD) => {
+                Some(ADMIN_USER_CREATE_PROOF_FIELD)
+            }
             ADMIN_USER_KEY_MINT if payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) => {
                 Some(ADMIN_USER_KEY_MINT_PROOF_FIELD)
             }
@@ -611,6 +616,9 @@ impl Server {
             } else if proof_field == ADMIN_USER_KEY_MINT_PROOF_FIELD {
                 let mint: AdminUserKeyMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 mint.sqlite_proof_message(command_id)
+            } else if proof_field == ADMIN_USER_CREATE_PROOF_FIELD {
+                let create: AdminUserCreate = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
+                create.sqlite_proof_message(command_id)
             } else {
                 let mint: PasswordSessionMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 mint.sqlite_proof_message(command_id)
@@ -621,6 +629,7 @@ impl Server {
             Some(signed_body)
         } else {
             if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD)
+                || payload.contains_key(ADMIN_USER_CREATE_PROOF_FIELD)
                 || payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD)
                 || payload.contains_key(password_session::PROOF_FIELD)
             {
@@ -735,6 +744,8 @@ impl Server {
                 crate::ops::identity::tenant_user_key_mint(session, payload)?
             } else if account_proof_field == Some(password_session::PROOF_FIELD) {
                 crate::ops::identity::mint_password_session(session, payload)?
+            } else if account_proof_field == Some(ADMIN_USER_CREATE_PROOF_FIELD) {
+                crate::ops::identity::admin_create_user(session, payload)?
             } else {
                 (spec.handler)(session, payload)?
             };

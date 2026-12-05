@@ -25,7 +25,10 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
     );
-    use tofu_db::account_patch::{ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD, ADMIN_USER_PATCH_PROOF_FIELD};
+    use tofu_db::account_patch::{
+        ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+        ADMIN_USER_PATCH_PROOF_FIELD,
+    };
     {
         let dispatched = sidecar.authority.seen.lock().unwrap();
         assert!(!dispatched.iter().any(|(operation, _)| {
@@ -42,6 +45,14 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
         assert_eq!(issued[0]["user_id"], OWNER);
         assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
+        let account_creations: Vec<_> = dispatched.iter()
+            .filter(|(operation, _)| operation == ADMIN_USER_CREATE)
+            .map(|(_, payload)| payload).collect();
+        assert_eq!(account_creations.len(), 2);
+        assert!(account_creations.iter().all(|payload| {
+            payload[ADMIN_USER_CREATE_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)
+                && payload["actor"]["owner_user_id"] == OWNER
+        }));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -109,6 +120,18 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             .unwrap_err().code,
         "database_forbidden",
     );
+    let mut create = json!({
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-member","tenant_id":""},
+        "user_id":"fixture-forbidden-account","email":"fixture-forbidden-account@example.test",
+        "password_hash":"","display_name":"","role":"user","created_at":100,
+    });
+    let create_account = |payload: &Value, receipt| {
+        client.command(ADMIN_USER_CREATE, payload.as_object(), Some(receipt), None)
+    };
+    assert_eq!(create_account(&create, "admin-create:member").unwrap_err().code, "database_forbidden");
+    create["actor"]["owner_user_id"] = json!(OWNER + 1);
+    assert_eq!(create_account(&create, "admin-create:other-owner").unwrap_err().code, "database_forbidden");
+    assert!(sidecar.query_fixture("tenant.user.get", json!({"user_id":"fixture-forbidden-account"})).is_null());
 }
 
 #[cfg(target_os = "linux")]

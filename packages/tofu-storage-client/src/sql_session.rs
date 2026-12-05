@@ -120,6 +120,7 @@ impl SessionConnector for SqlConnector {
             admin_user_directory: false,
             admin_user_patch: false,
             admin_user_key_mint: false,
+            admin_user_create: false,
             password_session: false,
             desktop_pairing: false,
             desktop_device_waits: false,
@@ -212,6 +213,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.admin_user_key_mint = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
+        session.admin_user_create = self.backend == "sqlite"
+            && health[tofu_db::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
         session.password_session = self.backend == "sqlite"
             && health[tofu_db::password_session::HEALTH_FIELD] == 1;
         session.manual_compaction =
@@ -289,6 +292,7 @@ struct SqlSession {
     admin_user_directory: bool,
     admin_user_patch: bool,
     admin_user_key_mint: bool,
+    admin_user_create: bool,
     password_session: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
@@ -1098,7 +1102,8 @@ impl SessionTransport for SqlSession {
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
         use tofu_db::account_patch::{
-            AccountPatch, AdminUserKeyMint, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+            AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
+            ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
             ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
         };
         let account_patch = if operation == ADMIN_USER_PATCH {
@@ -1137,6 +1142,21 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
+        let admin_user_create = if operation == ADMIN_USER_CREATE && payload.contains_key("actor") {
+            if !self.admin_user_create {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator account creation is unavailable"));
+            }
+            let create: AdminUserCreate = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(value) => value,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator account creation request")),
+            };
+            if create.sqlite_actor_owner() != Some(self.owner) || command_id.is_none() {
+                return Ok(refusal("database_forbidden", "Administrator account creation escaped the configured owner"));
+            }
+            Some(create)
+        } else {
+            None
+        };
         use tofu_db::password_session::{self, PasswordSessionMint};
         let password_authentication = operation == password_session::AUTHENTICATION;
         let password_session_mint = if operation == "credential.create" && payload.contains_key("password_record_digest") {
@@ -1165,7 +1185,8 @@ impl SessionTransport for SqlSession {
                 return Ok(refusal("database_forbidden", "Password lookup escaped the configured owner"));
             }
         }
-        let account_command = account_patch.is_some() || admin_user_key_mint.is_some() || password_session_mint.is_some();
+        let account_command = account_patch.is_some() || admin_user_key_mint.is_some()
+            || password_session_mint.is_some() || admin_user_create.is_some();
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
@@ -2223,6 +2244,8 @@ impl SessionTransport for SqlSession {
                 Some((ADMIN_USER_PATCH_PROOF_FIELD, patch.sqlite_proof_message(receipt)))
             } else if let Some(mint) = admin_user_key_mint {
                 Some((ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt)))
+            } else if let Some(create) = admin_user_create {
+                Some((ADMIN_USER_CREATE_PROOF_FIELD, create.sqlite_proof_message(receipt)))
             } else {
                 password_session_mint.map(|mint| {
                     (password_session::PROOF_FIELD, mint.sqlite_proof_message(receipt))

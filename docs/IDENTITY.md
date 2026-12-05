@@ -24,6 +24,11 @@ password record and role. The Sidecar checks both and records the new
 credential and login time in one transaction. The plaintext session key
 appears only in the HTTP login response and cookie.
 
+SQLite's administrator account creation uses the same account allocator and
+unique email check as the existing identity transaction. The signed command
+ties the request to the authenticated administrator whose credential is
+checked again before the account is created.
+
 ### Exact owner normalization
 
 Problem: generic `int(value)` silently truncated fractional IDs and accepted

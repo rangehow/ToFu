@@ -1386,7 +1386,7 @@ fn run_create(
             updated_at_ms: now,
             committed_at_ms: now,
         })?;
-        crate::turn::append_settled(
+        crate::turn::append_settled_with_receipt_proof(
             database,
             tx,
             &crate::turn::AppendSettledRequest {

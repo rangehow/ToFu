@@ -1741,6 +1741,13 @@ impl SessionTransport for SqlSession {
                     tofu_db::live_guidance::managed_source(config, self.owner, conversation)
                 })
             });
+        let resume_plan_read = self.turn_event_owner_scope && operation == "turn.resume.plan.read"
+            && payload.len() == 5
+            && payload.get("user_id").and_then(Value::as_u64).is_some()
+            && payload.get("projection_revision").and_then(Value::as_i64).is_some_and(|revision| revision >= 0)
+            && ["conversation_id", "turn_id", "attempt_id"].into_iter().all(|field| {
+                payload.get(field).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+            });
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1802,7 +1809,8 @@ impl SessionTransport for SqlSession {
             || account_patch.is_some() || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
-            || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
+            || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
+            || resume_plan_read {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

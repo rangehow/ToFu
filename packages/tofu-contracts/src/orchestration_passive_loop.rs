@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::orchestration_parallel_control::start_context;
+use crate::orchestration_parallel_control::{fork_region, start_context, PassiveFork};
 use crate::orchestration_role_chain::first_edge_branch_event;
 
 pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
@@ -19,6 +19,7 @@ pub struct PassiveLoop<'a> {
     pub stop_id: &'a str,
     pub iterations: i64,
     pub branch: Option<PassiveBranch<'a>>,
+    pub exit_fork: Option<PassiveFork<'a>>,
     start: &'a Value,
     node_count: usize,
 }
@@ -44,7 +45,14 @@ impl PassiveLoop<'_> {
         middle: &[Value],
         finish: &Value,
     ) -> bool {
-        if final_text != start_context(input, self.start)
+        let context = start_context(input, self.start);
+        let matches_final = self
+            .exit_fork
+            .as_ref()
+            .map_or(final_text == context, |fork| {
+                fork.matches_context(context, final_text)
+            });
+        if !matches_final
             || flow_start["nodes"] != self.node_count
             || finish["status"] != "completed"
             || finish["agents_run"] != 0
@@ -76,6 +84,7 @@ impl PassiveLoop<'_> {
                     });
                     std::iter::once(start).chain(self.branch.as_ref().map(PassiveBranch::event))
                 })
+                .chain(self.exit_fork.as_ref().map(PassiveFork::event))
                 .eq(iterations.iter().cloned())
     }
 }
@@ -83,7 +92,7 @@ impl PassiveLoop<'_> {
 pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     let nodes = definition.get("nodes")?.as_array()?;
     let mut by_id = HashMap::new();
-    let (mut start, mut cycle, mut stop, mut branch) = (None, None, None, None);
+    let (mut start, mut cycle, mut stop, mut branch, mut fork) = (None, None, None, None, None);
     for node in nodes {
         let id = node["id"].as_str().filter(|id| !id.is_empty())?;
         if node["type"] != "control" || by_id.insert(id, node).is_some() {
@@ -94,6 +103,7 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
             "loop" if cycle.replace(id).is_none() => {}
             "stop" if stop.replace(id).is_none() => {}
             "barrier" => {}
+            "parallel" if fork.replace(id).is_none() => {}
             "branch"
                 if branch.replace(id).is_none()
                     && (node["params"]["classifier"].is_null()
@@ -151,8 +161,9 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         Some((id, path))
     };
     walk(start, &[cycle], false)?;
-    let (first_end, first_path) = walk(first, &[cycle, stop], true)?;
-    let (second_end, second_path) = walk(second, &[cycle, stop], true)?;
+    let exit_end = fork.unwrap_or(stop);
+    let (first_end, first_path) = walk(first, &[cycle, exit_end], true)?;
+    let (second_end, second_path) = walk(second, &[cycle, exit_end], true)?;
     let (body_id, exit_id, body_path) = match (first_end == cycle, second_end == cycle) {
         (true, false) => (*first, *second, first_path),
         (false, true) => (*second, *first, second_path),
@@ -179,7 +190,18 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     } else {
         None
     };
-    if visit.len() + 2 != nodes.len() {
+    let exit_fork = if let Some(fork) = fork {
+        let (proof, tail) = fork_region(&by_id, &forward, fork, stop)?;
+        if tail.iter().any(|id| !visit.insert(*id)) {
+            return None;
+        }
+        Some(proof)
+    } else {
+        None
+    };
+    visit.insert(cycle);
+    visit.insert(stop);
+    if visit.len() != nodes.len() {
         return None;
     }
     Some(PassiveLoop {
@@ -190,6 +212,7 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         stop_id: stop,
         iterations,
         branch,
+        exit_fork,
         start: by_id[start],
         node_count: nodes.len(),
     })

@@ -302,13 +302,22 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
 
 #[cfg(target_os = "linux")]
 fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
+    drop(AuthorityDatabase::initialize(&root.join("authority")).unwrap());
+    serve_native_authority_for_owner(root, owner, enable_search_projection)
+}
+
+#[cfg(target_os = "linux")]
+fn serve_native_authority_for_owner(
+    root: &Path,
+    owner: u64,
+    enable_search_projection: bool,
+) -> RunningServer {
     let binary = PathBuf::from(
         std::env::var_os("TOFUDB_CERTIFICATION_BIN")
             .expect("absolute path to a standalone tofu-db built with its default features"),
     );
     assert!(binary.is_absolute() && binary.is_file());
     let data = root.join("authority");
-    drop(AuthorityDatabase::initialize(&data).unwrap());
     let mut command = Command::new(binary);
     command
         .args(["serve", "--data-dir"])
@@ -345,8 +354,10 @@ fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_proje
     authority
 }
 
-fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_tofu-server")
+fn binary() -> PathBuf {
+    std::env::var_os("TOFU_SERVER_CERTIFICATION_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_tofu-server")))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -3015,12 +3026,10 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
         process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
         process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
     });
-    // Start the mock's request window once the API server can accept the DAG.
-    let model_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls = Arc::clone(&model_requests);
+    let (model_call, model_calls) = mpsc::channel();
+    let (model_stop, model_stopped) = mpsc::channel::<()>();
     let model = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        while model_stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
             let Ok((mut stream, _)) = provider.accept() else {
                 thread::sleep(Duration::from_millis(5));
                 continue;
@@ -3047,7 +3056,9 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
             stream.write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
             ).as_bytes()).unwrap();
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if model_call.send(()).is_err() {
+                break;
+            }
         }
     });
     let body = json!({"expectedDagRevision":0,"nodes":[
@@ -3062,9 +3073,13 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    for call in ["first worker", "dependent worker", "coordinator wake"] {
+        model_calls.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| panic!("missing {call} model call: {error}; HTTP {response}"));
+    }
+    drop(model_stop);
     model.join().unwrap();
-    assert_eq!(model_requests.load(std::sync::atomic::Ordering::SeqCst), 3,
-        "one request per worker and one coordinator wake; HTTP {response}");
+    assert_eq!(model_calls.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 
     for id in ["first", "second"] {
         let node = client.query("project.dispatch.get", json!({

@@ -1429,7 +1429,8 @@ impl SessionTransport for SqlSession {
         .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
         let conversation_attempt_timing_list = self.conversation_attempt_timing_list
             && operation == "turn.timing_trace.list"
-            && payload.get("include_request_counts") == Some(&Value::Bool(true))
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("include_request_counts").is_none_or(Value::is_boolean)
             && payload.keys().all(|key| matches!(
                 key.as_str(),
                 "conversation_id" | "user_id" | "limit" | "before_created_at" | "include_request_counts"

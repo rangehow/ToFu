@@ -1347,9 +1347,8 @@ fn exercise_public_resident_await_device(
     register("first-selector-bridge", "first-selector-node", "Straße-Workstation");
     register("second-selector-bridge", "second-selector-node", "Straße-Workstation");
     let now = now_unix_ms();
-    let without_observation = setup(
+    let without_observation = client.command(
         "record.put",
-        "selector-delivery-without-bridge-observation",
         json!({
             "namespace":"desktop.device_wait.v1","user_id":OWNER_ID,
             "device_wait_delivery":{
@@ -1357,8 +1356,10 @@ fn exercise_public_resident_await_device(
                 "credentialId":"first-selector-bridge","tenantLabel":"",
                 "connectionEpoch":1,"connectedAt":now,"observedAt":now,
             },
-        }),
-    );
+        }).as_object(),
+        Some("selector-delivery-without-bridge-observation"),
+        None,
+    ).unwrap();
     assert_eq!(without_observation["outcome"], "stale");
     assert_eq!(selector_wait(), unknown);
     std::thread::scope(|scope| {

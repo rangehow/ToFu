@@ -28,7 +28,7 @@ spec:
             - name: integrity-check
               image: {{ include "tofu.apiImage" . }}
               imagePullPolicy: {{ .Values.images.pullPolicy }}
-              command: ["tofu-sql-authority", "integrity-check", "--root", "/app"]
+              command: ["tofu-sql-authority", "pg-integrity-check", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]
               env:
 {{ include "tofu.commonEnv" (dict "root" . "role" "scheduler") | indent 16 }}
               securityContext:

@@ -53,6 +53,10 @@ use tofu_storage_client::{
     StorageV2Client,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "support/live_resource_placement.rs"]
+mod live_resource_placement_tests;
+
 #[path = "support/paired_workspace_selection.rs"]
 mod paired_workspace_selection_tests;
 

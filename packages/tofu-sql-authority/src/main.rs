@@ -11,6 +11,7 @@
 //! - `tofu-sql-authority backup [--root <project_root>] [--json]`
 //! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
+//! - `tofu-sql-authority pg-integrity-check --dsn-file <path> [--json]`
 //! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority cutover-check [--root <project_root>] [--json]`
@@ -25,6 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod connection_handoff;
+
+use connection_handoff::ConnectionHandoff;
 use serde_json::{json, Value};
 use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::error::StorageError;
@@ -41,6 +45,12 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 }
 
 #[derive(Debug, PartialEq)]
+enum PgMaintenanceAction {
+    Migrate,
+    IntegrityCheck,
+}
+
+#[derive(Debug, PartialEq)]
 enum Command {
     Serve {
         root: Option<PathBuf>,
@@ -50,7 +60,8 @@ enum Command {
         allow_schema_migration: bool,
     },
     Unported,
-    PgMigrate {
+    PgMaintenance {
+        action: PgMaintenanceAction,
         dsn: Option<String>,
         dsn_file: Option<PathBuf>,
         json_output: bool,
@@ -267,7 +278,7 @@ where
             }
             return Ok(Command::Unported);
         }
-        "pg-migrate" => {
+        operation @ ("pg-migrate" | "pg-integrity-check") => {
             let mut dsn = None;
             let mut dsn_file = None;
             let mut json_output = false;
@@ -285,9 +296,14 @@ where
                 }
             }
             if dsn.is_none() && dsn_file.is_none() {
-                return Err("pg-migrate requires --dsn or --dsn-file".into());
+                return Err(format!("{operation} requires --dsn or --dsn-file"));
             }
-            return Ok(Command::PgMigrate { dsn, dsn_file, json_output });
+            let action = if operation == "pg-migrate" {
+                PgMaintenanceAction::Migrate
+            } else {
+                PgMaintenanceAction::IntegrityCheck
+            };
+            return Ok(Command::PgMaintenance { action, dsn, dsn_file, json_output });
         }
         "init-sqlite" => {
             let mut db = None;
@@ -860,7 +876,7 @@ where
                 || other == "--allow-schema-migration" => {}
         other => {
             return Err(format!(
-                "unknown command {other:?}; expected serve, unported, pg-migrate, resolve-sqlite-authority, \
+                "unknown command {other:?}; expected serve, unported, pg-migrate, pg-integrity-check, resolve-sqlite-authority, \
                  sqlite-cutover, status, preflight, backup, baseline, integrity-check, restore, \
                  retire-fastpath, cutover-check, handoff, integration-status, inspect, or deep-clean"
             ));
@@ -911,6 +927,8 @@ struct Environment {
     token: String,
     parent_pid: Option<i32>,
     backend: String,
+    handoff: Option<ConnectionHandoff>,
+    read_only_preview: bool,
 }
 
 fn resolve_requested_root(cli_root: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -935,6 +953,10 @@ fn environment(
     has_explicit_dsn: bool,
 ) -> Result<Environment, String> {
     let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
+    let distributed = std::env::var("TOFU_DEPLOYMENT_MODE")
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("distributed");
     let env_backend = std::env::var("TOFU_STORAGE_TEST_BACKEND").unwrap_or_default().trim().to_lowercase();
     let backend = if let Some(b) = cli_backend {
         b
@@ -946,23 +968,50 @@ fn environment(
             return Err("TOFU_STORAGE_TEST_BACKEND must be sqlite or postgres".into());
         }
         env_backend
-    } else if has_explicit_dsn
-        || std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed")
-    {
+    } else if has_explicit_dsn || distributed {
         "postgres".to_owned()
     } else {
         "sqlite".to_owned()
     };
-    if !std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default().trim().is_empty() {
-        return Err("connection-file mode is not ported to the Rust SQL authority".into());
-    }
     if backend == "sqlite" {
         let _ = tofu_sql_authority::native_checkpoint::NativeCheckpointConfiguration::from_environment()?;
     }
-    let token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
-    if token.len() < 32 {
-        return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
-    }
+    let preview_mode = std::env::var("TOFU_DISTRIBUTED_PREVIEW_MODE").unwrap_or_default();
+    let read_only_preview = match preview_mode.trim().to_ascii_lowercase().as_str() {
+        "" if !distributed => false,
+        "read-only" => true,
+        _ => return Err("Distributed preview requires TOFU_DISTRIBUTED_PREVIEW_MODE=read-only".into()),
+    };
+    let parent_pid = match std::env::var("TOFU_STORAGE_PARENT_PID").unwrap_or_default().trim() {
+        "" => None,
+        raw => match raw.parse::<i32>() {
+            Ok(pid) if pid > 1 => Some(pid),
+            _ => return Err("invalid TOFU_STORAGE_PARENT_PID".into()),
+        },
+    };
+    let configured_token = std::env::var("TOFU_STORAGE_TOKEN").unwrap_or_default();
+    let connection_file = std::env::var("TOFU_STORAGE_CONNECTION_FILE").unwrap_or_default();
+    let connection_file = connection_file.trim();
+    let (handoff, token) = if connection_file.is_empty() {
+        if configured_token.len() < 32 {
+            return Err("TOFU_STORAGE_TOKEN is missing or too short".into());
+        }
+        (None, configured_token)
+    } else {
+        if parent_pid.is_some() || !configured_token.is_empty() {
+            return Err("Storage connection-file mode cannot use a supervisor PID or an injected token".into());
+        }
+        let owner = std::env::var("TOFUDB_OWNER_ID").unwrap_or_default();
+        let owner_id = match owner.trim() {
+            "" => 1,
+            raw => raw.parse::<u64>().ok().filter(|id| *id > 0)
+                .ok_or("TOFUDB_OWNER_ID must be a positive integer")?,
+        };
+        let handoff = ConnectionHandoff::acquire(std::path::Path::new(connection_file), owner_id)
+            .map_err(|error| format!("Storage connection file: {error}"))?;
+        let token = handoff.token().to_owned();
+        (Some(handoff), token)
+    };
     let env_root = std::env::var("TOFU_STORAGE_PROJECT_ROOT").unwrap_or_default();
     let env_root = env_root.trim();
     let requested_root = if !env_root.is_empty() {
@@ -980,14 +1029,7 @@ fn environment(
     let data_dir = project_root.join("data");
     std::fs::create_dir_all(&data_dir).map_err(|error| format!("data dir: {error}"))?;
     std::fs::create_dir_all(project_root.join("logs")).map_err(|error| format!("logs dir: {error}"))?;
-    let parent_pid = match std::env::var("TOFU_STORAGE_PARENT_PID").unwrap_or_default().trim() {
-        "" => None,
-        raw => match raw.parse::<i32>() {
-            Ok(pid) if pid > 1 => Some(pid),
-            _ => return Err("invalid TOFU_STORAGE_PARENT_PID".into()),
-        },
-    };
-    Ok(Environment { data_dir, token, parent_pid, backend })
+    Ok(Environment { data_dir, token, parent_pid, backend, handoff, read_only_preview })
 }
 
 fn watch_parent(parent_pid: i32) {
@@ -1025,7 +1067,7 @@ fn serve(
     cli_dsn_file: Option<PathBuf>,
     allow_schema_migration: bool,
 ) -> i32 {
-    let environment = match environment(cli_root, cli_backend, cli_dsn.is_some() || cli_dsn_file.is_some()) {
+    let mut environment = match environment(cli_root, cli_backend, cli_dsn.is_some() || cli_dsn_file.is_some()) {
         Ok(environment) => environment,
         Err(diagnostic) => {
             startup_error("database_unavailable", &diagnostic);
@@ -1058,6 +1100,10 @@ fn serve(
                 return 2;
             }
         };
+        if environment.read_only_preview && pg_config.allow_schema_migration {
+            startup_error("database_unavailable", "Read-only preview requires PostgreSQL schema migration before startup");
+            return 2;
+        }
         let pg_backend = match PgBackend::start(pg_config) {
             Ok(b) => Arc::new(b),
             Err(error) => {
@@ -1066,7 +1112,7 @@ fn serve(
             }
         };
         lease.publish_storage_locator(pg_backend.diagnostic_locator());
-        let server = Server::new_postgres(Arc::clone(&pg_backend), environment.token, false);
+        let server = Server::new_postgres(Arc::clone(&pg_backend), environment.token, environment.read_only_preview);
         (server, BackendClose::Postgres(pg_backend), "postgres")
     } else {
         let config = match Config::from_environment(environment.data_dir.clone()) {
@@ -1084,7 +1130,7 @@ fn serve(
             }
         };
         lease.publish_storage_locator(backend.diagnostic_locator());
-        let server = Server::new(Arc::clone(&backend), environment.token, false);
+        let server = Server::new(Arc::clone(&backend), environment.token, environment.read_only_preview);
         (server, BackendClose::Sqlite(backend), "sqlite")
     };
 
@@ -1112,20 +1158,31 @@ fn serve(
         .name("storage-accept".into())
         .spawn(move || accept_server.serve(listener))
         .expect("accept thread");
-    let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{ready}");
-    let _ = stdout.flush();
-    while !STOP.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let publication = environment.handoff.as_mut().map(|handoff| handoff.publish(port, ready_backend)).transpose();
+    let exit_code = match publication {
+        Err(error) => {
+            startup_error("database_unavailable", &format!("Storage connection publication failed: {error}"));
+            2
+        }
+        Ok(_) => {
+            let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{ready}");
+            let _ = stdout.flush();
+            while !STOP.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            0
+        }
+    };
     server.stop();
     match backend_close {
         BackendClose::Sqlite(b) => b.close(),
         BackendClose::Postgres(b) => b.close(),
     }
+    drop(environment.handoff);
     lease.release();
-    0
+    exit_code
 }
 
 fn load_cli_dsn(dsn: Option<String>, dsn_file: Option<PathBuf>) -> Result<String, StorageError> {
@@ -1221,10 +1278,12 @@ fn main() {
             }
             0
         }
-        Command::PgMigrate { dsn, dsn_file, json_output } => {
-            let outcome = load_cli_dsn(dsn, dsn_file)
-                .and_then(|d| pg_backend::migrate_external_postgres(&d))
-                .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version}));
+        Command::PgMaintenance { action, dsn, dsn_file, json_output } => {
+            let outcome = load_cli_dsn(dsn, dsn_file).and_then(|dsn| match action {
+                PgMaintenanceAction::Migrate => pg_backend::migrate_external_postgres(&dsn)
+                    .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version})),
+                PgMaintenanceAction::IntegrityCheck => pg_backend::inspect_external_postgres_integrity(&dsn),
+            });
             emit_maintenance_result(outcome, json_output)
         }
         Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
@@ -1442,10 +1501,20 @@ mod tests {
         );
         assert_eq!(
             parse_args(["pg-migrate", "--dsn", "postgresql://127.0.0.1/tofu", "--json"]),
-            Ok(Command::PgMigrate {
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::Migrate,
                 dsn: Some("postgresql://127.0.0.1/tofu".into()),
                 dsn_file: None,
                 json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["pg-integrity-check", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]),
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::IntegrityCheck,
+                dsn: None,
+                dsn_file: Some(PathBuf::from("/run/secrets/tofu/postgres-dsn")),
+                json_output: false,
             })
         );
         assert_eq!(

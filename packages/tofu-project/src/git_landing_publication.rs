@@ -12,6 +12,9 @@ use tofu_contracts::assignment_publication::DeliveryMode;
 #[path = "git_landing_publication/assignment.rs"]
 mod assignment;
 pub use assignment::{deliver_assignment_delta, AssignmentDelta};
+#[path = "git_landing_publication/input_snapshot.rs"]
+mod input_snapshot;
+pub(crate) use input_snapshot::record_working_input;
 
 const PENDING: &str = "tofu-landing-pending.json";
 
@@ -103,6 +106,8 @@ struct PendingLanding {
     index_after: String,
     prepared_index: String,
     steps: Vec<Value>,
+    #[serde(default)]
+    input_snapshot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_ref: Option<String>,
     #[serde(default, skip_serializing_if = "DeliveryMode::is_working_tree")]
@@ -277,7 +282,7 @@ fn finish(
         return Ok(conflicts(Vec::new()));
     }
     let head = cl_rev(root, &record.branch_ref, env)?;
-    let index_hash = hash(&read(index)?);
+    let index_hash = hash(&read_index(index, record.input_snapshot)?);
     if (record.delivery_ref.is_some() && head != record.head)
         || (head != record.head && head != record.commit)
         || (index_hash != record.index_before && index_hash != record.index_after)
@@ -360,10 +365,11 @@ fn finish(
         sync(parent)?;
     }
     if let Some(bytes) = prepared_index {
-        let mode = fs::metadata(index)
-            .map_err(|error| landing_err(error.to_string()))?
-            .permissions()
-            .mode();
+        let mode = match fs::metadata(index) {
+            Ok(metadata) => metadata.permissions().mode(),
+            Err(error) if record.input_snapshot && error.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(error) => return Err(landing_err(error.to_string())),
+        };
         write_atomic(index, &bytes, mode)?;
     }
     if let Some(reference) = &record.delivery_ref {
@@ -375,7 +381,7 @@ fn finish(
                 "update-ref",
                 "--no-deref",
                 "-m",
-                "tofu land",
+                if record.input_snapshot { "tofu record project input" } else { "tofu land" },
                 &record.branch_ref,
                 &record.commit,
                 &record.head,
@@ -405,6 +411,14 @@ fn finish(
         json!({"status": "landed", "commit": record.commit,
         "previous_head": record.head, "source": record.source, "carried_paths": carried}),
     )
+}
+
+fn read_index(index: &Path, allow_missing: bool) -> ProjectResult<Vec<u8>> {
+    match fs::read(index) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(landing_err(format!("reading {}: {error}", index.display()))),
+    }
 }
 
 fn verify_generated_tree(
@@ -960,6 +974,7 @@ fn publish(
         index_after: hash(&index_bytes),
         prepared_index: encode_b64(&index_bytes),
         steps,
+        input_snapshot: false,
         delivery_ref: None,
         delivery_mode: DeliveryMode::WorkingTree,
     };
@@ -996,6 +1011,55 @@ mod tests {
             .stdout_str()
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn managed_input_recovery_advances_the_same_commit_after_index_installation() {
+        let directory = fixture();
+        let root = directory.path();
+        let env = HashMap::new();
+        let (top, index) = checkout(root, &env).unwrap();
+        let head = cl_rev(root, "HEAD", &env).unwrap();
+        fs::write(root.join("one.txt"), b"current managed input\n").unwrap();
+        let snapshot = crate::git_lanes_engine::capture_managed_input(&top, &env).unwrap();
+        let tree = snapshot["tree"].as_str().unwrap();
+        let commit = git(root, &["commit-tree", tree, "-p", &head, "-m", "fixture input"])
+            .trim().to_owned();
+        let scratch = TempDirGuard::new("fixture-input-index-").unwrap();
+        let temporary = scratch.path().join("index");
+        cl_git(
+            root,
+            &["read-tree", tree],
+            &env,
+            &[("GIT_INDEX_FILE", temporary.to_str().unwrap())],
+            None,
+            true,
+        ).unwrap();
+        let before = read(&index).unwrap();
+        let after = read(&temporary).unwrap();
+        let record = PendingLanding {
+            branch_ref: "refs/heads/main".into(),
+            head: head.clone(),
+            commit: commit.clone(),
+            source: commit.clone(),
+            index_before: hash(&before),
+            index_after: hash(&after),
+            prepared_index: encode_b64(&after),
+            steps: Vec::new(),
+            input_snapshot: true,
+            delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
+        };
+        let journal = pending_path(&index);
+        write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();
+        write_atomic(&index, &after, 0o600).unwrap();
+
+        assert_eq!(cl_rev(root, "HEAD", &env).unwrap(), head);
+        assert_eq!(record_working_input(root, &env, || Ok(())).unwrap(), commit);
+        assert_eq!(cl_rev(root, "HEAD", &env).unwrap(), commit);
+        assert_eq!(fs::read(root.join("one.txt")).unwrap(), b"current managed input\n");
+        assert_eq!(read(&index).unwrap(), after);
+        assert!(!journal.exists());
     }
 
     #[test]
@@ -1490,6 +1554,7 @@ mod tests {
             index_after: hash(&index_bytes),
             prepared_index: encode_b64(&index_bytes),
             steps,
+            input_snapshot: false,
             delivery_ref: None,
             delivery_mode: DeliveryMode::WorkingTree,
         };

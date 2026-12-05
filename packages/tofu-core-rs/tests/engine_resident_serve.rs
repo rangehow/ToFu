@@ -2751,12 +2751,12 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     );
 
     for (suffix, enabled, expected) in [("disabled", false, "active"), ("enabled", true, "cancelled")] {
+        let mut config = json!({"model":"gpt-4.1", "schedulerEnabled":enabled});
+        if !enabled {
+            config["tools"] = json!([tofu_contracts::timer_management::specification()]);
+        }
         let (turn, _, _) = enqueue_turn(
-            &client, "timer-manage", "Check the timer management tool.",
-            json!({
-                "model":"gpt-4.1", "schedulerEnabled":enabled,
-                "tools":[tofu_contracts::timer_management::specification()],
-            }), suffix,
+            &client, "timer-manage", "Check the timer management tool.", config, suffix,
         );
         wait_until("timer management Turn settlement", || {
             let row = read_turn_record(&client, OWNER_ID, "timer-manage", &turn).ok()?;

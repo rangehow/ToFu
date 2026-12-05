@@ -8,7 +8,7 @@ use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::types::ProviderOutcome;
 
 struct PaidHeadlessProvider {
-    provider: NativeStreamingProvider,
+    provider: Arc<dyn ProviderPort>,
     admit: Arc<PaidHeadlessAdmitter>,
     route: PaidHeadlessRoute,
     task_id: String,
@@ -102,7 +102,7 @@ impl NativeEnginePortsFactory {
             {
                 return Err(unavailable());
             }
-            let provider = self.provider_with_owner_route(&routed, None, true)?;
+            let provider = self.provider(&routed)?;
             Arc::new(PaidHeadlessProvider { provider, admit: Arc::clone(admit), route: price, task_id: id.clone() })
         } else {
             self.provider(&routed)?

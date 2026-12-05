@@ -614,7 +614,8 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             circuit_breaker: None,
         };
         let mut wallet_entries = 0;
-        let (_, evidence) = provider.stream_authorized_metered_chat(
+        let port: &dyn ProviderPort = &provider;
+        let (_, evidence) = port.stream_authorized_metered_chat(
             &request(),
             &mut |_| {},
             &CancelToken::new(),
@@ -629,7 +630,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
         assert_eq!(evidence.entered_transport, entered, "{case}");
         assert_eq!(evidence.usage, expected, "{case}");
         let attempts = provider.transport.attempts.load(Ordering::SeqCst);
-        let (refused, evidence) = provider.stream_authorized_metered_chat(
+        let (refused, evidence) = port.stream_authorized_metered_chat(
             &request(), &mut |_| {}, &CancelToken::new(), 16,
             &mut || Err("wallet refused".into()),
         );

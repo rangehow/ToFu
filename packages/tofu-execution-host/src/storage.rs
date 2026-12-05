@@ -42,7 +42,6 @@ use crate::ops::StartRequest;
 
 mod headless;
 
-type NativeStreamingProvider = ResilientStreamingProvider<Arc<HttpStreamingTransport>>;
 pub type HeadlessRoundSettlement = Box<dyn FnOnce(Value) -> Result<(), String> + Send>;
 pub type PaidHeadlessAdmitter = dyn Fn(&PaidHeadlessRoute, &str) -> Result<HeadlessRoundSettlement, String> + Send + Sync;
 
@@ -192,7 +191,6 @@ impl NativeEnginePortsFactory {
             })
         });
         self.provider_with_owner_route(task, owner_route.or(dispatch_route.as_ref()), true)
-            .map(|provider| Arc::new(provider) as Arc<_>)
     }
 
     /// Resolve an authenticated domain's model round through the shared provider.
@@ -227,7 +225,7 @@ impl NativeEnginePortsFactory {
             &task,
             self.config.storage_client.is_some().then_some(&selection),
             false,
-        ).map(|provider| Arc::new(provider) as Arc<_>)
+        )
     }
 
     fn provider_with_owner_route(
@@ -235,7 +233,7 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
         advertise_resource_tools: bool,
-    ) -> Result<NativeStreamingProvider, HostError> {
+    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let provider = task
             .context
             .get("provider")
@@ -396,7 +394,7 @@ impl NativeEnginePortsFactory {
                 .map(|(name, schema)| json!({"type":"function","function":{"name":name,"parameters":schema}}))
                 .collect());
         }
-        Ok(ResilientStreamingProvider {
+        Ok(Arc::new(ResilientStreamingProvider {
             routes,
             transport,
             retry: RetryBackoffConfig::default(),
@@ -408,7 +406,7 @@ impl NativeEnginePortsFactory {
             trace_id: format!("native-{}", task.identity.attempt_id),
             sleep_fn: None,
             circuit_breaker: None,
-        })
+        }))
     }
 
     fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {

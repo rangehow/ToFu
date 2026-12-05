@@ -2018,13 +2018,7 @@ impl ProviderReport {
     }
 }
 
-/// Evidence for one physical metered request. Entering transport means
-/// ambiguous failures may have spent funds even when usage is unavailable.
-#[derive(Default)]
-pub struct MeteredChatEvidence {
-    pub entered_transport: bool,
-    pub usage: Option<Value>,
-}
+pub use super::ports::MeteredChatEvidence;
 
 struct MeteredChatDispatch<'evidence, 'authorize> {
     evidence: &'evidence mut MeteredChatEvidence,
@@ -2378,5 +2372,16 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
         cancel: &CancelToken,
     ) -> ProviderOutcome {
         self.stream_with_stats(request, on_item, cancel).0
+    }
+
+    fn stream_authorized_metered_chat(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+        authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        Self::stream_authorized_metered_chat(self, request, on_item, cancel, output_cap, authorize)
     }
 }

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Generate Rust HTTP types and the endpoint index from Tofu's OpenAPI contract"
+description = "Rust/TypeScript contract generators for Tofu machine-readable contracts"
 publish = false
 
 # Standalone like tofu-contracts: joining the root workspace would change the

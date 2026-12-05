@@ -1,5 +1,5 @@
 {
-  "$comment": "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.",
+  "$comment": "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by tofu-xtask contracts (packages/tofu-xtask); checked against production route assembly and handler metadata by scripts/gen_api_endpoint_index.py. DO NOT EDIT.",
   "contract": "tofu.api-endpoint-index/v1",
   "apiMajor": 4,
   "scope": "first-party; optional plugin routes are owned by their packages",
@@ -7970,6 +7970,24 @@
       "documented": true,
       "owner": "routes/api_v1/paper_builds.py",
       "handler": "update_paper_build_viewer"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/paper/builds/tasks/<task_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read one paper preview build task",
+      "tags": [
+        "paper"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/paper_builds.py",
+      "handler": "paper_task_status"
     },
     {
       "method": "POST",

@@ -25,10 +25,9 @@ tooling. It is an evidence record, not a production-readiness claim.
 
 - `packages/tofu-harness-py/` — PyO3 Python SDK wheel with no remaining
   consumer; its build instructions required the deleted Python tree.
-- `packages/tofu-xtask/` — the Rust/Python/TypeScript contract generator. Its
-  Python emit paths and Python-source parsers made `make contracts` fail and
-  would recreate `.py` files. Generated Rust and client artifacts remain
-  checked in and compile; a Rust/TypeScript-only generator is follow-up work.
+- `packages/tofu-xtask/` — the restored Rust/TypeScript contract generator.
+  `make contracts` renders the API/event Rust artifacts, the endpoint index and
+  the golden wire fixtures without any Python emit path.
 - `clients/python/` — the Python API client facade.
 - `scripts/release_harness_db.sh` — standalone harness release dry-run whose
   steps shell out to Python and build the PyO3 wheel.
@@ -141,9 +140,11 @@ Verified live on 2026-12-04:
   47,590 test functions were deleted. Rust behavioral suites cover the owners
   they exercised, but no coverage ledger yet maps each retired test to a Rust
   replacement or an explicit retirement decision.
-- Generated contract artifacts are checked in without a generator. Contract
-  changes require hand-updating those artifacts until a Rust/TypeScript
-  generator replaces `tofu-xtask`.
+- Contract generation is restored as a Rust/TypeScript-only `tofu-xtask`:
+  `make contracts` regenerates `generated_api_v1.rs`, the endpoint index,
+  `generated_events_v1.rs`, the event TypeScript contract and the 87 golden
+  wire fixtures; `make contracts-check` is the stale-output gate. Python
+  emitters and Python-owner checks remain retired.
 - End-to-end service startup was not re-verified after the deletion; the owner
   deferred service availability for this migration.
 - At the retirement checkpoint, the legacy installer still invoked removed

@@ -1790,16 +1790,18 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let projection = projection_map(session, &parent)?;
         let images = get(&projection, "images");
         let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
+        let videos = get(&projection, "videos");
+        let retained_videos = tofu_contracts::video_attachments::valid_retained_videos(videos);
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
             || !get(&projection, "content").as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(get(&projection, "convRefs"))
                     || get(&projection, "attachments").as_array().is_some_and(|entries| !entries.is_empty())
-                    || retained_images
+                    || retained_images || retained_videos
             })
-            || ["videos", "pdfTexts"].iter()
-                .any(|key| truthy(get(&projection, key)))
+            || truthy(get(&projection, "pdfTexts"))
             || (truthy(images) && (operation != "regenerate" || !retained_images))
+            || (truthy(videos) && (operation != "regenerate" || !retained_videos))
             || (truthy(get(&projection, "attachments"))
                 && (operation != "regenerate"
                     || !tofu_contracts::document_attachments::valid_retained_documents(get(&projection, "attachments"))))

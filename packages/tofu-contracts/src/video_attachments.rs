@@ -17,6 +17,12 @@ pub fn submitted_video_ids(videos: &Value) -> Result<Vec<&str>, &'static str> {
         }).collect()
 }
 
+pub fn valid_retained_videos(videos: &Value) -> bool {
+    videos.as_array().is_some_and(|entries| {
+        !entries.is_empty() && entries.iter().all(|entry| VideoReference::from_projection(entry).is_some())
+    })
+}
+
 /// Check the stored container before any provider receives its bytes.
 pub fn sniff_video_container(head: &[u8]) -> Option<&'static str> {
     if head.len() >= 12 {

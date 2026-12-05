@@ -46,6 +46,8 @@ mod manual_compaction_sql;
 mod orchestration_control;
 #[path = "support/automation_reads.rs"]
 mod automation_reads;
+#[path = "support/project_lead_deliverables.rs"]
+mod project_lead_deliverables;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/router_reads.rs"]
@@ -86,6 +88,8 @@ mod response_document_publish;
 mod response_surfaces;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
+#[path = "support/artifact_pptx_preview.rs"]
+mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]

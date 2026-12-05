@@ -12,6 +12,11 @@ pub(crate) fn record_working_input(
     let (top, index) = checkout(start, env)?;
     let root = Path::new(&top);
     let journal = pending_path(&index);
+    if managed_adoption::pending(root) {
+        return Err(ProjectError::workspace_busy(
+            "Managed adoption recovery is pending",
+        ));
+    }
     if journal.exists() {
         let _lock = IndexLock::acquire(&index)?;
         if journal.exists() {
@@ -101,6 +106,7 @@ pub(crate) fn record_working_input(
     let _lock = IndexLock::acquire(&index)?;
     let current_branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?;
     if journal.exists()
+        || managed_adoption::pending(root)
         || current_branch.stdout_str().trim() != branch
         || cl_rev(root, &branch, env)? != head
         || !cl_operations_in_progress(root, env)?.is_empty()
@@ -138,6 +144,7 @@ pub(crate) fn record_working_input(
         prepared_index: encode_b64(&index_bytes),
         steps: Vec::new(),
         input_snapshot: true,
+        managed_admin: Vec::new(),
         delivery_ref: None,
         delivery_mode: DeliveryMode::WorkingTree,
     };

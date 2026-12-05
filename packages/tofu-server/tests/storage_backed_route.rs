@@ -84,6 +84,8 @@ mod slides_template_import;
 mod slides_page_elements;
 #[path = "support/slides_editor_html.rs"]
 mod slides_editor_html;
+#[path = "support/slides_editor_patch.rs"]
+mod slides_editor_patch;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]

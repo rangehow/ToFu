@@ -73,7 +73,10 @@ pub fn deliver_assignment_delta(
         return Err(landing_err("invalid worktree delivery revisions"));
     }
     let record_path = pending_path(&index);
-    if record_path.exists() || delivery_ref(root, &reference, env)?.is_some() {
+    if record_path.exists()
+        || managed_adoption::pending(root)
+        || delivery_ref(root, &reference, env)?.is_some()
+    {
         let _lock = IndexLock::acquire(&index)?;
         if let Some(receipt) = previous_delivery(
             &top,
@@ -305,6 +308,7 @@ pub fn deliver_assignment_delta(
             .unwrap_or_default(),
         steps: steps.clone(),
         input_snapshot: false,
+        managed_admin: Vec::new(),
         delivery_ref: Some(reference),
         delivery_mode: mode,
     };
@@ -438,6 +442,11 @@ fn previous_delivery(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Option<Value>> {
     let root = Path::new(top);
+    if managed_adoption::pending(root) {
+        return Err(ProjectError::workspace_busy(
+            "Managed adoption recovery is pending",
+        ));
+    }
     let existing = if record_path.exists() {
         let record: PendingLanding = serde_json::from_slice(&read(record_path)?)
             .map_err(|error| landing_err(format!("invalid landing recovery record: {error}")))?;

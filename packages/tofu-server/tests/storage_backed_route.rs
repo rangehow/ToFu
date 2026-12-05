@@ -120,6 +120,9 @@ mod scheduler_creator_view;
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
+#[cfg(target_os = "linux")]
+#[path = "support/project_shared_files.rs"]
+mod project_shared_files;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
 #[path = "support/research_protocol_draft.rs"]

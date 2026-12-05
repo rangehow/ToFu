@@ -7957,13 +7957,16 @@ restore credit whose charge could still be outstanding.
 An exact occurrence replay keeps its original command, deadline and debit.
 
 Problem: filenames/model labels cannot prove shared knowledge. Decision:
-`shared_files.py` and `project_shared_files_v1.schema.json` index only declared
+`project_shared_files_v1.schema.json` defines the native shared-files index of declared
 relative file/purpose/source/revision/digest metadata. Adoption requires exact
 canonical delivery and matching immutable delivered-tree bytes; candidate is not
 adopted. No scanner, transcript/vector index or prompt injection is added.
 Content is exact-version, on-demand `untrusted_data`, never permission; consult
 gets no file tools. Changed/missing/unsafe/unavailable/oversized observations stay
-separate. Refresh keeps the old pin and may record a human-authorized replacement,
+separate. The Rust GET and HEAD list reads one owner-scoped record, validates the
+cursor against its revision, and rechecks each returned source before probing
+under the registered directory identity. It returns only entry metadata and
+observed digests. Refresh keeps the old pin and may record a human-authorized replacement,
 never substitutes bytes or writes a file. Alternative rejected: automatic
 scan/adoption grows idle work and confuses evidence with authority.
 

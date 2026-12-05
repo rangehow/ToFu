@@ -266,6 +266,26 @@ fn verify_retained_deadline(
     std::fs::remove_file(&state).unwrap();
     let mut resident = start_resident(root, address, &state, &log);
     wait_for_resident_ready(&mut resident, &state, &log);
+    let witness = "Check that the Coordinator can take my next request after restarting.";
+    let next_model_call = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == witness
+        }), "{request}");
+        send(&mut wire, json!({"content":"The Coordinator is ready.\n[END_TURN: done]"}), "stop");
+        provider
+    });
+    let submitted = json_response(&request_with_body(
+        api.address, "POST", &format!("/api/v4/conversations/{CONVERSATION}/turns"), None,
+        &json!({"commandId":"retained-deadline-restart-witness", "message":witness,
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
+    ), 200);
+    let following_attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    wait_for_resident_attempt(client, following_attempt, &mut resident, &log);
+    let provider = next_model_call.join().unwrap();
     assert_eq!(read()["value"]["commitments"][0]["wake"], settled);
     assert_eq!(task(&native_id), completed);
     let schedules = json!({"user_id":1,"limit":0});

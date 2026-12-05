@@ -2981,7 +2981,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if !staged_file_grant && !staged_consultation && !staged_automation_agent {
         let tenant = payload.get("principal").and_then(|principal| principal["tenantId"].as_str())
             .filter(|id| !id.is_empty()).map(str::to_owned);
-        tools = tools.with_working_file_sources(tenant, claim.clone());
+        tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
     }
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);

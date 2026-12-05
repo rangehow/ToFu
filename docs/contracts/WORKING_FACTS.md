@@ -195,6 +195,12 @@ checks the sealed root identity before reading. Historical tool quotes use the
 exact sealed descriptor from the same aggregate. The resident witness issuers
 own admission of new file and tool observations.
 
+Resident conversation tools capture local file prefixes and complete UTF-8
+digests together from the authorized descriptor. The native tool result stages
+only metadata until its exact completion event commits. A file proposal then
+checks the full version and the requested quote on the same physical root and
+seals the selected quote with the aggregate write.
+
 The witness bank uses the existing launch-probed tool-receipt capacity, retains
 metadata only, and is released by the task's terminal heavy-state owner. Overflow
 requires reacquisition; it never evicts durable facts. Each fresh query hashes a

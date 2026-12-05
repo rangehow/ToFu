@@ -2279,6 +2279,7 @@ dependencies = [
  "tofu-core-utils",
  "tofu-db",
  "tofu-knowledge-studio",
+ "tofu-memory",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-process-identity",
@@ -2406,6 +2407,21 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "tofu-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]

@@ -50,6 +50,8 @@ mod web_evidence;
 mod web_records;
 #[cfg(unix)]
 mod working_fact_files;
+#[cfg(unix)]
+mod working_facts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -615,9 +617,13 @@ impl ProductionToolPort {
     pub(super) fn with_working_file_sources(
         mut self,
         tenant: Option<String>,
+        turn: &str,
+        attempt: &str,
         claim: super::storage_v2::WorkerClaim,
     ) -> Self {
-        self.working_files = Some(working_fact_files::TaskSources::new(tenant, claim));
+        self.working_files = Some(working_fact_files::TaskSources::new(
+            tenant, turn.to_owned(), attempt.to_owned(), claim,
+        ));
         self
     }
 
@@ -907,6 +913,17 @@ impl ProductionToolPort {
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),
+                #[cfg(unix)]
+                "read_working_facts" | "record_working_fact" => {
+                    let Some(scope) = &self.working_files else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Working facts require a live owned conversation attempt".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| {
+                        working_facts::execute(ctx, scope, &call.name, &args, cancel)
+                    })
+                }
                 "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_create_memory(ctx, &args, cancel)
                 }),

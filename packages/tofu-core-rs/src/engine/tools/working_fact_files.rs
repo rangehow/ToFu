@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -27,18 +27,32 @@ pub(super) struct TaskSources {
     pub(super) tenant: Option<String>,
     pub(super) files: FileSources,
     claim: crate::engine::storage_v2::WorkerClaim,
+    turn: String,
+    attempt: String,
 }
 
 impl TaskSources {
     pub(super) fn new(
         tenant: Option<String>,
+        turn: String,
+        attempt: String,
         claim: crate::engine::storage_v2::WorkerClaim,
     ) -> Self {
         Self {
             tenant,
             files: FileSources::new(),
             claim,
+            turn,
+            attempt,
         }
+    }
+
+    pub(super) fn admission(&self) -> Value {
+        json!({
+            "turn_id": self.turn,
+            "attempt_id": self.attempt,
+            "worker_claim": self.claim.to_json(),
+        })
     }
 
     pub(super) fn is_live(
@@ -110,13 +124,15 @@ impl FileWitness {
 }
 
 struct Pending {
+    round: u32,
+    call: String,
     output_digest: [u8; 32],
     witnesses: VecDeque<FileWitness>,
 }
 
 #[derive(Default)]
 struct Bank {
-    pending: HashMap<(u32, String), Pending>,
+    pending: VecDeque<Pending>,
     issued: VecDeque<FileWitness>,
 }
 
@@ -213,17 +229,24 @@ impl FileSources {
             .map(|witness| &witness.descriptor)
             .collect();
         let output = json!({"content":content,"sources":sources}).to_string();
-        self.bank
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let mut bank = self.bank.lock().unwrap_or_else(|error| error.into_inner());
+        bank.pending
+            .retain(|entry| entry.round != round || entry.call != call.id);
+        bank.pending.push_back(Pending {
+            round,
+            call: call.id.clone(),
+            output_digest: Sha256::digest(output.as_bytes()).into(),
+            witnesses,
+        });
+        while bank
             .pending
-            .insert(
-                (round, call.id.clone()),
-                Pending {
-                    output_digest: Sha256::digest(output.as_bytes()).into(),
-                    witnesses,
-                },
-            );
+            .iter()
+            .map(|entry| entry.witnesses.len())
+            .sum::<usize>()
+            > self.capacity
+        {
+            bank.pending.pop_front();
+        }
         ToolRun::Finished {
             output,
             is_error: false,
@@ -241,9 +264,17 @@ impl FileSources {
             return;
         };
         let mut bank = self.bank.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(pending) = bank.pending.remove(&(round, call.to_owned())) else {
+        let Some(index) = bank
+            .pending
+            .iter()
+            .position(|entry| entry.round == round && entry.call == call)
+        else {
             return;
         };
+        let pending = bank
+            .pending
+            .remove(index)
+            .expect("located staged completion");
         let committed_digest = event["toolContent"]
             .as_str()
             .map(|text| <[u8; 32]>::from(Sha256::digest(text.as_bytes())));

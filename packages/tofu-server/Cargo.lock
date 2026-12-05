@@ -2389,6 +2389,7 @@ dependencies = [
  "tofu-core-utils",
  "tofu-db",
  "tofu-knowledge-studio",
+ "tofu-memory",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-process-identity",

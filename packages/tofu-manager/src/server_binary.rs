@@ -41,6 +41,10 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         return is_executable_file(&candidate).then_some(candidate);
     }
     let mut candidates = vec![
+        // The published release is the serving authority. Checkout outputs are
+        // development artifacts that any concurrent build may overwrite, so
+        // they are only a fallback when no release has been published.
+        project.join("data/releases/current/tofu-server"),
         build_root(project).join("current/tofu-server"),
         project.join("target/release/tofu-server"),
         project.join("target/debug/tofu-server"),
@@ -110,7 +114,12 @@ pub fn prepare_restart(
     let pinned = env
         .get(EXPLICIT_ENV)
         .is_some_and(|value| !value.trim().is_empty());
+    // A published release is already a committed, verified artifact. Building
+    // the checkout again would be slower and would reintroduce the mutable
+    // build-output race the release directory exists to remove.
+    let published = is_executable_file(&project.join("data/releases/current/tofu-server"));
     let (binary, source_revision) = if !pinned
+        && !published
         && project.join(".git").exists()
         && project.join(MANIFEST).is_file()
     {
@@ -410,6 +419,31 @@ mod tests {
                 .into_owned(),
         );
         assert_eq!(discover(&root, &root, &env), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn published_release_wins_over_checkout_outputs() {
+        let root = scratch("release");
+        let release = root.join("data/releases/current/tofu-server");
+        make_exec(&release);
+        make_exec(&root.join("target/release/tofu-server"));
+        make_exec(&root.join("packages/tofu-server/target/release/tofu-server"));
+        assert_eq!(discover(&root, &root, &Env::new()), Some(release));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn published_release_skips_the_source_build() {
+        let root = scratch("published-restart");
+        let release = root.join("data/releases/current/tofu-server");
+        make_exec(&release);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("packages/tofu-server")).unwrap();
+        fs::write(root.join(MANIFEST), "committed input\n").unwrap();
+        let candidate = prepare_restart(&root, &root, &Env::new()).unwrap();
+        assert_eq!(candidate.binary, release);
+        assert_eq!(candidate.source_revision, None);
         let _ = fs::remove_dir_all(&root);
     }
 

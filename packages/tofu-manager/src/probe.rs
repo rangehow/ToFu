@@ -116,6 +116,52 @@ pub fn get_json_over(
     timeout: f64,
     scheme: &str,
 ) -> Result<(u16, Object), String> {
+    let (status, body) = get_body_over(port, path, timeout, scheme, "application/json")?;
+    let text = String::from_utf8(body).map_err(|e| e.to_string())?;
+    let text = if text.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        text
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => Ok((status, map)),
+        Ok(_) => Err("probe response must be a JSON object".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// One bounded GET on loopback returning the response body as text.
+///
+/// Readiness checks use this for the SPA shell, which is HTML rather than the
+/// JSON envelopes [`get_json_over`] accepts.
+pub fn get_text_over(
+    port: u16,
+    path: &str,
+    timeout: f64,
+    scheme: &str,
+) -> Result<(u16, String), String> {
+    let (status, body) = get_body_over(
+        port,
+        path,
+        timeout,
+        scheme,
+        "text/html,application/json;q=0.9,*/*;q=0.8",
+    )?;
+    Ok((status, String::from_utf8(body).map_err(|e| e.to_string())?))
+}
+
+/// One bounded GET on loopback returning only the HTTP status. Surface checks
+/// must not depend on an error body's media type: a proxy or edge may answer
+/// an existing route with HTML.
+fn get_status_over(port: u16, path: &str, timeout: f64, scheme: &str) -> Result<u16, String> {
+    let (status, _) = get_body_over(port, path, timeout, scheme, "application/json")?;
+    Ok(status)
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+fn connect_stream(port: u16, timeout: f64, scheme: &str) -> Result<Box<dyn ReadWrite>, String> {
     let address: SocketAddr = ([127, 0, 0, 1], port).into();
     let duration = Duration::from_secs_f64(timeout.max(0.05));
     let stream = TcpStream::connect_timeout(&address, duration).map_err(|e| e.to_string())?;
@@ -132,17 +178,31 @@ pub fn get_json_over(
             ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
         )
         .map_err(|e| e.to_string())?;
-        return exchange(rustls::StreamOwned::new(connection, stream), port, path);
+        return Ok(Box::new(rustls::StreamOwned::new(connection, stream)));
     }
-    exchange(stream, port, path)
+    Ok(Box::new(stream))
 }
 
-fn exchange<S: Read + Write>(
-    mut stream: S,
+fn get_body_over(
     port: u16,
     path: &str,
-) -> Result<(u16, Object), String> {
-    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+    timeout: f64,
+    scheme: &str,
+    accept: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = connect_stream(port, timeout, scheme)?;
+    read_response(&mut *stream, port, path, accept)
+}
+
+fn read_response(
+    stream: &mut dyn ReadWrite,
+    port: u16,
+    path: &str,
+    accept: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+    );
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -190,17 +250,7 @@ fn exchange<S: Read + Write>(
             "probe response exceeds {HTTP_PROBE_RESPONSE_LIMIT} bytes"
         ));
     }
-    let text = String::from_utf8(body).map_err(|e| e.to_string())?;
-    let text = if text.trim().is_empty() {
-        "{}".to_owned()
-    } else {
-        text
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => Ok((status, map)),
-        Ok(_) => Err("probe response must be a JSON object".into()),
-        Err(error) => Err(error.to_string()),
-    }
+    Ok((status, body))
 }
 
 fn readiness_failure_detail(status: u16, payload: &Object) -> String {
@@ -248,11 +298,25 @@ fn readiness_failure_detail(status: u16, payload: &Object) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(": ");
-    let suffix = format!(
-        "lifecycle={}, storage={}, HTTP {status}",
-        state.trim(),
-        storage_state.trim()
-    );
+    let checks = payload
+        .get("checks")
+        .filter(|value| value.is_object())
+        .map(value_text)
+        .unwrap_or_default();
+    let suffix = if checks.is_empty() {
+        format!(
+            "lifecycle={}, storage={}, HTTP {status}",
+            state.trim(),
+            storage_state.trim()
+        )
+    } else {
+        format!(
+            "lifecycle={}, storage={}, checks={}, HTTP {status}",
+            state.trim(),
+            storage_state.trim(),
+            checks.trim()
+        )
+    };
     if reason.is_empty() {
         suffix
     } else {
@@ -268,7 +332,53 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-fn settle(result: &mut Object, scheme: &str, port: u16, status: u16, payload: &Object) {
+/// Verify the application surface behind a ready lifecycle, not just the
+/// process. A worker can answer `/api/ready` while `/` returns the sign-in
+/// page, the Vite entry is missing, or a Settings route is absent; every one
+/// of those states makes the product unusable even though the process is live.
+fn probe_application_surface(port: u16, scheme: &str, timeout: f64) -> Result<(), String> {
+    let mut failures = Vec::new();
+    match get_text_over(port, "/", timeout, scheme) {
+        Ok((status, body)) => {
+            if !(200..300).contains(&status) {
+                failures.push(format!("/ -> HTTP {status}"));
+            } else if body.contains("Sign in required") || body.contains("requires a credential") {
+                failures.push("/ returned the sign-in page".to_owned());
+            } else if !body.contains("<script type=\"module\"") || !body.contains("static/vite/") {
+                failures.push("/ did not include the Vite application entry".to_owned());
+            }
+        }
+        Err(error) => failures.push(format!("/ probe failed: {error}")),
+    }
+    for route in ["/api/v4/server-config", "/api/v4/model-routing"] {
+        match get_status_over(port, route, timeout, scheme) {
+            // 401/403 mean the route exists and authorization is doing its
+            // job; 404/405 mean the serving binary does not own the surface.
+            Ok(status) if status != 404 && status != 405 && status < 500 => {}
+            Ok(status) => failures.push(format!("{route} -> HTTP {status}")),
+            Err(error) => failures.push(format!("{route} probe failed: {error}")),
+        }
+    }
+    match get_status_over(port, "/api/v4/auth/mode", timeout, scheme) {
+        Ok(status) if (200..300).contains(&status) => {}
+        Ok(status) => failures.push(format!("/api/v4/auth/mode -> HTTP {status}")),
+        Err(error) => failures.push(format!("/api/v4/auth/mode probe failed: {error}")),
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn settle(
+    result: &mut Object,
+    scheme: &str,
+    port: u16,
+    status: u16,
+    payload: &Object,
+    timeout: f64,
+) {
     let ready = (200..300).contains(&status)
         && payload.get("ok") == Some(&json!(true))
         && payload.get("ready") == Some(&json!(true));
@@ -286,7 +396,17 @@ fn settle(result: &mut Object, scheme: &str, port: u16, status: u16, payload: &O
             .unwrap_or(Value::Null),
     );
     if ready {
-        result.insert("url".into(), json!(format!("{scheme}://localhost:{port}")));
+        match probe_application_surface(port, scheme, timeout) {
+            Ok(()) => {
+                result.insert("url".into(), json!(format!("{scheme}://localhost:{port}")));
+            }
+            Err(error) => {
+                let detail = format!("application surface failed: {error}");
+                result.insert("ready".into(), json!(false));
+                result.insert("readinessError".into(), json!(detail));
+                result.insert("error".into(), json!(detail));
+            }
+        }
         return;
     }
     let detail = format!(
@@ -355,7 +475,7 @@ pub fn probe_application_readiness(
                     continue;
                 }
                 live(&mut result, pid);
-                settle(&mut result, scheme, port, *status, payload);
+                settle(&mut result, scheme, port, *status, payload, timeout);
                 return result;
             }
         }
@@ -393,7 +513,7 @@ pub fn probe_application_readiness(
                 result.insert("readinessError".into(), json!(detail));
                 result.insert("error".into(), json!(detail));
             }
-            Some((status, payload)) => settle(&mut result, scheme, port, *status, payload),
+            Some((status, payload)) => settle(&mut result, scheme, port, *status, payload, timeout),
         }
         return result;
     }
@@ -431,20 +551,78 @@ mod tests {
         )
     }
 
+    fn reply_status(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Status\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn ready_surface(shell: &str, server_config: String) -> Vec<String> {
+        vec![
+            reply("{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}"),
+            reply(shell),
+            server_config,
+            reply("{\"data\":{\"model_routing\":{}}}"),
+            reply("{\"mode\":\"open\"}"),
+        ]
+    }
+
     #[test]
     fn ready_payload_with_pid_is_one_probe() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         serve_once(
             listener,
-            vec![reply(
-                "{\"ok\":true,\"ready\":true,\"pid\":42,\"state\":\"ready\"}",
-            )],
+            ready_surface(
+                "<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>",
+                reply("{\"data\":{\"presets\":{}}}"),
+            ),
         );
         let result = probe_application_readiness(port, Some(42), "http", 2.0);
         assert_eq!(result["liveness"], json!(true));
         assert_eq!(result["ready"], json!(true));
         assert_eq!(result["url"], json!(format!("http://localhost:{port}")));
+    }
+
+    #[test]
+    fn sign_in_shell_is_not_application_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve_once(
+            listener,
+            ready_surface(
+                "<h1>Sign in required</h1>",
+                reply("{\"data\":{\"presets\":{}}}"),
+            ),
+        );
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["liveness"], json!(true));
+        assert_eq!(result["ready"], json!(false));
+        assert!(result["readinessError"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("returned the sign-in page"));
+    }
+
+    #[test]
+    fn missing_settings_route_is_not_application_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve_once(
+            listener,
+            ready_surface(
+                "<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>",
+                reply_status(404, "{\"code\":\"not_found\"}"),
+            ),
+        );
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["liveness"], json!(true));
+        assert_eq!(result["ready"], json!(false));
+        assert!(result["readinessError"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/api/v4/server-config -> HTTP 404"));
     }
 
     #[test]

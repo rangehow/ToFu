@@ -1,8 +1,9 @@
-//! Exact parent, role and free-route evidence for a single native Swarm worker.
+//! Exact parent, role and free-route evidence for independent native Swarm members.
 
 use crate::direct_model_pricing::DirectModelPriceWitness;
 use crate::project_model_settlement::WorkerClaim;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const LAUNCH_MODE: &str = "native_launch";
 pub const WORKER_JOB_KIND: &str = "swarm-native-worker";
@@ -20,6 +21,14 @@ pub const WORKER_JOB_CONTRACT: &str = "tofu.swarm-native-worker/v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct NativeSwarmAgent {
+    pub agent_id: String,
+    pub role: String,
+    pub objective: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeSwarmLaunch {
     pub conversation_id: String,
     pub turn_id: String,
@@ -28,11 +37,28 @@ pub struct NativeSwarmLaunch {
     pub agent_id: String,
     pub role: String,
     pub objective: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_agents: Vec<NativeSwarmAgent>,
     pub parent_claim: WorkerClaim,
     pub price: DirectModelPriceWitness,
 }
 
 impl NativeSwarmLaunch {
+    pub fn into_worker_plans(mut self) -> Vec<Self> {
+        let others = std::mem::take(&mut self.additional_agents);
+        let mut plans = Vec::with_capacity(1 + others.len());
+        for agent in others {
+            plans.push(Self {
+                agent_id: agent.agent_id,
+                role: agent.role,
+                objective: agent.objective,
+                ..self.clone()
+            });
+        }
+        plans.insert(0, self);
+        plans
+    }
+
     pub fn valid(&self) -> bool {
         let bounded_id = |value: &str| {
             !value.is_empty()
@@ -40,22 +66,27 @@ impl NativeSwarmLaunch {
                 && value == value.trim()
                 && !value.contains('\0')
         };
+        let valid_agent = |id: &str, role: &str, objective: &str| {
+            bounded_id(id)
+                && matches!(role, "researcher" | "analyst" | "reviewer" | "writer" | "general")
+                && !objective.is_empty()
+                && objective == objective.trim()
+                && !objective.contains('\0')
+        };
+        let mut seen = BTreeSet::from([self.agent_id.as_str()]);
         [
             &self.conversation_id,
             &self.turn_id,
             &self.attempt_id,
             &self.call_id,
-            &self.agent_id,
         ]
         .into_iter()
         .all(|value| bounded_id(value))
-            && matches!(
-                self.role.as_str(),
-                "researcher" | "analyst" | "reviewer" | "writer" | "general"
-            )
-            && !self.objective.is_empty()
-            && self.objective == self.objective.trim()
-            && !self.objective.contains('\0')
+            && valid_agent(&self.agent_id, &self.role, &self.objective)
+            && self.additional_agents.iter().all(|agent| {
+                seen.insert(agent.agent_id.as_str())
+                    && valid_agent(&agent.agent_id, &agent.role, &agent.objective)
+            })
             && self.parent_claim.fencing_token > 0
             && bounded_id(&self.parent_claim.worker_id)
             && self.price.valid()

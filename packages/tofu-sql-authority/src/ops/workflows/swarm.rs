@@ -78,6 +78,35 @@ fn is_valid_user_id(value: Option<&Value>) -> bool {
     parse_require_user_id(value).is_ok()
 }
 
+fn guard_native_row(payload: &Payload, field: &str) -> OpResult<()> {
+    if payload.get(field).and_then(Value::as_str)
+        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some()
+    {
+        return fail("database_conflict", "Native Swarm membership and results require their exact Worker");
+    }
+    Ok(())
+}
+
+pub(super) fn public_session_save(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_native_row(payload, "task_id")?;
+    session_save(session, payload)
+}
+
+pub(super) fn public_agent_save(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_native_row(payload, "run_id")?;
+    agent_save(session, payload)
+}
+
+pub(super) fn public_agent_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_native_row(payload, "run_id")?;
+    agent_append(session, payload)
+}
+
+pub(super) fn public_agent_checkpoint_mark(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    guard_native_row(payload, "run_id")?;
+    agent_checkpoint_mark(session, payload)
+}
+
 pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     match payload.get("save_mode").and_then(Value::as_str) {
         Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => return super::swarm_native::launch(session, payload),

@@ -1,6 +1,55 @@
 //! Shared typed arguments and public tool output for owner-scoped timer controls.
 
+use serde::Deserialize;
 use serde_json::{json, Value};
+
+pub const EVALUATION_JOB_KIND: &str = "timer-poll";
+
+/// The live Worker must own this exact timer and committed poll frontier.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationAdmission {
+    pub poll_count: i64,
+    pub worker_claim: EvaluationClaim,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationClaim {
+    pub worker_id: String,
+    pub fencing_token: u64,
+}
+
+impl EvaluationAdmission {
+    pub fn valid(&self) -> bool {
+        self.poll_count >= 0
+            && !self.worker_claim.worker_id.is_empty()
+            && self.worker_claim.worker_id.chars().count() <= 256
+            && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+    }
+}
+
+pub fn evaluation_job_id(owner: u64, timer: &str, committed_polls: i64) -> String {
+    format!("timer-poll:{owner}:{committed_polls}:{timer}")
+}
+
+/// A ready verdict retains its existing obligation even at the limit.
+pub fn evaluation_refusal(timer: &Value, committed_polls: i64) -> Option<&'static str> {
+    if timer["status"] != "active" {
+        Some("inactive")
+    } else if timer["last_poll_decision"] == "ready" {
+        Some("ready")
+    } else if timer["poll_count"].as_i64() != Some(committed_polls) {
+        Some("stale_poll")
+    } else {
+        match timer["max_polls"].as_i64() {
+            Some(0) => None,
+            Some(max) if max > committed_polls => None,
+            Some(max) if max > 0 => Some("exhausted"),
+            _ => Some("invalid_timer"),
+        }
+    }
+}
 
 fn json_truthy(value: &Value) -> bool {
     match value {

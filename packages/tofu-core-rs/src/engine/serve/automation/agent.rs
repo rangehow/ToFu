@@ -1,12 +1,13 @@
-//! Execute a frozen Agent step through the ordinary resident Turn worker.
+//! Execute a frozen Agent or condition step through the resident Turn worker.
 
 use super::*;
 use crate::engine::context::estimate_messages_tokens;
 use crate::engine::ports::{ProviderRequest, StreamItem};
 use crate::engine::types::{Message, ProviderOutcome};
+use serde::Deserialize;
 use tofu_contracts::automation_agent::{
-    child_principal, new_conversation_id, AgentBudget, AttemptBinding, AttemptIds, QueueClaim,
-    ACTION, ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
+    child_principal, AgentBudget, AttemptBinding, AttemptIds, ConversationAction, QueueClaim,
+    ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
 };
 use tofu_contracts::conversation_dispatch::protected;
 use tofu_contracts::project_dispatch::result_revision;
@@ -17,7 +18,7 @@ pub(super) fn active_step(run: &Value) -> Option<&str> {
         .iter()
         .find_map(|step| {
             let id = step["id"].as_str()?;
-            (step["action"] == ACTION
+            (ConversationAction::from_name(step["action"].as_str()?).is_some()
                 && matches!(
                     run["steps"][id]["status"].as_str(),
                     Some("dispatching" | "waiting_agent" | "reconciliation_required")
@@ -54,20 +55,12 @@ pub(super) fn progress(
     let state = &run["steps"][step];
     let args = &state["arguments"];
     let owner = controller.ctx.owner_user_id;
-    let effect = state["effectKey"]
-        .as_str()
-        .ok_or("Automation Agent effect identity missing")?;
-    let create = args["conversationPolicy"] == "new";
-    let conversation = if create {
-        new_conversation_id(&controller.key, effect, digest)
-    } else {
-        args["conversationId"]
-            .as_str()
-            .ok_or("Automation reuse requires a conversation")?
-            .into()
-    };
-    let binding = AttemptBinding::from_step(&controller.key, run, step, &conversation, digest)
+    let action =
+        ConversationAction::from_step(run, step).ok_or("Unknown automation Agent action")?;
+    let create = action.creates_conversation(args);
+    let binding = AttemptBinding::from_step(&controller.key, run, step, digest)
         .ok_or("Automation Agent binding is malformed")?;
+    let conversation = &binding.conversation_id;
     let ids = binding.attempt_ids(digest);
     let attempt_query = json!({
         "user_id":owner,"attempt_id":ids.attempt,"include_execution_config":true,
@@ -134,10 +127,10 @@ pub(super) fn progress(
             .get("settings")
             .or_else(|| conversation_state["metadata"].get("settings"))
             .and_then(Value::as_object);
-        if settings.is_some_and(|settings| protected(&conversation, settings))
+        if settings.is_some_and(|settings| protected(conversation, settings))
             || conversation_state["metadata"]
                 .as_object()
-                .is_some_and(|metadata| protected(&conversation, metadata))
+                .is_some_and(|metadata| protected(conversation, metadata))
         {
             return fail(
                 "agent_conversation_owned_elsewhere",
@@ -171,8 +164,8 @@ pub(super) fn progress(
                 "The automation requires a configured conversation model",
             );
         }
-        let objective = args["objective"]
-            .as_str()
+        let objective = action
+            .objective(args)
             .ok_or("Automation Agent objective is missing")?;
         let budget = match remaining_budget(controller, run) {
             Ok(budget) if budget.tokens > 0 => budget,
@@ -222,11 +215,83 @@ pub(super) fn progress(
         }
         attempt = controller.query("turn.attempt.get", attempt_query)?;
     }
-    observe_child(controller, &binding, &ids, &attempt, withdrawn)?.map_or(Ok(None), change)
+    let child = observe_child(controller, &binding, &ids, &attempt, withdrawn)?;
+    if action == ConversationAction::Condition {
+        return match child {
+            Child::Completed(turn) => match ConditionDecision::from_turn(&turn) {
+                Some(decision) => change(json!({
+                    "matches":decision.matches,"reason":decision.reason,
+                    "evidenceRefs":[turn_ref(&ids, &turn)?],
+                })),
+                None => fail(
+                    "condition_agent_invalid_output",
+                    "The condition requires one JSON decision with a boolean and a reason",
+                ),
+            },
+            Child::Failed | Child::Cancelled => fail(
+                "condition_agent_incomplete",
+                "The condition evaluator did not complete",
+            ),
+            Child::Queued | Child::Running => Ok(None),
+        };
+    }
+    let mut output = json!({
+        "conversationId":conversation,"turnId":ids.output_turn,"attemptId":ids.attempt,
+        "taskId":format!("conversation-attempt:{}", ids.attempt),
+    });
+    let status = match child {
+        Child::Completed(turn) => {
+            output["resultRef"] = json!(turn_ref(&ids, &turn)?);
+            "done"
+        }
+        Child::Queued => "queued",
+        Child::Running => "running",
+        Child::Failed => "failed",
+        Child::Cancelled => "cancelled",
+    };
+    output["status"] = json!(status);
+    change(output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionDecision {
+    matches: bool,
+    reason: String,
+}
+
+impl ConditionDecision {
+    fn from_turn(turn: &Value) -> Option<Self> {
+        let decision: Self = serde_json::from_str(turn["projection"]["content"].as_str()?).ok()?;
+        (!decision.reason.trim().is_empty() && decision.reason.chars().count() <= 4000)
+            .then_some(decision)
+    }
+}
+
+fn turn_ref(ids: &AttemptIds, turn: &Value) -> Result<String, String> {
+    let revision = result_revision(turn).ok_or("Automation Agent result revision is missing")?;
+    Ok(format!("turn:{}:{revision}", ids.output_turn))
+}
+
+fn completed_turn(
+    controller: &Run<'_>,
+    binding: &AttemptBinding,
+    ids: &AttemptIds,
+) -> Result<Value, String> {
+    let turn = read_turn_record(
+        &controller.ctx.client,
+        controller.ctx.owner_user_id,
+        &binding.conversation_id,
+        &ids.output_turn,
+    )
+    .map_err(|error| error.message)?;
+    if turn["currentAttemptId"] != ids.attempt || turn["status"] != "completed" {
+        return Err("Automation Agent result no longer matches its completed Turn".into());
+    }
+    Ok(turn)
 }
 
 fn remaining_budget(controller: &Run<'_>, run: &Value) -> Result<AgentBudget, String> {
-    let owner = controller.ctx.owner_user_id;
     let mut tokens = run["snapshot"]["policy"]["maxModelTokens"]
         .as_u64()
         .ok_or("Automation model allowance is missing")?;
@@ -238,17 +303,26 @@ fn remaining_budget(controller: &Run<'_>, run: &Value) -> Result<AgentBudget, St
             .as_str()
             .ok_or("Automation step identity missing")?;
         let state = &run["steps"][id];
-        if step["action"] != ACTION || state["status"] != "succeeded" {
+        let Some(action) = step["action"]
+            .as_str()
+            .and_then(ConversationAction::from_name)
+        else {
+            continue;
+        };
+        if state["status"] != "succeeded" {
             continue;
         }
+        let binding = AttemptBinding::from_step(&controller.key, run, id, digest)
+            .ok_or("Previous automation Agent binding is unavailable")?;
+        let ids = binding.attempt_ids(digest);
+        let result = completed_turn(controller, &binding, &ids)?;
+        let reference = turn_ref(&ids, &result)?;
         let child = &state["output"];
-        let conversation = child["conversationId"]
-            .as_str()
-            .ok_or("Agent conversation missing")?;
-        let turn_id = child["turnId"].as_str().ok_or("Agent Turn missing")?;
-        let result = read_turn_record(&controller.ctx.client, owner, conversation, turn_id)
-            .map_err(|error| error.message)?;
-        if result["currentAttemptId"] != child["attemptId"] || result["status"] != "completed" {
+        let same_result = match action {
+            ConversationAction::Agent => child["resultRef"] == reference,
+            ConversationAction::Condition => child["evidenceRefs"] == json!([reference]),
+        };
+        if !same_result {
             return Err("Previous automation Agent usage is unavailable".into());
         }
         let used = result["settlement"]["usage"]["totalTokens"]
@@ -375,13 +449,21 @@ impl ProviderPort for AgentProvider<'_> {
     }
 }
 
+enum Child {
+    Queued,
+    Running,
+    Completed(Value),
+    Failed,
+    Cancelled,
+}
+
 fn observe_child(
     controller: &Run<'_>,
     binding: &AttemptBinding,
     ids: &AttemptIds,
     attempt: &Value,
     withdrawn: bool,
-) -> Result<Option<Value>, String> {
+) -> Result<Child, String> {
     let owner = controller.ctx.owner_user_id;
     let task = format!("conversation-attempt:{}", ids.attempt);
     if attempt["attemptId"] != ids.attempt
@@ -401,32 +483,13 @@ fn observe_child(
     {
         return Err("Automation Agent job differs from its accepted Attempt".into());
     }
-    let mut result = json!({
-        "conversationId":binding.conversation_id,"turnId":ids.output_turn,
-        "attemptId":ids.attempt,"taskId":task,
-    });
-    let status = match attempt["status"].as_str() {
-        Some("completed") => {
-            let turn = read_turn_record(
-                &controller.ctx.client,
-                owner,
-                &binding.conversation_id,
-                &ids.output_turn,
-            )
-            .map_err(|error| error.message)?;
-            if turn["currentAttemptId"] != ids.attempt {
-                return Err("Automation Agent result no longer matches its Turn".into());
-            }
-            let revision =
-                result_revision(&turn).ok_or("Automation Agent result revision is missing")?;
-            result["resultRef"] = json!(format!("turn:{}:{revision}", ids.output_turn));
-            "done"
-        }
-        Some("failed") => "failed",
-        Some("cancelled" | "interrupted") if withdrawn => "cancelled",
-        Some("cancelled" | "interrupted") => "failed",
-        _ if job["status"] == "failed" => "failed",
-        _ if job["status"] == "cancelled" => "cancelled",
+    Ok(match attempt["status"].as_str() {
+        Some("completed") => Child::Completed(completed_turn(controller, binding, ids)?),
+        Some("failed") => Child::Failed,
+        Some("cancelled" | "interrupted") if withdrawn => Child::Cancelled,
+        Some("cancelled" | "interrupted") => Child::Failed,
+        _ if job["status"] == "failed" => Child::Failed,
+        _ if job["status"] == "cancelled" => Child::Cancelled,
         _ => {
             if withdrawn && !worker_cancellation_requested(&job) {
                 let payload = json!({
@@ -444,12 +507,10 @@ fn observe_child(
                     .map_err(|error| error.message)?;
             }
             if attempt["status"] == "pending" {
-                "queued"
+                Child::Queued
             } else {
-                "running"
+                Child::Running
             }
         }
-    };
-    result["status"] = json!(status);
-    Ok(Some(result))
+    })
 }

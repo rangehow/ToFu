@@ -377,6 +377,14 @@ targets the verified child job, and the parent settles from the child's
 durable outcome. Requests with a skill snapshot or explicit MCP targets receive
 a typed capability error until those resources have native admission.
 
+`condition.agent` uses the same fenced executor, lease and model budget. Its
+new conversation is bound to the rule occurrence and step. The Attempt pins
+the frozen question and evidence as a canonical prompt. Only a completed Turn
+with one closed JSON decision yields a boolean and a reason. The runtime adds
+the exact Turn revision as the evidence reference and deducts that Turn's
+confirmed tokens before dispatching another model action. Invalid output fails
+the step without dispatching its dependents.
+
 ## Authenticated management
 
 `routes/api_v1/automations.py` is projected into `/api/v4/automations` by the

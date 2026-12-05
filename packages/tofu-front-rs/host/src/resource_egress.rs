@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::socket_address;
-use tofu_resource_fabric::workspace_file::{WorkspaceFileRequest, HARD_READ_MAX_BYTES};
+use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -53,7 +53,7 @@ impl Drop for Listener {
 
 enum Request {
     PublicPage(PublicPage),
-    WorkspaceFile(WorkspaceFileRequest),
+    Workspace(WorkspaceReadRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -65,12 +65,10 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
     if bytes.first() == Some(&b'{') {
-        let request: WorkspaceFileRequest =
+        let request: WorkspaceReadRequest =
             serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if !(1..=HARD_READ_MAX_BYTES).contains(&request.max_bytes) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        return Ok(Request::WorkspaceFile(request));
+        request.validate()?;
+        return Ok(Request::Workspace(request));
     }
     if size > MAX_TARGET_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -98,8 +96,8 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 let _ = stream.write_all(&bytes).await;
             }
         }
-        Request::WorkspaceFile(request) => {
-            let read = routes.read_workspace_file(owner, "", request);
+        Request::Workspace(request) => {
+            let read = routes.read_workspace(owner, "", request);
             let reply = tokio::select! {
                 reply = tokio::time::timeout(ttl, read) => {
                     reply.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))

@@ -651,7 +651,19 @@ impl ProductionToolPort {
                     }
                 }
                 "list_dir" | "list_files" => {
-                    let (output, is_error) = search::tool_list_dir(&self.workspace, &args);
+                    use tofu_resource_fabric::{
+                        workspace_directory::DirectoryListing,
+                        workspace_file::{WorkspaceDirectoryRequest, WorkspaceReadRequest},
+                    };
+                    let (output, is_error) = search::tool_list_dir_with(
+                        &self.workspace,
+                        &args,
+                        |uri, options| {
+                            let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
+                            let prefix = self.read_workspace(WorkspaceReadRequest::Directory(request), cancel)?;
+                            DirectoryListing::decode(prefix, options).map_err(|error| error.to_string())
+                        },
+                    );
                     ToolRun::Finished { output, is_error }
                 }
                 "glob" => {
@@ -1091,6 +1103,70 @@ mod tests {
             output,
             ToolRun::Finished {
                 output: format!("=== local.txt ===\nlocal\n=== {uri} ===\n   2\tsecond\n"),
+                is_error: false,
+            },
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn list_files_returns_workspace_addresses_ready_for_read_files() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::socket_address,
+            workspace_file::{FilePrefix, WorkspaceReadRequest},
+        };
+
+        let root = temp_workspace("registered-directory");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let mut specs = Vec::new();
+        ProductionToolPort::advertise_resources(&mut specs, false);
+        let list_spec = specs.iter().find(|spec| spec["function"]["name"] == "list_files").unwrap();
+        assert_eq!(list_spec["function"]["parameters"], builtin_tool_schemas()["list_files"]);
+        let uri = "tofu://workspace/project/docs/";
+        let call = ToolCall {
+            id: "list".into(),
+            name: "list_files".into(),
+            arguments: json!({"path": uri, "recursive": true, "max_entries": 4}).to_string(),
+        };
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        let cancel = CancelToken::new();
+        assert!(matches!(
+            port.run(&call, &cancel),
+            ToolRun::Finished { is_error: true, output }
+                if output.contains("This conversation cannot read registered workspaces.")
+        ));
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let peer = thread::spawn(move || {
+            let (mut connection, _) = relay.accept().unwrap();
+            connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            connection.read_exact(&mut header).unwrap();
+            assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            connection.read_exact(&mut payload).unwrap();
+            let WorkspaceReadRequest::Directory(request) = serde_json::from_slice(&payload).unwrap() else {
+                panic!("expected a directory request");
+            };
+            assert_eq!(request.uri, uri);
+            assert!(request.directory.recursive);
+            assert_eq!(request.directory.max_entries, 4);
+            let bytes = json!({
+                "entries": [{"path": "sub dir","size": null},{"path": "sub dir/Field notes 例.txt","size": 5}],
+                "truncated": false,
+            }).to_string().into_bytes();
+            let prefix = FilePrefix { total_bytes: bytes.len() as u64, bytes };
+            connection.write_all(&[0]).unwrap();
+            std::io::copy(&mut prefix.into_reader(), &mut connection).unwrap();
+        });
+        let output = port.run(&call, &cancel);
+        peer.join().unwrap();
+        assert_eq!(
+            output,
+            ToolRun::Finished {
+                output: format!("{uri}sub%20dir/\n{uri}sub%20dir/Field%20notes%20%E4%BE%8B.txt\t(5 bytes)"),
                 is_error: false,
             },
         );

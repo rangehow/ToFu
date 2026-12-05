@@ -934,6 +934,7 @@ pub enum TransactionIrStep {
         conversation_id: String,
         before_created_at: Option<u64>,
         limit: usize,
+        include_request_counts: bool,
         slot: usize,
     },
     TurnPerceptionRecord {
@@ -1203,6 +1204,12 @@ pub enum TransactionIrStep {
         expected_version: Option<u64>,
         updated_at_ms: u64,
         slot: usize,
+    },
+    VersionedDocumentRequireVersion {
+        key: EntityKey,
+        namespace: String,
+        logical_key: String,
+        version: u64,
     },
     VerifyProjectLinkedRework {
         project: String,
@@ -2018,6 +2025,7 @@ impl TransactionIr {
                 | TransactionIrStep::EntityDelete { key, .. }
                 | TransactionIrStep::DeviceNodeWitness { key, .. }
                 | TransactionIrStep::VersionedDocumentGet { key, .. }
+                | TransactionIrStep::VersionedDocumentRequireVersion { key, .. }
                 | TransactionIrStep::VersionedDocumentPut { key, .. }
                 | TransactionIrStep::VersionedDocumentDelete { key, .. } => &[key],
                 TransactionIrStep::VersionedDocumentList { start, end, .. } => &[start, end],
@@ -2467,6 +2475,11 @@ impl TransactionIr {
                         })?;
                     if *updated_at_ms == 0 {
                         return Err(invalid_input("Transaction IR document timestamp is zero"));
+                    }
+                }
+                TransactionIrStep::VersionedDocumentRequireVersion { version, .. } => {
+                    if *version == 0 {
+                        return Err(invalid_input("Invalid document witness version"));
                     }
                 }
                 TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
@@ -4659,6 +4672,7 @@ impl TransactionIr {
                     before_created_at,
                     limit,
                     slot,
+                    ..
                 } => {
                     let initialized = initialized_slots.get_or_insert(*slot);
                     if *initialized {
@@ -5061,6 +5075,9 @@ impl TransactionIr {
                         || request.attempt_id.chars().count() > 128
                         || request.user_id == 0
                         || !request.principal.is_object()
+                        || request.project_scope_change_id.as_deref().is_some_and(|id| {
+                            request.project_assignment.is_some() || id.trim().is_empty() || id.chars().count() > 128
+                        })
                         || request.tenant_label.chars().count() > 256
                         || usize::from(request.priority)
                             > crate::generated_tofudb_ir::MAX_WORKER_JOB_PRIORITY
@@ -5071,6 +5088,7 @@ impl TransactionIr {
                     }
                     literal_bytes = literal_bytes
                         .checked_add(request.attempt_id.len())
+                        .and_then(|bytes| bytes.checked_add(request.project_scope_change_id.as_deref().map_or(0, str::len)))
                         .and_then(|bytes| bytes.checked_add(request.tenant_label.len()))
                         .and_then(|bytes| bytes.checked_add(principal_bytes))
                         .ok_or_else(|| {
@@ -5864,6 +5882,7 @@ impl TransactionIr {
                     logical_key,
                     ..
                 }
+                | TransactionIrStep::VersionedDocumentRequireVersion { namespace, logical_key, .. }
                 | TransactionIrStep::VersionedDocumentDelete {
                     namespace,
                     logical_key,
@@ -7136,7 +7155,8 @@ fn prepare_transaction_ir_mode(
                         "projectConsultationTextDependencies": 1,
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
-                        (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1
+                        (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,
+                        (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): 1
                     }))
                     .map_err(|_| {
                         io::Error::new(
@@ -8323,6 +8343,7 @@ fn prepare_transaction_ir_mode(
                 conversation_id,
                 before_created_at,
                 limit,
+                include_request_counts,
                 slot,
             } => {
                 slots[*slot] = Some(Some(crate::turn::timing_trace_list(
@@ -8331,6 +8352,7 @@ fn prepare_transaction_ir_mode(
                     conversation_id,
                     *before_created_at,
                     *limit,
+                    *include_request_counts,
                 )?));
             }
             TransactionIrStep::TurnPerceptionRecord { request, slot } => {
@@ -8847,6 +8869,14 @@ fn prepare_transaction_ir_mode(
                     serde_json::to_vec(&json!({"version": version}))
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 ));
+            }
+            TransactionIrStep::VersionedDocumentRequireVersion { key, namespace, logical_key, version } => {
+                let observed = database.entity_get(&mut transaction, key)?
+                    .map(|stored| crate::versioned_document::stored_document_version(&stored, namespace, logical_key))
+                    .transpose()?;
+                if observed != Some(*version) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "Dispatch coordination binding changed"));
+                }
             }
             TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
                 crate::turn::project_birth::verify_linked_rework(database, &mut transaction, project, assignment)?;

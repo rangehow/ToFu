@@ -2490,6 +2490,7 @@ dependencies = [
  "tofu-server-platform",
  "tofu-storage-client",
  "tofu-tasks-handlers",
+ "tofu-turn-lifecycle",
  "tokio",
  "url",
 ]

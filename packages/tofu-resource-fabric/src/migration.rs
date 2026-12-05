@@ -18,14 +18,14 @@ pub struct TreeVersion {
 mod local;
 
 #[cfg(unix)]
-pub use local::{copy_verified, export_tree, import_tree, read_file_prefix, transport_tree_version, tree_version};
+pub use local::{copy_verified, export_tree, import_tree, list_directory, read_file_prefix, transport_tree_version, tree_version};
 
 #[cfg(unix)]
 mod transfer;
 #[cfg(unix)]
 pub use transfer::{
     endpoint_version, run_workspace_transport, stream_workspace_from, stream_workspace_to,
-    transfer_verified, SshWorkspaceFileReader, WORKSPACE_TRANSPORT,
+    transfer_verified, SshWorkspaceReader, WORKSPACE_TRANSPORT,
 };
 
 use crate::{

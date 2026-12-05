@@ -54,6 +54,7 @@
     "paper_resolve": "read",
     "resource_workspace_version": "read",
     "resource_workspace_read": "read",
+    "resource_workspace_list": "read",
     "resource_workspace_export": "read",
     "resource_workspace_import": "write",
     "project_list_dir": "read",

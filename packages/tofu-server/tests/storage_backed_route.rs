@@ -265,6 +265,11 @@ impl Drop for RunningServer {
 
 #[cfg(target_os = "linux")]
 fn start_native_authority(root: &Path, enable_search_projection: bool) -> RunningServer {
+    start_native_authority_for_owner(root, 1, enable_search_projection)
+}
+
+#[cfg(target_os = "linux")]
+fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
     let binary = PathBuf::from(
         std::env::var_os("TOFUDB_CERTIFICATION_BIN")
             .expect("absolute path to a standalone tofu-db built with its default features"),
@@ -276,7 +281,7 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
     command
         .args(["serve", "--data-dir"])
         .arg(data)
-        .args(["--owner-id", "1", "--tenant-id", "1"])
+        .arg("--owner-id").arg(owner.to_string()).args(["--tenant-id", "1"])
         .env("TOFU_STORAGE_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -1536,7 +1541,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker", "legacy-worker"] {
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker", "legacy-worker", "scope-unqueued"] {
         call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
     }
     let source = call(1, "turn.append_settled", json!({
@@ -1621,7 +1626,11 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let (invalid_ids, invalid_children) = batch(invalid_id, &["invalid-one", "invalid-two"], true);
     let mut too_many = request("unsupported");
     too_many["budget"]["maxModelRequests"] = json!(2);
-    let mut changes = vec![assignment("single", request("worker")), assignment("unsupported", too_many)];
+    let mut changes = vec![
+        assignment("single", request("worker")),
+        assignment("unsupported", too_many),
+        assignment("scope-unqueued", request("scope-unqueued")),
+    ];
     changes.extend(children);
     changes.extend(invalid_children);
     call(1, "project.dispatch.commit", json!({
@@ -1739,20 +1748,22 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial, replay);
 
-    let endpoint = "/api/v4/project/coordination/assignments";
     let address = server.address;
-    let authorize = |input: &Value, status| {
+    let mutate = |endpoint: &str, command: &str, input: &Value, status| {
         let body = input.to_string();
         let mut stream = TcpStream::connect(address).unwrap();
         stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
         write!(stream,
-            "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: browser-assignment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: {command}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         ).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let authorize = |input: &Value, status| {
+        mutate("/api/v4/project/coordination/assignments", "browser-assignment", input, status)
     };
     let requested = request("browser-worker");
     let (created, retry) = std::thread::scope(|scope| {
@@ -1781,6 +1792,114 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(stored["record"]["grant"]["bindingRevision"], 8);
     assert_eq!(stored["record"]["grant"]["revision"], 1);
     assert_eq!(stored["record"]["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
+    let staged = call(1, "turn.create_pair", json!({
+        "user_id":1,"conversation_id":"scope-unqueued","command_id":"project-dispatch:scope-unqueued",
+        "expected_conversation_revision":0,"dispatch_mode":"project_dispatch_birth_v1",
+        "project_birth":{"assignment_id":"scope-unqueued","project_path":project,"tenant":null,"assignment_version":1},
+    }), Some("project-dispatch:scope-unqueued"));
+    let staged_attempt = staged["projectExecution"]["attemptId"].as_str().unwrap();
+    let staged_task = format!("conversation-attempt:{staged_attempt}");
+    assert!(call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None).is_null());
+
+    let scope_endpoint = "/api/v4/project/coordination/scope-changes";
+    let scope_command = "browser-scope-shrink";
+    let scope_request = json!({
+        "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
+        "kind":"shrink","note":"Withdraw the three pinned grants",
+        "targets":[
+            {"assignmentId":"unsupported","grantRevision":2},{"assignmentId":id,"grantRevision":1},
+            {"assignmentId":"scope-unqueued","grantRevision":2},
+        ],
+    });
+    let mut stale = scope_request.clone();
+    stale["targets"][1]["grantRevision"] = json!(99);
+    mutate(scope_endpoint, scope_command, &stale, 409);
+    assert_eq!(read("unsupported")["grant"]["revoked"], false);
+    assert_eq!(read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"], false);
+    let scoped_history = format!("{scopes}&commandId={scope_command}");
+    assert_eq!(load_scopes(&scoped_history), json!([]));
+
+    let set_lead = |version, conversation, command| call(1, "record.put", json!({
+        "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":version,
+        "value":{"projectPath":project,"conversationId":conversation,"revision":version + 8,"availability":"available"},
+    }), Some(command));
+    let (arrived, reached) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+        operation:"project.dispatch.commit", kind:None, disconnect:false, arrived, release:released,
+    });
+    std::thread::scope(|scope| {
+        let stale = scope.spawn(|| mutate(scope_endpoint, scope_command, &scope_request, 409));
+        let command = reached.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap().unwrap();
+        assert!(command.starts_with("project-scope-change:"), "{command}");
+        set_lead(1, "supported", "rotate-before-scope-commit");
+        release.send(()).unwrap();
+        stale.join().unwrap();
+    });
+    assert_eq!(read("unsupported")["grant"]["revoked"], false);
+    assert_eq!(read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"], false);
+    assert_eq!(load_scopes(&scoped_history), json!([]));
+    set_lead(2, "lead", "restore-coordinator-for-new-scope-command");
+
+    let view = mutate(scope_endpoint, scope_command, &scope_request, 200)["data"].clone();
+    assert_eq!(view["authorityRevoked"], true, "{view}");
+    assert_eq!(view["stopConfirmed"], false, "{view}");
+    assert_eq!(view["revocations"][0]["cancellation"]["state"], "unbound", "{view}");
+    assert_eq!(view["revocations"][1]["cancellation"]["state"], "signaled", "{view}");
+    assert_eq!(view["revocations"][2]["cancellation"]["state"], "signaled", "{view}");
+    let staged_job = call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None);
+    assert_eq!(staged_job["payload"]["attemptId"], staged_attempt);
+    assert!(staged_job["cancelRequestedAtMs"].as_u64().is_some_and(|at| at > 0), "{staged_job}");
+    let revoked = read(&tofu_project::dispatch_repo_ext::seg_key(id));
+    assert_eq!(revoked["record"]["grant"]["revision"], 2);
+    assert_eq!(revoked["record"]["grant"]["revoked"], true);
+    assert_eq!(revoked["sequence"], stored["sequence"]);
+    assert_eq!(read("unsupported")["grant"]["revision"], 3);
+    let cancelled = call(1, "worker_job.get", json!({
+        "user_id":1,"task_id":created["data"]["execution"]["taskId"],
+    }), None);
+    assert!(cancelled["cancelRequestedAtMs"].as_u64().is_some(), "{cancelled}");
+    let notifications = view["notifications"].as_array().unwrap();
+    assert_eq!(notifications.len(), 3);
+    for notification in notifications {
+        assert_eq!(notification["state"], "submitted", "{notification}");
+        assert_eq!(notification["messageEvidence"]["id"], notification["messageId"], "{notification}");
+        assert_eq!(notification["messageEvidence"]["state"], "submitted");
+        let recipient = notification["recipientId"].as_str().unwrap();
+        let mailbox = format!(r#"{{"owner": 1, "project": {}, "recipient": {}}}"#,
+            serde_json::to_string(&project).unwrap(), serde_json::to_string(recipient).unwrap());
+        let ticket = call(1, "record.get", json!({
+            "namespace":"project.conversation_messages.v1",
+            "key":format!("{:x}:tickets", Sha256::digest(mailbox.as_bytes())),
+        }), None);
+        assert_eq!(ticket["version"], 1, "{ticket}");
+    }
+    let replay = mutate(scope_endpoint, scope_command, &scope_request, 200);
+    assert_eq!(replay["data"], view);
+    let retry = mutate(&format!("{scope_endpoint}/retry"), "browser-scope-retry", &json!({
+        "projectPath":project,"changeId":view["changeId"],
+    }), 200);
+    assert_eq!(retry["data"], view);
+    assert_eq!(load_scopes(&scoped_history), json!([view]));
+
+    let stop_command = "browser-stop-project";
+    let current = ["single", "legacy", &ids[0], &ids[1], &invalid_ids[0]];
+    let targets: Vec<_> = current.iter().map(|id| json!({"assignmentId":id,"grantRevision":2})).collect();
+    let mut stop = json!({
+        "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
+        "kind":"stop_project","note":"Stop every grant for this scope","targets":[],
+    });
+    mutate(scope_endpoint, stop_command, &stop, 409);
+    assert_eq!(read("single")["grant"]["revoked"], false);
+    stop["targets"] = json!(targets);
+    let stopped = mutate(scope_endpoint, stop_command, &stop, 200)["data"].clone();
+    assert_eq!(stopped["authorityRevoked"], true, "{stopped}");
+    assert_eq!(stopped["revocations"].as_array().unwrap().len(), current.len());
+    let other_tenant = read(&invalid_ids[1]);
+    assert_eq!(other_tenant["grant"]["tenant"], "foreign");
+    assert_eq!(other_tenant["grant"]["revoked"], false);
+    assert_eq!(stopped["stopConfirmed"], false, "{stopped}");
+    assert_eq!(load_scopes(&format!("{scopes}&commandId={stop_command}")), json!([stopped]));
 }
 
 #[test]

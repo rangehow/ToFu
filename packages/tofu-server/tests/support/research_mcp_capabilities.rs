@@ -304,13 +304,49 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     std::fs::write(&empty_case, r#"{"tools":[]}"#).unwrap();
     let empty_wire = root.join("mcp-empty-wire.log");
     let empty = json!({"enabled":true,"command":"node","args":[replay,empty_case,empty_wire]});
-    owner_mcp_config(
-        &root,
-        json!({"fixture":settings,"offline":disabled,"empty":empty}),
+    let failed_script = root.join("mcp-failed.mjs");
+    let failed_wire = root.join("mcp-failed-wire.log");
+    std::fs::write(
+        &failed_script,
+        "import { appendFileSync } from 'node:fs'; appendFileSync(process.argv[2], 'started\\n'); process.exit(1);",
+    ).unwrap();
+    let failure = json!({"enabled":true,"command":"node","args":[failed_script,failed_wire]});
+    let settings_map =
+        json!({"fixture":settings,"offline":disabled,"empty":empty,"failure":failure});
+    owner_mcp_config(&root, settings_map.clone());
+    let connect_all =
+        |token: &str| request_with_body(server.address, "POST", CONNECT, Some(token), "{}");
+    json_response(&connect_all("tofu_live_research_mcp_different-owner"), 401);
+    assert_eq!(
+        json_response(&connect_all("tofu_live_research_mcp_different-tenant"), 503)["code"],
+        "mcp_runtime_unavailable",
     );
-    let connected = json_response(&connect("owner-scope", "empty"), 200);
-    assert_eq!(connected["data"]["tools_count"], 0);
+    assert!(!failed_wire.exists());
+    let connected = json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 200);
+    assert_eq!(
+        connected["data"]["servers"],
+        json!({
+            "empty":{"tools":[]},"fixture":{"tools":["search","disabled"]},
+        })
+    );
+    assert_eq!(connected["data"]["total_tools"], 2);
+    assert_eq!(connected["data"]["execution"]["empty"]["reused"], false);
+    assert_eq!(connected["data"]["execution"]["fixture"]["reused"], true);
+    assert_eq!(std::fs::read_to_string(&failed_wire).unwrap(), "started\n");
     let empty_baseline = std::fs::read_to_string(&empty_wire).unwrap();
+    let repeated = json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 200);
+    assert_eq!(repeated["data"]["servers"], connected["data"]["servers"]);
+    assert_eq!(repeated["data"]["execution"]["empty"]["reused"], true);
+    assert_eq!(repeated["data"]["execution"]["fixture"]["reused"], true);
+    assert_eq!(
+        std::fs::read_to_string(&failed_wire).unwrap(),
+        "started\nstarted\n"
+    );
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(root.join("data/config/mcp_servers/1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved, settings_map);
     let tools = |path| {
         request_with_token(
             server.address,
@@ -374,6 +410,14 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(
         json_response(&tools(TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
+    );
+    assert_eq!(
+        json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert_eq!(
+        std::fs::read_to_string(&failed_wire).unwrap(),
+        "started\nstarted\n"
     );
     assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
     mcp.close();

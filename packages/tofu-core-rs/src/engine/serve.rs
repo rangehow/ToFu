@@ -2781,6 +2781,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
         builtins.insert(swarm_native::TOOL.to_owned());
+        builtins.insert(super::tools::swarm_archive::NAME.to_owned());
         builtins.insert(super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
@@ -2972,12 +2973,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         None
     };
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| spec["function"]["name"] != swarm_native::TOOL);
+        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
+            Some(swarm_native::TOOL | super::tools::swarm_archive::NAME)));
         if swarm.is_some() {
             specs.push(swarm_native::specification());
+            specs.push(super::tools::swarm_archive::specification());
         }
     } else if swarm.is_some() {
-        attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
+        attempt_config.insert("tools".into(), json!([swarm_native::specification(), super::tools::swarm_archive::specification()]));
     }
 
     let (mut provider, route_window) = match build_provider_with_context_window(
@@ -3101,6 +3104,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if swarm.is_some() {
         tools.tool_schemas.insert(
             swarm_native::TOOL.into(), swarm_native::specification()["function"]["parameters"].clone(),
+        );
+        tools.tool_schemas.insert(
+            super::tools::swarm_archive::NAME.into(),
+            super::tools::swarm_archive::specification()["function"]["parameters"].clone(),
         );
     }
     tools.native_swarm = swarm;

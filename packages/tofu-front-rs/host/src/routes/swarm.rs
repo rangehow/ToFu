@@ -16,7 +16,7 @@ mod control;
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_split_execution, percent_decode_segment, require_owner_id, sha256_hex, v4_bad_request,
+    is_split_execution, percent_decode_segment, require_owner_id, v4_bad_request,
     v4_conditional_read_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
     v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -24,6 +24,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use tofu_storage_client::swarm_archive;
 
 /// Exact ordered role list from `lib/swarm/registry.py:AGENT_ROLES`.
 const AGENT_ROLES: [&str; 11] = [
@@ -39,9 +40,6 @@ const AGENT_ROLES: [&str; 11] = [
     "critic",
     "virtual_user",
 ];
-
-const SWARM_RUN_RESULT_NAMESPACE: &str = "swarm.run_results.v1";
-const SWARM_RUN_RESULT_FORMAT: &str = "tofu.swarm-run-result/v1";
 
 const TERMINAL_SESSION_STATUSES: [&str; 2] = ["terminated", "quarantined:ownerless"];
 const RESTART_REASONS: [&str; 6] = [
@@ -496,12 +494,6 @@ fn checkpoint_outcome(status: Option<&str>, result: Option<&Map<String, Value>>)
     "completed".to_owned()
 }
 
-fn run_result_key(owner: i64, swarm_run_id: &str, agent_id: &str) -> String {
-    let run_digest = sha256_hex(swarm_run_id.as_bytes());
-    let agent_digest = sha256_hex(agent_id.as_bytes());
-    format!("{owner}:{run_digest}:{agent_digest}")
-}
-
 async fn recorded_run_status(
     routes: &NativeRoutes,
     task_id: &str,
@@ -514,11 +506,11 @@ async fn recorded_run_status(
         let mut payload = Map::new();
         payload.insert(
             "namespace".to_owned(),
-            Value::String(SWARM_RUN_RESULT_NAMESPACE.to_owned()),
+            Value::String(swarm_archive::NAMESPACE.to_owned()),
         );
         payload.insert(
             "key".to_owned(),
-            Value::String(run_result_key(owner, swarm_run_id, agent_id)),
+            Value::String(swarm_archive::key(owner, swarm_run_id, agent_id)),
         );
         payload.insert("user_id".to_owned(), Value::from(owner));
         let raw = routes.query("record.get", payload).await?;
@@ -538,12 +530,7 @@ async fn recorded_run_status(
                 None,
             ));
         };
-        if value.get("format").and_then(Value::as_str) != Some(SWARM_RUN_RESULT_FORMAT)
-            || value.get("ownerId").and_then(Value::as_i64) != Some(owner)
-            || value.get("swarmRunId").and_then(Value::as_str) != Some(swarm_run_id)
-            || value.get("agentId").and_then(Value::as_str) != Some(agent_id.as_str())
-            || !value.get("result").is_some_and(Value::is_object)
-        {
+        if !swarm_archive::matches_identity(value, owner, swarm_run_id, agent_id) {
             return Err(RouteStorageError::new(
                 "database_integrity",
                 "Invalid swarm run result record",

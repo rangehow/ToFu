@@ -168,6 +168,7 @@ fn sqlite_native_swarm_dispatch_runs_the_advertised_worker() {
     assert_eq!(old_archive["value"]["result"]["final_answer"], CHILD_RESULT);
     let (_, new_archive) = read_archive(&client, &second);
     assert_eq!(new_archive["value"]["result"]["final_answer"], SECOND);
+    assert_archived_tool_scope(&root, &connection, &run, &second, SECOND);
 }
 
 #[test]
@@ -208,6 +209,51 @@ fn native_swarm_dispatch_archives_two_fenced_local_runs_after_restart() {
     assert_eq!(first_cold["value"]["result"], first_archive["value"]["result"]);
     let (_, second_cold) = read_archive(&client, &second);
     assert_eq!(second_cold["value"]["result"]["final_answer"], SECOND_ANSWER);
+    assert_archived_tool_scope(&root, &connection, &first, &second, SECOND_ANSWER);
+}
+
+fn assert_archived_tool_scope(root: &Path, connection: &Value, first: &str, second: &str, latest_answer: &str) {
+    use tofu_core_rs::engine::{cancel::CancelToken, ports::ToolPort, tools::ProductionToolPort, types::{ToolCall, ToolRun}};
+
+    let config = root.join("archive-tool-storage.json");
+    std::fs::write(&config, connection.to_string()).unwrap();
+    let client = Arc::new(StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap());
+    let invoke = |conversation: &str, args: Value| {
+        let tools = ProductionToolPort::new(root.to_path_buf(), 1, "archived-swarm-read", None, None)
+            .with_storage(Arc::clone(&client), conversation);
+        match tools.run(&ToolCall {
+            id:"historical-result".into(), name:"get_agent_result".into(), arguments:args.to_string(),
+        }, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                (serde_json::from_str::<Value>(&output).unwrap_or_else(|_| panic!("{output}")), is_error)
+            }
+            outcome => panic!("unexpected tool outcome: {outcome:?}"),
+        }
+    };
+    let input = |run: &str| json!({"swarm_run_id":run,"agent_id":"native-agent"});
+    let (old, old_error) = invoke(CONVERSATION, input(first));
+    assert!(!old_error, "{old}");
+    assert_eq!(old["swarm_run_id"], first);
+    assert_eq!(old["source"], "run_record");
+    assert_eq!(old["final_answer"], CHILD_RESULT);
+    let (new, new_error) = invoke(CONVERSATION, input(second));
+    assert!(!new_error, "{new}");
+    assert_eq!(new["swarm_run_id"], second);
+    assert_eq!(new["final_answer"], latest_answer);
+
+    let (wrong_scope, wrong_scope_error) = invoke("another-owned-conversation", input(first));
+    assert!(wrong_scope_error);
+    assert_eq!(wrong_scope["error_code"], "result_not_found");
+    assert!(wrong_scope["final_answer"].is_null());
+    let (missing, missing_error) = invoke(CONVERSATION, input("absent-run"));
+    assert!(missing_error);
+    assert_eq!(missing["error_code"], "result_not_found");
+    let (batch, batch_error) = invoke(CONVERSATION,
+        json!({"swarm_run_id":first,"agent_ids":["native-agent","other-agent"]}));
+    assert!(!batch_error);
+    assert_eq!(batch["results"][0], old);
+    assert_eq!(batch["results"][1]["error_code"], "result_not_found");
+    assert!(batch["results"][1]["final_answer"].is_null());
 }
 
 fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {

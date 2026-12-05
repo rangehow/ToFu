@@ -39,6 +39,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+pub(in crate::engine) mod swarm_archive;
 pub(crate) mod paper_build;
 pub mod tool_role_policy;
 mod resource_tools;
@@ -1046,6 +1047,8 @@ impl ProductionToolPort {
                         reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
                     },
                 },
+                swarm_archive::NAME if args.get("swarm_run_id").is_some() => self
+                    .run_storage_tool(call, |ctx| swarm_archive::run(ctx, &args, cancel)),
                 "get_agent_result" | "list_agents" | "subagent_status" => self
                     .run_storage_tool(call, |ctx| {
                         storage_tools::tool_get_agent_result(ctx, &args, cancel)

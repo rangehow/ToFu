@@ -480,7 +480,9 @@ async fn handle_get_server_config(
 
     let feature_flags = read_features_flags(routes);
     let external_runtimes: Vec<_> = super::oauth::antigravity_runtime_catalog(routes, principal)
-        .await.into_iter().collect();
+        .await
+        .into_iter()
+        .collect();
 
     let payload = json!({
         "providers": [],

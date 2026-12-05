@@ -114,16 +114,25 @@ fn verify_bound_catalog(sqlite: bool) {
     std::fs::create_dir_all(&tools).unwrap();
     let cli = tools.join("agy");
     let marker = root.join("cli-started");
-    std::fs::write(&cli, "#!/bin/sh\n: > \"$TOFU_FIXTURE_AGY_MARKER\"\nexit 70\n").unwrap();
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\n: > \"$TOFU_FIXTURE_AGY_MARKER\"\nexit 70\n",
+    )
+    .unwrap();
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     let system_path = std::env::var_os("PATH").unwrap_or_default();
     let executable_path =
-        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&system_path))).unwrap();
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&system_path)))
+            .unwrap();
     let server = start_server_at_connection(root.clone(), connection, |_, command| {
-        command.env("PATH", executable_path).env("TOFU_FIXTURE_AGY_MARKER", &marker);
+        command
+            .env("PATH", executable_path)
+            .env("TOFU_FIXTURE_AGY_MARKER", &marker);
     });
     let config = || {
-        json_response(&get(server.address, "/api/v4/server-config"), 200)["data"]["external_runtimes"].clone()
+        json_response(&get(server.address, "/api/v4/server-config"), 200)["data"]
+            ["external_runtimes"]
+            .clone()
     };
     assert_eq!(config(), json!([]));
 
@@ -135,7 +144,14 @@ fn verify_bound_catalog(sqlite: bool) {
     let write_binding = |revision, accounts: Value, command: &str| {
         let mut aggregate = paper_podcast_reads::routing(server.address, false, revision);
         aggregate["document"]["subscription_accounts"] = accounts;
-        let result = storage.command("model_routing.commit", aggregate.as_object(), Some(command), None).unwrap();
+        let result = storage
+            .command(
+                "model_routing.commit",
+                aggregate.as_object(),
+                Some(command),
+                None,
+            )
+            .unwrap();
         assert_eq!(result["revision"], revision);
     };
     write_binding(1, json!([account]), "seed-verified-legacy-binding");
@@ -145,15 +161,27 @@ fn verify_bound_catalog(sqlite: bool) {
     let cache = root.join("data/runtime-catalog-cache/antigravity_u1.json");
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     let models = json!([{"id":"fixture-acp-model","name":"Fixture ACP Model"}]);
-    std::fs::write(&cache, json!({"subscription":"unrelated","models":models}).to_string()).unwrap();
+    std::fs::write(
+        &cache,
+        json!({"subscription":"unrelated","models":models}).to_string(),
+    )
+    .unwrap();
     assert_eq!(config()[0]["refreshing"], true);
-    std::fs::write(&cache, json!({
-        "runtime":"acp","subscription":"antigravity","updated_at":1_700_000_000,"models":models,
-    }).to_string()).unwrap();
-    assert_eq!(config(), json!([{
-        "runtime":"acp","subscription":"antigravity","label":"Antigravity (CLI)","brand":"antigravity",
-        "connected":true,"refreshing":false,"models":models,
-    }]));
+    std::fs::write(
+        &cache,
+        json!({
+            "runtime":"acp","subscription":"antigravity","updated_at":1_700_000_000,"models":models,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        config(),
+        json!([{
+            "runtime":"acp","subscription":"antigravity","label":"Antigravity (CLI)","brand":"antigravity",
+            "connected":true,"refreshing":false,"models":models,
+        }])
+    );
 
     write_binding(2, json!([]), "remove-verified-legacy-binding");
     assert_eq!(config(), json!([]));

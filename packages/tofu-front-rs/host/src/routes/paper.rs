@@ -2358,42 +2358,62 @@ async fn handle_report_cache(
         phash = paper_text_hash(paper_text);
     }
 
-    let review = is_review_family(&lang);
-    let parsed_lang = tofu_paper::review::parse_report_lang(&lang, None);
-    let ui_lang = parsed_lang["ui_lang"].as_str().unwrap_or("en");
-    let sibling_languages = tofu_paper::prompts_and_report::report_reopen_sibling_langs(ui_lang);
-    let mut groups = Map::new();
-    if !review {
-        groups.insert(lang.clone(), json!(sibling_languages));
-    }
+    let cache = reopen_paper_report(routes, owner_id, &phash, &lang, None).await;
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &cache.unwrap_or_else(|| json!({"ok": false})),
+        request_id,
+    ))
+}
+
+async fn reopen_paper_report(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    phash: &str,
+    preferred_lang: &str,
+    fallback_lang: Option<&str>,
+) -> Option<Value> {
+    use tofu_paper::{prompts_and_report::report_reopen_sibling_langs, review::parse_report_lang};
+
+    let groups = std::iter::once(preferred_lang)
+        .chain(fallback_lang)
+        .filter(|lang| !is_review_family(lang))
+        .map(|lang| {
+            let parsed = parse_report_lang(lang, None);
+            let ui_lang = parsed["ui_lang"].as_str().unwrap_or("en");
+            (lang.to_owned(), json!(report_reopen_sibling_langs(ui_lang)))
+        })
+        .collect();
     let request = Map::from_iter([
         ("user_id".into(), json!(owner_id)),
         ("paper_hash".into(), json!(phash)),
-        ("preferred_lang".into(), json!(lang)),
+        ("preferred_lang".into(), json!(preferred_lang)),
+        ("fallback_lang".into(), json!(fallback_lang)),
         ("sibling_langs_by_base".into(), Value::Object(groups)),
     ]);
-    let missing = || v4_json_response(method, StatusCode::OK, &json!({"ok": false}), request_id);
-    let Ok(bundle) = routes.query("paper.report.reopen", request).await else {
-        return Some(missing());
-    };
+    let bundle = routes.query("paper.report.reopen", request).await.ok()?;
     let row = &bundle["report"];
-    let Some(markdown) = row["report"].as_str().filter(|report| !report.is_empty()) else {
-        return Some(missing());
-    };
-    if row["lang"] != lang {
-        return Some(missing());
+    let markdown = row["report"].as_str().filter(|report| !report.is_empty())?;
+    let lang = row["lang"].as_str()?;
+    if lang != preferred_lang && Some(lang) != fallback_lang {
+        return None;
     }
+    let review = is_review_family(lang);
+    let parsed = parse_report_lang(lang, None);
+    let ui_lang = parsed["ui_lang"].as_str().unwrap_or("en");
+    let sibling_languages = report_reopen_sibling_langs(ui_lang);
 
     let images = if review {
         Vec::new()
     } else {
-        cached_report_images(routes, &phash)
+        cached_report_images(routes, phash)
     };
     let projected = tofu_paper::prompts_and_report::inject_images_into_report(
         markdown, &images, ui_lang, !review, !review,
     );
     let mut fallback_title = String::new();
-    if is_safe_hash_dir(&phash)
+    if is_safe_hash_dir(phash)
         && tofu_paper::prompts_and_report::extract_title_from_report(&projected).is_empty()
     {
         let request = Map::from_iter([
@@ -2474,12 +2494,7 @@ async fn handle_report_cache(
         ("lang".into(), json!(lang)),
         ("meta".into(), meta),
     ]);
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &Value::Object(response),
-        request_id,
-    ))
+    Some(Value::Object(response))
 }
 
 fn append_cached_report_section(report: &mut String, section: &str) {
@@ -6030,29 +6045,20 @@ async fn handle_report_lookup(
         return None;
     }
     if include_cache {
-        let langs: Vec<&str> = match lang.as_str() {
-            "en" => vec!["en", "zh"],
-            "zh" => vec!["zh", "en"],
-            other => vec![other],
+        let fallback_lang = match lang.as_str() {
+            "en" => Some("zh"),
+            "zh" => Some("en"),
+            _ => None,
         };
-        for check_lang in langs {
-            let mut payload = Map::new();
-            payload.insert("user_id".to_owned(), Value::from(owner_id));
-            payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
-            payload.insert("lang".to_owned(), Value::String(check_lang.to_owned()));
-            match routes.query("paper.report.get", payload).await {
-                Ok(Value::Object(row))
-                    if row
-                        .get("report")
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| !r.is_empty()) =>
-                {
-                    // Cache hit: delegate to Python for image-manifest injection & sibling projection.
-                    return None;
-                }
-                Ok(_) => {}
-                Err(_) => return None,
-            }
+        if let Some(report) =
+            reopen_paper_report(routes, owner_id, &phash, &lang, fallback_lang).await
+        {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &report,
+                request_id,
+            ));
         }
     }
     Some(v4_json_response(

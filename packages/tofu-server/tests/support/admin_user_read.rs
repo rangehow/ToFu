@@ -210,9 +210,13 @@ fn verify(root: PathBuf, connection: Value) {
     assert_eq!(key["account_user_id"], NEIGHBOR);
     assert_eq!(key["scopes"], json!(["conversations"]));
     assert!(key.get("secret_hash").is_none());
-    assert!(minted["data"]["token"]
-        .as_str()
-        .is_some_and(|token| token.starts_with("tofu_live_")));
+    let token = minted["data"]["token"].as_str().unwrap();
+    assert!(token.starts_with("tofu_live_"));
+    let identity = json_response(&get("/api/v4/keys/whoami", Some(token)), 200);
+    assert_eq!(identity["data"]["authenticated"], true);
+    assert_eq!(identity["data"]["owner_id"], OWNER + 1);
+    assert_eq!(identity["data"]["account_user_id"], NEIGHBOR);
+    assert_eq!(identity["data"]["scopes"], json!(["conversations"]));
     json_response(&mint(&format!("{missing}/keys"), Some(ADMIN_TOKEN)), 404);
 
     let patch = |token, body| {

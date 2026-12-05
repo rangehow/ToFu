@@ -670,6 +670,10 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
     use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive};
 
+    const QUESTION_INPUT_TOKENS: u64 = 12;
+    const QUESTION_OUTPUT_TOKENS: u64 = 7;
+    const ANSWER_INPUT_TOKENS: u64 = 10;
+    const ANSWER_OUTPUT_TOKENS: u64 = 5;
     let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
     let coordinator = matches!(fixture, GuidanceFixture::Coordinator { .. } | GuidanceFixture::ReboundCoordinator { .. });
     let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
@@ -794,14 +798,14 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                 sent.send(payload).unwrap();
                 vec![
                     json!({"choices":[{"index":0,"delta":{"content":"Answered the live question"},"finish_reason":"stop"}],
-                    "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                    "usage":{"prompt_tokens":ANSWER_INPUT_TOKENS,"completion_tokens":ANSWER_OUTPUT_TOKENS}}),
                 ]
             } else {
                 vec![
                     json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ask-live","type":"function",
                     "function":{"name":"ask_human","arguments":"{\"question\":\"Which target?\"}"}}]},"finish_reason":null}]}),
                     json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
-                        "usage":{"prompt_tokens":12,"completion_tokens":7}}),
+                        "usage":{"prompt_tokens":QUESTION_INPUT_TOKENS,"completion_tokens":QUESTION_OUTPUT_TOKENS}}),
                 ]
             };
             let mut stream = String::new();
@@ -882,8 +886,8 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         assert_eq!(witness.guidance_id, guidance_id);
         let paid_round = witness.paid_round(&source_events)
             .expect("the original tool call has one completed provider usage receipt");
-        assert_eq!(paid_round["tokensIn"], 10);
-        assert_eq!(paid_round["tokensOut"], 5);
+        assert_eq!(paid_round["tokensIn"], QUESTION_INPUT_TOKENS);
+        assert_eq!(paid_round["tokensOut"], QUESTION_OUTPUT_TOKENS);
         let query = json!({"task_id":task_id,"user_id":1});
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
@@ -1088,8 +1092,8 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0]["guidanceAnswerAttemptId"], answered_attempt);
             assert_eq!(receipts[0]["guidanceAnswerCommandId"], command_id);
-            assert_eq!(turn["projection"]["usage"]["inputTokens"], 22);
-            assert_eq!(turn["projection"]["usage"]["outputTokens"], 12);
+            assert_eq!(turn["projection"]["usage"]["inputTokens"], QUESTION_INPUT_TOKENS + ANSWER_INPUT_TOKENS);
+            assert_eq!(turn["projection"]["usage"]["outputTokens"], QUESTION_OUTPUT_TOKENS + ANSWER_OUTPUT_TOKENS);
             break;
         }
         assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(), "{turn}");

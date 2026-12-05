@@ -452,6 +452,81 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             fs::read_to_string(resident_log).unwrap()
         );
         assert_eq!(send("retry", "fixture-retry")["state"], "merged");
+        let promote = |acknowledge, status| {
+            http.request(
+                "POST",
+                "/api/v4/project/integration/promote",
+                token,
+                Some(json!({"path":source,"acknowledgeHeadDivergence":acknowledge})),
+                status,
+            )
+        };
+        git(&[
+            "config",
+            "--local",
+            "tofu.integrationStableTestCommand",
+            "false",
+        ]);
+        promote(false, 409);
+        assert_eq!(git(&["rev-parse", "refs/tofu/stable"]), head);
+        git(&[
+            "config",
+            "--local",
+            "tofu.integrationStableTestCommand",
+            "true",
+        ]);
+        fs::write(
+            source.join("canonical.txt"),
+            "independent canonical commit\n",
+        )
+        .unwrap();
+        git(&["add", "--", "canonical.txt"]);
+        git(&["commit", "-m", "Advance canonical HEAD independently"]);
+        let canonical = git(&["rev-parse", "HEAD"]);
+        promote(false, 409);
+        assert_eq!(git(&["rev-parse", "refs/tofu/stable"]), head);
+        let promoted = promote(true, 200);
+        assert_eq!(promoted["data"]["headDiverged"], true);
+        assert_eq!(promoted["data"]["stableSha"], target);
+        assert_eq!(git(&["rev-parse", "HEAD"]), canonical);
+        let reconcile = |status| {
+            http.request(
+                "POST",
+                "/api/v4/project/integration/reconcile-head",
+                token,
+                Some(json!({"path":source})),
+                status,
+            )
+        };
+        fs::write(source.join("untouched.txt"), "uncommitted canonical edit\n").unwrap();
+        reconcile(409);
+        assert_eq!(git(&["rev-parse", "refs/tofu/candidate"]), target);
+        assert_eq!(
+            fs::read_to_string(source.join("untouched.txt")).unwrap(),
+            "uncommitted canonical edit\n"
+        );
+        fs::remove_file(source.join("untouched.txt")).unwrap();
+        let reconciled = reconcile(200);
+        assert_eq!(reconciled["data"]["changed"], true);
+        assert_eq!(reconciled["data"]["mergeCommit"], true);
+        let reconciled_sha = git(&["rev-parse", "refs/tofu/candidate"]);
+        assert_eq!(reconciled["data"]["candidateSha"], reconciled_sha);
+        assert_eq!(git(&["rev-parse", "refs/tofu/candidate^1"]), target);
+        assert_eq!(git(&["rev-parse", "refs/tofu/candidate^2"]), canonical);
+        assert_eq!(git(&["rev-parse", "refs/tofu/stable"]), target);
+        assert_eq!(git(&["rev-parse", "HEAD"]), canonical);
+        assert_eq!(reconcile(200)["data"]["headAlreadyContained"], true);
+        assert_eq!(promote(false, 200)["data"]["stableSha"], reconciled_sha);
+        assert_eq!(promote(false, 200)["data"]["changed"], false);
+        assert_eq!(git(&["rev-parse", "HEAD"]), canonical);
+        let proof: Value = serde_json::from_str(&git(&[
+            "cat-file",
+            "blob",
+            "refs/tofu/integration-evidence/stable",
+        ]))
+        .unwrap();
+        assert_eq!(proof["targetRevision"], reconciled_sha);
+        assert_eq!(proof["checks"][1]["outcome"], "passed");
         resident.terminate_and_expect_clean_exit();
         assert_eq!(git(&["for-each-ref", "refs/tofu/integration-intents/"]), "");
         drop(http);

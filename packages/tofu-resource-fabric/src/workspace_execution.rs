@@ -6,7 +6,7 @@ use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
-    changes::ChangeIntent,
+    changes::{ChangeIntent, PublicWebReview},
     Inventory,
 };
 use serde::{Deserialize, Serialize};
@@ -153,6 +153,38 @@ impl fmt::Display for WorkspaceExecutionApproval {
 
 impl std::error::Error for WorkspaceExecutionApproval {}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CommandServiceReviews(pub Vec<PublicWebReview>);
+
+impl CommandServiceReviews {
+    const MESSAGE: &str = "Public webpage sharing requires approval before the command can start.";
+
+    pub fn refusal(&self) -> Value {
+        self.with_workspace_approval(None)
+    }
+
+    pub fn with_workspace_approval(&self, approval: Option<&WorkspaceExecutionApproval>) -> Value {
+        let mut decision = approval.map(WorkspaceExecutionApproval::refusal).unwrap_or_else(|| json!({
+            "code": "command_service_approval_required",
+            "message": self.to_string(),
+        }));
+        if !self.0.is_empty() {
+            decision["state"] = json!("approval_required");
+            decision["service_reviews"] = json!(self.0.iter().map(PublicWebReview::advice).collect::<Vec<_>>());
+        }
+        decision
+    }
+}
+
+impl fmt::Display for CommandServiceReviews {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for CommandServiceReviews {}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WorkspaceExecReply {
@@ -167,10 +199,20 @@ pub enum WorkspaceExecReply {
         detail: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<WorkspaceExecutionApproval>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        service_reviews: Vec<PublicWebReview>,
     },
     Unknown {
         detail: String,
     },
+}
+
+impl WorkspaceExecReply {
+    pub fn refused_for_reviews(approval: Option<WorkspaceExecutionApproval>, service_reviews: Vec<PublicWebReview>) -> Self {
+        let detail = approval.as_ref().map(ToString::to_string)
+            .unwrap_or_else(|| CommandServiceReviews::MESSAGE.to_owned());
+        Self::Refused { detail, approval, service_reviews }
+    }
 }
 
 #[cfg(test)]

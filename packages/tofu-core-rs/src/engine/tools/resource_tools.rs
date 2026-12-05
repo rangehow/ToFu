@@ -62,6 +62,10 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
+    pub(super) fn exposes_resource_reviews(&self) -> bool {
+        self.tool_schemas.contains_key("resource_change") && self.storage_client.is_some()
+    }
+
     pub(super) fn run_registered_workspace_command(
         &self,
         tool_call_id: &str,
@@ -74,7 +78,7 @@ impl ProductionToolPort {
             use tofu_resource_fabric::{
                 command_services::CommandServices, network::relay_socket::{self, WorkspaceDispatch},
                 workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
-                workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
+                workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest},
             };
 
             let refuse = |reason: &str| ToolRun::RefusedBeforeEntry { reason: reason.into() };
@@ -166,7 +170,7 @@ impl ProductionToolPort {
                         super::command::CommandDirectory::Approved { directory, runtimes: &request.runtimes },
                         self.owner_user_id, &self.task_id, tool_call_id, self.registry.clone(),
                         self.default_command_timeout, scratch, Some(endpoint), self.web_config.timeout,
-                        args, cancel, background,
+                        args, cancel, background, self.exposes_resource_reviews(),
                     );
                 }
                 Ok(WorkspaceDispatch::Remote(reply)) => Ok(reply),
@@ -200,13 +204,14 @@ impl ProductionToolPort {
                     };
                     ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
                 }
-                Ok(WorkspaceExecReply::Refused { approval: Some(approval), .. })
-                    if self.tool_schemas.contains_key("resource_change") && self.storage_client.is_some() =>
+                Ok(WorkspaceExecReply::Refused { approval, service_reviews, .. })
+                    if (approval.is_some() || !service_reviews.is_empty()) && self.exposes_resource_reviews() =>
                 {
                     if cancel.is_cancelled() {
                         return ToolRun::Cancelled { entered: false };
                     }
-                    ToolRun::RefusedBeforeEntry { reason: approval.refusal().to_string() }
+                    let reason = CommandServiceReviews(service_reviews).with_workspace_approval(approval.as_ref());
+                    ToolRun::RefusedBeforeEntry { reason: reason.to_string() }
                 }
                 // A paired node can supply refusal prose. Keep it distinct
                 // from the structured action emitted only by Home.

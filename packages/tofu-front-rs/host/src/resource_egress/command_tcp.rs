@@ -9,7 +9,8 @@ use std::{
     sync::Arc,
 };
 use tofu_resource_fabric::{
-    network::relay_socket::{CommandNetworkPorts, CommandNetworkRequest},
+    network::{public_page::MAX_REPLY_BYTES, relay_socket::{CommandNetworkPorts, CommandNetworkRequest, COMMAND_NETWORK_REVIEW_STATUS}},
+    workspace_execution::CommandServiceReviews,
     ServiceId,
 };
 use tokio::{
@@ -73,6 +74,16 @@ pub(super) async fn serve(
     let (offers, reply) = match result {
         Ok(prepared) => prepared,
         Err(error) => {
+            if let Some(reviews) = error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>()) {
+                if let Ok(body) = serde_json::to_vec(reviews) {
+                    if body.len() <= MAX_REPLY_BYTES {
+                        if control.write_u8(COMMAND_NETWORK_REVIEW_STATUS).await.is_ok() {
+                            let _ = control.write_all(&body).await;
+                        }
+                        return;
+                    }
+                }
+            }
             let _ = control.write_u8(1).await;
             let _ = control.write_all(error.to_string().as_bytes()).await;
             return;

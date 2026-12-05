@@ -1087,6 +1087,56 @@ pub enum PublicWebApproval {
     Restricted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicWebReviewReason {
+    ShareMissing,
+    PairedAudienceMissing,
+}
+
+/// A Home-verified missing share for one exact public page and consumer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicWebReview {
+    target: String,
+    protocol: String,
+    consumer: NodeId,
+    reason: PublicWebReviewReason,
+    paired_nodes: bool,
+}
+
+impl PublicWebReview {
+    pub fn new(page: &PublicPage, home: &NodeId, consumer: &NodeId, reason: PublicWebReviewReason) -> Self {
+        Self {
+            target: page.target().into(),
+            protocol: page.protocol().into(),
+            consumer: consumer.clone(),
+            reason,
+            paired_nodes: consumer != home,
+        }
+    }
+
+    pub fn target(&self) -> &str { &self.target }
+
+    pub fn for_home(&self) -> bool {
+        self.consumer.as_str() == "home" && !self.paired_nodes && self.reason == PublicWebReviewReason::ShareMissing
+    }
+
+    pub fn advice(&self) -> Value {
+        json!({
+            "state": "approval_required",
+            "reason": self.reason,
+            "consumer": self.consumer,
+            "target": self.target,
+            "protocol": self.protocol,
+            "review_request": ChangeIntent::SharePublicPage {
+                endpoint: self.target.clone(), paired_nodes: self.paired_nodes, follow_delegated_providers: true,
+            },
+            "next_action": "Use resource_change with review_request to open the owner review for this public webpage.",
+        })
+    }
+}
+
 /// Compare the current consumer to confirmed page and site scopes. Provider
 /// availability is checked separately by the live placement owner.
 pub fn public_web_approval(

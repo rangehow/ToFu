@@ -83,7 +83,7 @@ impl Sidecar {
             })
         };
         Self {
-            authority: FakeAuthority { port, seen, pause },
+            authority: FakeAuthority { port, seen, pause, listener: None },
             backend,
             server,
             server_port,

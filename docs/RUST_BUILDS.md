@@ -15,6 +15,8 @@ deadlines on many-core hosts. This setting belongs to the test harness.
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
+The composed server fixture closes its in-process storage listener at the end
+of each case. Subsequent cases do not inherit those blocked accept threads.
 
 The Docker build pins the Rust toolchain and builds the note registry in
 the Rust stage. The frontend stage installs locked Node dependencies and

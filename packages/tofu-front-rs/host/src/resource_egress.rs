@@ -254,9 +254,8 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                     WorkspaceExecReply::Unknown { detail: error.to_string() },
                 Err(error) => WorkspaceExecReply::Refused {
                     detail: error.to_string(),
-                    approval: error.get_ref()
-                        .and_then(|error| error.downcast_ref::<tofu_resource_fabric::workspace_execution::WorkspaceExecutionApproval>())
-                        .cloned(),
+                    approval: None,
+                    service_reviews: Vec::new(),
                 },
             };
             if let Ok(bytes) = serde_json::to_vec(&reply) {

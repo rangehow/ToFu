@@ -1276,6 +1276,7 @@ pub(crate) fn dispatch_one_request_inner_mode(
         request.operation.as_str(),
         crate::worker_control::WATCH_OPERATION
             | crate::worker_control::CONVERSATION_WATCH_OPERATION
+            | crate::swarm_result_watch::OPERATION
     );
     let response = if let Some((control, scope)) =
         stores.worker_control.as_ref().filter(|_| worker_watch)

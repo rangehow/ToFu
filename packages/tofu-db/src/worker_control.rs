@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+use tofu_contracts::swarm_result_watch;
 
 #[path = "generated_worker_control.rs"]
 mod contract;
@@ -37,7 +38,12 @@ struct WatchRequest {
 struct State<H> {
     cursor: Cursor,
     closed: bool,
-    waiters: BTreeMap<Uuid, BTreeSet<H>>,
+    waiters: BTreeMap<Uuid, Waiter<H>>,
+}
+
+struct Waiter<H> {
+    scope: Option<H>,
+    observed: BTreeSet<H>,
 }
 
 struct CommitWatch<H> {
@@ -90,8 +96,10 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
                 .get_mut(*key)
                 .expect("declared generation") += 1;
         }
-        for observed in state.waiters.values_mut() {
-            observed.extend(hints.iter().cloned());
+        for waiter in state.waiters.values_mut() {
+            waiter.observed.extend(hints.iter().filter(|hint| {
+                waiter.scope.as_ref().is_none_or(|scope| scope == *hint)
+            }).cloned());
         }
         self.changed.notify_all();
     }
@@ -117,6 +125,16 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
         timeout: Duration,
         cancellation: Option<&AtomicBool>,
     ) -> io::Result<Vec<u8>> {
+        self.watch_filtered(request, timeout, cancellation, None)
+    }
+
+    fn watch_filtered(
+        &self,
+        request: WatchRequest,
+        timeout: Duration,
+        cancellation: Option<&AtomicBool>,
+        scope: Option<H>,
+    ) -> io::Result<Vec<u8>> {
         let cancelled = || cancellation.is_some_and(|flag| flag.load(Ordering::Acquire));
         let mut state = self
             .state
@@ -135,15 +153,21 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
         let mut observed: Option<Vec<H>> = None;
         if request.cursor.as_ref() == Some(&state.cursor) && !state.closed && !cancelled() {
             let key = Uuid::new_v4();
-            state.waiters.insert(key, BTreeSet::new());
+            let scoped = scope.is_some();
+            state.waiters.insert(key, Waiter { scope, observed: BTreeSet::new() });
             let (next, _) = self
                 .changed
                 .wait_timeout_while(state, timeout, |state| {
-                    !state.closed && !cancelled() && request.cursor.as_ref() == Some(&state.cursor)
+                    !state.closed && !cancelled() && if scoped {
+                        request.cursor.as_ref().is_some_and(|old| old.epoch == state.cursor.epoch)
+                            && state.waiters[&key].observed.is_empty()
+                    } else {
+                        request.cursor.as_ref() == Some(&state.cursor)
+                    }
                 })
                 .map_err(|_| io::Error::other("commit watch poisoned"))?;
             state = next;
-            let hints = state.waiters.remove(&key).unwrap_or_default();
+            let hints = state.waiters.remove(&key).expect("admitted commit watch").observed;
             if request
                 .cursor
                 .as_ref()
@@ -185,9 +209,18 @@ struct ConversationHint {
     conversation_id: String,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct SwarmHint {
+    #[serde(skip_serializing)]
+    tenant_id: u64,
+    #[serde(flatten)]
+    scope: swarm_result_watch::Scope,
+}
+
 pub(crate) struct WorkerControl {
     workers: CommitWatch<String>,
     conversations: CommitWatch<ConversationHint>,
+    swarms: CommitWatch<SwarmHint>,
     /// Hints publish at commit, before the WAL acknowledges it; an answer
     /// waits for that acknowledgement, so no watcher learns of a change a
     /// crash can still erase.
@@ -209,6 +242,7 @@ impl WorkerControl {
                 "conversations",
                 "change",
             ),
+            swarms: CommitWatch::new(&["change"], swarm_result_watch::FORMAT, "results", "change"),
             acknowledgement: std::sync::OnceLock::new(),
         })
     }
@@ -247,11 +281,20 @@ impl WorkerControl {
     pub(crate) fn close(&self) {
         self.workers.close();
         self.conversations.close();
+        self.swarms.close();
     }
 
     pub(crate) fn notify_cancel(&self) {
         self.workers.notify_cancel();
         self.conversations.notify_cancel();
+        self.swarms.notify_cancel();
+    }
+
+    pub(crate) fn publish_swarm_results(&self, tenant_id: u64, scopes: BTreeSet<swarm_result_watch::Scope>) {
+        if !scopes.is_empty() {
+            let hints = scopes.into_iter().map(|scope| SwarmHint { tenant_id, scope }).collect();
+            self.swarms.publish(&["change"], &hints);
+        }
     }
 
     pub(crate) fn respond(
@@ -291,6 +334,18 @@ impl WorkerControl {
             }
             let payload: serde_json::Value = serde_json::from_slice(&request.payload)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let timeout = Duration::from_millis(request.deadline_unix_ms - now);
+            let answer = if request.operation == swarm_result_watch::OPERATION {
+                let watch: swarm_result_watch::Request = serde_json::from_value(payload)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                if watch.scope.user_id != scope.owner_id || !watch.scope.validated() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid Swarm watch scope"));
+                }
+                let cursor = serde_json::from_value(watch.cursor)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                self.swarms.watch_filtered(WatchRequest { cursor }, timeout, cancellation,
+                    Some(SwarmHint { tenant_id: scope.tenant_id.unwrap_or(0), scope: watch.scope }))
+            } else {
             if payload
                 .as_object()
                 .is_none_or(|v| v.len() != 1 || !v.contains_key("cursor"))
@@ -302,8 +357,7 @@ impl WorkerControl {
             }
             let watch = serde_json::from_value(payload)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            let timeout = Duration::from_millis(request.deadline_unix_ms - now);
-            let answer = match request.operation.as_str() {
+            match request.operation.as_str() {
                 WATCH_OPERATION => self.workers.watch_cancelled(watch, timeout, cancellation),
                 CONVERSATION_WATCH_OPERATION => {
                     self.conversations
@@ -313,6 +367,7 @@ impl WorkerControl {
                     io::ErrorKind::InvalidInput,
                     "unknown commit watch",
                 )),
+            }
             }?;
             if let Some(barrier) = self.acknowledgement.get() {
                 barrier.wait_requested_acknowledged(

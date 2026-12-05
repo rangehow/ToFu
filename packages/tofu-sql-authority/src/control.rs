@@ -6,6 +6,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
+use tofu_contracts::swarm_result_watch;
 
 use crate::error::StorageError;
 
@@ -19,12 +20,18 @@ pub const CONVERSATION_WATCH_OPERATION: &str = "conversation_control.watch";
 pub enum Hint {
     Task(String),
     Conversation(i64, String),
+    Swarm(swarm_result_watch::Scope),
+}
+
+struct Waiter {
+    scope: Option<Hint>,
+    observed: BTreeSet<Hint>,
 }
 
 struct WatchState {
     epoch: String,
     generations: Vec<(String, u64)>,
-    waiters: HashMap<u64, BTreeSet<Hint>>,
+    waiters: HashMap<u64, Waiter>,
     next_waiter: u64,
     closed: bool,
 }
@@ -49,6 +56,7 @@ fn encode_hints(hints: &BTreeSet<Hint>) -> Value {
                     entry.insert("conversationId".into(), Value::String(conversation.clone()));
                     Value::Object(entry)
                 }
+                Hint::Swarm(scope) => serde_json::json!(scope),
             })
             .collect(),
     )
@@ -99,8 +107,10 @@ impl CommitWatch {
                 *generation += 1;
             }
         }
-        for observed in state.waiters.values_mut() {
-            observed.extend(hints.iter().cloned());
+        for waiter in state.waiters.values_mut() {
+            waiter.observed.extend(hints.iter().filter(|hint| {
+                waiter.scope.as_ref().is_none_or(|scope| scope == *hint)
+            }).cloned());
         }
         self.condition.notify_all();
     }
@@ -122,6 +132,10 @@ impl CommitWatch {
     }
 
     pub fn watch(&self, payload: &Value, deadline: Instant) -> Result<Value, StorageError> {
+        self.watch_filtered(payload, deadline, None)
+    }
+
+    pub fn watch_filtered(&self, payload: &Value, deadline: Instant, scope: Option<Hint>) -> Result<Value, StorageError> {
         let invalid_request = || StorageError::protocol("Invalid commit watch request");
         let Value::Object(payload) = payload else { return Err(invalid_request()) };
         if payload.len() != 1 || !payload.contains_key("cursor") {
@@ -137,9 +151,16 @@ impl CommitWatch {
         if *cursor == current && !state.closed {
             let waiter = state.next_waiter;
             state.next_waiter += 1;
-            state.waiters.insert(waiter, BTreeSet::new());
+            let scoped = scope.is_some();
+            state.waiters.insert(waiter, Waiter { scope, observed: BTreeSet::new() });
             loop {
-                if state.closed || Value::Object(Self::cursor(&state)) != *cursor {
+                let changed = if scoped {
+                    cursor["epoch"].as_str() != Some(state.epoch.as_str())
+                        || !state.waiters[&waiter].observed.is_empty()
+                } else {
+                    Value::Object(Self::cursor(&state)) != *cursor
+                };
+                if state.closed || changed {
                     break;
                 }
                 let now = Instant::now();
@@ -148,7 +169,7 @@ impl CommitWatch {
                 }
                 state = self.condition.wait_timeout(state, deadline - now).expect("commit watch").0;
             }
-            let hints = state.waiters.remove(&waiter).unwrap_or_default();
+            let hints = state.waiters.remove(&waiter).expect("admitted commit watch").observed;
             if cursor["epoch"].as_str() == Some(state.epoch.as_str()) {
                 observed = Some(encode_hints(&hints));
             }
@@ -173,6 +194,7 @@ impl CommitWatch {
 pub struct WorkerControl {
     pub workers: CommitWatch,
     pub conversations: CommitWatch,
+    pub swarms: CommitWatch,
 }
 
 impl Default for WorkerControl {
@@ -180,6 +202,7 @@ impl Default for WorkerControl {
         Self {
             workers: CommitWatch::new(&["queue", "cancel"], WORKER_FORMAT, "cancelTasks", "cancel"),
             conversations: CommitWatch::new(&["change"], CONVERSATION_FORMAT, "conversations", "change"),
+            swarms: CommitWatch::new(&["change"], swarm_result_watch::FORMAT, "results", "change"),
         }
     }
 }
@@ -204,6 +227,13 @@ impl WorkerControl {
     pub fn close(&self) {
         self.workers.close();
         self.conversations.close();
+        self.swarms.close();
+    }
+
+    pub fn publish_swarm_results(&self, scopes: BTreeSet<swarm_result_watch::Scope>) {
+        if !scopes.is_empty() {
+            self.swarms.publish_changes(&["change"], &scopes.into_iter().map(Hint::Swarm).collect());
+        }
     }
 }
 

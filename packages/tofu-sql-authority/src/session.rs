@@ -293,6 +293,7 @@ pub struct WorkerHints {
     pub queue_changed: bool,
     pub cancelled_tasks: BTreeSet<String>,
     pub conversation_changes: BTreeSet<(i64, String)>,
+    pub swarm_result_changes: BTreeSet<tofu_contracts::swarm_result_watch::Scope>,
 }
 
 /// `WorkerLeaseAuthoritySnapshot(epoch, lease_now_ms, utc_now_ms)`.
@@ -854,6 +855,10 @@ impl<'c> Session<'c> {
     /// `session.worker_hints.conversation_changes.add((owner, conversation))`.
     pub fn hint_conversation_change(&self, owner: i64, conversation_id: &str) {
         self.worker_hints.borrow_mut().conversation_changes.insert((owner, conversation_id.to_owned()));
+    }
+
+    pub fn hint_swarm_result(&self, scope: tofu_contracts::swarm_result_watch::Scope) {
+        self.worker_hints.borrow_mut().swarm_result_changes.insert(scope);
     }
 }
 

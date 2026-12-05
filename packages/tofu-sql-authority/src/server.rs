@@ -417,6 +417,22 @@ impl Server {
             return Err(read_only());
         }
         let payload_value = request.get("payload").cloned().unwrap_or(Value::Null);
+        if operation == tofu_contracts::swarm_result_watch::OPERATION {
+            if kind != "query" || request.get("command_id").is_some_and(|value| !value.is_null()) {
+                return Err(StorageError::protocol("Swarm watch requires a query without a receipt"));
+            }
+            if self.backend.backend_name() != "sqlite" {
+                return Err(StorageError::new("database_unsupported", "Swarm watch requires SQLite"));
+            }
+            let watch: tofu_contracts::swarm_result_watch::Request = serde_json::from_value(payload_value)
+                .map_err(|_| StorageError::protocol("Invalid Swarm watch request"))?;
+            if !watch.scope.validated() || i64::try_from(watch.scope.user_id).is_err() {
+                return Err(StorageError::protocol("Invalid Swarm watch scope"));
+            }
+            return self.backend.worker_control().swarms.watch_filtered(
+                &json!({"cursor":watch.cursor}), deadline, Some(crate::control::Hint::Swarm(watch.scope)),
+            );
+        }
         if operation == WORKER_WATCH_OPERATION || operation == CONVERSATION_WATCH_OPERATION {
             if kind != "query" || request.get("command_id").is_some_and(|value| !value.is_null()) {
                 return Err(StorageError::protocol("Worker watch requires a query without a receipt"));

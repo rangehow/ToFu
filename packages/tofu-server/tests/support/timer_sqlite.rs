@@ -320,3 +320,79 @@ fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
         assert_eq!(error.code, "database_forbidden");
     }
 }
+
+#[test]
+fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
+    let root = scratch("sqlite-scheduled-agent-trigger");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = root.join("storage-connection.json");
+    let server = start_server_at_connection(
+        root,
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    let now = "2026-12-04T09:00:00Z";
+    sidecar.seed("conversation.create", json!({
+        "conv_id":"scheduled-target","user_id":1,"title":"Scheduled target",
+        "settings":{"model":"gpt-4.1"},
+    }), "owned-scheduled-target");
+    for (id, owner) in [("owned-agent", 1), ("foreign-agent", 2)] {
+        sidecar.seed("scheduler.task.create", json!({
+            "task_id":id,"user_id":owner,"name":id,"task_type":"agent",
+            "command":"Inspect the scheduled fixture","schedule":"0 9 * * *",
+            "target_conv_id":"scheduled-target","created_at":now,"updated_at":now,
+        }), id);
+    }
+    let target = |task| format!("/api/v4/scheduler/tasks/{task}/trigger");
+    let trigger = |task| request_with_body(server.address, "POST", &target(task), None, "{}");
+    json_response(&trigger("foreign-agent"), 404);
+    let conversation = || sidecar.query_fixture("conversation.get", json!({
+        "conv_id":"scheduled-target","user_id":1,"derive_messages":false,
+    }));
+    let task = || sidecar.query_fixture("scheduler.task.get", json!({
+        "task_id":"owned-agent","user_id":1,
+    }));
+    let jobs = || sidecar.query_fixture("worker_job.active.list", json!({
+        "user_id":1, "task_kinds":["conversation-attempt"],
+    }));
+    let before_jobs = jobs();
+    let before = conversation();
+    let scheduled = task();
+    sidecar.execute_fixture_sql(
+        "CREATE TRIGGER abort_fixture_scheduled_delivery BEFORE UPDATE OF execution_count ON storage_scheduled_tasks
+         WHEN NEW.id='owned-agent' AND NEW.execution_count>0
+         BEGIN SELECT RAISE(ABORT, 'scheduled delivery fixture fault'); END",
+    );
+    let failure = trigger("owned-agent");
+    assert!(failure.starts_with("HTTP/1.1 4") || failure.starts_with("HTTP/1.1 5"), "{failure}");
+    assert_eq!(conversation(), before);
+    assert_eq!(jobs(), before_jobs);
+    assert_eq!(task(), scheduled);
+    sidecar.execute_fixture_sql("DROP TRIGGER abort_fixture_scheduled_delivery");
+
+    let delivered = json_response(&trigger("owned-agent"), 200);
+    let execution = delivered["data"]["execution_task_id"].as_str().unwrap();
+    let job = sidecar.query_fixture("worker_job.get", json!({"task_id":execution,"user_id":1}));
+    assert_eq!(job["payload"]["conversationId"], "scheduled-target");
+    assert_eq!(job["status"], "queued");
+    let running = task();
+    assert_eq!(running["last_execution_task_id"], execution);
+    assert_eq!(running["last_execution_status"], "running");
+    assert_eq!(running["execution_count"], 1);
+    assert_eq!(running["poll_count"], 0);
+    let duplicate = json_response(&trigger("owned-agent"), 409);
+    assert_eq!(duplicate["code"], "scheduled_delivery_busy");
+    assert_eq!(task(), running);
+
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    let generic = storage.command(
+        "scheduler.task.update",
+        json!({"user_id":1,"task_id":"owned-agent","enabled":false}).as_object(),
+        Some("unscoped-scheduler-edit"),
+        None,
+    ).unwrap_err();
+    assert_eq!(generic.code, "database_unsupported");
+}

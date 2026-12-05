@@ -154,6 +154,21 @@ done
                 .unwrap();
         }
     }
+    let catalog = |bearer| {
+        json_response(
+            &request_with_token(api.address, "GET", "/api/v4/server-config", Some(bearer)),
+            200,
+        )["data"]["external_runtimes"]
+            .clone()
+    };
+    assert_eq!(catalog(token), json!([]));
+    let current: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    let mut older = current.clone();
+    older.as_object_mut().unwrap().remove("nativeCapabilities");
+    std::fs::write(&state, older.to_string()).unwrap();
+    assert_eq!(catalog(admin)[0]["availability"], "no_route");
+    std::fs::write(&state, current.to_string()).unwrap();
+    assert_eq!(catalog(admin)[0]["availability"], "available");
     let denied = request_with_body(
         api.address,
         "POST",
@@ -261,4 +276,7 @@ done
         thread::sleep(Duration::from_millis(25));
     }
     assert!(!Path::new(&format!("/proc/{child_pid}")).exists());
+    resident.child.kill().unwrap();
+    resident.child.wait().unwrap();
+    assert_eq!(catalog(admin)[0]["availability"], "no_route");
 }

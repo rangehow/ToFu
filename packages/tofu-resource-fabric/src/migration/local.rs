@@ -1,8 +1,10 @@
-//! Check and copy a registered workspace mounted on this host.
+//! Read, verify and copy a registered workspace mounted on this host.
 //! The source is preserved and the target is published as one directory rename.
 
 use super::TreeVersion;
-use crate::workspace_file::{validate_limit, FilePrefix, FileRead};
+use crate::path::normalize_relative;
+use crate::workspace_directory::{ignored_directory, DirectoryEntry, DirectoryListing, DirectoryOptions, DirectoryRead};
+use crate::workspace_file::{validate_limit, FilePrefix, FileRead, HARD_READ_MAX_BYTES};
 
 mod stream;
 use rustix::fs::{
@@ -138,19 +140,12 @@ fn open_absolute(path: &Path) -> io::Result<OwnedFd> {
 /// if another process replaces a directory or file during the walk.
 pub fn read_file_prefix(root: &Path, request: &FileRead) -> io::Result<FilePrefix> {
     validate_limit(request.max_bytes)?;
-    let path = crate::path::normalize_relative(&request.relative).map_err(io::Error::other)?;
+    let path = normalize_relative(&request.relative).map_err(io::Error::other)?;
     if path.is_empty() {
         return Err(invalid("A workspace file path is required."));
     }
-    let mut directory = open_absolute(root)?;
-    let mut components = path.split('/').peekable();
-    let filename = loop {
-        let name = components.next().expect("nonempty relative path");
-        if components.peek().is_none() {
-            break name;
-        }
-        directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
-    };
+    let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
+    let directory = open_relative_directory(root, parent)?;
     let file = File::from(openat(
         &directory,
         filename,
@@ -166,6 +161,82 @@ pub fn read_file_prefix(root: &Path, request: &FileRead) -> io::Result<FilePrefi
     let mut bytes = vec![0; size];
     (&file).read_exact(&mut bytes)?;
     Ok(FilePrefix { total_bytes, bytes })
+}
+
+fn open_relative_directory(root: &Path, relative: &str) -> io::Result<OwnedFd> {
+    let mut directory = open_absolute(root)?;
+    for name in relative.split('/').filter(|name| !name.is_empty()) {
+        directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
+    }
+    Ok(directory)
+}
+
+pub fn list_directory(root: &Path, request: &DirectoryRead) -> io::Result<FilePrefix> {
+    request.options.validate()?;
+    let relative = normalize_relative(&request.relative).map_err(io::Error::other)?;
+    let directory = open_relative_directory(root, &relative)?;
+    let listing = DirectoryListing::default();
+    let encoded_bytes = serde_json::to_vec(&listing).map_err(io::Error::other)?.len();
+    let mut walk = DirectoryWalk { options: request.options, relative, listing, encoded_bytes };
+    walk.listing.truncated = walk.visit(&directory, "")?;
+    walk.listing.into_prefix()
+}
+
+struct DirectoryWalk {
+    options: DirectoryOptions,
+    relative: String,
+    listing: DirectoryListing,
+    encoded_bytes: usize,
+}
+
+impl DirectoryWalk {
+    /// Returns true only after encountering an eligible entry beyond a bound.
+    fn visit(&mut self, directory: &OwnedFd, parent: &str) -> io::Result<bool> {
+        for name in names(directory)? {
+            let Ok(component) = name.to_str() else { continue };
+            let path = if parent.is_empty() { component.to_owned() } else { format!("{parent}/{component}") };
+            let full_path = if self.relative.is_empty() { path.clone() } else { format!("{}/{path}", self.relative) };
+            if normalize_relative(&full_path).as_ref() != Ok(&full_path) {
+                continue;
+            }
+            let stat = match statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let size = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => Some(stat.st_size.try_into().unwrap_or(0)),
+                FileType::Directory if self.options.include_ignored || !ignored_directory(component) => None,
+                _ => continue,
+            };
+            if self.listing.entries.len() == self.options.max_entries {
+                return Ok(true);
+            }
+            let entry = DirectoryEntry { path, size };
+            // Account for the exact JSON representation and separator before
+            // accepting an entry. The existing workspace reply frame bounds
+            // the transport even when every name is long or escaped.
+            let entry_bytes = serde_json::to_vec(&entry).map_err(io::Error::other)?.len()
+                + usize::from(!self.listing.entries.is_empty());
+            if self.encoded_bytes + entry_bytes > HARD_READ_MAX_BYTES {
+                return Ok(true);
+            }
+            self.encoded_bytes += entry_bytes;
+            let child = (size.is_none() && self.options.recursive).then(|| entry.path.clone());
+            self.listing.entries.push(entry);
+            if let Some(child) = child {
+                let opened = match openat(directory, &name, DIRECTORY, Mode::empty()) {
+                    Ok(opened) => opened,
+                    Err(Errno::NOENT) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if self.visit(&opened, &child)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn names(directory: &OwnedFd) -> io::Result<Vec<CString>> {
@@ -396,6 +467,42 @@ fn file_digest(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn directory_listing_is_recursive_bounded_and_confined() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("docs/target")).unwrap();
+        fs::write(root.join("docs/Field notes 例.txt"), b"notes").unwrap();
+        fs::write(root.join("docs/target/build"), b"ignored").unwrap();
+        fs::write(root.join("outside"), b"outside").unwrap();
+        symlink("..", root.join("docs/outside-link")).unwrap();
+        fs::write(root.join("docs/slash\\looks-like-nesting"), b"not a logical path").unwrap();
+
+        let mut options = DirectoryOptions { recursive: true, include_ignored: false, max_entries: 2 };
+        let list = |options| {
+            let request = DirectoryRead { relative: "docs".into(), options };
+            DirectoryListing::decode(list_directory(&root, &request).unwrap(), options).unwrap()
+        };
+        let default = list(options);
+        assert!(!default.truncated);
+        assert_eq!(default.entries.len(), 1);
+        assert_eq!(default.entries[0].path, "Field notes 例.txt");
+        assert_eq!(default.entries[0].size, Some(5));
+
+        options.include_ignored = true;
+        let limited = list(options);
+        assert!(limited.truncated);
+        assert_eq!(limited.entries[1].path, "target");
+        assert_eq!(limited.entries[1].size, None);
+
+        options.max_entries = 3;
+        let complete = list(options);
+        assert!(!complete.truncated);
+        assert_eq!(complete.entries[2].path, "target/build");
+        let outside = DirectoryRead { relative: "docs/outside-link".into(), options };
+        assert!(list_directory(&root, &outside).is_err());
+    }
 
     #[test]
     fn bounded_read_refuses_symlink_components_and_special_files() {

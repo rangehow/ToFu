@@ -71,6 +71,20 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
             .unwrap_err();
         assert_eq!(denied.code, "database_forbidden");
     }
+    for scope in [json!({"user_id": 2}), json!({"tenant_id":"fixture-tenant"})] {
+        let mut payload =
+            json!({"conv_id": CONVERSATION, "user_id":1, "updates":{"title":"forged"}});
+        payload.as_object_mut().unwrap().extend(scope.as_object().unwrap().clone());
+        let denied = client
+            .command(
+                "conversation.metadata.update",
+                payload.as_object(),
+                Some("diagnostic-refuse-title"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -3184,10 +3184,8 @@ async fn handle_get_compaction(
             .as_str(),
         "true" | "1"
     );
-    if download {
-        // Explicit attachment download preserves raw insertion-ordered JSON
-        // bytes + Content-Disposition in Python.
-        return None;
+    if download && !include_post_messages {
+        include_messages = true;
     }
 
     let mut payload = Map::new();
@@ -3238,6 +3236,51 @@ async fn handle_get_compaction(
                 "includesProviderAdaptation": false,
             }),
         );
+    }
+    if download {
+        let serialized =
+            tokio::task::spawn_blocking(move || serde_json::to_vec(&Value::Object(document))).await;
+        let Ok(Ok(bytes)) = serialized else {
+            return Some(crate::routes::v4_internal_error(
+                method,
+                "Could not encode compaction archive",
+                path,
+                request_id,
+            ));
+        };
+        let safe_archive: String = archive_id
+            .chars()
+            .take(64)
+            .filter(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+            .collect();
+        let archive_name = if safe_archive.is_empty() {
+            "snapshot"
+        } else {
+            &safe_archive
+        };
+        let suffix = if include_post_messages { "-post" } else { "" };
+        let filename = format!("attachment; filename=\"compaction-{archive_name}{suffix}.json\"");
+        let Ok(disposition) = HeaderValue::from_bytes(filename.as_bytes()) else {
+            return Some(crate::routes::v4_internal_error(
+                method,
+                "Could not name compaction attachment",
+                path,
+                request_id,
+            ));
+        };
+        return Some(json_bytes_response(
+            method,
+            StatusCode::OK,
+            bytes,
+            Some("private, no-store"),
+            &[
+                (http::header::CONTENT_DISPOSITION, disposition),
+                (
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                ),
+            ],
+        ));
     }
     Some(v4_conditional_read_response(
         method,

@@ -57,7 +57,7 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     `/api/v4/conversations/{id}/preview`, `/export` (`format=markdown` native;
     `format=text` falls through), `/sync` (idle/settled snapshot native;
     active/refs/autoTranslate falls through), `/messages/by-id/{msg_id}/activity`,
-    `/compactions`, `/compactions/{archive_id}` (`download=true` falls through),
+    `/compactions`, `/compactions/{archive_id}` (owner-scoped pre/post JSON downloads),
     `/turns/rounds`, `/turns/history` (`segmentPayload=full` natively;
     `segmentPayload=refs` proxied), `/turns/{turnId}`, `/turns/{tid}/tool-results/{round}`,
     `/turns/{tid}/images/{idx}` (strong ETag + immutable PNG/JPEG/GIF/WEBP serving),

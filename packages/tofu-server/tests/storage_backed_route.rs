@@ -2616,6 +2616,63 @@ fn manual_compaction_over_http(
         .unwrap()
         .iter()
         .any(|m| m["_isCompactionSummary"] == true));
+
+    let archive_id = success["archiveId"].as_str().unwrap();
+    let path = format!("/api/v4/conversations/{conversation}/compactions/{archive_id}");
+    for (query, after) in [
+        ("includeMessages=false&download=true", false),
+        ("view=post&download=true", true),
+    ] {
+        let url = format!("{path}?{query}");
+        let result = request_with_token(server.address, "GET", &url, paid.then_some(key));
+        assert!(result.starts_with("HTTP/1.1 200 "), "{result}");
+        let (headers, body) = result.split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        let safe_id: String = archive_id.chars().take(64).collect();
+        let suffix = if after { "-post" } else { "" };
+        assert!(headers.contains("content-type: application/json; charset=utf-8"));
+        assert!(headers.contains(&format!(
+            "content-disposition: attachment; filename=\"compaction-{safe_id}{suffix}.json\""
+        )));
+        assert!(headers.lines().any(|line| line == format!("content-length: {}", body.len())));
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let mut selected_view = archive_request.clone();
+        selected_view["include_messages"] = json!(!after);
+        selected_view["include_post_messages"] = json!(after);
+        let stored_view = client.query(
+            "compaction_archive.get",
+            selected_view.as_object(),
+            None,
+            None,
+        ).unwrap();
+        assert_eq!(parsed["archive"], stored_view["archive"]);
+        assert!(parsed.get("data").is_none());
+        if after {
+            assert!(parsed.get("messages").is_none());
+            assert_eq!(parsed["view"], "post");
+            assert_eq!(parsed["postMessages"], archive["postMessages"]);
+            assert_eq!(parsed["postSnapshot"]["status"], "captured");
+        } else {
+            assert_eq!(parsed["messages"], original["messages"]);
+            assert!(parsed.get("postMessages").is_none());
+        }
+        let response = request_with_token(server.address, "HEAD", &url, paid.then_some(key));
+        let (headers, contents) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+        assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&format!(
+            "content-length: {}", body.len()
+        ))));
+        assert!(contents.is_empty());
+    }
+    let unknown = format!("/api/v4/conversations/{conversation}/compactions/missing?download=true");
+    let response = request_with_token(server.address, "GET", &unknown, paid.then_some(key));
+    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+    if paid {
+        let response = get(server.address, &format!("{path}?download=true"));
+        assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
+        assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+    }
 }
 
 #[path = "support/checkpoint_continue.rs"]

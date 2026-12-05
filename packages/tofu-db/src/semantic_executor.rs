@@ -4456,7 +4456,20 @@ fn compile_record(
         "record.put" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();
             let key = record_key(tenant_id, owner_user_id, &namespace, &logical_key)?;
-            let value_json = canonical_json(payload.get("value").unwrap_or(&Value::Null))?;
+            let claim = if payload.contains_key(tofu_contracts::scheduled_compaction::CLAIM) {
+                let claim = tofu_contracts::scheduled_compaction::MarkerClaim::parse(&payload)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                let expected_key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+                if claim.owner != owner_user_id || logical_key != expected_key {
+                    return Err(SemanticExecutionError::AuthorityScopeMismatch);
+                }
+                Some(claim)
+            } else {
+                None
+            };
+            let claimed_value = claim.as_ref().map(|claim| claim.claimed_value());
+            let value_json = canonical_json(claimed_value.as_ref()
+                .or_else(|| payload.get("value")).unwrap_or(&Value::Null))?;
             let index = research_resume_index(&payload, &namespace, owner_user_id)?;
             let (expected_version, result) = match &index {
                 Some(index) => (
@@ -4477,7 +4490,23 @@ fn compile_record(
                     },
                 ),
             };
-            let mut steps = vec![TransactionIrStep::VersionedDocumentPut {
+            let mut steps = Vec::new();
+            if let Some(claim) = claim {
+                let worker = crate::worker_job::PublicationClaim::parse(Some(claim.worker_claim))
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                steps.push(TransactionIrStep::ScheduledCompactionAdmission {
+                    key: key.clone(),
+                    logical_key: logical_key.clone(),
+                    conversation: claim.conversation.to_owned(),
+                    turn: claim.turn.to_owned(),
+                    attempt: claim.attempt.to_owned(),
+                    version: claim.version,
+                    expected: claim.expected.clone(),
+                    worker,
+                });
+            }
+            steps.push(TransactionIrStep::VersionedDocumentPut {
                 key,
                 namespace,
                 logical_key,
@@ -4485,7 +4514,7 @@ fn compile_record(
                 expected_version,
                 updated_at_ms: now_unix_ms,
                 slot: 0,
-            }];
+            });
             if let Some(index) = index {
                 let guard = match index.discovery {
                     Some((task, evidence)) => TransactionIrStep::ResearchDiscoveryPublication { task, evidence },

@@ -187,6 +187,12 @@ same owner-scoped marker and returns `protection: null` and
 `appliesAt: next_reply`. Until that marker is cleared, repeated requests
 return its existing identity even if the worker becomes idle.
 
+The storage authorities support a private worker claim on a scheduled marker.
+The claim transaction verifies the exact marker value and version, the
+current running main-lane Turn and its live worker fence before adding
+the claim. Cancellation and recreation can reuse a version number, so the
+marker value participates in this check.
+
 - `schedule_busy_compaction` records the same durable marker, and only after
   that commit `hint_scheduled_compaction` sets a volatile wake hint on this
   owner's live tasks of the conversation that can apply it

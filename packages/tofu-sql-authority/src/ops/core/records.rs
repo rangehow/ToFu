@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+use tofu_contracts::{
+    headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat,
+    scheduled_compaction,
+};
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -710,6 +713,9 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 }
 
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(scheduled_compaction::CLAIM) {
+        return claim_scheduled_compaction(session, payload);
+    }
     if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
         && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE)
     {
@@ -767,6 +773,43 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     guard_dispatch_namespace(payload)?;
     guard_automation_draft(session, payload, true)?;
     record_put_owned(session, payload)
+}
+
+fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Some(claim) = scheduled_compaction::MarkerClaim::parse(payload) else {
+        return protocol("Invalid scheduled compaction claim");
+    };
+    let key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if session.sqlite_connection().is_none()
+        || payload.get("key").and_then(Value::as_str) != Some(key.as_str())
+    {
+        return fail("database_forbidden", "Scheduled compaction claim escaped its SQLite authority");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    crate::ops::turns::require_owner_publication_claim(
+        session, claim.attempt, &task, owner, claim.worker_claim,
+    )?;
+    if crate::ops::turns::current_main_attempt(
+        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
+    )?.is_none() {
+        return fail("database_conflict", "Scheduled compaction needs the current running Turn");
+    }
+    let namespace = scheduled_compaction::NAMESPACE;
+    session.lock_key("record", &format!("{namespace}:{key}"));
+    let current = record_get_owned(session, payload)?;
+    if current["version"].as_u64() != Some(claim.version)
+        || current.get("value") != Some(claim.expected)
+    {
+        return fail("database_conflict", "Scheduled compaction marker changed");
+    }
+    let put = json!({
+        "namespace": namespace, "key": key,
+        "value": claim.claimed_value(), "expected_version": claim.version,
+    });
+    record_put_owned(session, put.as_object().expect("scheduled compaction put"))
 }
 
 pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

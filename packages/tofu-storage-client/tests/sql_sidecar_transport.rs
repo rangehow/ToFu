@@ -292,6 +292,7 @@ fn refuses_wrong_sidecar_credentials_or_backend() {
 
 #[test]
 fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
+    use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     let sidecar = Sidecar::start();
@@ -358,6 +359,53 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
             "attempt_id":attempt,"task_id":task,"worker_claim":proof,
         }),
     );
+    let marker = |id: &str| json!({
+        "owner":11,"conversationId":"owned-events","requestId":id,"requestedAt":now,
+        "reason":"compaction_conversation_busy",
+    });
+    let selector = json!({
+        "namespace":"conversation.working_view_compaction.v1",
+        "key":format!("11:{:x}", Sha256::digest(b"owned-events")),
+        "conversation_id":"owned-events","user_id":11,
+    });
+    let schedule = |id: &str| {
+        let mut body = selector.clone();
+        body["expected_version"] = json!(0);
+        body["value"] = marker(id);
+        command(&owner, "record.put", id, body)
+    };
+    assert_eq!(schedule("before-replacement")["version"], 1);
+    let mut cancel = selector.clone();
+    cancel["expected_version"] = json!(1);
+    cancel["expected_value"] = marker("before-replacement");
+    assert_eq!(command(&owner, "record.delete", "replace-schedule", cancel)["deleted"], true);
+    assert_eq!(schedule("after-replacement")["version"], 1);
+
+    let mut claim_marker = selector.clone();
+    claim_marker["expected_version"] = json!(1);
+    claim_marker["expected_value"] = marker("before-replacement");
+    claim_marker["scheduled_compaction_claim"] = json!({
+        "turn_id":turn,"attempt_id":attempt,"worker_claim":proof,
+    });
+    let refuse_claim = |client: &StorageV2Client, payload: &Value, id: &str| {
+        client.command("record.put", payload.as_object(), Some(id), None).unwrap_err().code
+    };
+    assert_eq!(refuse_claim(&owner, &claim_marker, "stale-marker"), "database_conflict");
+    claim_marker["expected_value"] = marker("after-replacement");
+    assert_eq!(refuse_claim(&foreign, &claim_marker, "foreign-marker"), "database_forbidden");
+    let mut expired = claim_marker.clone();
+    expired["scheduled_compaction_claim"]["worker_claim"]["fencing_token"] =
+        json!(job["fencingToken"].as_u64().unwrap() + 100);
+    assert_eq!(refuse_claim(&owner, &expired, "stale-marker-worker"), "database_conflict");
+    assert_eq!(query(&owner, "record.get", selector.clone())["value"], marker("after-replacement"));
+    let stored = command(&owner, "record.put", "claim-scheduled", claim_marker.clone());
+    assert_eq!(stored["version"], 2);
+    assert_eq!(command(&owner, "record.put", "claim-scheduled", claim_marker), stored);
+    let stored = query(&owner, "record.get", selector);
+    assert_eq!(stored["value"]["requestId"], "after-replacement");
+    assert_eq!(stored["value"]["claim"]["attemptId"], attempt);
+    assert_eq!(stored["value"]["claim"]["turnId"], turn);
+    assert_eq!(stored["value"]["claim"]["fencingToken"], job["fencingToken"]);
     let read_owned_turn = || {
         query(
             &owner,

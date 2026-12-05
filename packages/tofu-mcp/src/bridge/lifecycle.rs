@@ -164,7 +164,7 @@ impl Bridge {
     }
 
     /// `time.time()` plus the test offset.
-    fn wall(&self) -> f64 {
+    pub(super) fn wall(&self) -> f64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64())

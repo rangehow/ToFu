@@ -101,6 +101,8 @@ pub struct ScheduledSummary<'a> {
 
 pub trait ScheduledSummarySource: Send + Sync {
     fn claim(&self) -> Option<ScheduledSummary<'_>>;
+    fn begin_reply_retry(&self, _messages: &[Message]) {}
+    fn end_reply_retry(&self) {}
 }
 
 /// Calibrated fast token estimator (CJK ~1.5 tokens/char, ASCII ~0.25 tokens/char).
@@ -406,19 +408,17 @@ pub fn enforce_context_before_round(
         return ContextEnforcement::Cancelled;
     }
     let candidate = if scheduled.is_some() {
-        scheduled_text_candidate(messages, &budget)
+        scheduled_summary_prompt(messages, &budget)
     } else if let Admission::CompactionRequired { preserve_budget_tokens, .. } = admission {
         let preserve = preserve_budget_tokens.min(budget.hard_ceiling / 2).max(64);
         plan_compaction_candidate(messages, preserve)
+            .map(|candidate| {
+                let prompt = build_summary_prompt(candidate.summary_input());
+                (candidate, prompt)
+            })
     } else {
         None
     };
-    let candidate = candidate.and_then(|candidate| {
-        let prompt = build_summary_prompt(candidate.summary_input());
-        let input_window = budget.context_window.saturating_sub(budget.output_tokens);
-        (scheduled.is_none() || estimate_messages_tokens(&prompt) <= input_window)
-            .then_some((candidate, prompt))
-    });
     let Some((candidate, prompt)) = candidate else {
         return if scheduled.is_some() || matches!(admission, Admission::Admit) {
             original_view()
@@ -581,6 +581,26 @@ pub fn enforce_context_before_round(
                 }
             }
     }
+}
+
+fn scheduled_summary_prompt(
+    messages: &[Message],
+    budget: &AdmissionBudget,
+) -> Option<(CompactionCandidate, Vec<Message>)> {
+    let candidate = scheduled_text_candidate(messages, budget)?;
+    let prompt = build_summary_prompt(candidate.summary_input());
+    let input_window = budget.context_window.saturating_sub(budget.output_tokens);
+    (estimate_messages_tokens(&prompt) <= input_window).then_some((candidate, prompt))
+}
+
+pub(super) fn can_schedule_summary(cfg: &ContextBudgetConfig, messages: &[Message]) -> bool {
+    let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
+    let measured = PromptMeasurement {
+        total_tokens: estimate_messages_tokens(messages) + cfg.tool_schema_tokens,
+        tool_schema_tokens: cfg.tool_schema_tokens,
+    };
+    !matches!(admit(measured, &budget), Admission::Refuse(_))
+        && scheduled_summary_prompt(messages, &budget).is_some()
 }
 
 fn serialize_messages(messages: &[Message]) -> Value {

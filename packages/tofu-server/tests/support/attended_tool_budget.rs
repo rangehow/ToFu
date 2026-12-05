@@ -110,7 +110,7 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
                 "fixture-expired-budget-worker",
                 &["conversation-attempt"],
                 now_ms(),
-                3_000,
+                10_000,
                 "claim-expiring-tool-budget",
             )
             .unwrap();

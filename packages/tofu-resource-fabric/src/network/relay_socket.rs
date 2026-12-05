@@ -7,12 +7,92 @@ use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadReque
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::net::Shutdown;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::time::Duration;
+
+/// The runner receives the opened directory and the same shared flock as the
+/// Home. Their lifetimes can span a background command or a Home restart.
+pub struct HomeWorkspaceCommand {
+    directory: OwnedFd,
+    lease: OwnedFd,
+}
+
+impl HomeWorkspaceCommand {
+    pub fn new(directory: OwnedFd, lease: OwnedFd) -> Self {
+        Self { directory, lease }
+    }
+
+    pub fn directory_path(&self) -> std::path::PathBuf {
+        format!("/proc/{}/fd/{}", std::process::id(), self.directory.as_raw_fd()).into()
+    }
+
+    pub fn send(&self, stream: impl AsFd) -> io::Result<()> {
+        use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::{io::IoSlice, mem::MaybeUninit};
+        let fds = [self.directory.as_fd(), self.lease.as_fd()];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+        match sendmsg(stream, &[IoSlice::new(b"L")], &mut control, SendFlags::NOSIGNAL)? {
+            1 => Ok(()),
+            _ => Err(io::ErrorKind::WriteZero.into()),
+        }
+    }
+}
+
+pub enum WorkspaceDispatch {
+    Local(HomeWorkspaceCommand),
+    Remote(WorkspaceExecReply),
+}
+
+pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<WorkspaceDispatch> {
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+    use std::{io::IoSliceMut, mem::MaybeUninit};
+    stream.set_read_timeout(None)?;
+    let mut first = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let frame = recvmsg(
+        &stream, &mut [IoSliceMut::new(&mut first)], &mut control, RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let fds: Vec<_> = control.drain().flat_map(|message| {
+        match message {
+            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+            _ => None,
+        }.into_iter().flatten()
+    }).collect();
+    if frame.bytes != 1 || frame.flags.contains(ReturnFlags::CTRUNC) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    match first[0] {
+        b'L' => {
+            let [directory, lease] = <[OwnedFd; 2]>::try_from(fds)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&directory)?.st_mode)
+                != rustix::fs::FileType::Directory
+                || rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&lease)?.st_mode)
+                    != rustix::fs::FileType::RegularFile
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(WorkspaceDispatch::Local(HomeWorkspaceCommand::new(directory, lease)))
+        }
+        b'{' if fds.is_empty() => {
+            let mut reply = Vec::from(first);
+            (&mut stream).take(MAX_REPLY_BYTES as u64).read_to_end(&mut reply)?;
+            if reply.len() > MAX_REPLY_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            serde_json::from_slice(&reply).map(WorkspaceDispatch::Remote).map_err(io::Error::other)
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
 
 pub const WORKSPACE_EXEC_FRAME: u8 = 0;
 pub const WORKSPACE_EXEC_STOP: u8 = 1;
@@ -31,6 +111,13 @@ pub struct CommandNetworkRequest {
 }
 
 impl CommandNetworkRequest {
+    pub fn from_services(services: &crate::command_services::CommandServices) -> Self {
+        Self {
+            ids: services.service_ids(),
+            pages: services.web().map(|(_, page)| page.target().to_owned()).collect(),
+        }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.ids.iter().any(|id| crate::ids::validate_alias(id.as_str()).is_err())
             || self.pages.iter().any(|url| PublicPage::parse(url).is_none())
@@ -224,10 +311,7 @@ pub fn request_command_network(
 ) -> io::Result<CommandNetworkPorts> {
     services.validate_request()?;
     let mut payload = vec![COMMAND_NETWORK_FRAME];
-    let request = CommandNetworkRequest {
-        ids: services.service_ids(),
-        pages: services.web().map(|(_, page)| page.target().to_owned()).collect(),
-    };
+    let request = CommandNetworkRequest::from_services(services);
     serde_json::to_writer(&mut payload, &request).map_err(io::Error::other)?;
     send(control, owner, &payload)?;
     let mut status = [0];

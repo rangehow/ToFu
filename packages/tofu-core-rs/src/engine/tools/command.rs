@@ -946,6 +946,15 @@ pub(super) fn requested_timeout(args: &Value, default_timeout: Option<Duration>)
 }
 
 /// Dispatch a `run_command` tool call through `ToolPort`.
+pub(super) enum CommandDirectory<'a> {
+    Project(&'a Path),
+    #[cfg(target_os = "linux")]
+    Approved {
+        directory: tofu_resource_fabric::network::relay_socket::HomeWorkspaceCommand,
+        runtimes: &'a std::collections::BTreeSet<String>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tool_run_command(
     workspace: &Path,
@@ -961,14 +970,14 @@ pub fn tool_run_command(
     cancel: &CancelToken,
 ) -> ToolRun {
     tool_run_command_with_background(
-        workspace, owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
+        CommandDirectory::Project(workspace), owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
         home_resources, resource_timeout, args, cancel, None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tool_run_command_with_background(
-    workspace: &Path,
+    directory: CommandDirectory<'_>,
     owner_user_id: u64,
     task_id: &str,
     tool_call_id: &str,
@@ -992,7 +1001,10 @@ pub(super) fn tool_run_command_with_background(
         };
     };
 
-    let cwd = match args
+    let cwd = match &directory {
+        #[cfg(target_os = "linux")]
+        CommandDirectory::Approved { directory, .. } => directory.directory_path(),
+        CommandDirectory::Project(workspace) => match args
         .get("cwd")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -1013,6 +1025,7 @@ pub(super) fn tool_run_command_with_background(
             }
         },
         None => workspace.to_path_buf(),
+        },
     };
 
     let timeout = requested_timeout(args, default_timeout);
@@ -1033,12 +1046,29 @@ pub(super) fn tool_run_command_with_background(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let CommandDirectory::Approved { runtimes, .. } = &directory {
+        if let Err(reason) = tofu_resource_fabric::toolchain_discovery::check_home(
+            runtimes, &cwd, extra_env.get("PATH").map(String::as_str),
+        ) {
+            return ToolRun::RefusedBeforeEntry { reason };
+        }
+    }
     let services = match super::command_services::bind(
         args.get("services"), &mut extra_env, home_resources, resource_timeout, cancel,
     ) {
         Ok(services) => services,
         Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },
         Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+    };
+    #[cfg(target_os = "linux")]
+    let services = match directory {
+        CommandDirectory::Project(_) => services,
+        CommandDirectory::Approved { directory, .. } => {
+            let mut lease = services.unwrap_or_default();
+            lease.workspace = Some(directory);
+            Some(lease)
+        }
     };
     let spec = CommandSpec {
         command: command.to_owned(),

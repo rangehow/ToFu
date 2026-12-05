@@ -727,12 +727,7 @@ impl ProductionToolPort {
                 "run_command" if args.get("workspace").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => {
-                    if args["background"] == true {
-                        return ToolRun::RefusedBeforeEntry {
-                            reason: "Background execution is unavailable for registered workspace commands.".into(),
-                        };
-                    }
-                    self.run_registered_workspace_command(&args, cancel)
+                    self.run_registered_workspace_command(&call.id, &args, cancel)
                 }
                 "run_command" => {
                     let background = if args["background"] == true {
@@ -748,7 +743,7 @@ impl ProductionToolPort {
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
                     command::tool_run_command_with_background(
-                        &self.workspace,
+                        command::CommandDirectory::Project(&self.workspace),
                         self.owner_user_id,
                         &self.task_id,
                         &call.id,

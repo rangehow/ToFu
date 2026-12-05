@@ -11,6 +11,7 @@ use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
     WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME, COMMAND_NETWORK_FRAME,
+    WorkspaceDispatch,
 };
 use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
@@ -244,7 +245,11 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 }
             };
             let reply = match result {
-                Ok(reply) => reply,
+                Ok(WorkspaceDispatch::Local(command)) => {
+                    let _ = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                    return;
+                }
+                Ok(WorkspaceDispatch::Remote(reply)) => reply,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
                     WorkspaceExecReply::Unknown { detail: error.to_string() },
                 Err(error) => WorkspaceExecReply::Refused { detail: error.to_string() },

@@ -159,6 +159,15 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         ));
     }
     let location = request.locate_workspace(inventory)?;
+    let runtimes = request.runtimes;
+    let mut joint_runtimes = runtimes.clone();
+    if request.execute {
+        if let Some((located, _)) = location.as_ref().filter(|(located, _)| located.node == inventory.home.node_id) {
+            crate::toolchain_discovery::check_home(&runtimes, std::path::Path::new(&located.absolute), None)
+                .map_err(|detail| FabricError::new(crate::error::codes::NO_CANDIDATE, detail))?;
+            joint_runtimes.clear();
+        }
+    }
     if location.is_none()
         && request.model_resource_id.is_none()
         && request.service_id.is_none()
@@ -189,7 +198,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
             .execute
             .then(|| workspace(OperationKind::Execute))
             .flatten(),
-        required_runtimes: request.runtimes,
+        required_runtimes: joint_runtimes,
         model: request
             .model_resource_id
             .map(|id| placement(OperationKind::Infer, None, None, Some(id))),
@@ -248,7 +257,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         .map(|cwd| CommandAdvice {
             cwd,
             services,
-            runtimes: requested_placement.required_runtimes,
+            runtimes,
         });
     Ok(Advice {
         summary: output,

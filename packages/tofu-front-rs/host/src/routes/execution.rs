@@ -349,6 +349,15 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    /// Read the currently held session through the resident execution owner.
+    fn swarm_status(
+        &self,
+        _principal: &AuthContext,
+        _task_id: &str,
+    ) -> Result<Option<Value>, TaskExecutionFailure> {
+        Ok(None)
+    }
+
     /// Confirm the resident owner's signal against a swarm or an exact live agent.
     fn control_swarm(
         &self, _owner: i64, _swarm: &str, _agent: Option<&str>,

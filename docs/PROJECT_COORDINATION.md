@@ -126,6 +126,11 @@ without asking or billing for that round again. An omitted resume anchor resolve
 to the current durable question. A changed binding or stale projection prevents
 admission.
 
+A live answer updates the current Attempt before waking the waiting tool. The
+local SQLite authority accepts this command only for the same owner and saved
+Coordinator binding, with an exact Attempt and projection revision. Duplicate
+delivery returns the stored answer receipt without reopening the question.
+
 ## Interactive Coordinator and workers
 
 Problem: executing work in the Coordinator or its temporary children hides the

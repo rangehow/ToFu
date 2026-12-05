@@ -9,7 +9,7 @@
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
   DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
-  HomeFacts, PermissionsView, ResourceChange, ResourceChangeRequest, Source, Tiers, WireBrowserClient, WireNode, WireWait,
+  HomeFacts, PermissionsView, ResourceChange, ResourceChangeRequest, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
 import type { ColabInventory } from './colab';
@@ -33,6 +33,7 @@ export interface DevicesClient {
   waits(signal: AbortSignal): Promise<Source<WireWait[]>>;
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
   fabric?(signal: AbortSignal): Promise<Source<FabricSnapshot>>;
+  resourceObservations?(scope: ResourceObservationScope, signal: AbortSignal): Promise<ResourceObservations>;
   pairCode(base: string): Promise<PairCode>;
   confirm(nodeId: string, name: string): Promise<unknown>;
   reject(nodeId: string): Promise<unknown>;
@@ -117,6 +118,7 @@ export function createDevicesClient(request: Request = transportRequest): Device
       };
     }),
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
+    resourceObservations: (scope, signal) => get('/api/v4/resources/observations', signal, scope),
     colabInventory: signal => get('/api/v4/resources/colab', signal),
     authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),

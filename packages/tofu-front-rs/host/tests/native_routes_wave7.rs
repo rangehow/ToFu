@@ -31,6 +31,7 @@ struct Wave7MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     resource_receipts: Mutex<HashMap<String, (Map<String, Value>, Value)>>,
     lose_resource_receipt: AtomicBool,
+    lose_workspace_write_clear: AtomicBool,
     model_routing: Mutex<BTreeMap<(i64, String), Value>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     orch_defs: Mutex<HashMap<(i64, String), Value>>,
@@ -197,6 +198,14 @@ impl ApiStoragePort for Wave7MockStore {
                     .unwrap_or("")
                     .to_owned();
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                if ns == "resource_fabric.workspace_write.v1"
+                    && val["pending"].is_null()
+                    && self.lose_workspace_write_clear.swap(false, Ordering::SeqCst)
+                {
+                    return Err(RouteStorageError::new(
+                        "database_timeout", "Simulated lost workspace write cleanup", true, None, None,
+                    ));
+                }
                 let resource_apply = command_id.filter(|id| id.starts_with("resource-change-apply:"));
                 let mut receipts = self.resource_receipts.lock().unwrap();
                 if let Some((prior, receipt)) = resource_apply.and_then(|id| receipts.get(id)) {
@@ -2081,6 +2090,24 @@ async fn list_workspace_paths(
     }).await.unwrap()
 }
 
+#[cfg(target_os = "linux")]
+async fn mutate_fixture_file(
+    data: &std::path::Path,
+    uri: &str,
+    operation: tofu_resource_fabric::workspace_mutation::FileMutation,
+) -> Result<String, String> {
+    use tofu_resource_fabric::{
+        network::relay_socket, workspace_mutation::WorkspaceMutationRequest,
+    };
+    let data = data.to_path_buf();
+    let uri = uri.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let socket = relay_socket::connect(&data, std::time::Duration::from_secs(25)).unwrap();
+        relay_socket::request_workspace_mutation(socket, 1, &WorkspaceMutationRequest { uri, operation })
+            .expect("Home delivered a workspace write receipt")
+    }).await.unwrap()
+}
+
 #[cfg(unix)]
 async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::SshAccess>) {
     #[cfg(target_os = "linux")]
@@ -2230,6 +2257,25 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
                 target: "alpha".into(), replacement: "beta".into(), replace_all: true,
             }]}).await.unwrap().unwrap();
             assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "beta".repeat(16 * 1024));
+            std::fs::remove_file(target.join("notes.txt")).unwrap();
+        } else {
+            use tofu_resource_fabric::workspace_mutation::{FileMutation, TextEdit};
+            let uri = "tofu://workspace/project/files/notes.txt";
+            let text = "before".repeat(16 * 1024);
+            assert_eq!(mutate_fixture_file(&data, uri, FileMutation::Write {
+                content: text.clone(), append: false, overwrite: false,
+            }).await.unwrap(), format!("wrote {} bytes to {uri}", text.len()));
+            assert!(!source.join("notes.txt").exists());
+            store.lose_workspace_write_clear.store(true, Ordering::SeqCst);
+            mutate_fixture_file(&data, uri, FileMutation::Edit { edits: vec![TextEdit {
+                target: "before".into(), replacement: "after".into(), replace_all: true,
+            }]}).await.unwrap();
+            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "after".repeat(16 * 1024));
+            let records = store.records.lock().unwrap();
+            let (stream, _) = &records[&("resource_fabric.workspace_write.v1".into(), "1:project:files".into())];
+            assert_eq!(stream["pending"]["transport"], "ssh");
+            assert_eq!(stream["sequence"], 2);
+            drop(records);
             std::fs::remove_file(target.join("notes.txt")).unwrap();
         }
     }

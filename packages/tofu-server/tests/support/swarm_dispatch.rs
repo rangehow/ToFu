@@ -1,4 +1,4 @@
-//! Ordinary parent Turn, native Swarm admission and one real local child inference.
+//! Native Swarm admission, controls and archived outcomes through real local Workers.
 #![cfg(target_os = "linux")]
 
 use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
@@ -6,6 +6,7 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use tofu_core_rs::engine::storage_v2::read_attempt;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const CONVERSATION: &str = "native-swarm-dispatch-proof";
@@ -43,10 +44,10 @@ fn verify_independent_swarm_roster(sqlite: bool) {
     };
     let run = run_roster(&root, &connection, &client, 1, &[
         MemberFixture {
-            id:"member-failed", role:"analyst", objective:"Return exact DOVE_45.", answer:None,
+            id:"member-failed", role:"analyst", objective:"Return exact DOVE_45.", outcome:MemberOutcome::Incomplete,
         },
         MemberFixture {
-            id:"member-succeeded", role:"researcher", objective:OBJECTIVE, answer:Some(CHILD_RESULT),
+            id:"member-succeeded", role:"researcher", objective:OBJECTIVE, outcome:MemberOutcome::Answer(CHILD_RESULT),
         },
     ]);
     let replacement = run_round(&root, &connection, &client, 2, "Return exact LARK_20.", "Verified LARK_20.");
@@ -77,6 +78,48 @@ fn verify_independent_swarm_roster(sqlite: bool) {
     assert!(failed["value"]["result"]["error_message"].as_str().is_some_and(|message| !message.is_empty()));
     assert_eq!(succeeded["value"]["sealedByTeardown"], true);
     assert_eq!(succeeded["value"]["result"]["final_answer"], CHILD_RESULT);
+}
+
+#[test]
+fn sqlite_swarm_stops_an_exact_running_member() {
+    verify_swarm_member_stop(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_stops_an_exact_running_member() {
+    verify_swarm_member_stop(false);
+}
+
+fn verify_swarm_member_stop(sqlite: bool) {
+    let root = scratch("native-swarm-member-stop");
+    let sql = sqlite.then(|| super::manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let connection = json!({
+            "host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        });
+        let client = connect_authority(&root, &connection);
+        (connection, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let run = run_roster(&root, &connection, &client, 1, &[
+        MemberFixture {
+            id:"stopped-member", role:"analyst", objective:"Return exact DOVE_45.",
+            outcome:MemberOutcome::Stop,
+        },
+        MemberFixture {
+            id:"sibling", role:"researcher", objective:OBJECTIVE,
+            outcome:MemberOutcome::Answer(CHILD_RESULT),
+        },
+    ]);
+    let (_, stopped) = read_member_archive(&client, &run, "stopped-member");
+    let (_, sibling) = read_member_archive(&client, &run, "sibling");
+    assert_eq!(stopped["value"]["status"], "cancelled");
+    assert!(stopped["value"]["result"]["final_answer"].is_null());
+    assert_eq!(sibling["value"]["result"]["final_answer"], CHILD_RESULT);
 }
 
 #[test]
@@ -199,21 +242,33 @@ struct MemberFixture {
     id: &'static str,
     role: &'static str,
     objective: &'static str,
-    answer: Option<&'static str>,
+    outcome: MemberOutcome,
 }
 
 impl MemberFixture {
     fn status(&self) -> &'static str {
-        if self.answer.is_some() { "completed" } else { "failed" }
+        match self.outcome {
+            MemberOutcome::Answer(_) => "completed",
+            MemberOutcome::Incomplete => "failed",
+            MemberOutcome::Stop => "cancelled",
+        }
     }
 }
 
+#[derive(Clone, Copy)]
+enum MemberOutcome {
+    Answer(&'static str),
+    Incomplete,
+    Stop,
+}
+
 fn run_round(
+
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, objective: &'static str, answer: &'static str,
 ) -> String {
     run_roster(root, connection, client, revision, &[MemberFixture {
-        id:"native-agent",role:"researcher",objective,answer:Some(answer),
+        id:"native-agent",role:"researcher",objective,outcome:MemberOutcome::Answer(answer),
     }])
 }
 
@@ -225,6 +280,11 @@ fn run_roster(
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, revision);
+    // This text fixture carries the full ordinary tool catalog and its tool
+    // receipts through a second parent model round.
+    let text_context_window = 32_768;
+    catalog["document"]["models"][0]["context_window"] = json!(text_context_window);
+    catalog["document"]["offerings"][0]["context_window"] = json!(text_context_window);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
         "input":0,"output":0,"cache_read":0,"cache_write":0,
         "currency":"USD","unit":"per_million_tokens"
@@ -309,13 +369,21 @@ fn run_roster(
                 assert!(request["tools"].is_null() || request["tools"] == json!([]));
                 publish.send(("child", json!(child.id))).unwrap();
                 let resume = requests.remove(child.id).expect("each child model may be called once");
-                let answer = child.answer;
+                let outcome = child.outcome;
                 handlers.push(thread::spawn(move || {
                     resume.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
-                    if let Some(answer) = answer {
-                        send(&mut wire, json!({"content":answer}), "stop");
-                    } else {
-                        send(&mut wire, json!({"content":"An intentionally incomplete child reply."}), "length");
+                    match outcome {
+                        MemberOutcome::Answer(answer) => send(&mut wire, json!({"content":answer}), "stop"),
+                        MemberOutcome::Incomplete => send(&mut wire, json!({"content":"An intentionally incomplete child reply."}), "length"),
+                        MemberOutcome::Stop => {
+                            let mut unexpected = [0];
+                            let closed = match wire.read(&mut unexpected) {
+                                Ok(0) => true,
+                                Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+                                Ok(_) => false,
+                            };
+                            assert!(closed, "The stopped member's local provider connection was not closed");
+                        }
                     }
                 }));
             } else if let Some(receipt) = receipt {
@@ -352,8 +420,9 @@ fn run_roster(
         let (event, value) = received
             .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| {
+                let attempt_state = read_attempt(client, client.owner_id(), attempt, false);
                 panic!(
-                    "missing Swarm provider work: {error}\n{}",
+                    "missing Swarm provider work: {error}; parent={attempt_state:?}; observed={children:?}\n{}",
                     std::fs::read_to_string(&log_path).unwrap()
                 )
             });
@@ -378,6 +447,21 @@ fn run_roster(
     }
     let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     for (index, member) in members.iter().enumerate() {
+        if matches!(member.outcome, MemberOutcome::Stop) {
+            let activity = json_response(&get(api.address, "/api/v4/activity/background"), 200);
+            let running = activity["data"]["swarms"].as_array().unwrap();
+            assert!(running.iter().any(|swarm| swarm["swarm_id"] == run && swarm["swarm_key"] == SWARM), "{activity}");
+            let stop_path = |key| format!("/api/v4/swarm/runs/{key}/agents/{}/stop", member.id);
+            let stop = |key| request_with_body(api.address, "POST", &stop_path(key), None, "");
+            let receipt = json_response(&stop(run), 200);
+            assert_eq!(receipt["data"]["stopped"], true);
+            assert_eq!(receipt["data"]["swarmId"], run);
+            assert_eq!(receipt["data"]["agentId"], member.id);
+            let repeated = json_response(&stop(run), 409);
+            assert_eq!(repeated["code"], "swarm_agent_not_running");
+            let alias = json_response(&stop(SWARM), 404);
+            assert_eq!(alias["code"], "swarm_agent_not_found");
+        }
         resumes.remove(member.id).unwrap().send(()).unwrap();
         loop {
             let result = json_response(&get(api.address, &status), 200);
@@ -410,7 +494,7 @@ fn run_roster(
         assert_eq!(member_status(&persisted["data"], member.id), Some(member.status()));
         let member_record = snapshot["agents"].as_array().unwrap().iter()
             .find(|entry| entry["agent_id"] == member.id).unwrap();
-        if let Some(answer) = member.answer {
+        if let MemberOutcome::Answer(answer) = member.outcome {
             assert_eq!(member_record["result"]["final_answer"], answer);
         } else {
             assert!(member_record["result"]["error_message"].as_str().is_some_and(|error| !error.is_empty()));
@@ -421,7 +505,7 @@ fn run_roster(
         let job = client.query(
             "worker_job.get", json!({"task_id":task,"user_id":1}).as_object(), None, None,
         ).unwrap();
-        let terminal = if member.answer.is_some() { "succeeded" } else { "failed" };
+        let terminal = if member.status() == "completed" { "succeeded" } else { member.status() };
         assert_eq!(job["status"], terminal);
         assert_eq!(job["resultRef"], run);
     }

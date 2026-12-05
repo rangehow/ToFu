@@ -76,9 +76,13 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
         "expected_version":0,"value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"}
     })).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let storage_id = hex::encode(Sha256::digest(b"assignment"));
     run("project.dispatch.commit", "project-grant", json!({
-        "user_id":11,"project_path":project,"head":{},"expected_revision":0,
-        "changes":[{"collection":"assignments","id":"assignment","expected_version":0,"value":{
+        "user_id":11,"project_path":project,"expected_revision":0,
+        "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":1,
+            "counts":{"assignments":1,"batches":0,"coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}},
+        "changes":[{"collection":"assignments","id":storage_id,"expected_version":0,
+        "value":{"sequence":1,"originalMetadata":"retained","record":{
             "id":"assignment","execution":null,
             "grant":{"owner":11,"tenant":null,"createdAt":now - 1.0,"revoked":false,"revision":2,"bindingRevision":8},
             "request":{
@@ -87,7 +91,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
                 "brief":"Compare both choices","model":"frozen-model",
                 "budget":{"deadline":now + 60.0,"maxTokens":800,"maxModelRequests":1}
             }
-        }}]
+        }}}]
     })).unwrap();
     let read_grant = || {
         let operation = &registry()["project.dispatch.get"];
@@ -97,7 +101,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
                     (operation.handler)(
                         session,
                         json!({
-                            "user_id":11,"project_path":project,"collection":"assignments","id":"assignment"
+                            "user_id":11,"project_path":project,"collection":"assignments","id":storage_id
                         })
                         .as_object()
                         .unwrap(),
@@ -105,6 +109,11 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
                 },
                 deadline(),
             )
+            .map(|mut envelope| {
+                envelope["document"] = envelope["value"].take();
+                envelope["value"] = envelope["document"]["record"].clone();
+                envelope
+            })
             .unwrap()
     };
     let count_turns = || {
@@ -185,6 +194,11 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     let mut start = json!({"user_id":11,"task_id":task,"attempt_id":attempt_id});
     assert!(run("turn.attempt.start", "unfenced-entry", start.clone()).is_err());
     start["worker_claim"] = json!({"worker_id":"consultation-worker","fencing_token":job["fencingToken"]});
+    let unsupported = run("turn.attempt.start", "old-worker-entry", start.clone()).unwrap_err();
+    assert!(format!("{unsupported:?}").contains("cannot settle a segmented project grant"));
+    assert_eq!(read_attempt()["status"], "pending");
+    assert!(read_grant()["value"]["modelAttempts"].is_null());
+    start[tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER] = json!(true);
     let stop_key = format!("11:{:x}", Sha256::digest(b"lead"));
     run(
         "record.put",
@@ -232,10 +246,12 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     settled["modelAttempts"][0]["usage_complete"] = json!(true);
     settled["modelAttempts"][0]["reported_tokens"] = json!(16);
     settled["modelAttempts"][0]["account_observed_tokens"] = json!(16);
+    let mut document = stored["document"].clone();
+    document["record"] = settled.clone();
     let patch = json!({
         "user_id":11,"project_path":project,
-        "changes":[{"collection":"assignments","id":"assignment",
-            "expected_version":stored["version"],"value":settled}],
+        "changes":[{"collection":"assignments","id":storage_id,
+            "expected_version":stored["version"],"value":document}],
     });
     sql("CREATE TRIGGER fail_paid_settlement BEFORE UPDATE ON storage_records WHEN NEW.record_key LIKE '%:assignments:%' BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END");
     assert!(run("project.dispatch.commit", "settle-usage", patch.clone()).is_err());
@@ -244,6 +260,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     let result = run("project.dispatch.commit", "settle-usage", patch.clone()).unwrap();
     assert_eq!(run("project.dispatch.commit", "settle-usage", patch).unwrap(), result);
     assert_eq!(read_grant()["value"]["modelAttempts"], settled["modelAttempts"]);
+    assert_eq!(read_grant()["document"]["originalMetadata"], "retained");
     assert_eq!(count_turns(), 2);
     backend.close();
 }

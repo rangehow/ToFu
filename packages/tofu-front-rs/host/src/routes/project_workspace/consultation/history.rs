@@ -1,18 +1,17 @@
 //! Owned assignment history and exact lookups over the dispatch storage contract.
 
 use super::*;
-use tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS as PAGE_ROWS;
+use tofu_contracts::project_dispatch::{
+    CUTOVER_FORMAT, HISTORY_PAGE_ROWS as PAGE_ROWS, LEGACY_NAMESPACE, STORAGE_FORMAT,
+};
 use tofu_project::deep_retire_core::pd_hist_legacy_page;
 use tofu_project::dispatch_core::{hist_page_cursors, hist_parse_cursor};
 use tofu_project::dispatch_repo_core::{
     repo_batch_assignment_id, repo_batch_identity, repo_batch_requests_derive,
     repo_command_identity,
 };
-use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
+use tofu_project::dispatch_repo_ext::seg_validate_head;
 
-pub(super) const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
-pub(super) const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
-pub(super) const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
 const ORDER_INDEX: &str = "assignments:order:";
 const CONTENT_PREVIEW_CHARS: usize = 2_000;
 
@@ -98,42 +97,15 @@ impl Dispatch<'_> {
         ))
     }
 
-    pub(super) async fn history_document(&self, collection: &str, id: &str) -> Result<Option<Value>, Error> {
-        match self.document(collection, &seg_key(id)).await {
-            Ok(document) => {
-                let value = &document["value"];
-                if value["record"]["id"] != id || value["sequence"].as_u64().is_none_or(|n| n == 0)
-                {
-                    return Err(integrity("Invalid segmented dispatch evidence"));
-                }
-                Ok(Some(value.clone()))
-            }
-            Err(Error::Missing) => match self.document(collection, id).await {
-                Ok(document) if document["value"]["id"] == id => {
-                    Ok(Some(document["value"].clone()))
-                }
-                Ok(_) => Err(integrity("Invalid native dispatch evidence")),
-                Err(Error::Missing) => Ok(None),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        }
-    }
-
     async fn exact_document(
         &self,
         collection: &str,
         id: &str,
         legacy: Option<&Value>,
     ) -> Result<Option<Value>, Error> {
-        match self.history_document(collection, id).await? {
-            Some(mut value) if legacy.is_none() => Ok(Some(
-                value
-                    .as_object_mut()
-                    .and_then(|value| value.remove("record"))
-                    .unwrap_or(value),
-            )),
-            Some(value) if value.get("record").is_none() => Ok(Some(value)),
+        match self.dispatch_document(collection, id).await? {
+            Some(document) if legacy.is_none() || !document.is_segmented() =>
+                Ok(Some(document.into_record())),
             _ => Ok(legacy
                 .and_then(|snapshot| snapshot[collection].as_array())
                 .and_then(|rows| rows.iter().find(|row| row["id"] == id).cloned())),
@@ -292,16 +264,12 @@ impl Dispatch<'_> {
                     return Err(integrity("Invalid dispatch assignment index order"));
                 }
                 previous = key;
-                let mut value = self
-                    .history_document("assignments", id)
+                let document = self
+                    .dispatch_document("assignments", id)
                     .await?
-                    .filter(|value| value["sequence"] == sequence)
+                    .filter(|document| document.sequence() == Some(sequence))
                     .ok_or_else(|| integrity("Dispatch history index lost assignment evidence"))?;
-                let row = value
-                    .as_object_mut()
-                    .and_then(|value| value.remove("record"))
-                    .unwrap_or(value);
-                selected.push((key.to_owned(), row));
+                selected.push((key.to_owned(), document.into_record()));
             }
             page.len() > PAGE_ROWS
         };

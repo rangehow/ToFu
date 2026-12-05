@@ -2420,6 +2420,8 @@ fn compile_turn(
                 )
                 .map_err(|_| SemanticExecutionError::InvalidPayload)?,
                 worker_process: payload.get("worker_process").cloned(),
+                project_segmented_grants: payload.get(tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER)
+                    == Some(&Value::Bool(true)),
                 committed_at_ms: now_unix_ms,
                 slot: 0,
             }],

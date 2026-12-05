@@ -5,6 +5,7 @@ use crate::engine::context::estimate_messages_tokens;
 use crate::engine::ports::{ProviderPort, ProviderRequest, StreamItem, ToolPort};
 use crate::engine::types::{EffectClass, ProviderOutcome, ToolCall, ToolRun};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tofu_contracts::project_dispatch::DispatchDocument;
 
 pub(super) const MARKER: &str = "_projectConsultationV1";
 
@@ -71,16 +72,21 @@ impl<'a> Admission<'a> {
     }
 
     fn settle(&self, used: Option<u64>) -> Result<(), String> {
-        let get = json!({"user_id":self.owner,"project_path":self.project,"collection":"assignments","id":self.assignment});
-        let envelope = self
-            .client
-            .query("project.dispatch.get", get.as_object(), None, None)
-            .map_err(|error| error.code)?;
-        let version = envelope["version"]
-            .as_u64()
-            .ok_or("project assignment version missing")?;
-        let mut row = envelope["value"].clone();
-        if row["modelAttempts"] != json!([self.event]) {
+        let hashed = format!("{:x}", Sha256::digest(self.assignment.as_bytes()));
+        let requests = [self.assignment, hashed.as_str()].map(|id| {
+            let query = json!({"user_id":self.owner,"project_path":self.project,"collection":"assignments","id":id});
+            ("project.dispatch.get".to_owned(), query.as_object().cloned())
+        });
+        let [direct, segmented] = self.client.query_many(&requests, None).try_into()
+            .map_err(|_| "incomplete project assignment reads")?;
+        let mut document = DispatchDocument::resolve_envelopes(
+            self.assignment, &hashed,
+            direct.map_err(|error: tofu_storage_client::StorageError| error.code)?,
+            segmented.map_err(|error: tofu_storage_client::StorageError| error.code)?,
+        )
+        .map_err(|_| "project assignment identity changed before settlement")?
+        .ok_or("project assignment version missing")?;
+        if document.record()["modelAttempts"] != json!([self.event]) {
             return Err("project model intent changed before settlement".into());
         }
         let mut event = self.event.clone();
@@ -88,10 +94,11 @@ impl<'a> Admission<'a> {
         event["usage_complete"] = json!(used.is_some());
         event["reported_tokens"] = json!(used.unwrap_or(0));
         event["account_observed_tokens"] = json!(used.unwrap_or(0));
-        row["modelAttempts"] = json!([event]);
+        document.record_mut()["modelAttempts"] = json!([event]);
         let patch = json!({
             "user_id":self.owner,"project_path":self.project,
-            "changes":[{"collection":"assignments","id":self.assignment,"expected_version":version,"value":row}]
+            "changes":[{"collection":"assignments","id":document.storage_id,
+                "expected_version":document.version,"value":document.stored_value()}]
         });
         let task = self.event["root_task_id"]
             .as_str()

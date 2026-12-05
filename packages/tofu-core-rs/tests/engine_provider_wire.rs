@@ -20,10 +20,29 @@ fn options(protocol: Protocol) -> RequestOptions<'static> {
 
 fn request() -> ProviderRequest {
     ProviderRequest {
+        allow_tools: true,
         model: "gpt-4.1".into(),
         messages: vec![Message::text(Role::User, "hello")],
         round: 1,
     }
+}
+
+#[test]
+fn summary_wire_omits_the_sessions_tool_catalog() {
+    let tools = [json!({"type":"function","function":{
+        "name":"lookup","description":"Find a fixture","parameters":{"type":"object"}
+    }})];
+    let mut options = options(Protocol::OpenAi);
+    options.tools = Some(&tools);
+    let mut request = request();
+    let reply = prepare(&request, &options).unwrap();
+    let reply: Value = serde_json::from_slice(&reply.sealed.payload).unwrap();
+    assert_eq!(reply["tools"][0]["function"]["name"], "lookup");
+
+    request.allow_tools = false;
+    let summary = prepare(&request, &options).unwrap();
+    let summary: Value = serde_json::from_slice(&summary.sealed.payload).unwrap();
+    assert!(summary.get("tools").is_none());
 }
 
 fn frame(value: Value) -> String {
@@ -92,14 +111,9 @@ fn seals_canonical_history_and_selected_protocol() {
         name: "lookup".into(),
         arguments: "{\"q\":1}".into(),
     };
-    req.messages.push(Message {
-        images: Vec::new(),
-        videos: Vec::new(),
-        role: Role::Assistant,
-        content: String::new(),
-        tool_calls: vec![call.clone()],
-        tool_call_id: None,
-    });
+    let mut message = Message::text(Role::Assistant, String::new());
+    message.tool_calls = vec![call.clone()];
+    req.messages.push(message);
     req.messages.push(Message::tool_result(&call.id, "found"));
     let prepared = prepare(&req, &options(Protocol::OpenAi)).unwrap();
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();

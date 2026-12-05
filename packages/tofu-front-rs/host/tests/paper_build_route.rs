@@ -4,6 +4,7 @@
 //! receipt without a 503 fallback.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
-    LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
+    LocalPaperBuildControl, LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
     TaskExecutionPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
@@ -27,6 +28,7 @@ use tofu_paper::paper_build::{
 struct Store {
     project_root: std::path::PathBuf,
     records: Mutex<HashMap<(String, String), (Value, i64)>>,
+    lose_detach_receipt: AtomicBool,
 }
 
 impl ApiStoragePort for Store {
@@ -89,7 +91,14 @@ impl ApiStoragePort for Store {
             }
             let value = payload.get("value").cloned().unwrap_or(Value::Null);
             let version = current + 1;
+            let lose_receipt = value["detached"] == true
+                && self.lose_detach_receipt.swap(false, Ordering::AcqRel);
             records.insert((namespace.to_owned(), key.to_owned()), (value, version));
+            if lose_receipt {
+                return Err(RouteStorageError::new(
+                    "database_unavailable", "Fixture lost the write receipt", true, None, None,
+                ));
+            }
             return Ok(json!({"version": version}));
         }
         Ok(Value::Null)
@@ -99,6 +108,7 @@ impl ApiStoragePort for Store {
 #[derive(Default)]
 struct FakeExecution {
     release_build: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    started_local: Option<std::sync::mpsc::Sender<()>>,
 }
 
 struct MockMcp;
@@ -185,6 +195,7 @@ impl TaskExecutionPort for FakeExecution {
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,
+        control: &LocalPaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         assert_eq!(request.owner_user_id, 7);
         assert_eq!(request.conversation_id, "conv-paper");
@@ -193,6 +204,18 @@ impl TaskExecutionPort for FakeExecution {
         assert!(std::path::Path::new(&request.project_root)
             .join("main.tex")
             .is_file());
+        if let Some(started) = &self.started_local {
+            started.send(()).unwrap();
+        }
+        if let Some(release) = &self.release_build {
+            release.lock().unwrap().recv().unwrap();
+        }
+        if control.cancelled() {
+            assert!(control.finish(|| Ok::<_, ()>(Some(()))).unwrap().is_none());
+            return Err(TaskExecutionFailure::new(
+                StatusCode::CONFLICT, "paper_build_cancelled", "Paper build cancelled", "Fixture cancelled",
+            ));
+        }
         Ok(json!({
             "receipt": {
                 "schema_version": 1,
@@ -289,7 +312,7 @@ async fn wait_task(routes: &NativeRoutes, task_id: &str) -> Value {
             .expect("status route must be handled");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
+        if matches!(body["data"]["status"].as_str(), Some("done" | "error" | "aborted")) {
             return body["data"].clone();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -322,6 +345,7 @@ fn store_with_root(root: &std::path::Path) -> Arc<Store> {
     Arc::new(Store {
         project_root: root.to_path_buf(),
         records: Mutex::new(HashMap::new()),
+        lose_detach_receipt: AtomicBool::new(false),
     })
 }
 
@@ -446,6 +470,7 @@ async fn paper_tasks_detach_renew_and_recover_after_restart() {
     let (release, proceed) = std::sync::mpsc::channel();
     let execution = FakeExecution {
         release_build: Some(Mutex::new(proceed)),
+        ..Default::default()
     };
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_task_execution(Arc::new(execution));
@@ -527,4 +552,57 @@ async fn paper_tasks_detach_renew_and_recover_after_restart() {
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["data"]["status"], "error");
     assert_eq!(body["data"]["error"], "interrupted by restart");
+}
+
+async fn exercise_owned_local_detach(lost_receipt: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    let store = store_with_root(root.path());
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>).with_task_execution(
+        Arc::new(FakeExecution {
+            release_build: Some(Mutex::new(proceed)),
+            started_local: Some(started),
+        }),
+    );
+    let (status, body) = post_json(&routes, "/api/v4/paper/builds", json!({
+        "source": "local", "conv_id": "conv-paper", "request_id": "req-local-detach",
+        "subscriber_id": "owned", "project_root": root.path().to_string_lossy(),
+        "main_file": "main.tex",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = body["data"]["task_id"].as_str().unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let detach_path = format!("/api/v4/paper/builds/tasks/{task_id}/detach");
+    let renew_path = format!("/api/v4/paper/builds/tasks/{task_id}/renew");
+    let (_, foreign) = post_json(&routes, &detach_path, json!({"subscriber_id":"foreign"})).await;
+    assert_eq!(foreign["data"]["detached"], false);
+    let (_, renewal) = post_json(&routes, &renew_path, json!({"subscriber_id":"owned"})).await;
+    assert_eq!(renewal["data"]["renewed"], true);
+    store.lose_detach_receipt.store(lost_receipt, Ordering::Release);
+    let (status, detached) = post_json(&routes, &detach_path, json!({"subscriber_id":"owned"})).await;
+    if lost_receipt {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{detached}");
+    } else {
+        assert_eq!(status, StatusCode::OK, "{detached}");
+        assert_eq!(detached["data"]["detached"], true);
+    }
+    let (_, renewal) = post_json(&routes, &renew_path, json!({"subscriber_id":"owned"})).await;
+    assert_eq!(renewal["data"]["renewed"], false);
+
+    release.send(()).unwrap();
+    let task = wait_task(&routes, task_id).await;
+    assert_eq!(task["status"], "aborted", "{task}");
+    assert!(task["receipt"].is_null(), "{task}");
+}
+
+#[tokio::test]
+async fn local_detach_stops_only_the_owned_subscriber_and_fences_publication() {
+    exercise_owned_local_detach(false).await;
+}
+
+#[tokio::test]
+async fn local_detach_reconciles_a_lost_storage_receipt() {
+    exercise_owned_local_detach(true).await;
 }

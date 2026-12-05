@@ -350,6 +350,7 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     paper_build_instance: String,
+    local_paper_builds: paper_builds_ext::ActiveLocalBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
     /// `paper.build.task.v1` remains the source of truth; this only lets a
     /// caller wait for "something changed" instead of polling a fixed count.
@@ -476,6 +477,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             paper_build_instance: paper_build_instance(),
+            local_paper_builds: paper_builds_ext::ActiveLocalBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
             dispatch_effects: None,
             license_store: OnceLock::new(),

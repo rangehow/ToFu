@@ -1376,6 +1376,15 @@ authorship. Visible attribution says fallible state, not a new request, executio
 permission or completion proof; private metadata never duplicates the body.
 The automatic carrier deliberately omits the manual `_isCompactionSummary` flag.
 
+The resident Rust automatic and scheduled paths use the same historical user
+selection before replacing a folded range. They record the selected entries
+with the working-view checkpoint. A restart restores their provenance only
+from typed entries that match the rendered carrier. Each summary request
+omits the session tool catalog, while ordinary replies keep it. The
+`compaction_working_view` integration tests exercise automatic and scheduled
+compaction and the next reply after restarting the execution host with both
+TofuDB and SQLite.
+
 | Source boundary | Model-facing order after local restoration |
 |---|---|
 | Pre-turn: no real execution after the latest human input | retained history/execution → handoff → latest human → runtime context |

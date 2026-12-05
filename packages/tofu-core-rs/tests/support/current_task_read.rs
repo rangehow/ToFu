@@ -957,6 +957,26 @@ fn exercise_public_canonical_chat_completion(
     assert!(!bundle.to_string().contains(PROMPT));
     assert!(!bundle.to_string().contains(DELIVERABLE));
     assert!(!bundle.to_string().contains(key));
+    let events_path = format!("/api/v4/tasks/{task_id}/events");
+    let events = reopened.request("GET", &events_path, TOKEN, None, 200);
+    let data = &events["data"];
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(events[1]["type"], "done");
+    assert_eq!(events[1]["content"], DELIVERABLE);
+    let done_sequence = events[1]["seq"].as_u64().unwrap();
+    let tail = reopened.request(
+        "GET", &format!("{events_path}?cursor={done_sequence}"), TOKEN, None, 200,
+    );
+    assert_eq!(tail["data"]["events"], json!([events[1]]));
+    assert_eq!(tail["data"]["next_cursor"], data["next_cursor"]);
+    let frames = completed_stream_events(
+        &reopened, &format!("/api/v4/tasks/{task_id}/stream?cursor={done_sequence}"),
+    );
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "done");
+    assert_eq!(frames[0]["content"], DELIVERABLE);
     task_id.to_owned()
 }
 
@@ -1027,6 +1047,15 @@ fn public_canonical_chat_completion_sqlite() {
         None,
         404,
     );
+    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/events"), FOREIGN_TOKEN, None, 404);
+    let foreign_storage = root.join("foreign-storage.json");
+    let foreign_client = sidecar.client(&foreign_storage);
+    let event_query = json!({"task_id":task_id, "after_sequence":0, "limit":10});
+    assert_eq!(foreign_client.query("event.list", event_query.as_object(), None, None).unwrap(), json!([]));
+    let bounds_query = json!({"task_id":task_id});
+    let bounds = foreign_client.query("event.bounds", bounds_query.as_object(), None, None).unwrap();
+    assert_eq!(bounds["retained_count"], 0);
+    drop(foreign_client);
     drop(foreign);
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();

@@ -850,7 +850,12 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     let Some(stored) = value.as_object() else {
         return fail("database_integrity", "Stored task result is not an object");
     };
-    if blocking_chat_scope && map_get(stored, blocking_chat::RECORD_SCOPE) != true {
+    if blocking_chat_scope
+        && (map_get(stored, blocking_chat::RECORD_SCOPE) != true
+            || map_get(stored, "task_id").as_str() != Some(key.as_str())
+            || map_get(stored, "user_id").as_i64() != Some(user_id)
+            || map_get(stored, "conv_id") != "")
+    {
         return Ok(Value::Null);
     }
     let raw_user_id = map_get(stored, "user_id");

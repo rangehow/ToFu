@@ -509,8 +509,10 @@ impl NativeRoutes {
     }
 
     /// Project Office report facts from the existing conversation commit watch.
-    pub fn observe_office_reports(self: &Arc<Self>, sse: &Arc<crate::conversation_sse::ConversationSse>) {
-        self.office_reports.observe(self, sse);
+    pub(crate) fn observe_office_reports(self: &Arc<Self>, sse: &Arc<crate::conversation_sse::ConversationSse>) {
+        if self.push_hub.is_some() {
+            self.office_reports.observe(self, sse);
+        }
     }
 
     /// Attach the owner of subtitle submission, replay and abort.

@@ -307,7 +307,6 @@ pub fn compose_with_resident(
         .with_native_routes(Arc::clone(&routes))
         .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));
     if let Some(sse) = conversation_sse {
-        routes.observe_office_reports(&sse);
         host = host.with_conversation_sse(sse);
     }
 

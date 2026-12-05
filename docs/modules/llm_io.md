@@ -22,6 +22,13 @@ memoization in `lib/llm/request.py`, and the sync/async retry loops. Change the
 Rust owner and its unit tests first; do not add a second Python implementation
 of a decision the package already owns. Provider terminal tool-text classification lives in `lib/llm/terminal_tool_text.py`; the standalone harness reuses it, while task recovery owns retries and never imports the CLI runtime or executes text packets. Historical reasoning continuity: body cleanup retains the settled-Turn label. Messages signatures and redacted thinking are source-private reasoning on Responses, not portable task state: checked conversion reports their omission even for a failed/live retained Turn, without rewriting status or stored history. Native Messages replay remains byte-exact. Chat gateways retain their exact signed-extension contract; ambiguous or collapsed signed sequences still refuse. Native server tools, opaque compaction and unknown execution blocks remain mandatory. `test_protocol_conversion_checked.py`, `test_failed_turn_responses_portability.py` and `test_completed_turn_reasoning.py` verify the builder/adapter boundary and caller immutability.
 
+The resident Turn engine resolves image references from the signed-in
+owner's Knowledge sources and checks each retained digest before building the
+request. Its API-key wire path projects the same ordered verified bytes for
+OpenAI Chat Completions, OpenAI Responses, Anthropic Messages and Gemini.
+The generic JSON request builder continues to require the ordinary text and
+tool input contract.
+
 ## Responses freeform `execute`
 
 **Problem.** The canonical unified `execute` tool accepts an object containing

@@ -347,6 +347,7 @@ impl McpHostClient {
         &self,
         owner: u64,
         budget: Duration,
+        management: bool,
     ) -> Result<Value, McpCallError> {
         let process = self
             .process
@@ -358,7 +359,11 @@ impl McpHostClient {
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
         self.request_on_process(
             &process,
-            "catalog.live_snapshot",
+            if management {
+                "catalog.live_management"
+            } else {
+                "catalog.live_snapshot"
+            },
             json!({"owner_user_id": owner}),
             None,
             Some(Instant::now() + budget),

@@ -4,6 +4,9 @@ use serde_json::{Map, Value};
 
 pub const CAPABILITY: &str = "ownerScopedBlockingChatCompletion";
 pub const EVENTS_CAPABILITY: &str = "ownerScopedBlockingChatEvents";
+pub const STREAM_CAPABILITY: &str = "ownerScopedStreamingChatCompletion";
+pub const STREAM_RECORD_SCOPE: &str = "_nativeStreamingChatCompletion";
+pub const DELTA_SCOPE: &str = "_nativeStreamingChatDelta";
 pub const EVENTS_SCOPE: &str = "_nativeBlockingChatEvents";
 pub const CHECKPOINT_SCOPE: &str = "_nativeBlockingChatCheckpoint";
 pub const REPLAY_SCOPE: &str = "_nativeBlockingChatReplay";
@@ -43,13 +46,15 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
     let Some(event) = payload.get("headless_event") else {
         return false;
     };
+    let streaming = record[STREAM_RECORD_SCOPE] == true;
     let phase = match (
         payload.get("expected_version").and_then(Value::as_u64),
         record["status"].as_str(),
         event["seq"].as_u64(),
     ) {
         (Some(0), Some("running"), Some(1)) => "start",
-        (Some(1), Some(status @ ("done" | "error")), Some(2)) => status,
+        (Some(1), Some(status @ ("done" | "error")), Some(2)) if !streaming => status,
+        (Some(1), Some(status @ ("done" | "error" | "aborted")), Some(2..)) if streaming => status,
         _ => return false,
     };
     payload.get(CHECKPOINT_SCOPE) == Some(&Value::Bool(true))
@@ -67,6 +72,7 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
                 matches!(
                     key.as_str(),
                     RECORD_SCOPE
+                        | STREAM_RECORD_SCOPE
                         | "task_id"
                         | "user_id"
                         | "conv_id"
@@ -90,13 +96,14 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
                     && event["usage"] == record["usage"]
                     && event["finishReason"] == record["metadata"]["finishReason"]
             }
-            "error" => {
+            "error" | "aborted" => {
                 record["completed_at"].as_u64().is_some_and(|at| at > 0)
                     && record["error"].is_string()
                     && event["error"] == record["error"]
             }
             _ => false,
         }
+        && (streaming || record.get(STREAM_RECORD_SCOPE).is_none())
         && record[RECORD_SCOPE] == true
         && record["user_id"].as_u64() == Some(owner)
         && record["task_id"] == id
@@ -114,6 +121,29 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
                     | "headless_event"
             )
         })
+}
+
+pub fn delta(payload: &Map<String, Value>, owner: u64) -> bool {
+    let Some(id) = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_task_id(id))
+    else {
+        return false;
+    };
+    let Some(event) = payload.get("event").and_then(Value::as_object) else {
+        return false;
+    };
+    let sequence = payload.get("sequence").and_then(Value::as_u64);
+    payload.get(DELTA_SCOPE) == Some(&Value::Bool(true))
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && sequence.is_some_and(|sequence| sequence >= 2)
+        && event.get("seq").and_then(Value::as_u64) == sequence
+        && event.get("taskId").and_then(Value::as_str) == Some(id)
+        && event.get("type").and_then(Value::as_str) == Some("delta")
+        && event.get("content").is_some_and(Value::is_string)
+        && event.len() == 4
+        && payload.len() == 5
 }
 
 pub fn replay(payload: &Map<String, Value>) -> bool {

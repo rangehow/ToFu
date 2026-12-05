@@ -3,7 +3,7 @@
 import { t } from './i18n';
 import type { PluginHostV1 } from './plugins/ports';
 
-export function mountTradingTransactions(root: HTMLElement, host: PluginHostV1): void {
+export function mountTradingTransactions(root: HTMLElement, host: PluginHostV1): (() => Promise<void>) | undefined {
   const details = root.querySelector<HTMLDetailsElement>('#tradingTransactions');
   const status = root.querySelector<HTMLElement>('#tradingTransactionsStatus');
   const content = root.querySelector<HTMLElement>('#tradingTransactionsContent');
@@ -54,4 +54,5 @@ export function mountTradingTransactions(root: HTMLElement, host: PluginHostV1):
   details.addEventListener('toggle', () => void load());
   window.addEventListener('pagehide', () => pending?.abort());
   if (details.open) void load();
+  return load;
 }

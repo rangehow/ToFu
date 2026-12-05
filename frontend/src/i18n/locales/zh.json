@@ -7483,5 +7483,7 @@
   "trading.sell": "卖出",
   "trading.transactionsEmpty": "暂无交易记录",
   "trading.addHolding": "新增持仓",
-  "trading.assetName": "标的名称"
+  "trading.assetName": "标的名称",
+  "trading.holdingActions": "操作",
+  "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？"
 }

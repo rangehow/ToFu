@@ -12474,6 +12474,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "DELETE",
+        path: Some("/api/v4/trading/holdings/{holding_id}"),
+        rule: "/api/v4/trading/holdings/<holding_id>",
+        operation_id: Some("removeTradingHolding"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/v4/trading/holdings/{holding_id}"),
+        rule: "/api/v4/trading/holdings/<holding_id>",
+        operation_id: Some("editTradingHolding"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
@@ -13442,9 +13474,30 @@ pub struct TradingHoldingCreate {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingHoldingEdit {
+    #[serde(rename = "shares", default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<serde_json::Number>,
+    #[serde(rename = "buy_price", default, skip_serializing_if = "Option::is_none")]
+    pub buy_price: Option<serde_json::Number>,
+    #[serde(rename = "buy_date", default, skip_serializing_if = "Option::is_none")]
+    pub buy_date: Option<String>,
+    #[serde(rename = "note", default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(
+        rename = "expected_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingHolding {
     #[serde(rename = "id")]
     pub id: String,
+    #[serde(rename = "version")]
+    pub version: String,
     #[serde(rename = "symbol")]
     pub symbol: String,
     #[serde(rename = "asset_name")]
@@ -58523,6 +58576,119 @@ pub type GetTradingHoldingsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/holdings`.
 pub type GetTradingHoldingsResponseN503 = Problem;
+
+/// Path and query parameters of `PUT /api/v4/trading/holdings/{holding_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditTradingHoldingParams {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+}
+
+/// JSON request body of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingRequest = TradingHoldingEdit;
+
+/// `200` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditTradingHoldingResponseN200 {
+    #[serde(rename = "data")]
+    pub data: EditTradingHoldingResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditTradingHoldingResponseN200Data {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+}
+
+/// `400` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN400 = Problem;
+
+/// `401` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN401 = Problem;
+
+/// `403` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN403 = Problem;
+
+/// `404` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN404 = Problem;
+
+/// `409` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN409 = Problem;
+
+/// `429` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN429 = Problem;
+
+/// `500` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN500 = Problem;
+
+/// `502` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN502 = Problem;
+
+/// `503` JSON response of `PUT /api/v4/trading/holdings/{holding_id}`.
+pub type EditTradingHoldingResponseN503 = Problem;
+
+/// Path and query parameters of `DELETE /api/v4/trading/holdings/{holding_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveTradingHoldingParams {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+    #[serde(
+        rename = "expected_version",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_version: Option<String>,
+}
+
+/// `200` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveTradingHoldingResponseN200 {
+    #[serde(rename = "data")]
+    pub data: RemoveTradingHoldingResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveTradingHoldingResponseN200Data {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+}
+
+/// `400` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN400 = Problem;
+
+/// `401` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN401 = Problem;
+
+/// `403` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN403 = Problem;
+
+/// `404` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN404 = Problem;
+
+/// `409` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN409 = Problem;
+
+/// `429` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN429 = Problem;
+
+/// `500` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN500 = Problem;
+
+/// `502` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN502 = Problem;
+
+/// `503` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
+pub type RemoveTradingHoldingResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/trading/transactions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

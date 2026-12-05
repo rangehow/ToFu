@@ -19,6 +19,7 @@ const CALL: &str = "one-swarmed-dependency";
 enum Predecessor {
     ConfirmedFailure,
     AgentStop,
+    RunStop,
     LostStream,
     LostResident,
 }
@@ -26,13 +27,13 @@ enum Predecessor {
 impl Predecessor {
     fn final_status(self) -> &'static str {
         match self {
-            Self::AgentStop => "cancelled",
+            Self::AgentStop | Self::RunStop => "cancelled",
             Self::ConfirmedFailure | Self::LostStream | Self::LostResident => "failed",
         }
     }
 
     fn releases(self) -> bool {
-        !matches!(self, Self::LostStream | Self::LostResident)
+        !matches!(self, Self::LostStream | Self::LostResident | Self::RunStop)
     }
 }
 
@@ -41,6 +42,7 @@ fn sqlite_swarm_releases_only_confirmed_prerequisites() {
     for predecessor in [
         Predecessor::ConfirmedFailure,
         Predecessor::AgentStop,
+        Predecessor::RunStop,
         Predecessor::LostStream,
     ] {
         exercise(true, predecessor);
@@ -53,6 +55,7 @@ fn tofudb_swarm_releases_only_confirmed_prerequisites() {
     for predecessor in [
         Predecessor::ConfirmedFailure,
         Predecessor::AgentStop,
+        Predecessor::RunStop,
         Predecessor::LostStream,
     ] {
         exercise(false, predecessor);
@@ -173,7 +176,7 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                             json!({"content":"Stopped at provider length."}),
                             "length",
                         ),
-                        Predecessor::AgentStop => {
+                        Predecessor::AgentStop | Predecessor::RunStop => {
                             let mut unexpected = [0];
                             match wire.read(&mut unexpected) {
                                 Ok(0) => {}
@@ -302,6 +305,14 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         );
         assert_eq!(stop["data"]["stopped"], true);
     }
+    if matches!(predecessor, Predecessor::RunStop) {
+        let abort_path = format!("/api/v4/agents/swarm/abort/{run}");
+        let abort = json_response(
+            &request_with_body(api.address, "POST", &abort_path, None, ""),
+            200,
+        );
+        assert_eq!(abort["data"]["message"], "Swarm abort requested");
+    }
     let lost_resident = matches!(predecessor, Predecessor::LostResident);
     if lost_resident {
         wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
@@ -325,7 +336,7 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
     let until = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     loop {
         let status = json_response(&get(api.address, &status_path), 200);
-        if status["data"]["terminated"] == true {
+        if status["data"]["terminated"] == true && status["data"]["source"] == "persisted" {
             assert_eq!(
                 member_status(&status["data"], "first"),
                 Some(predecessor.final_status())

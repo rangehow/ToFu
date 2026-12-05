@@ -1454,8 +1454,8 @@ both plans and queues the prerequisite. Its exact terminal transaction archives
 the outcome and releases the dependent with a digest of that archive. The
 dependent rechecks the archive and the original caller before model entry. A
 confirmed model failure or individual Stop becomes prerequisite evidence. An
-unconfirmed outcome, stopped caller, or whole-run cancellation records the
-dependent as cancelled before any invocation. Larger dependency graphs, paid
+unconfirmed outcome, stopped caller, or whole-run cancellation observed during
+the prerequisite records the dependent as cancelled before any invocation. Larger dependency graphs, paid
 routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same

@@ -47,6 +47,11 @@ same Git repository. The selected authority reserves the work ID and checkout
 ownership together. A repeat of the same registration returns its current
 state, including any later checkpoint. Discard parks the existing work item
 in storage and preserves its Git and workspace evidence.
+Managed creation places the writer under the server's data directory and
+records the exact checkout and starting commit before Git materializes it.
+A retry can adopt an already materialized checkout with the same intent.
+Successful registration retires that intent and leaves storage as the owner
+of the work ID and checkout binding.
 A checkpoint captures the writer through a private index and pins the result
 under the existing work-item ref. The authority compares the whole registered
 workspace snapshot before recording the new checkpoint. A definite stale

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{StorageError, StorageV2Client};
+use tofu_storage_client::{StorageBackend, StorageError, StorageV2Client};
 
 use super::super::events::admit;
 use super::super::ports::{DurableStore, StoreError};
@@ -466,7 +466,8 @@ pub(crate) fn commit_human_guidance_answer(
     let mut answer = json!({"guidanceId": guidance_id, "response": response});
     let (command_id, receipt_id, revision) = if let Some(command) = command {
         let target = &command.target;
-        if !command.is_valid() || client.tenant_id() != Some(target.tenant_id)
+        if !command.is_valid() || client.tenant_id() != target.tenant_id
+            || (target.tenant_id.is_none() && client.backend() != StorageBackend::Sqlite)
             || target.conversation_id != conversation_id || target.turn_id != turn_id
         {
             return Err(refused("Invalid live guidance Turn scope"));

@@ -596,6 +596,22 @@ fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
 }
 
 #[test]
+fn sqlite_coordinator_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: false });
+}
+
+#[test]
+fn sqlite_coordinator_rebound_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::ReboundCoordinator { sqlite: true });
+}
+
+#[test]
 fn sqlite_coordinator_late_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::Coordinator { sqlite: true });
 }
@@ -895,13 +911,14 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         next
     } else {
         let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+        let tenant = if sqlite { Value::Null } else { json!(1) };
         let revision = current_turn["projectionRevision"].as_u64().unwrap();
         for (owner, tenant, conv, target, attempt) in [
-            (2, 1, conversation, turn_id, attempt_id),
-            (1, 2, conversation, turn_id, attempt_id),
-            (1, 1, "different-conversation", turn_id, attempt_id),
-            (1, 1, conversation, "different-turn", attempt_id),
-            (1, 1, conversation, turn_id, "different-attempt"),
+            (2, tenant.clone(), conversation, turn_id, attempt_id),
+            (1, json!(2), conversation, turn_id, attempt_id),
+            (1, tenant.clone(), "different-conversation", turn_id, attempt_id),
+            (1, tenant.clone(), conversation, "different-turn", attempt_id),
+            (1, tenant.clone(), conversation, turn_id, "different-attempt"),
         ] {
             let response = CommandControlClient::call(&endpoint,"guidance_answer",&guidance_id,owner,json!({
                 "response":"forged","liveCommand":{"target":{"tenantId":tenant,"conversationId":conv,
@@ -909,13 +926,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             }),None).unwrap();
             assert!(response.is_null());
         }
-        if !sqlite {
-            let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
-            "response":"stale worker frame","liveCommand":{"target":{"tenantId":1,"conversationId":conversation,
+        let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
+            "response":"stale worker frame","liveCommand":{"target":{"tenantId":tenant,"conversationId":conversation,
                 "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
-            }),None).unwrap_err();
-            assert_eq!(stale.code, "turn_projection_stale");
-        }
+        }),None).unwrap_err();
+        assert_eq!(stale.code, "turn_projection_stale");
         let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{},
             "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
         let mut wrong_question = request.clone();
@@ -924,7 +939,22 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         request["expectedProjectionRevision"] = json!(revision - 1);
         let stale_response = request_with_body(server.address, "POST", &route, None, &request.to_string());
         request["expectedProjectionRevision"] = json!(revision);
+        if coordinator {
+            let source = read_attempt(&client, 1, attempt_id, true).unwrap();
+            let mut forged = request.clone();
+            forged["config"]["_coordinatorReportScope"] = source["config"]["_coordinatorReportScope"].clone();
+            post(&server, &route, &forged, 403);
+        }
+        if rebound {
+            bind_coordinator(1, "replace-live-coordinator-guidance-binding");
+            let refusal = post(&server, &route, &request, 409);
+            assert_eq!(refusal["code"], "database_conflict");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), current_turn);
+            assert!(received.try_recv().is_err());
+            return;
+        }
         let accepted = post(&server, &route, &request, 200);
+        assert!(accepted["data"]["attempt"].get("config").is_none());
         assert!(wrong_question_response.starts_with("HTTP/1.1 404 "), "{wrong_question_response}");
         assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");
         assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);

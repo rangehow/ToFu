@@ -73,8 +73,12 @@ can use the act-by-act Official Journal record. ToFu checks the document
 identifier and accepts a publisher canonical URL only when it identifies the
 requested original edition. The result carries the publisher's title and
 canonical link, plus the published HTML URL for the article-level read.
-The lookup stops reading the response at the end of its HTML head. A verified
+The EUR-Lex view reads through the end of its HTML head. A verified
 record can finish a single-publisher query while other engines are pending.
+The Publications Office Cellar catalogue can confirm the same original
+record by Official Journal identifier and return its English XHTML item.
+Search can finish with the first confirmed record from either source.
+[Publications Office Cellar](https://op.europa.eu/en/web/cellar/the-official-journal-act-by-act)
 [EUR-Lex permanent links](https://eur-lex.europa.eu/content/help/data-reuse/linking.html)
 
 Offline verification uses the `http_fetch` Rust tests, the MCP exact route

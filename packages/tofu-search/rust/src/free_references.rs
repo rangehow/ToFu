@@ -11,6 +11,25 @@ use crate::vertical_parsers::EngineRow;
 use reqwest::Url;
 use serde_json::Value;
 
+const CELLAR_HOST: &str = "publications.europa.eu";
+pub(crate) const CELLAR_SPARQL_URL: &str = "https://publications.europa.eu/webapi/rdf/sparql";
+
+fn cellar_url(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str() != Some(CELLAR_HOST)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    Some(url)
+}
+
 pub(crate) const EUR_LEX_HOST: &str = "eur-lex.europa.eu";
 
 pub(crate) fn positive_site_hosts(scopes: &[SiteScope]) -> BTreeSet<String> {
@@ -343,6 +362,95 @@ impl JournalIssue {
         Some(Self { year, number })
     }
 
+    pub fn cellar_query(&self) -> String {
+        format!(
+            r#"PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+SELECT DISTINCT ?eli ?title ?item WHERE {{
+  ?work owl:sameAs <http://publications.europa.eu/resource/oj/L_{}{:05}> ;
+        owl:sameAs ?eli .
+  FILTER(STRSTARTS(STR(?eli), "http://publications.europa.eu/resource/eli/"))
+  OPTIONAL {{
+    ?expression cdm:expression_belongs_to_work ?work ;
+                cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
+    OPTIONAL {{ ?expression cdm:expression_title ?title . }}
+    OPTIONAL {{
+      ?manifestation cdm:manifestation_manifests_expression ?expression ;
+                     cdm:manifestation_type "xhtml" .
+      ?item cdm:item_belongs_to_manifestation ?manifestation .
+    }}
+  }}
+}}"#,
+            self.year, self.number
+        )
+    }
+
+    pub fn cellar_row(&self, body: &[u8]) -> Option<EngineRow> {
+        let doc: Value = serde_json::from_slice(body).ok()?;
+        let bindings = doc.pointer("/results/bindings")?.as_array()?;
+        let year = self.year.to_string();
+        let number = self.number.to_string();
+        let mut rows = std::collections::BTreeMap::new();
+        for binding in bindings {
+            let Some(eli) = binding
+                .pointer("/eli/value")
+                .and_then(Value::as_str)
+                .and_then(cellar_url)
+            else {
+                continue;
+            };
+            let parts: Vec<_> = eli.path_segments()?.collect();
+            let ["resource", "eli", kind, eli_year, eli_number, "oj"] = parts.as_slice() else {
+                continue;
+            };
+            if *eli_year != year
+                || *eli_number != number
+                || kind.is_empty()
+                || !kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                continue;
+            }
+            let title = binding
+                .pointer("/title/value")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|| format!("EU Official Journal — {year}/{number}"));
+            let read_url = binding
+                .pointer("/item/value")
+                .and_then(Value::as_str)
+                .and_then(cellar_url)
+                .filter(|url| {
+                    url.path().starts_with("/resource/cellar/") && url.path().ends_with("/DOC_1")
+                });
+            let url = format!("https://{EUR_LEX_HOST}/eli/{kind}/{year}/{number}/oj/eng");
+            let row = rows.entry(url).or_insert((title, BTreeSet::new()));
+            if let Some(read_url) = read_url {
+                row.1.insert(read_url.to_string());
+            }
+        }
+        if rows.len() != 1 {
+            return None;
+        }
+        let (url, (title, items)) = rows.pop_first()?;
+        let published = if items.is_empty() {
+            self.url()
+        } else {
+            items.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        Some(EngineRow {
+            title,
+            url,
+            source: "EU Official Journal".into(),
+            snippet: format!(
+                "Publications Office Cellar identifies the original Official Journal edition of {year}/{number}. Published HTML: {published}"
+            ),
+            ..Default::default()
+        })
+    }
+
     pub fn canonical_row(&self, html: &str, source_url: &str) -> Option<EngineRow> {
         if Url::parse(source_url).ok()?.host_str() != Some(EUR_LEX_HOST) {
             return None;
@@ -399,6 +507,35 @@ impl JournalIssue {
 mod tests {
     use super::*;
     use crate::query_plan::plan_query;
+
+    #[test]
+    fn resolves_a_confirmed_cellar_edition_and_uses_its_exact_publication_item() {
+        let issue = JournalIssue {
+            year: 2024,
+            number: 1689,
+        };
+        assert!(issue.cellar_query().contains("resource/oj/L_202401689>"));
+        let document = r#"{"results":{"bindings":[{
+            "eli":{"type":"uri","value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"},
+            "title":{"type":"literal","value":"Regulation (EU) 2024/1689"},
+            "item":{"type":"uri","value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
+        }]}}"#;
+        let result = issue.cellar_row(document.as_bytes()).unwrap();
+        assert_eq!(
+            result.url,
+            "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"
+        );
+        assert!(result
+            .snippet
+            .contains("https://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"));
+        for invalid in [
+            document.replace("/1689/oj", "/1689/2026-08-02"),
+            document.replace("/1689/oj", "/16890/oj"),
+            document.replace("publications.europa.eu", "foreign.example"),
+        ] {
+            assert!(issue.cellar_row(invalid.as_bytes()).is_none());
+        }
+    }
 
     #[test]
     fn accepts_only_an_exact_eur_lex_original_edition() {

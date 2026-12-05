@@ -27,6 +27,7 @@ use crate::formatting::{
 use crate::free_references::{
     positive_site_hosts, publisher_navigation_rows, publisher_reference_seed,
     wikipedia_reference_language, wikipedia_reference_page, wikipedia_reference_rows, JournalIssue,
+    CELLAR_SPARQL_URL,
 };
 use crate::fusion::{
     attach_similar_snippets, dedup_candidates_by_full_content, group_candidates_by_content,
@@ -2141,30 +2142,19 @@ impl SearchRuntime {
                 else {
                     return Ok((Vec::new(), Vec::new()));
                 };
-                let url = issue.url();
-                // The publisher's title and canonical URL are both in the head.
-                // The complete legislation belongs to the subsequent page read.
-                let response = self
-                    .fetch_raw_body(
-                        Method::GET,
-                        &url,
-                        &[],
-                        &[],
-                        None,
-                        None,
-                        false,
-                        Some(b"</head>"),
-                    )
-                    .await
-                    .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
-                if response.status != 200 {
-                    return Err(format!("EUR-Lex original issue HTTP {}", response.status));
+                let mut sources = futures_util::stream::FuturesUnordered::<
+                    BoxFuture<'_, Result<EngineRow, String>>,
+                >::new();
+                sources.push(Box::pin(self.search_journal_cellar(&issue)));
+                sources.push(Box::pin(self.search_journal_html(&issue)));
+                let mut errors = Vec::new();
+                while let Some(result) = sources.next().await {
+                    match result {
+                        Ok(row) => return Ok((vec![row], Vec::new())),
+                        Err(error) => errors.push(error),
+                    }
                 }
-                let (text, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
-                let row = issue
-                    .canonical_row(&text, &response.final_url)
-                    .ok_or("EUR-Lex did not confirm the requested original edition")?;
-                return Ok((vec![row], Vec::new()));
+                return Err(errors.join("; "));
             }
             "Wikipedia references" => {
                 return self.search_wikipedia_references(q, limit, freshness).await
@@ -2249,6 +2239,63 @@ impl SearchRuntime {
             _ => Err(format!("unknown engine: {name}")),
         }?;
         Ok((rows, Vec::new()))
+    }
+
+    async fn search_journal_cellar(&self, issue: &JournalIssue) -> Result<EngineRow, String> {
+        let headers = [
+            ("User-Agent".into(), DEFAULT_API_UA.into()),
+            ("Accept".into(), "application/sparql-results+json".into()),
+        ];
+        let params = [
+            ("query".into(), issue.cellar_query()),
+            ("format".into(), "application/sparql-results+json".into()),
+        ];
+        let response = self
+            .fetch_raw(
+                Method::GET,
+                CELLAR_SPARQL_URL,
+                &headers,
+                &params,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 {
+            return Err(format!(
+                "Publications Office Cellar HTTP {}",
+                response.status
+            ));
+        }
+        issue
+            .cellar_row(&response.body)
+            .ok_or("Publications Office Cellar did not confirm the original edition".into())
+    }
+
+    async fn search_journal_html(&self, issue: &JournalIssue) -> Result<EngineRow, String> {
+        // The publisher's title and canonical URL are both in the head.
+        // The complete legislation belongs to the subsequent page read.
+        let response = self
+            .fetch_raw_body(
+                Method::GET,
+                &issue.url(),
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                Some(b"</head>"),
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 {
+            return Err(format!("EUR-Lex original issue HTTP {}", response.status));
+        }
+        let (text, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
+        issue
+            .canonical_row(&text, &response.final_url)
+            .ok_or("EUR-Lex did not confirm the requested original edition".into())
     }
 
     async fn search_wikipedia_references(
@@ -3103,11 +3150,13 @@ mod tests {
                 request: reqwest::Request,
             ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>> {
                 Box::pin(async move {
-                    if request.url().host_str() != Some("eur-lex.europa.eu") {
-                        return std::future::pending().await;
-                    }
+                    let path = match request.url().host_str() {
+                        Some("eur-lex.europa.eu") => "/eur-lex",
+                        Some("publications.europa.eu") => "/cellar",
+                        _ => return std::future::pending().await,
+                    };
                     self.client
-                        .get(&self.endpoint)
+                        .get(format!("{}{path}", self.endpoint))
                         .send()
                         .await
                         .map_err(|err| ("fixture_error".into(), err.to_string()))
@@ -3115,10 +3164,15 @@ mod tests {
             }
         }
 
-        let endpoint = spawn_mock_http(|_| {
-            let body = "<html><head><title>L_202401689EN.000101.fmx.xml</title>\
-                <link rel='canonical' href='https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng'>\
-                </head>";
+        let endpoint = spawn_mock_http(|request| {
+            if request.starts_with("GET /eur-lex ") {
+                return "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".into();
+            }
+            let body = r#"{"results":{"bindings":[{
+                "eli":{"value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"},
+                "title":{"value":"Regulation (EU) 2024/1689"},
+                "item":{"value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
+            }]}}"#;
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -3150,7 +3204,9 @@ mod tests {
             result.results[0].url,
             "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"
         );
-        assert!(result.formatted.contains("/TXT/HTML/?uri=OJ:L_202401689"));
+        assert!(result
+            .formatted
+            .contains("https://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"));
     }
 
     #[tokio::test]

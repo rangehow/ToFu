@@ -9,9 +9,14 @@ export function createAuthSourcesEndpoints(ports: EndpointPorts) {
     remove: (domain: string)        => del<Response | null>(`/api/v4/auth-sources/${encodeURIComponent(domain)}`, { parse: 'response', onError: 'null' }),
     // Interactive headful login — long-running; no client timeout.
     login:  (domain: string, timeout: number) => post(`/api/v4/auth-sources/${encodeURIComponent(domain)}/login`, { timeout: timeout || 180 }, { timeout: 0 }),
-    // Live-session probe: is the user logged into the site in THEIR browser
-    // right now (bridge get_cookies; jar never leaves the browser)?
-    liveSession: (domain: string, refresh: boolean) => get(`/api/v4/auth-sources/${encodeURIComponent(domain)}/live-session${refresh ? '?refresh=1' : ''}`, { onError: 'null' }),
+    // Probe cookie presence in the owner's browser without transferring cookie values.
+    liveSession: (domain: string, refresh?: boolean, clientId?: string) => {
+      const query = new URLSearchParams();
+      if (refresh) query.set('refresh', '1');
+      if (clientId) query.set('clientId', clientId);
+      const path = `/api/v4/auth-sources/${encodeURIComponent(domain)}/live-session`;
+      return get(query.size ? `${path}?${query}` : path, { onError: 'null' });
+    },
   };
   return authSources;
 }

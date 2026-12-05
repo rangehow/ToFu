@@ -35,7 +35,7 @@ interface LiveSessionStatus {
 
 interface AuthSourcesApi {
   list(): Promise<{ sources?: AuthSourceRow[] } | null>;
-  liveSession(domain: string): Promise<LiveSessionStatus | null>;
+  liveSession(domain: string, refresh?: boolean, clientId?: string): Promise<LiveSessionStatus | null>;
   toggle(domain: string, enabled: boolean): Promise<unknown>;
   upsert(body: {
     domain: string;
@@ -396,10 +396,11 @@ function probeLiveSessions(
   sources: readonly AuthSourceRow[],
   generation: number,
 ): void {
+  const clientId = document.documentElement.getAttribute('data-tofu-browser-bridge') || undefined;
   for (const source of sources) {
     if ((source.access_strategy || 'browser_first') !== 'browser_first') continue;
     const domain = source.domain || '';
-    void authSourcesApi().liveSession(domain).then((status) => {
+    void authSourcesApi().liveSession(domain, undefined, clientId).then((status) => {
       if (generation !== renderGeneration || !status) return;
       const element = document.getElementById(
         `authSrcLive_${authSourceDomId(domain)}`);

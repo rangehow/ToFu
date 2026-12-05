@@ -81,8 +81,10 @@ authority resolves and retains each image in the transaction that creates the
 Turn and its worker. The Turn projection and checkpoint keep the image
 reference and digest. The resident opens the original under the signed-in
 owner and verifies the retained digest, size and format before encoding the
-image into an OpenAI Chat Completions request. Regenerate reopens the same
-retained source for the same submitted Turn.
+image into an OpenAI Chat Completions request. Regenerate reopens the retained
+images for the submitted Turn. Edit and resend can replace the image list
+under the submitted Turn's revision fence. The same storage transaction
+resolves and retains any replacement image IDs under the signed-in owner.
 
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the

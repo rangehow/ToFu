@@ -1628,13 +1628,17 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             let valid = update.as_object().is_some_and(|fields| {
                 if regenerate {
                     let attachments = tofu_contracts::document_attachments::submitted_document_ids(&update["attachments"]);
-                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments"))
+                    let images = tofu_contracts::image_attachments::submitted_image_ids(&update["images"]);
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images"))
                         && attachments.is_ok()
+                        && fields.get("images").is_none_or(Value::is_array)
+                        && images.is_ok()
                         && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
                         && fields.get("convRefs").is_none_or(valid_conversation_references)
                         && update["content"].as_str().is_some_and(|text| {
                             !text.trim().is_empty() || has_conversation_references(&update["convRefs"])
                                 || attachments.is_ok_and(|ids| !ids.is_empty())
+                                || images.is_ok_and(|ids| !ids.is_empty())
                         })
                         && fields.get("contextSnapshot").is_none_or(|context| {
                             context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
@@ -1934,7 +1938,17 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 return fail(code, "The submitted turn changed since editing began.");
             }
             if dispatch_principal.is_some() {
-                apply_attended_input_edit(&previous_input, input_update)?
+                let mut next = apply_attended_input_edit(&previous_input, input_update)?;
+                if let Some(images) = input_update.get("images") {
+                    let retained = crate::ops::knowledge::retain_turn_attachments(
+                        session,
+                        user_id,
+                        tofu_contracts::turn_attachments::TurnAttachmentKind::Image,
+                        images,
+                    )?;
+                    next.insert("images".into(), Value::Array(retained));
+                }
+                next
             } else {
                 match input_update {
                     Value::Object(update) => update.clone(),

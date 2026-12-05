@@ -425,14 +425,18 @@ function _blobToBase64(blob) {
  * itself bumps. Writing it back verbatim would leave a turn image that can
  * never load again and that the model cannot see. Re-home those bytes as an
  * uploaded image so the edited projection references a durable URL. */
-async function _durableEditedImages(images) {
+async function _durableEditedImages(images, resend) {
   return Promise.all((images || []).map(async (image) => {
-    if (!_isLazyTurnImagePreview(image)) return image;
+    if (!_isLazyTurnImagePreview(image)) {
+      return resend ? _ensureOwnedImageAttachment(image) : image;
+    }
     const response = await Api.images.readTurnImage(image.preview);
     if (!response?.ok) throw new Error(`Image reload failed (${response.status})`);
     const blob = await response.blob();
     const mediaType = blob.type || image.mediaType || 'image/png';
-    const uploaded = await Api.images.upload({ base64: await _blobToBase64(blob), mediaType });
+    const base64 = await _blobToBase64(blob);
+    if (resend) return _ensureOwnedImageAttachment({ base64, mediaType });
+    const uploaded = await Api.images.upload({ base64, mediaType });
     if (!uploaded?.url) throw new Error('Image upload failed');
     return { ...image, mediaType, url: uploaded.url, preview: uploaded.url };
   }));
@@ -489,7 +493,7 @@ async function _editNativeTurn(conv, turnId) {
       async onSubmit({ text, resend, images: editedImages }) {
         let images;
         try {
-          images = editedImages && await _durableEditedImages(editedImages);
+          images = editedImages && await _durableEditedImages(editedImages, resend);
         } catch (error) {
           if (typeof showToast === 'function') {
             showToast(error?.message || 'Edit failed', 'error');

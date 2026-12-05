@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
@@ -2099,6 +2099,193 @@ async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
     assert_eq!(bounded["summary"]["bytes_scanned"], 8 * 1024 * 1024);
     assert_eq!(bounded["summary"]["scan_truncated"], true);
     assert_eq!(bounded["incidents"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn memory_toggle_persists_only_the_enabled_field_of_visible_skill_packages() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("project");
+    let other_project = data_dir.join("other-project");
+    std::fs::create_dir_all(&other_project).unwrap();
+    let owner_dir = data_dir.join("skills/users/1/installed-demo");
+    let other_owner_dir = data_dir.join("skills/users/2/foreign-demo");
+    let legacy_dir = data_dir.join("skills/global/legacy-demo");
+    let project_dir = project.join(".tofu/skills/project-demo");
+    let original = concat!(
+        "---\r\n",
+        "# preserved annotation\r\n",
+        "name: 'Installed demo'\r\n",
+        "metadata: {\"openclaw\":{\"always\":true}}\r\n",
+        "allow_implicit_invocation: false\r\n",
+        "---\r\n",
+        "The body stays intact.\r\nenabled: true\r\n",
+    );
+    for dir in [&owner_dir, &other_owner_dir, &legacy_dir, &project_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), original).unwrap();
+    }
+    let manifest = owner_dir.join(".skill-origin.json");
+    let manifest_bytes = br#"{"source_registry":"fixture","source_revision":"original"}"#;
+    std::fs::write(&manifest, manifest_bytes).unwrap();
+    let query = |root: &Path| {
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("project_path", root.to_str().unwrap())
+            .finish()
+    };
+    let toggle = |id: &str, root: &Path| format!("/api/v4/memory/{id}/toggle?{}", query(root));
+    let owner_toggle = toggle("installed-demo", &project);
+    let original_owner_bytes = std::fs::read(owner_dir.join("SKILL.md")).unwrap();
+    let unauthenticated = send(server.addr, "POST", &owner_toggle, &[]).await;
+    assert_eq!(unauthenticated.status, 401);
+    assert_eq!(
+        send(server.addr, "POST", &owner_toggle, &[AUTH2])
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        original_owner_bytes
+    );
+    let disabled = send(server.addr, "POST", &owner_toggle, &[AUTH1]).await;
+    assert_eq!(disabled.status, 200, "{}", disabled.text());
+    assert_eq!(disabled.json()["data"]["id"], "installed-demo");
+    assert_eq!(disabled.json()["data"]["is_package"], true);
+    assert_eq!(disabled.json()["data"]["enabled"], false);
+    let disabled_bytes = original.replacen("\r\n---\r\n", "\r\nenabled: false\r\n---\r\n", 1);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+
+    let invalid = send_body(
+        server.addr,
+        "POST",
+        &owner_toggle,
+        &[AUTH1, JSON_CT],
+        br#"{"enabled":"true"}"#,
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+    let cold_list = |root: &Path| format!("/api/v4/skills?{}", query(root));
+    let fresh = send(server.addr, "GET", &cold_list(&project), &[AUTH1]).await;
+    assert_eq!(fresh.status, 200, "{}", fresh.text());
+    let fresh = fresh.json();
+    let fresh_owner = fresh["data"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["id"] == "installed-demo")
+        .unwrap();
+    assert_eq!(fresh_owner["enabled"], false);
+    assert_eq!(fresh_owner["source_registry"], "fixture");
+
+    for _ in 0..2 {
+        let enabled = send_body(
+            server.addr,
+            "POST",
+            &owner_toggle,
+            &[AUTH1, JSON_CT],
+            br#"{"enabled":true}"#,
+        )
+        .await;
+        assert_eq!(enabled.status, 200, "{}", enabled.text());
+        assert_eq!(enabled.json()["data"]["enabled"], true);
+    }
+    let enabled_bytes = disabled_bytes.replacen("enabled: false\r\n", "enabled: true\r\n", 1);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        enabled_bytes.as_bytes()
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+    let settings_toggle = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/skills/installed-demo/toggle",
+        &[AUTH1, JSON_CT],
+        br#"{"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(settings_toggle.status, 200, "{}", settings_toggle.text());
+    assert_eq!(settings_toggle.json()["data"]["enabled"], false);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+
+    for (id, root, auth) in [
+        ("foreign-demo", &project, AUTH1),
+        ("legacy-demo", &project, AUTH2),
+        ("project-demo", &other_project, AUTH1),
+    ] {
+        let reply = send(server.addr, "POST", &toggle(id, root), &[auth]).await;
+        assert_eq!(reply.status, 404, "{}", reply.text());
+    }
+    assert_eq!(
+        std::fs::read(other_owner_dir.join("SKILL.md")).unwrap(),
+        original.as_bytes()
+    );
+    for (id, dir) in [("legacy-demo", &legacy_dir), ("project-demo", &project_dir)] {
+        assert_eq!(
+            std::fs::read(dir.join("SKILL.md")).unwrap(),
+            original.as_bytes()
+        );
+        let reply = send(server.addr, "POST", &toggle(id, &project), &[AUTH1]).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reply.json()["data"]["enabled"], false);
+        assert_eq!(
+            std::fs::read(dir.join("SKILL.md")).unwrap(),
+            disabled_bytes.as_bytes()
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(other_project.join(".tofu")).unwrap();
+        std::os::unix::fs::symlink(
+            project.join(".tofu/skills"),
+            other_project.join(".tofu/skills"),
+        )
+        .unwrap();
+        let escaped = send(
+            server.addr,
+            "POST",
+            &toggle("project-demo", &other_project),
+            &[AUTH1],
+        )
+        .await;
+        assert_eq!(escaped.status, 404, "{}", escaped.text());
+        assert_eq!(
+            std::fs::read(project_dir.join("SKILL.md")).unwrap(),
+            disabled_bytes.as_bytes()
+        );
+    }
+    let malformed_dir = data_dir.join("skills/users/1/malformed-demo");
+    std::fs::create_dir_all(&malformed_dir).unwrap();
+    let malformed = original.replacen(
+        "\r\n---\r\n",
+        "\r\nenabled: true\r\nenabled: false\r\n---\r\n",
+        1,
+    );
+    std::fs::write(malformed_dir.join("SKILL.md"), &malformed).unwrap();
+    let rejected = send(
+        server.addr,
+        "POST",
+        &toggle("malformed-demo", &project),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(rejected.status, 409, "{}", rejected.text());
+    assert_eq!(rejected.json()["code"], "memory_package_toggle_unavailable");
+    assert_eq!(
+        std::fs::read(malformed_dir.join("SKILL.md")).unwrap(),
+        malformed.as_bytes()
+    );
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

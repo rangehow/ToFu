@@ -51,6 +51,10 @@ callers that explicitly request a project destination. It moves the actual
 directory, including resources, and rejects a collision or escaping
 destination. Cancellation or closing the panel does not move files. Enable/disable changes the package's enabled flag in `SKILL.md`; it
 neither relocates files nor changes the package's project scope.
+The memory panel uses the same `SKILL.md` update for its package toggle.
+It resolves the authenticated owner's installed packages, including the
+personal owner's legacy global directory, and packages in the selected
+project's `.tofu/skills`. An omitted `enabled` value inverts the current flag.
 
 ## Alternatives considered
 

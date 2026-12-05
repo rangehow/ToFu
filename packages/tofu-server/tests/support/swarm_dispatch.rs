@@ -6,14 +6,22 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tofu_core_rs::engine::storage_v2::read_attempt;
+use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt};
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
-const CONVERSATION: &str = "native-swarm-dispatch-proof";
-const SWARM: &str = "swarm:1:native-swarm-dispatch-proof";
+pub(super) const CONVERSATION: &str = "native-swarm-dispatch-proof";
+pub(super) const SWARM: &str = "swarm:1:native-swarm-dispatch-proof";
 const OBJECTIVE: &str = "Return the exact marker ORIOLE_37 from this child.";
 const CHILD_RESULT: &str = "Child verified ORIOLE_37.";
-const MODEL: &str = "fixture-voice";
+pub(super) const MODEL: &str = "fixture-voice";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollProbe {
+    Disabled,
+    Immediate,
+    Wait,
+    Stop,
+}
 
 #[test]
 fn sqlite_swarm_isolates_sibling_failure_and_preserves_both_archives() {
@@ -28,27 +36,38 @@ fn tofudb_swarm_isolates_sibling_failure_and_preserves_both_archives() {
 
 #[test]
 fn sqlite_poll_reads_only_the_current_conversations_swarm() {
-    verify_swarm_poll(true, false);
+    verify_swarm_poll(true, PollProbe::Immediate);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_poll_reads_only_the_current_conversations_swarm() {
-    verify_swarm_poll(false, false);
+    verify_swarm_poll(false, PollProbe::Immediate);
 }
 
 #[test]
 fn sqlite_swarm_poll_waits_for_the_actual_member_completion() {
-    verify_swarm_poll(true, true);
+    verify_swarm_poll(true, PollProbe::Wait);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_waits_for_the_actual_member_completion() {
-    verify_swarm_poll(false, true);
+    verify_swarm_poll(false, PollProbe::Wait);
 }
 
-fn verify_swarm_poll(sqlite: bool, wait: bool) {
+#[test]
+fn sqlite_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
+    verify_swarm_poll(true, PollProbe::Stop);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
+    verify_swarm_poll(false, PollProbe::Stop);
+}
+
+fn verify_swarm_poll(sqlite: bool, probe: PollProbe) {
     let root = scratch("swarm-poll-proof");
     let sql = sqlite.then(|| super::manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -66,7 +85,7 @@ fn verify_swarm_poll(sqlite: bool, wait: bool) {
         id:"native-agent", role:"researcher", objective:OBJECTIVE,
         outcome:MemberOutcome::Answer(CHILD_RESULT),
     };
-    run_roster_with_poll(&root, &connection, &client, 1, &[member], true, wait);
+    run_roster_with_poll(&root, &connection, &client, 1, &[member], probe);
 }
 
 fn verify_independent_swarm_roster(sqlite: bool) {
@@ -299,7 +318,7 @@ fn assert_archived_tool_scope(root: &Path, connection: &Value, first: &str, seco
     assert!(batch["results"][1]["final_answer"].is_null());
 }
 
-fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
+pub(super) fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
     let connection = json!({
         "host":"127.0.0.1","port":db.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
@@ -307,7 +326,7 @@ fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
     (connection, client)
 }
 
-fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
+pub(super) fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
     let config = root.join("resident-storage.json");
     std::fs::write(&config, connection.to_string()).unwrap();
     let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
@@ -315,7 +334,7 @@ fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
     client
 }
 
-fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer {
+pub(super) fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer {
     start_server_at_connection(root.to_path_buf(), connection.clone(), |_, command| {
         command.env_remove("TOFU_PROJECT_PATH");
         if split {
@@ -365,13 +384,15 @@ fn run_roster(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, members: &[MemberFixture],
 ) -> String {
-    run_roster_with_poll(root, connection, client, revision, members, false, false)
+    run_roster_with_poll(root, connection, client, revision, members, PollProbe::Disabled)
 }
 
 fn run_roster_with_poll(
     root: &Path, connection: &Value, client: &StorageV2Client,
-    revision: u64, members: &[MemberFixture], probe_poll: bool, probe_wait: bool,
+    revision: u64, members: &[MemberFixture], probe: PollProbe,
 ) -> String {
+    let probe_poll = probe != PollProbe::Disabled;
+    let probe_wait = matches!(probe, PollProbe::Wait | PollProbe::Stop);
     let call_id = format!("spawn-{revision}");
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -406,6 +427,7 @@ fn run_roster_with_poll(
     );
     let submitted = json_response(&submitted, 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let task = submitted["data"]["attempt"]["taskId"].as_str().unwrap();
     drop(initial);
 
     let log_path = root.join(format!("resident-{revision}.stderr"));
@@ -444,7 +466,12 @@ fn run_roster_with_poll(
     let provider_thread = thread::spawn(move || {
         let mut handlers = Vec::new();
         let mut poll_allowed = Some(poll_allowed);
-        for _ in 0..offered.len() + 2 + if probe_poll { 7 } else { 0 } {
+        let poll_requests = match probe {
+            PollProbe::Disabled => 0,
+            PollProbe::Stop => 6,
+            PollProbe::Immediate | PollProbe::Wait => 7,
+        };
+        for _ in 0..offered.len() + 2 + poll_requests {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -510,6 +537,8 @@ fn run_roster_with_poll(
                 let mut arguments = json!({"agent_id":offered[0].id});
                 if id == "swarm-poll-wrong-run" {
                     arguments["swarm_run_id"] = json!("swarm-run-unrelated");
+                } else if id == "swarm-poll-completed" {
+                    arguments["wait_s"] = json!(90);
                 }
                 let arguments = arguments.to_string();
                 send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
@@ -591,9 +620,39 @@ fn run_roster_with_poll(
         allow_poll.send(()).unwrap();
     }
     if probe_wait {
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        loop {
+            let events = read_all_task_events(client, task).unwrap();
+            if events.iter().any(|row| {
+                let event = &row["event"];
+                event["type"] == "tool_start" && event["toolName"] == "poll"
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Parent did not start poll: {events:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
         let early = received.recv_timeout(Duration::from_secs(2));
         assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "Swarm poll returned while the actual member was still held: {early:?}");
+        if probe == PollProbe::Stop {
+            let stopped = json_response(&request_with_body(
+                api.address, "POST", &format!("/api/v4/attempts/{attempt}/abort"), None, "",
+            ), 200);
+            assert_eq!(stopped["status"], "abort_signaled", "{stopped}");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let state = read_attempt(client, client.owner_id(), attempt, false).unwrap();
+                if state["status"] == "interrupted" {
+                    break;
+                }
+                assert!(Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+                    "Stop did not interrupt the waiting parent: {state}");
+                thread::sleep(Duration::from_millis(25));
+            }
+            let still_running = json_response(&get(api.address, &status), 200);
+            assert_eq!(member_status(&still_running["data"], members[0].id), Some("running"));
+        }
     } else if probe_poll {
         let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         assert_eq!(event, "poll-live");
@@ -639,7 +698,7 @@ fn run_roster_with_poll(
         }
     }
     if probe_poll {
-        if probe_wait {
+        if probe == PollProbe::Wait {
             let (event, value) = received.recv_timeout(Duration::from_secs(15))
                 .expect("committed member completion woke poll before its deadline");
             assert_eq!(event, "poll-live");
@@ -647,7 +706,9 @@ fn run_roster_with_poll(
             assert!(output.contains("\"agent_status\":\"completed\"") && output.contains(CHILD_RESULT), "{output}");
             assert!(output.contains(&format!("\"swarm_run_id\":\"{run}\"")), "{output}");
         }
-        wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+        if probe != PollProbe::Stop {
+            wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+        }
         for (conversation, prompt, expected) in [
             (CONVERSATION, "Poll the finished fixture member.", "poll-completed"),
             (CONVERSATION, "Poll the fixture member from an unrelated run.", "poll-wrong-run"),
@@ -672,7 +733,12 @@ fn run_roster_with_poll(
         }
     }
     provider_thread.join().unwrap();
-    wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+    if probe == PollProbe::Stop {
+        let state = read_attempt(client, client.owner_id(), attempt, false).unwrap();
+        assert_eq!(state["status"], "interrupted", "{state}");
+    } else {
+        wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+    }
     drop(resident);
     drop(api);
     let cold = launch_server(root, connection, false);
@@ -703,7 +769,7 @@ fn run_roster_with_poll(
     run.to_owned()
 }
 
-fn member_status<'a>(status: &'a Value, id: &str) -> Option<&'a str> {
+pub(super) fn member_status<'a>(status: &'a Value, id: &str) -> Option<&'a str> {
     status["agents"].as_array()?.iter().find(|entry| entry["id"] == id)?["status"].as_str()
 }
 
@@ -711,7 +777,7 @@ fn read_archive(client: &StorageV2Client, run: &str) -> (String, Value) {
     read_member_archive(client, run, "native-agent")
 }
 
-fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (String, Value) {
+pub(super) fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (String, Value) {
     let digest = |bytes: &[u8]| -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     };
@@ -727,7 +793,7 @@ fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (
     (archive_key, archive)
 }
 
-fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
+pub(super) fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
     let mut size = 0;
     for line in wire.by_ref().lines() {
         let line = line.unwrap();
@@ -743,7 +809,7 @@ fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-fn send(wire: &mut BufReader<TcpStream>, delta: Value, finish: &str) {
+pub(super) fn send(wire: &mut BufReader<TcpStream>, delta: Value, finish: &str) {
     let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],
         "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}});
     let stream = format!("data: {data}\n\ndata: [DONE]\n\n");

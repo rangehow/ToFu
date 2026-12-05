@@ -569,6 +569,25 @@ pub(super) fn put_native_worker_archive(
     Ok(())
 }
 
+/// Exact archived prerequisite evidence for the native Worker release.
+pub(super) fn native_dependency_archive(session: &Session<'_>, identity: &Value, agent: &str) -> OpResult<Value> {
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let key = swarm_run_result_key(owner, run, agent);
+    let params = json!({"namespace":SWARM_RUN_RESULT_NAMESPACE,"key":key,"user_id":owner});
+    let row = record_get_owned(session, params.as_object().expect("Swarm record read payload"))?;
+    let value = &row["value"];
+    if value["format"] != SWARM_RUN_RESULT_FORMAT || value["ownerId"] != owner
+        || value["tenantId"] != identity["tenant_id"] || value["swarmRunId"] != run
+        || value["conversationId"] != identity["conversation_id"] || value["swarmKey"] != identity["swarm_key"]
+        || value["agentId"] != agent || !value["result"].is_object()
+        || !matches!(value["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    {
+        return fail("database_conflict", "Exact Swarm dependency archive is missing or stale");
+    }
+    Ok(value.clone())
+}
+
 pub(super) fn native_live_roster(session: &Session<'_>, identity: &Value) -> OpResult<Vec<Value>> {
     let identity = parse_identity(identity.as_object().expect("Swarm identity object"))?;
     let header = session_header(session, &identity.swarm_key)?;

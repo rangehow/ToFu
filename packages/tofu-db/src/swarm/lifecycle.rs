@@ -115,6 +115,29 @@ pub(super) fn archive_native_agent(
     record_put(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent_id), &value, 0, now_ms)
 }
 
+/// Exact archive evidence used only inside a fenced dependency transition.
+pub(super) fn native_dependency_archive(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    identity: &Value,
+    agent: &str,
+) -> io::Result<Value> {
+    let owner = tx.owner_user_id();
+    let run = identity["run_id"].as_str().ok_or_else(|| invalid_data("missing Swarm run"))?;
+    let value = record_read(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent))?
+        .map(|(value, _)| value)
+        .filter(|value| {
+            value["format"] == RUN_RESULT_FORMAT && value["ownerId"] == owner
+                && value["tenantId"] == identity["tenant_id"]
+                && value["swarmRunId"] == run && value["swarmKey"] == identity["swarm_key"]
+                && value["conversationId"] == identity["conversation_id"]
+                && value["agentId"] == agent && value["result"].is_object()
+                && matches!(value["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+        })
+        .ok_or_else(|| conflict("Exact Swarm dependency archive is missing or stale"))?;
+    Ok(value)
+}
+
 pub(super) fn native_live_roster(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

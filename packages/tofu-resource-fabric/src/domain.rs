@@ -100,9 +100,11 @@ pub struct WorkspaceRoot {
     pub read_only: bool,
 }
 
+pub(crate) const MAX_FILESYSTEM_ID_BYTES: usize = 128;
+
 impl WorkspaceRoot {
     pub fn validate(&self) -> Result<()> {
-        if self.filesystem_id.is_empty() || self.filesystem_id.len() > 128 {
+        if self.filesystem_id.is_empty() || self.filesystem_id.len() > MAX_FILESYSTEM_ID_BYTES {
             return Err(FabricError::new(
                 codes::INVALID,
                 "filesystem_id must be 1..=128 bytes",

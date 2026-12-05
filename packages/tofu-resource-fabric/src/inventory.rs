@@ -20,6 +20,7 @@ use crate::capability::{
 use crate::domain::{
     ComputeResource, DefaultAccess, Grant, HomeRecord, Inventory, ModelService, Node, NodePolicy,
     NodeRole, Resource, ResourceKind, ServiceBinding, WorkspaceRoot, WorkspaceScope,
+    MAX_FILESYSTEM_ID_BYTES,
 };
 use crate::error::{codes, FabricError, Result};
 use crate::ids::{AccessId, GrantId, NodeId, ResourceId, ServiceId};
@@ -27,6 +28,7 @@ use crate::path::RootPath;
 use crate::service::ServiceEntry;
 use crate::workspace::DistributedWorkspace;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +194,11 @@ fn cap(name: &str) -> Capability {
 }
 
 fn default_filesystem(node: &NodeId, path: &str) -> String {
-    format!("{node}:{path}")
+    let identity = format!("{node}:{path}");
+    if identity.len() <= MAX_FILESYSTEM_ID_BYTES {
+        return identity;
+    }
+    format!("path-sha256:{:x}", Sha256::digest(identity.as_bytes()))
 }
 
 pub(crate) fn resource_id_for(
@@ -994,6 +1000,26 @@ mod tests {
             1,
             "the same root must not become two copies"
         );
+    }
+
+    #[test]
+    fn implicit_filesystem_ids_support_deep_roots_without_merging_nodes() {
+        let path = format!("/srv/{}workspace", "nested/".repeat(24));
+        let mut projection = projection();
+        projection.home.roots.push(root("deep", &path));
+        projection.native_nodes[0].roots.push(root("deep", &path));
+        let inventory = build(&projection).unwrap();
+        let rebuilt = build(&projection).unwrap();
+        let workspace = |inventory: &Inventory, resource: &str| {
+            inventory.resource(&ResourceId::parse(resource).unwrap()).unwrap().1
+                .workspace_root().unwrap().clone()
+        };
+        let home = workspace(&inventory, "home.deep");
+        let paired = workspace(&inventory, "gpu-server-01.deep");
+        assert_eq!(home.root.path, path);
+        assert_eq!(home, workspace(&rebuilt, "home.deep"));
+        assert_ne!(home.filesystem_id, paired.filesystem_id);
+        assert_eq!(workspace(&inventory, "home.docs").filesystem_id, "home:/srv/docs");
     }
 
     #[test]

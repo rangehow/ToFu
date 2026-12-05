@@ -163,7 +163,6 @@ impl NativeRoutes {
             .filter(|export| {
                 TcpService::from_export(export).is_some_and(|service| service.id() == id)
                     && tcp_service::allows_consumer(export, &consumer_id, &home)
-                    && export.provider_node_id != consumer_id
             })
             .collect::<Vec<_>>();
         if exports.is_empty() {
@@ -252,35 +251,49 @@ impl NativeRoutes {
         let (config, _) = load_config(self, owner)
             .await
             .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-        let exports =
-            registered::config_list::<NetworkServiceExport>(&config, "network_exports")
-                .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-        let now = now_millis() as f64 / 1000.0;
-        let allowed: std::collections::BTreeSet<_> = exports
-            .iter()
-            .filter_map(|export| {
-                let service = TcpService::from_export(export)?;
-                let (permission, _) =
-                    network::evaluate_export_permission(export, &home, &home, None, None, &[], now);
-                (permission.effective
-                    && export.data_policy.allowed_environments.is_empty()
-                    && export
-                        .data_policy
-                        .permits(network::DataClassification::Internal, true))
-                .then(|| service.id().clone())
-            })
-            .collect();
-        if let Some(id) = ids.iter().find(|id| !allowed.contains(*id)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "TCP service {} is not approved for Home commands.",
-                    address(id)
-                ),
-            ));
-        }
-        Ok(())
+        authorize_command_services(&config, &home, ids.iter())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn authorize_command_services<'a>(
+    config: &Map<String, Value>,
+    consumer: &NodeId,
+    ids: impl IntoIterator<Item = &'a ServiceId>,
+) -> std::io::Result<()> {
+    let home = NodeId::parse("home").expect("stable Home identity");
+    let exports = registered::config_list::<NetworkServiceExport>(config, "network_exports")
+        .map_err(|_| std::io::Error::other("TCP service permissions are unavailable."))?;
+    let now = now_millis() as f64 / 1000.0;
+    let allowed: std::collections::BTreeSet<_> = exports
+        .iter()
+        .filter_map(|export| {
+            let service = TcpService::from_export(export)?;
+            let (permission, _) =
+                network::evaluate_export_permission(export, &home, consumer, None, None, &[], now);
+            (permission.effective
+                && export.data_policy.allowed_environments.is_empty()
+                && export
+                    .data_policy
+                    .permits(network::DataClassification::Internal, true))
+            .then(|| service.id().clone())
+        })
+        .collect();
+    if let Some(id) = ids.into_iter().find(|id| !allowed.contains(*id)) {
+        let audience = if consumer == &home {
+            "Home commands".into()
+        } else {
+            format!("commands on node {consumer}")
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "TCP service {} is not approved for {audience}.",
+                address(id)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_open(method: &Method, request_id: &str) -> Response<BoxBody> {

@@ -71,15 +71,22 @@ pub fn place_network(
     request: &NetworkPlacementRequest,
     now: f64,
 ) -> Result<NetworkPlacementDecision> {
-    place_network_with_exports(inventory, request, now, |export| {
+    place_network_with_exports(inventory, request, now, PlacementPaths::Ordinary, |export| {
         export.target == request.target
     })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PlacementPaths {
+    Ordinary,
+    NamedTcpRelay,
 }
 
 pub(super) fn place_network_with_exports(
     inventory: &Inventory,
     request: &NetworkPlacementRequest,
     now: f64,
+    paths: PlacementPaths,
     allow_export: impl Fn(&NetworkServiceExport) -> bool,
 ) -> Result<NetworkPlacementDecision> {
     if request.target.is_empty() || request.protocol.is_empty() {
@@ -128,7 +135,8 @@ pub(super) fn place_network_with_exports(
             direct_state.as_str()
         )));
     }
-    if direct_state.is_usable()
+    if paths == PlacementPaths::Ordinary
+        && direct_state.is_usable()
         && !request
             .excluded_provider_nodes
             .contains(&request.consumer_node_id)
@@ -155,7 +163,8 @@ pub(super) fn place_network_with_exports(
     ));
 
     // 2. Configured proxy on the consumer/Home when available.
-    if request.configured_proxy_available
+    if paths == PlacementPaths::Ordinary
+        && request.configured_proxy_available
         && topology.is_node_online(&request.consumer_node_id)
         && !request
             .excluded_provider_nodes
@@ -179,7 +188,7 @@ pub(super) fn place_network_with_exports(
         if export.protocol != request.protocol || !allow_export(export) {
             continue;
         }
-        if export.provider_node_id == request.consumer_node_id {
+        if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id {
             continue;
         }
         if request

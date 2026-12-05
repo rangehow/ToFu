@@ -90,7 +90,7 @@ fn execute(
     }
     let shares = crate::config::share_roots();
     if kind == tofu_resource_fabric::native_workspace::EXECUTE {
-        return execute_command(node, credential, params, &shares, stop);
+        return execute_command(node, base, credential, params, &shares, stop);
     }
     if kind == UPLOAD_FILE {
         let command: NativeWorkspaceUpload = serde_json::from_value(params)
@@ -215,7 +215,7 @@ fn execute(
 }
 
 #[cfg(target_os = "linux")]
-fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value], stop: crate::util::Stop) -> Result<Value, String> {
+fn execute_command(node: &str, base: &str, credential: &str, params: Value, shares: &[Value], stop: crate::util::Stop) -> Result<Value, String> {
     use std::{io, os::fd::AsRawFd, path::{Path, PathBuf}, sync::{mpsc, Arc}};
     use tofu_resource_fabric::{
         migration::open_workspace_directory,
@@ -229,6 +229,7 @@ fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value]
     let active = execution_stop::Active::register(credential, &command.operation.ticket)?;
     let prepared = || -> Result<_, String> {
         validate_command(&command.command, command.timeout_seconds).map_err(|error| error.to_string())?;
+        command.services.validate().map_err(|error| error.to_string())?;
         approved_root(node, &command.root_id, &command.root_path, shares, true)?;
         let root = Path::new(&command.root_path);
         let root_fd = open_workspace_directory(root, "").map_err(|error| error.to_string())?;
@@ -265,15 +266,27 @@ fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value]
         if command_stop.is_set() || stop.is_set() {
             return Ok(Ok(None));
         }
+        let (environment, forwards) = if command.services.is_empty() {
+            (Vec::new(), None)
+        } else {
+            match crate::tcp_forward::bind_command_services(&command.services, base, credential, node) {
+                Ok((environment, forwards)) => (environment, Some(forwards)),
+                Err(error) => return Ok(Err(format!("Could not bind the command's TCP services: {error}"))),
+            }
+        };
+        if command_stop.is_set() || stop.is_set() {
+            return Ok(Ok(None));
+        }
         let (send, receive) = mpsc::channel();
         if let Err(error) = super::exec::start_streamed_command_with_cancel(
-            &command.command, &cwd, command.timeout_seconds, None, Arc::new(|_, _| {}),
+            &command.command, &cwd, command.timeout_seconds, None, &environment, Arc::new(|_, _| {}),
             Box::new(move |result| { let _ = send.send(result); }),
             move || command_stop.is_set() || stop.is_set(),
         ) {
             return Ok(Err(error));
         }
         let result = receive.recv().map_err(io::Error::other)?;
+        drop(forwards);
         if !super::exec::has_terminal_receipt(&result) {
             return Err(io::Error::other("The command supervisor did not confirm termination."));
         }
@@ -287,7 +300,7 @@ fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value]
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn execute_command(_: &str, _: &str, _: Value, _: &[Value], _: crate::util::Stop) -> Result<Value, String> {
+fn execute_command(_: &str, _: &str, _: &str, _: Value, _: &[Value], _: crate::util::Stop) -> Result<Value, String> {
     Err("Registered workspace commands require a Linux node.".into())
 }
 

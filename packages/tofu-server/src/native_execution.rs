@@ -807,6 +807,15 @@ impl TaskExecutionPort for NativeExecution {
         serde_json::from_value(value).ok()
     }
 
+    fn mcp_settings_snapshot(&self, principal: &AuthContext) -> Option<tofu_front_host::routes::execution::McpSettingsSnapshot> {
+        let (endpoint, owner, tenant) = self.mcp_control(principal)?;
+        let value = CommandControlClient::call(
+            &endpoint, "mcp_catalog_snapshot", "", owner,
+            json!({"tenantId": tenant, "view": "settings"}), None,
+        ).ok()?;
+        serde_json::from_value(value).ok()
+    }
+
     fn connect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
         #[derive(serde::Deserialize)]
         struct ConnectionReceipt {

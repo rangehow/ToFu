@@ -202,11 +202,15 @@ impl Bridge {
     /// `get_breaker_state`: `None`, or `{failures, retry_in, next_retry_ts}`.
     pub fn get_breaker_state(&self, name: &str) -> Option<Value> {
         let (failures, next) = self.lock().breaker.get(name).copied()?;
-        Some(json!({
+        Some(Self::breaker_view(failures, next, self.wall()))
+    }
+
+    pub(super) fn breaker_view(failures: u32, next: f64, now: f64) -> Value {
+        json!({
             "failures": failures,
-            "retry_in": (next - self.wall()).max(0.0),
+            "retry_in": (next - now).max(0.0),
             "next_retry_ts": next,
-        }))
+        })
     }
 
     /// `_breaker_record_failure`: bump the streak, return the backoff applied.

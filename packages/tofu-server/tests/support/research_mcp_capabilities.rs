@@ -154,6 +154,22 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         "mcp_runtime_unavailable"
     );
     assert!(!wire.exists());
+    let cold_settings = request_with_token(
+        server.address,
+        "GET",
+        "/api/v4/mcp/catalog",
+        Some("tofu_live_research_mcp_owner-scope"),
+    );
+    let cold_settings = json_response(&cold_settings, 200);
+    let cold_fixture = cold_settings["data"]["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "fixture")
+        .unwrap();
+    assert_eq!(cold_fixture["installed"], true);
+    assert_eq!(cold_fixture["connected"], false);
+    assert!(!wire.exists());
 
     assert_eq!(
         json_response(&connect("owner-scope", "other"), 404)["code"],
@@ -509,6 +525,49 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(after_stale["data"]["servers_connected"], 3);
     assert_eq!(after_stale["data"]["tools"], inventory["tools"]);
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+
+    let settings = json_response(&tools("/api/v4/mcp/catalog"), 200);
+    let cards = settings["data"]["catalog"].as_array().unwrap();
+    let card = |name: &str| cards.iter().find(|row| row["id"] == name).unwrap();
+    assert_eq!(card("fixture")["connected"], true);
+    assert_eq!(card("fixture")["tools_count"], 2);
+    assert_eq!(card("fixture")["disabled_tools"], json!(["disabled"]));
+    assert_eq!(card("reenable")["installed"], true);
+    assert_eq!(card("reenable")["connected"], true);
+    assert_eq!(card("reenable")["tools_count"], 0);
+    for name in ["offline", "reenable_failure", "stale"] {
+        assert_eq!(card(name)["installed"], true);
+        assert_eq!(card(name)["connected"], false);
+    }
+    assert_eq!(
+        settings["data"]["mcp_tool_summary"],
+        json!({"servers":[{"name":"fixture","count":1}],"total":1}),
+    );
+    let installed = json_response(&tools("/api/v4/mcp/servers"), 200);
+    let rows = installed["data"]["servers"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(row("fixture")["tool_names"], json!(["search", "disabled"]));
+    assert_eq!(row("reenable")["enabled"], true);
+    assert_eq!(row("reenable")["connected"], true);
+    assert_eq!(row("offline")["enabled"], false);
+    assert_eq!(row("offline")["connected"], false);
+    for key in ["different-tenant", "noncanonical-tenant"] {
+        let token = format!("tofu_live_research_mcp_{key}");
+        for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+            let foreign = request_with_token(server.address, "GET", path, Some(&token));
+            assert_eq!(
+                json_response(&foreign, 503)["code"],
+                "mcp_runtime_unavailable"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&enabled_wire)
+            .unwrap()
+            .matches("\"method\":\"initialize\"")
+            .count(),
+        1,
+    );
 
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);

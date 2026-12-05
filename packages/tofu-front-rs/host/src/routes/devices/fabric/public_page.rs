@@ -12,17 +12,25 @@ use crate::routes::{
     v4_not_found, v4_storage_problem, v4_unauthorized,
 };
 use crate::BoxBody;
-use http::{Method, Response, StatusCode};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tofu_resource_fabric::changes;
 use tofu_resource_fabric::network::{
     public_page::{
         place_public_page_for, public_web_shares, PeerPageRequest, PublicPage, PublicPageReply,
-        PublicWebScope, PEER_PAGE_PATH,
+        PublicWebScope, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
     },
     NetworkServiceExport,
 };
+
+struct SelectedWebProvider {
+    binding: CommandBinding,
+    node: NodeId,
+    credential: String,
+    scope: PublicWebScope,
+    stream: bool,
+}
 
 impl NativeRoutes {
     /// Execute a request from the authenticated Home runtime. Read the live
@@ -33,17 +41,20 @@ impl NativeRoutes {
         tenant: &str,
         page: &PublicPage,
     ) -> Result<Option<PublicPageReply>, RouteStorageError> {
-        self.read_shared_public_page_from(owner, tenant, None, page)
-            .await
+        let Some(provider) = self.select_public_web_provider(owner, tenant, None, page, false).await? else {
+            return Ok(None);
+        };
+        Ok(self.desktop_commands.read_public_page(provider.binding, page, provider.scope).await)
     }
 
-    async fn read_shared_public_page_from(
+    async fn select_public_web_provider(
         &self,
         owner: i64,
         tenant: &str,
         source: Option<(&NodeId, &str)>,
         page: &PublicPage,
-    ) -> Result<Option<PublicPageReply>, RouteStorageError> {
+        prefers_stream: bool,
+    ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
         if owner <= 0 {
             return Ok(None);
         }
@@ -84,7 +95,7 @@ impl NativeRoutes {
             let Some((node, _)) = read_node_row(self, owner, id).await? else {
                 continue;
             };
-            let Some((binding, manifest)) =
+            let Some((binding, manifest, credential)) =
                 live_provider(self, owner, tenant, id, &node, &policy).await?
             else {
                 continue;
@@ -94,7 +105,7 @@ impl NativeRoutes {
                 &node_id,
                 BTreeSet::from(["egress".into()]),
             ));
-            bindings.insert(node_id.clone(), binding);
+            bindings.insert(node_id.clone(), (binding, credential));
         }
         if bindings.is_empty() {
             return Ok(None);
@@ -104,27 +115,30 @@ impl NativeRoutes {
         let inventory = registered::project(&network_config, native_nodes, manifests, now)
             .map_err(super::integrity_err)?;
         let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
-        let Ok((decision, scope)) = place_public_page_for(
-            &inventory,
-            consumer,
-            page,
-            |provider, scope| {
-                bindings.get(provider).is_some_and(|binding| {
-                    self.desktop_commands
-                        .public_web_scope_available(binding, scope)
-                })
-            },
-            now,
-        ) else {
+        let select = |stream: bool| {
+            place_public_page_for(
+                &inventory,
+                consumer,
+                page,
+                |provider, scope| {
+                    bindings.get(provider).is_some_and(|(binding, _)| {
+                        self.desktop_commands.public_web_scope_available(binding, scope)
+                            && (!stream || self.desktop_commands.public_web_stream_available(binding))
+                    })
+                },
+                now,
+            )
+        };
+        let selected = prefers_stream.then(|| select(true).ok()).flatten()
+            .or_else(|| select(false).ok());
+        let Some((decision, scope)) = selected else {
             return Ok(None);
         };
-        let Some(binding) = bindings.remove(&decision.provider_node_id) else {
+        let Some((binding, credential)) = bindings.remove(&decision.provider_node_id) else {
             return Ok(None);
         };
-        Ok(self
-            .desktop_commands
-            .read_public_page(binding, page, scope)
-            .await)
+        let stream = prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
+        Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream }))
     }
 }
 
@@ -147,6 +161,7 @@ fn project_live_node(id: &NodeId, tiers: BTreeSet<String>) -> inventory::NativeN
 pub(in crate::routes::devices) async fn peer_public_page(
     routes: &NativeRoutes,
     method: &Method,
+    headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
@@ -198,27 +213,45 @@ pub(in crate::routes::devices) async fn peer_public_page(
         Ok(_) => return forbidden(),
         Err(error) => return storage(&error),
     }
-    match routes
-        .read_shared_public_page_from(
+    let unavailable = || v4_not_found(
+        method, "No authorized paired node can read this public page.", path, request_id,
+    );
+    let prefers_stream = headers.get(http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|entry| entry.trim() == STREAM_MEDIA_TYPE));
+    let provider = match routes.select_public_web_provider(
+        owner, &tenant, Some((&request.node_id, &principal.key_id)), &page, prefers_stream,
+    ).await {
+        Ok(Some(provider)) => provider,
+        Ok(None) => return unavailable(),
+        Err(error) => return storage(&error),
+    };
+    #[cfg(unix)]
+    if provider.stream {
+        let link = crate::routes::desktop_workspace::Link {
             owner,
-            &tenant,
-            Some((&request.node_id, &principal.key_id)),
-            &page,
-        )
-        .await
-    {
-        Ok(Some(reply)) => {
-            let body = serde_json::to_vec(&reply).expect("public page reply serializes");
-            json_bytes_response(method, StatusCode::OK, body, Some("no-store"), &[])
-        }
-        Ok(None) => v4_not_found(
-            method,
-            "No authorized paired node can read this public page.",
-            path,
-            request_id,
-        ),
-        Err(error) => storage(&error),
+            tenant,
+            node: provider.node.to_string(),
+            credential: provider.credential,
+        };
+        return match routes.workspace_bridge.open_public_page(
+            routes.desktop_commands.clone(), link, &page, provider.scope,
+        ) {
+            Ok(body) => Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .header(http::header::CONTENT_TYPE, STREAM_MEDIA_TYPE)
+                .header(http::header::VARY, "Accept")
+                .body(body)
+                .expect("public webpage stream response"),
+            Err(_) => unavailable(),
+        };
     }
+    let Some(reply) = routes.desktop_commands.read_public_page(provider.binding, &page, provider.scope).await else {
+        return unavailable();
+    };
+    let body = serde_json::to_vec(&reply).expect("public page reply serializes");
+    json_bytes_response(method, StatusCode::OK, body, Some("no-store"), &[])
 }
 
 async fn live_provider(
@@ -228,7 +261,7 @@ async fn live_provider(
     id: &str,
     node: &Map<String, Value>,
     policy: &Map<String, Value>,
-) -> Result<Option<(CommandBinding, NodeManifest)>, RouteStorageError> {
+) -> Result<Option<(CommandBinding, NodeManifest, String)>, RouteStorageError> {
     if node["state"] != "active"
         || node["nodeId"] != id
         || node
@@ -253,7 +286,7 @@ async fn live_provider(
     Ok(read_observation(routes, owner, id)
         .await?
         .filter(|(observation, _)| observation.credential_id == credential)
-        .map(|(observation, _)| (binding, observation.manifest)))
+        .map(|(observation, _)| (binding, observation.manifest, credential.to_owned())))
 }
 
 /// Resolve available providers at confirmation. The approved URL is the only
@@ -286,7 +319,7 @@ pub(super) async fn approve_web_share(
         let Some(id) = node["nodeId"].as_str() else {
             continue;
         };
-        let Some((binding, manifest)) =
+        let Some((binding, manifest, _)) =
             live_provider(routes, owner, tenant, id, &node, &policy).await?
         else {
             continue;

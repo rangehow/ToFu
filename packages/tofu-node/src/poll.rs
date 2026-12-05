@@ -355,7 +355,13 @@ impl Executor {
         if commands::is_streamed(&cmd_type) {
             return self.start_streamed(cmd_id, cmd_type, params);
         }
-        let mut result = if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
+        let mut result = if cmd_type == tofu_resource_fabric::network::public_page::STREAM_COMMAND {
+            let (_, base, credential) = workspace_link;
+            match commands::egress::stream_public_page(&cmd_id, base, credential, &params) {
+                Ok(()) => json!({"complete": true}),
+                Err(error) => json!({"error": error}),
+            }
+        } else if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
             let (node, base, credential) = workspace_link;
             commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone(), self.runtime.stop.clone())
         } else {

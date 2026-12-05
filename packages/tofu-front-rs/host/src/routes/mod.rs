@@ -292,7 +292,7 @@ pub struct NativeRoutes {
     desktop_pairing_attempts: devices::pairing_redeem::Attempts,
     resource_presence: devices::ResourcePresence,
     #[cfg(unix)]
-    pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
+    pub(crate) workspace_bridge: Arc<desktop_workspace::WorkspaceBridge>,
     desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,

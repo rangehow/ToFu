@@ -35,6 +35,12 @@ Linux collection requires a proven zero exit and seals all declared files
 under the approved aggregate byte limit before publishing the complete
 directory into the actor's project.
 
+Native deployments can embed `mcp::serve_stdio` with an explicit
+`mcp::McpBinding`. Tool schemas and plan validation are shared with the SDK.
+The connection exposes the configured environment and compute tool families.
+Writes require the binding's exact-argument approval callback. Connection
+shutdown drains any provider calls already in progress before cleanup.
+
 The following historical deployment and compute
 sections preserve the behavior contract for adapters still in the migration
 ledger. The Python and pip commands are retired.

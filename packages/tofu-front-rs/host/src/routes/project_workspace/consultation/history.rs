@@ -10,9 +10,9 @@ use tofu_project::dispatch_repo_core::{
 };
 use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
 
-const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
-const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
-const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
+pub(super) const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
+pub(super) const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
+pub(super) const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
 const ORDER_INDEX: &str = "assignments:order:";
 const CONTENT_PREVIEW_CHARS: usize = 2_000;
 
@@ -98,7 +98,7 @@ impl Dispatch<'_> {
         ))
     }
 
-    async fn history_document(&self, collection: &str, id: &str) -> Result<Option<Value>, Error> {
+    pub(super) async fn history_document(&self, collection: &str, id: &str) -> Result<Option<Value>, Error> {
         match self.document(collection, &seg_key(id)).await {
             Ok(document) => {
                 let value = &document["value"];
@@ -228,7 +228,7 @@ impl Dispatch<'_> {
         Ok(json!({"batch":{"batchId":id,"request":request,"assignments":assignments}}))
     }
 
-    fn history_key(&self) -> String {
+    pub(super) fn history_key(&self) -> String {
         format!(
             "{}:{:x}",
             self.principal.owner,

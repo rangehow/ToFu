@@ -420,6 +420,17 @@ Background acceptance (`exitCode='background'`) is pending, neither failure nor 
 
 **Owner Stop for one swarm agent.** The background-agent dock sends the same per-agent signal as `kill` through `POST /api/v4/swarm/runs/<swarm_id>/agents/<agent_id>/stop` (`stop_swarm_agent`), addressed by the exact run ID and refused for pending or settled agents; the agent settles `cancelled` while its run continues ([API contract](../contracts/API_CONTRACT.md#swarm-agent-stop), `tests/swarm/test_swarm_agent_stop.py`). It, swarm abort and the background-activity list reach the execution host that runs the swarm through the private execution control (`command_control_runtime`), because the API process holds no conversation's session (`tests/swarm/test_swarm_execution_controls.py`).
 
+**Native local background commands.** The Rust resident accepts explicit
+`run_command(background=true)` for local
+commands in the owner's saved conversation with TofuDB or SQLite. It tracks
+the actual child through the execution registry and returns a pending command
+ID. The reaper publishes the exit status and captured output as a passive
+receipt in that conversation through the selected storage authority. Receipts
+that have committed survive reopening the authority. Source records for
+restart reattachment and a retry after the resident dies before publication,
+automatic continuation, registered-workspace detachment, and pull-only
+delivery for child invocations remain migration gaps.
+
 The Rust API forwards swarm abort and agent stop to the configured resident
 execution process after checking the caller's `agents:swarm` scope. A missing
 or stale process receipt returns HTTP 503. Per-agent stop resolves the exact

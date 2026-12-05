@@ -53,6 +53,11 @@ impl ProductionToolPort {
         self
     }
 
+    pub(crate) fn with_owner_command_background(mut self, context: &Map<String, Value>) -> Self {
+        self.command_background = Self::permits_owner_conversation_tools(context);
+        self
+    }
+
     pub fn with_conversation_human_gates(
         mut self,
         gates: Arc<PendingHumanGateRegistry>,

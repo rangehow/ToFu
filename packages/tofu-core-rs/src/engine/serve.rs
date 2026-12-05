@@ -3009,7 +3009,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
-        tools = tools.with_command_stdin()
+        tools = tools.with_command_stdin().with_owner_command_background(&attempt_config)
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;

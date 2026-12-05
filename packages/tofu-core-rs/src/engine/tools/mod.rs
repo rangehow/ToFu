@@ -632,6 +632,13 @@ impl ToolPort for ProductionToolPort {
                 .is_ok_and(|args| args["bind_sources"] != true)
     }
 
+    fn stage_offloaded_result(&self, round: u32, call: &ToolCall, artifact: &str, body: &str, preview: &str) {
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.tools.attach_archive(round, call, artifact, body, preview);
+        }
+    }
+
     fn committed_result(&self, event: &Value, sequence: Option<u64>, cancel: &CancelToken) {
         #[cfg(unix)]
         if let Some(scope) = &self.working_files {

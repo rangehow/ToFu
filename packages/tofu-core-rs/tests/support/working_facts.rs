@@ -4,6 +4,7 @@ use super::*;
 
 const QUOTE: &str = "Owned project source retains this exact line.";
 const REQUIREMENT: &str = "Retain exact source evidence.";
+const ARCHIVED_QUOTE: &str = "Only the complete retained tool body contains this sentence.";
 
 #[test]
 fn resident_file_tool_and_requirement_quotes_round_trip_on_both_authorities() {
@@ -63,7 +64,7 @@ fn round_trip(sqlite: bool) {
         let request = read_http_post_json(&mut socket);
         let sequence = provider_round.fetch_add(1, Ordering::SeqCst);
         let messages = request["messages"].as_array().unwrap();
-        if (3..=6).contains(&sequence) {
+        if (3..=9).contains(&sequence) {
             let basis = messages
                 .iter()
                 .filter(|message| message["role"] == "system")
@@ -72,7 +73,7 @@ fn round_trip(sqlite: bool) {
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .find(|message| message["facts"].is_array())
                 .expect("the admitted facts in the actual provider request");
-            let expected_revision = [1, 1, 2, 3][sequence - 3];
+            let expected_revision = [1, 1, 2, 3, 3, 3, 4][sequence - 3];
             assert_eq!(basis["revision"], expected_revision);
             assert_eq!(basis["facts"].as_array().unwrap().len(), expected_revision);
         }
@@ -200,6 +201,53 @@ fn round_trip(sqlite: bool) {
             6 => {
                 let result = tool_result();
                 assert_eq!(result["revision"], 3, "{result}");
+                (
+                    sse_tool_call(
+                        "archived-read",
+                        "read_files",
+                        r#"{"path":"archive.txt","bind_sources":true}"#,
+                    ),
+                    "tool_calls",
+                )
+            }
+            7 => {
+                let output = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .and_then(|message| message["content"].as_str())
+                    .expect("large result preview");
+                assert!(!output.contains(ARCHIVED_QUOTE));
+                assert!(output.contains("offloaded to durable artifact"));
+                (
+                    sse_tool_call(
+                        "discover-archived",
+                        "read_working_facts",
+                        r#"{"include_tool_sources":true}"#,
+                    ),
+                    "tool_calls",
+                )
+            }
+            8 => {
+                let result = tool_result();
+                let mut archive = result["toolSources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|source| source["toolCallId"] == "archived-read")
+                    .expect("the acknowledged archive result")
+                    .clone();
+                archive["quote"] = ARCHIVED_QUOTE.into();
+                (
+                    sse_tool_call("archive-proposal", "record_working_fact", &json!({
+                        "revision":3,"kind":"observation","text":ARCHIVED_QUOTE,"sources":[archive],
+                    }).to_string()),
+                    "tool_calls",
+                )
+            }
+            9 => {
+                let result = tool_result();
+                assert_eq!(result["revision"], 4, "{result}");
                 (sse_text("Working facts verified."), "stop")
             }
             _ => (
@@ -254,6 +302,12 @@ fn round_trip(sqlite: bool) {
     let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
     let source_file = workspace.join("result.txt");
     fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
+    let padding = "Recorded file text remains readable in the complete archive.\n".repeat(240);
+    fs::write(
+        workspace.join("archive.txt"),
+        format!("{padding}{ARCHIVED_QUOTE}\n{padding}"),
+    )
+    .unwrap();
     let review_path = format!("/api/v4/conversations/{conversation}/turns/{turn}/review");
     let review =
         |revision: i64, text: &str| {
@@ -281,17 +335,17 @@ fn round_trip(sqlite: bool) {
         "{final_turn}; {}",
         fs::read_to_string(stderr).unwrap_or_default()
     );
-    assert_eq!(round.load(Ordering::SeqCst), 7);
+    assert_eq!(round.load(Ordering::SeqCst), 10);
     let endpoint = format!("/api/v4/conversations/{conversation}/working-facts");
     let read = || app.request("GET", &endpoint, token, None, 200)["data"].clone();
     let committed = read();
-    assert_eq!(committed["revision"], 3);
+    assert_eq!(committed["revision"], 4);
     let usage = app.request("GET", &format!("{endpoint}/consumers"), token, None, 200);
     let consumer = &usage["data"]["consumers"][0];
     assert_eq!(consumer["taskId"], *task);
     assert_eq!(consumer["consumptionUncertain"], false);
     let dependencies = consumer["dependencies"].as_array().unwrap();
-    assert_eq!(dependencies.len(), 3);
+    assert_eq!(dependencies.len(), 4);
     assert!(dependencies
         .iter()
         .all(|row| row["confirmedLastRevision"] == 1));
@@ -352,7 +406,23 @@ fn round_trip(sqlite: bool) {
             .unwrap()["status"]
     };
     assert_eq!(status("file"), "stale");
-    assert_eq!(status("tool_result"), "observed");
+    let tool_facts: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact["sources"][0]["kind"] == "tool_result")
+        .collect();
+    assert_eq!(tool_facts.len(), 2);
+    assert!(tool_facts.iter().all(|fact| fact["status"] == "observed"));
     assert_eq!(status("criterion"), "stale");
+    let impact = app.request("GET", &format!("{endpoint}/consumers"), token, None, 200);
+    let affected = &impact["data"]["consumers"][0];
+    assert_eq!(affected["requiresRevalidation"], true);
+    assert_eq!(affected["consumptionUncertain"], false);
+    let changed_dependencies = affected["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["status"] == "changed")
+        .count();
+    assert_eq!(changed_dependencies, 2);
     child.terminate_and_expect_clean_exit();
 }

@@ -144,6 +144,38 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     Ok(())
 }
 
+pub(crate) fn authorize_tool_archive(
+    session: &Session<'_>,
+    operation: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::tool_archive_records;
+    if !payload.contains_key(tool_archive_records::CONVERSATION) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some(scope) = tool_archive_records::scope(owner as u64, operation, payload,
+        |bytes| format!("{:x}", Sha256::digest(bytes)))
+    else {
+        return fail("database_forbidden", "Tool archive escaped its configured scope");
+    };
+    let owned = if let Some(task) = scope.task {
+        session.fetch_one(
+            "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t              ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id              WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?              AND t.current_attempt_id=a.attempt_id AND a.status='running'",
+            &params![task, scope.conversation, owner],
+        )?.is_some()
+    } else {
+        session.fetch_one(
+            "SELECT 1 FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![scope.conversation, owner],
+        )?.is_some()
+    };
+    if !owned {
+        return fail("database_not_found", "Tool archive owner scope is unavailable");
+    }
+    Ok(())
+}
+
 pub(crate) fn authorize_working_facts(
     session: &Session<'_>,
     operation: &str,

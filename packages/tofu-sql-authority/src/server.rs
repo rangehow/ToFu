@@ -644,6 +644,7 @@ impl Server {
             if matches!(operation.as_str(), "record.get" | "record.list" | "record.put" | "record.delete") {
                 crate::ops::desktop_pairing::authorize(session, &operation, payload)?;
                 crate::ops::core::records::authorize_working_facts(session, &operation, payload)?;
+                crate::ops::core::records::authorize_tool_archive(session, &operation, payload)?;
                 crate::ops::core::records::authorize_acceptance(session, &operation, payload)?;
             }
             if operation == "record.device_policy_commit" && payload.contains_key("owner_user_id") {

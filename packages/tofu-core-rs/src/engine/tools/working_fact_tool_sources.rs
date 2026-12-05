@@ -1,18 +1,30 @@
 //! Bounded metadata for exact tool observations in the issuing Turn attempt.
 //! Durable task-log events retain the result bytes and private quote evidence.
 
+use super::storage_tools::StorageToolContext;
 use crate::engine::types::{ToolCall, ToolRun};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tofu_memory::working_facts::{canonical_digest, tool_source_page_size};
-use tofu_storage_client::{StorageError, StorageV2Client};
+use tofu_storage_client::StorageError;
 
 struct Started {
     round: u32,
     call: String,
     tool: String,
     version: String,
+    archive: Option<Archive>,
+}
+
+#[derive(Clone)]
+struct Archive {
+    id: String,
+    preview_version: String,
 }
 
 #[derive(Clone)]
@@ -21,6 +33,7 @@ struct Receipt {
     sequence: u64,
     round: u32,
     result_id: String,
+    archive: Option<Archive>,
 }
 
 #[derive(Default)]
@@ -80,9 +93,35 @@ impl ToolSources {
                 call: call.id.clone(),
                 tool: call.name.clone(),
                 version: digest(output),
+                archive: None,
             },
             self.capacity,
         );
+    }
+
+    pub(super) fn attach_archive(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        artifact: &str,
+        content: &str,
+        preview: &str,
+    ) {
+        let version = digest(content);
+        let mut bank = self.bank.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = bank
+            .started
+            .iter_mut()
+            .find(|entry| entry.round == round && entry.call == call.id && entry.tool == call.name)
+        else {
+            return;
+        };
+        if entry.version == version {
+            entry.archive = Some(Archive {
+                id: artifact.to_owned(),
+                preview_version: digest(preview),
+            });
+        }
     }
 
     pub(super) fn publish(&self, event: &Value, sequence: u64) {
@@ -106,9 +145,15 @@ impl ToolSources {
             return;
         };
         let entry = bank.started.remove(index).expect("located tool invocation");
+        let carrier_version = entry
+            .archive
+            .as_ref()
+            .map_or(entry.version.as_str(), |archive| {
+                archive.preview_version.as_str()
+            });
         if event["isError"] != false
             || entry.tool != tool
-            || entry.version != digest(content)
+            || carrier_version != digest(content)
             || sequence == 0
         {
             return;
@@ -129,6 +174,7 @@ impl ToolSources {
                 sequence,
                 round,
                 result_id,
+                archive: entry.archive,
             },
             self.capacity,
         );
@@ -158,12 +204,12 @@ impl ToolSources {
 
     pub(super) fn verify(
         &self,
-        client: &StorageV2Client,
-        owner: u64,
-        task: &str,
+        ctx: &StorageToolContext<'_>,
         source: &Value,
         deadline: Duration,
     ) -> Result<Quote, StorageError> {
+        let started = Instant::now();
+        let task = ctx.task_id;
         let Some(asserted) = source.as_object() else {
             return Ok(Quote::Unavailable);
         };
@@ -187,12 +233,17 @@ impl ToolSources {
         // by the same event reader used for the conversation stream.
         let payload = Map::from_iter([
             ("task_id".into(), task.into()),
-            ("user_id".into(), owner.into()),
+            ("user_id".into(), ctx.owner_user_id.into()),
             ("after_sequence".into(), (receipt.sequence - 1).into()),
             ("limit".into(), 1.into()),
         ]);
-        let result =
-            client.query_with_wait("event.list", Some(&payload), Some(deadline), None, false)?;
+        let result = ctx.client.query_with_wait(
+            "event.list",
+            Some(&payload),
+            Some(deadline),
+            None,
+            false,
+        )?;
         let row = &result[0];
         let event = &row["event"];
         if row["sequence"] != receipt.sequence
@@ -208,14 +259,52 @@ impl ToolSources {
         let Some(content) = event["toolContent"].as_str() else {
             return Ok(Quote::Unavailable);
         };
-        if source["version"] != digest(content) {
-            return Ok(Quote::Unavailable);
-        }
         let Some(quote) = source["quote"].as_str() else {
             return Ok(Quote::Unavailable);
         };
-        if !content.contains(quote) {
-            return Ok(Quote::Missing);
+        if let Some(archive) = &receipt.archive {
+            if archive.preview_version != digest(content) {
+                return Ok(Quote::Unavailable);
+            }
+            let lookup = tofu_contracts::tool_archive_records::request(
+                ctx.owner_user_id,
+                ctx.conversation_id,
+                &archive.id,
+            );
+            let body = ctx.client.query_with_wait(
+                "record.get",
+                Some(&lookup),
+                Some(deadline.saturating_sub(started.elapsed())),
+                None,
+                false,
+            )?;
+            let row = &body["value"];
+            if row["key"] != archive.id
+                || row["owner_user_id"] != ctx.owner_user_id
+                || row["conversation_id"] != ctx.conversation_id
+                || row["task_id"] != task
+                || row["tool_call_id"] != source["toolCallId"]
+                || row["tool_name"] != source["toolName"]
+                || row["content_sha256"] != source["version"]
+            {
+                return Ok(Quote::Unavailable);
+            }
+            let Some(body) = row["content"]
+                .as_str()
+                .filter(|text| source["version"] == digest(text))
+            else {
+                return Ok(Quote::Unavailable);
+            };
+            if !body.contains(quote) {
+                return Ok(Quote::Missing);
+            }
+        } else {
+            if source["version"] != digest(content) {
+                return Ok(Quote::Unavailable);
+            }
+            if !content.contains(quote) {
+                return Ok(Quote::Missing);
+            }
         }
         Ok(Quote::Exact(
             json!({"taskId":task,"resultId":receipt.result_id}),

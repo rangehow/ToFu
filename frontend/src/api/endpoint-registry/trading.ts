@@ -47,6 +47,20 @@ export interface TradingCash {
   version: string;
 }
 
+export interface TradingMarketObservation {
+  date: string;
+  nav: number | null;
+  open: number | null;
+  acc_nav: number | null;
+  change_pct: number | null;
+}
+
+export interface TradingMarketHistory {
+  code: string;
+  source: 'retained_archive';
+  history: TradingMarketObservation[];
+}
+
 export interface TradingReplayStatus {
   run_id: string;
   status: 'running' | 'complete' | 'cancelled';
@@ -90,6 +104,14 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     transactions: (signal?: AbortSignal) => request<{transactions: TradingTransaction[]}>(
       `${_TRADING_BASE}/transactions`, {method: 'GET', parse: 'json', signal},
     ),
+    marketHistory: (code: string, start: string, end: string, signal?: AbortSignal) => {
+      const query = new URLSearchParams({code});
+      if (start) query.set('start_date', start);
+      if (end) query.set('end_date', end);
+      return request<TradingMarketHistory>(`${_TRADING_BASE}/nav_history?${query}`, {
+        method: 'GET', parse: 'json', signal,
+      });
+    },
     replayStatus: (runId: string, signal?: AbortSignal) => request<TradingReplayStatus>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},
     ),

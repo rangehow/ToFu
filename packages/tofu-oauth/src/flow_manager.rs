@@ -535,8 +535,15 @@ pub fn validate_desktop_snapshot(value: Option<&Value>, account: &str, now: f64)
     })
 }
 
-/// Validate an Antigravity CLI release manifest JSON document (`subscription_cli_install._release`).
-pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError> {
+#[derive(serde::Serialize)]
+pub struct AntigravityRelease {
+    pub version: String,
+    pub url: String,
+    pub sha512: String,
+}
+
+/// Parse the official Antigravity CLI manifest before admitting its payload URL.
+pub fn parse_antigravity_release(raw_json: &str) -> Result<AntigravityRelease, OAuthError> {
     static VER_RE: OnceLock<Regex> = OnceLock::new();
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
     let ver_re = VER_RE.get_or_init(|| Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").unwrap());
@@ -562,18 +569,25 @@ pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError
     };
     if u.scheme() != "https"
         || u.host_str() != Some("storage.googleapis.com")
+        || !u.username().is_empty()
+        || u.password().is_some()
         || u.port().is_some()
+        || u.as_str() != url
         || !u.path().starts_with("/antigravity-public/antigravity-cli/")
         || u.query().is_some()
         || u.fragment().is_some()
     {
         return Err(OAuthError::install_failure("manifest_invalid"));
     }
-    Ok(json!({
-        "version": version,
-        "url": url,
-        "sha512": checksum.to_ascii_lowercase(),
-    }))
+    Ok(AntigravityRelease {
+        version: version.to_owned(),
+        url: url.to_owned(),
+        sha512: checksum.to_ascii_lowercase(),
+    })
+}
+
+pub fn validate_antigravity_manifest(raw_json: &str) -> Result<Value, OAuthError> {
+    Ok(json!(parse_antigravity_release(raw_json)?))
 }
 
 // ── Antigravity ACP pure frame / model helpers ────────────────────────────
@@ -744,6 +758,26 @@ impl TurnStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_release_uses_the_official_https_bucket_and_manifest_digest() {
+        let path = "/antigravity-public/antigravity-cli/1.2.3/linux-x64/cli_linux_x64.tar.gz";
+        let manifest =
+            |url: String| json!({"version":"1.2.3","url":url,"sha512":"A".repeat(128)}).to_string();
+        let official = format!("https://storage.googleapis.com{path}");
+        let parsed = parse_antigravity_release(&manifest(official.clone())).unwrap();
+        assert_eq!(parsed.url, official);
+        assert_eq!(parsed.sha512, "a".repeat(128));
+        for url in [
+            format!("http://storage.googleapis.com{path}"),
+            format!("https://storage.googleapis.com/other-public/cli.tar.gz"),
+            format!("https://user@storage.googleapis.com{path}"),
+            format!("https://storage.googleapis.com:443{path}"),
+            format!("{official}?redirect=1"),
+        ] {
+            assert!(parse_antigravity_release(&manifest(url)).is_err());
+        }
+    }
 
     #[test]
     fn relay_html_handles_success_error_and_csrf_mismatch() {

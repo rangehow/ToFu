@@ -12507,6 +12507,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/nav_history"),
+        rule: "/api/v4/trading/nav_history",
+        operation_id: Some("getTradingNavHistory"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
         operation_id: Some("getTradingReplay"),
@@ -13489,6 +13505,38 @@ pub struct TradingHoldingEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingMarketHistory {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "source")]
+    pub source: TradingMarketHistorySource,
+    #[serde(rename = "history")]
+    pub history: Vec<TradingMarketObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingMarketHistorySource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingMarketObservation {
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "nav")]
+    pub nav: serde_json::Number,
+    #[serde(rename = "open")]
+    pub open: serde_json::Number,
+    #[serde(rename = "acc_nav")]
+    pub acc_nav: serde_json::Number,
+    #[serde(rename = "change_pct")]
+    pub change_pct: serde_json::Number,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58724,6 +58772,55 @@ pub type GetTradingTransactionsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/transactions`.
 pub type GetTradingTransactionsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/nav_history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingNavHistoryParams {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(
+        rename = "start_date",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_date: Option<String>,
+    #[serde(rename = "end_date", default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+    #[serde(rename = "days", default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/nav_history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingNavHistoryResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingMarketHistory,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/nav_history`.
+pub type GetTradingNavHistoryResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

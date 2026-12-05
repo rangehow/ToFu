@@ -89,6 +89,7 @@ mod trading;
 mod trading_cash;
 mod trading_holdings;
 mod trading_holdings_write;
+mod trading_nav_history;
 mod trading_replays;
 mod trading_transactions;
 pub mod paper_pipeline;
@@ -325,6 +326,7 @@ pub struct NativeRoutes {
     desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
@@ -452,6 +454,7 @@ impl NativeRoutes {
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
             colab_transport: None,
             resource_endpoint_probe: None,
+            antigravity_installer: None,
             resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
@@ -601,6 +604,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("resource probe attaches before routes are shared")
             .resource_endpoint_probe = Some(transport);
+        self
+    }
+
+    pub fn with_antigravity_installer(
+        mut self: Arc<Self>,
+        installer: Arc<oauth::AntigravityInstaller>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Antigravity installer attaches before routes are shared")
+            .antigravity_installer = Some(installer);
         self
     }
 
@@ -1475,6 +1488,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_transactions::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_nav_history::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

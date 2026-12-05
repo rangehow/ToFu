@@ -84,7 +84,7 @@ pub fn place_network(
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum PlacementPaths {
     Ordinary,
-    NamedTcpRelay,
+    ApprovedRelay,
 }
 
 pub(super) fn place_network_with_exports(

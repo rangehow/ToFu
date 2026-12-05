@@ -158,7 +158,7 @@
             "workspace_file_upload": {"type": "integer", "minimum": 0},
             "workspace_exec": {"type": "integer", "minimum": 0},
             "workspace_exec_cancel": {"type": "integer", "minimum": 0},
-            "workspace_exec_services": {"type": "integer", "minimum": 0},
+            "workspace_exec_services": {"type": "integer", "minimum": 0, "description": "Version 1 supports named TCP bindings. Version 2 also supports approved public HTTP(S) URL bindings."},
             "fabric_public_page": {"type": "integer", "minimum": 0},
             "fabric_public_site": {"type": "integer", "minimum": 0},
             "fabric_public_stream": {"type": "integer", "minimum": 0},

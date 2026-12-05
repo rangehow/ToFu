@@ -10,7 +10,7 @@ use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
-    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME,
+    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME,
 };
 use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
@@ -65,6 +65,7 @@ enum Request {
     PublicStream(PublicPage),
     HttpService(tofu_resource_fabric::ServiceId),
     CommandTcp(Vec<tofu_resource_fabric::ServiceId>),
+    CommandWebCheck(Vec<PublicPage>),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
     Upload(WorkspaceUploadRequest),
@@ -97,6 +98,12 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
         let ids: Vec<_> = serde_json::from_slice(&bytes[1..]).map_err(io::Error::other)?;
         tofu_resource_fabric::network::relay_socket::validate_command_tcp_ids(&ids)?;
         return Ok(Request::CommandTcp(ids));
+    }
+    if bytes.first() == Some(&COMMAND_WEB_CHECK_FRAME) {
+        let pages: Vec<String> = serde_json::from_slice(&bytes[1..]).map_err(io::Error::other)?;
+        let pages = pages.iter().map(|page| PublicPage::parse(page).ok_or(io::ErrorKind::InvalidInput))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Request::CommandWebCheck(pages));
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
@@ -147,6 +154,19 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
         }
         Request::CommandTcp(ids) => {
             command_tcp::serve(stream, owner, routes, ids).await;
+        }
+        Request::CommandWebCheck(pages) => {
+            let result = tokio::select! {
+                result = routes.check_command_web(owner, None, pages) => result,
+                _ = stream.read_u8() => return,
+            };
+            match result {
+                Ok(()) => { let _ = stream.write_u8(0).await; }
+                Err(error) if stream.write_u8(1).await.is_ok() => {
+                    let _ = stream.write_all(error.to_string().as_bytes()).await;
+                }
+                Err(_) => {}
+            }
         }
         Request::Workspace(request) => {
             let read = routes.read_workspace(owner, "", request);

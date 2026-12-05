@@ -271,7 +271,7 @@ fn execute_command(node: &str, base: &str, credential: &str, params: Value, shar
         } else {
             match crate::tcp_forward::bind_command_services(&command.services, base, credential, node) {
                 Ok((environment, forwards)) => (environment, Some(forwards)),
-                Err(error) => return Ok(Err(format!("Could not bind the command's TCP services: {error}"))),
+                Err(error) => return Ok(Err(format!("Could not bind the command's network services: {error}"))),
             }
         };
         if command_stop.is_set() || stop.is_set() {

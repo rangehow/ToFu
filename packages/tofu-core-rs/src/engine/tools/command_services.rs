@@ -1,5 +1,4 @@
-//! Resolve command-declared TCP resources through the authenticated Home
-//! port. The control socket owns the resulting loopback forwards.
+//! Bind command-declared network resources through the authenticated Home.
 
 use super::web::HomeResourceEndpoint;
 use crate::engine::cancel::CancelToken;
@@ -9,7 +8,9 @@ use tofu_resource_fabric::command_services::CommandServices;
 
 pub(in crate::engine) struct CommandServiceLease {
     #[cfg(target_os = "linux")]
-    _control: std::os::unix::net::UnixStream,
+    _control: Option<std::os::unix::net::UnixStream>,
+    #[cfg(target_os = "linux")]
+    _web: Vec<tofu_resource_fabric::network::web_forward::WebForward>,
 }
 
 pub(super) fn bind(
@@ -26,7 +27,11 @@ pub(super) fn bind(
     let home = home.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "This conversation cannot use Home TCP services.",
+            if assignments.web().next().is_some() {
+                "This conversation cannot use Home web services."
+            } else {
+                "This conversation cannot use Home TCP services."
+            },
         )
     })?;
     bind_home(assignments, environment, home, timeout, cancel).map(Some)
@@ -41,18 +46,53 @@ fn bind_home(
     cancel: &CancelToken,
 ) -> io::Result<CommandServiceLease> {
     use std::net::Shutdown;
-    use tofu_resource_fabric::network::relay_socket;
+    use std::sync::Arc;
+    use tofu_resource_fabric::network::{relay_socket, web_forward};
 
-    let mut control = relay_socket::connect(&home.data_dir, timeout)
-        .map_err(|_| io::Error::other("The Home service connection is unavailable."))?;
-    let interrupt = control.try_clone()?;
-    let _cancel = cancel.on_cancel(move || {
-        let _ = interrupt.shutdown(Shutdown::Both);
-    });
+    assignments.check_environment(environment)?;
+    let connect = || {
+        relay_socket::connect(&home.data_dir, timeout)
+            .map_err(|_| io::Error::other("The Home service connection is unavailable."))
+    };
+    let pages: std::collections::BTreeSet<_> =
+        assignments.web().map(|(_, page)| page.target()).collect();
+    if !pages.is_empty() {
+        let control = connect()?;
+        let interrupt = control.try_clone()?;
+        let _cancel = cancel.on_cancel(move || {
+            let _ = interrupt.shutdown(Shutdown::Both);
+        });
+        relay_socket::check_command_web(control, home.owner, &pages)?;
+    }
     let ids: Vec<_> = assignments.service_ids().into_iter().collect();
-    let ports = relay_socket::request_command_tcp_ports(&mut control, home.owner, &ids)?;
-    assignments.add_environment(environment, &ids.into_iter().zip(ports).collect())?;
-    Ok(CommandServiceLease { _control: control })
+    let control = if ids.is_empty() {
+        None
+    } else {
+        let mut control = connect()?;
+        let interrupt = control.try_clone()?;
+        let _cancel = cancel.on_cancel(move || {
+            let _ = interrupt.shutdown(Shutdown::Both);
+        });
+        let ports = relay_socket::request_command_tcp_ports(&mut control, home.owner, &ids)?;
+        assignments.add_environment(environment, &ids.into_iter().zip(ports).collect())?;
+        Some(control)
+    };
+    let home = home.clone();
+    let web = web_forward::bind_command_web(
+        &assignments,
+        environment,
+        Arc::new(move |page| {
+            let stream = relay_socket::connect(&home.data_dir, timeout).map_err(|_| 502_u16)?;
+            relay_socket::request_public_stream(stream, home.owner, page)
+                .map_err(|_| 502_u16)?
+                .map(|(head, body)| (head, Box::new(body) as web_forward::PageBody))
+                .ok_or(404)
+        }),
+    )?;
+    Ok(CommandServiceLease {
+        _control: control,
+        _web: web,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -65,7 +105,7 @@ fn bind_home(
 ) -> io::Result<CommandServiceLease> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "Command TCP services require a Linux Home.",
+        "Command network services require a Linux Home.",
     ))
 }
 
@@ -97,7 +137,10 @@ mod tests {
             child,
             None,
             None,
-            Some(CommandServiceLease { _control: control }),
+            Some(CommandServiceLease {
+                _control: Some(control),
+                _web: Vec::new(),
+            }),
         );
         home.set_nonblocking(true).unwrap();
         assert_eq!(
@@ -108,5 +151,98 @@ mod tests {
         home.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         drop(input);
         assert_eq!(home.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn home_command_web_preflights_and_leases_one_origin() {
+        use serde_json::json;
+        use std::{io::Write, net::TcpStream, os::unix::net::UnixListener, thread};
+        use tofu_resource_fabric::network::{
+            public_page::PublicPageHead,
+            relay_socket::{socket_address, COMMAND_WEB_CHECK_FRAME, PUBLIC_STREAM_FRAME},
+        };
+        let directory = super::super::tests::temp_workspace("home-command-web");
+        let home = HomeResourceEndpoint {
+            data_dir: directory.clone(),
+            owner: 7,
+        };
+        let listener = UnixListener::bind_addr(&socket_address(&home.data_dir).unwrap()).unwrap();
+        let read_frame = move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut prefix = [0; 10];
+            stream.read_exact(&mut prefix).unwrap();
+            assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+            let mut payload =
+                vec![0; usize::from(u16::from_be_bytes(prefix[8..].try_into().unwrap()))];
+            stream.read_exact(&mut payload).unwrap();
+            (stream, payload)
+        };
+        let relay = thread::spawn(move || {
+            for accept in [false, true] {
+                let (mut stream, frame) = read_frame();
+                assert_eq!(frame[0], COMMAND_WEB_CHECK_FRAME);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&frame[1..]).unwrap(),
+                    json!(["https://docs.example/data", "https://docs.example/index"])
+                );
+                if accept {
+                    stream.write_all(&[0]).unwrap();
+                } else {
+                    stream.write_all(b"\x01No approved route.").unwrap();
+                }
+            }
+            let (mut stream, frame) = read_frame();
+            assert_eq!(frame[0], PUBLIC_STREAM_FRAME);
+            assert_eq!(&frame[1..], b"https://docs.example/data");
+            let mut response = PublicPageHead {
+                status: 200,
+                content_type: "text/plain".into(),
+                location: None,
+                content_length: Some(4),
+            }
+            .encode()
+            .unwrap();
+            response.extend_from_slice(b"data");
+            stream.write_all(&[1]).unwrap();
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&response).unwrap();
+            stream.write_all(&0u32.to_be_bytes()).unwrap();
+        });
+        let services = json!({"DOWNLOAD_URL":"https://docs.example/data", "INDEX":"https://docs.example/index"});
+        let mut env = BTreeMap::new();
+        let cancel = CancelToken::new();
+        let timeout = Duration::from_secs(5);
+        let denied = bind(Some(&services), &mut env, Some(&home), timeout, &cancel);
+        assert!(matches!(denied, Err(error) if error.to_string() == "No approved route."));
+        assert!(env.is_empty());
+        let lease = bind(Some(&services), &mut env, Some(&home), timeout, &cancel).unwrap();
+        let endpoint = env["DOWNLOAD_URL"]
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/data")
+            .unwrap();
+        assert_eq!(env["INDEX"], format!("http://{endpoint}/index"));
+        let mut client = TcpStream::connect(endpoint).unwrap();
+        client.set_read_timeout(Some(timeout)).unwrap();
+        write!(client, "GET /data HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("4\r\ndata\r\n0\r\n\r\n"));
+        let pending = TcpStream::connect(endpoint).unwrap();
+        pending.set_read_timeout(Some(timeout)).unwrap();
+        drop(lease);
+        assert!(TcpStream::connect(endpoint).is_err());
+        match (&pending).read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("The command left a live client socket: {other:?}"),
+        }
+        relay.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

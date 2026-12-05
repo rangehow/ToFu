@@ -278,15 +278,15 @@ fn verify(server: &RunningServer) {
     let read_conversation = || {
         json_response(&get(&format!("/api/v4/conversations/{CONVERSATION}")), 200)
     };
-    let previous_update = read_conversation()["data"]["metadata"]["updatedAt"].clone();
+    let previous_update = read_conversation()["data"]["updatedAt"].clone();
     assert!(previous_update.is_number());
     patch_settings(CONVERSATION, r#"{"temperature":0.7}"#, 200);
     patch_settings(CONVERSATION, r#"{"schedulerEnabled":false}"#, 200);
     patch_settings(CONVERSATION, r#"{"touchUpdatedAt":true}"#, 400);
     patch_settings(FOREIGN, r#"{"temperature":0.1}"#, 404);
     let document = read_conversation();
-    let metadata = &document["data"]["metadata"];
-    assert_eq!(metadata["settings"]["temperature"], 0.7);
-    assert_eq!(metadata["settings"]["schedulerEnabled"], false);
-    assert_eq!(metadata["updatedAt"], previous_update);
+    let conversation = &document["data"];
+    assert_eq!(conversation["settings"]["temperature"], 0.7);
+    assert_eq!(conversation["settings"]["schedulerEnabled"], false);
+    assert_eq!(conversation["updatedAt"], previous_update);
 }

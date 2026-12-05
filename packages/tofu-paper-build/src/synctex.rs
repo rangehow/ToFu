@@ -11,7 +11,7 @@ use super::contract::validate;
 use super::sources::{read_source, suffix_lower, SourceSnapshot};
 use super::toolchain::split_lines;
 use super::{Fault, Outcome};
-use crate::commands::project::realpath;
+use crate::realpath;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
@@ -293,7 +293,7 @@ pub(crate) fn needle_to_line(text: &str, needle: &str) -> Option<i64> {
     (matches.len() == 1).then(|| matches[0])
 }
 
-pub(crate) fn build_location(
+pub fn build_location(
     build: &CompiledBuild,
     snapshot: &SourceSnapshot,
     edited_file: &str,

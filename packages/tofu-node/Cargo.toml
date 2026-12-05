@@ -20,6 +20,7 @@ name = "tofu_node"
 path = "src/lib.rs"
 
 [dependencies]
+tofu-paper-build = { path = "../tofu-paper-build" }
 tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

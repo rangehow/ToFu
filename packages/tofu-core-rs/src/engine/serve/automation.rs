@@ -5,6 +5,7 @@ use super::*;
 mod agent;
 mod clock;
 mod event;
+mod flow;
 mod responsibility;
 pub(super) use agent::AgentProvider;
 pub(super) use clock::execute as execute_clock;
@@ -115,7 +116,7 @@ fn run(
         .as_object()
         .ok_or("Automation action contracts are missing")?;
     if actions.keys().any(|action| {
-        !matches!(action.as_str(), "task.show_time" | responsibility::ACTION)
+        !matches!(action.as_str(), "task.show_time" | responsibility::ACTION | flow::ACTION)
             && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
     })
         && actual["deadlineAt"]
@@ -142,6 +143,8 @@ fn run(
             Some(responsibility::progress(&controller, actual, cancel)?)
         } else if let Some(step) = agent::active_step(actual) {
             Some(agent::progress(&controller, actual, step, cancel)?)
+        } else if let Some(step) = flow::active_step(actual) {
+            Some(flow::progress(&controller, actual, step, cancel)?)
         } else {
             None
         };
@@ -180,6 +183,7 @@ fn run(
         };
         if (step_id == responsibility::STEP && responsibility::has_effect(&row["value"]))
             || agent::active_step(&row["value"]) == Some(step_id)
+            || flow::active_step(&row["value"]) == Some(step_id)
         {
             continue;
         }

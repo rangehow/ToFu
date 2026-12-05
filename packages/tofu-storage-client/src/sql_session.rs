@@ -1044,7 +1044,18 @@ impl SessionTransport for SqlSession {
             && blocking_chat::event_read(payload, operation == "event.list");
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
+            "orchestration.definition.get" if payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
+                && payload.get("orchestration_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
+            "orchestration.run.create" if self.automation_execution
+                && payload.len() == 9
+                && payload.get(tofu_db::automation_flow::ADMISSION).is_some_and(Value::is_object)
+                && payload.get("completed_control_flow").is_some_and(Value::is_object)
+                && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
+                && ["run_id", "orch_id", "name", "input", "created_by"].iter()
+                    .all(|field| payload.get(*field).is_some_and(Value::is_string)) => Some("command"),
             "orchestration.run.create"
                 if payload.len() == 8 && payload.get("completed_control_flow").is_some_and(Value::is_object)
                     && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)

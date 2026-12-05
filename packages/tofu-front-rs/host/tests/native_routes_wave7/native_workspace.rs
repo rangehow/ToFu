@@ -374,7 +374,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
                 {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
             ]
         }]});
-        let (status, _, refusal) = send_raw(address, "PUT", "/api/v4/resources", &admin,
+        let (status, _, refusal) = send_raw(address, "PUT", "/api/v4/devices/fabric/config", &admin,
             direct.to_string().as_bytes()).await;
         assert_eq!(status, 503, "{refusal}");
         assert!(refusal.to_string().contains("resource_workspace_write_unsettled"), "{refusal}");

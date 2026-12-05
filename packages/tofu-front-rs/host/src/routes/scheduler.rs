@@ -36,7 +36,9 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tofu_contracts::scheduler_owner_control::{has_project_grant, OwnerControl, OWNER_CONTROL};
+use tofu_contracts::scheduler_owner_control::{
+    has_project_grant, OwnerControl, OWNER_CONTROL, OWNER_DELETE,
+};
 
 mod manual_trigger;
 
@@ -720,15 +722,6 @@ async fn handle_delete_task(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => return v4_not_found(method, "Task not found", path, request_id),
-        Ok(Value::Object(_)) => {}
-        Ok(_) => return v4_not_found(method, "Task not found", path, request_id),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    }
     let suffix = match random_hex(16) {
         Ok(hex) => hex,
         Err(msg) => {
@@ -739,6 +732,7 @@ async fn handle_delete_task(
     let mut del_payload = Map::new();
     del_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     del_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    del_payload.insert(OWNER_DELETE.to_owned(), Value::Bool(true));
     match routes
         .command(
             "scheduler.task.delete",

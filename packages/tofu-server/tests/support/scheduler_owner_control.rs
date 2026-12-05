@@ -134,6 +134,16 @@ fn exercise(
     };
     json_response(&delete("foreign"), 404);
     if let Some(sidecar) = sqlite {
+        let unmarked = json!({"task_id":"ordinary","user_id":1});
+        let error = storage
+            .command(
+                "scheduler.task.delete",
+                unmarked.as_object(),
+                Some("raw-schedule-delete"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_unsupported");
         sidecar.execute_fixture_sql(
             "CREATE TRIGGER abort_fixture_scheduler_delete BEFORE DELETE ON storage_scheduled_tasks
              WHEN OLD.id='ordinary'

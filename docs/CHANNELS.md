@@ -1346,8 +1346,9 @@ the notification robot keeps posting the text.
   state, the original of a preview copy); original images show a thumbnail
   read through `GET /api/v4/channels/outbox/{id}/attachments/{index}`
   (owner-scoped, re-read and verified like a send).
-  The Rust route reads published static PNG originals through the existing artifact
-  store. It verifies the owner and conversation, image dimensions, and both
+  The Rust route reads published PNG originals through the artifact store,
+  including animated PNGs and images with a separate default frame. It verifies
+  the owner and conversation, the image dimensions and every frame, and both
   the published and queued SHA-256 digests before returning the original bytes.
 
 **Alternatives rejected:** the robot plus company storage (it needs a bucket,

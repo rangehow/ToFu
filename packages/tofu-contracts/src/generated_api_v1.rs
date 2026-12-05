@@ -9451,6 +9451,38 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/project/coordination/lifecycle"),
+        rule: "/api/v4/project/coordination/lifecycle",
+        operation_id: Some("getProjectFollowUp"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "getProjectFollowUp",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/project/coordination/lifecycle"),
+        rule: "/api/v4/project/coordination/lifecycle",
+        operation_id: Some("changeProjectFollowUp"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "changeProjectFollowUp",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/project/coordination/messages"),
         rule: "/api/v4/project/coordination/messages",
         operation_id: Some("api_v1_project_brain_v4_project_message_receipts_11_get"),
@@ -10264,6 +10296,102 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/project.py",
         handler: "project_write_approval",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/projects/dags"),
+        rule: "/api/v4/projects/dags",
+        operation_id: Some("admitProjectDag"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "admitProjectDag",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/projects/dags/verify"),
+        rule: "/api/v4/projects/dags/verify",
+        operation_id: Some("verifyProjectDagNode"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "verifyProjectDagNode",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/projects/decisions/{decision_id}/resolve"),
+        rule: "/api/v4/projects/decisions/<decision_id>/resolve",
+        operation_id: Some("resolveProjectDecision"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "resolveProjectDecision",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/projects/directives/{directive_id}/revoke"),
+        rule: "/api/v4/projects/directives/<directive_id>/revoke",
+        operation_id: Some("revokeProjectDirective"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "revokeProjectDirective",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/projects/memos/{memo_id}/rework"),
+        rule: "/api/v4/projects/memos/<memo_id>/rework",
+        operation_id: Some("reworkProjectMemo"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "reworkProjectMemo",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/projects/topology-board"),
+        rule: "/api/v4/projects/topology-board",
+        operation_id: Some("getProjectsTopologyBoard"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("chat"),
+        public: Some(false),
+        required_scopes: Some(&["chat"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
+        handler: "getProjectsTopologyBoard",
     },
     Operation {
         method: "POST",
@@ -48971,6 +49099,124 @@ pub type ApiV1ProjectV4ProjectUploadArchive20PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/upload-archive`.
 pub type ApiV1ProjectV4ProjectUploadArchive20PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/project/coordination/lifecycle`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetProjectFollowUpParams {
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `GET /api/v4/project/coordination/lifecycle`.
+pub type GetProjectFollowUpResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `GET /api/v4/project/coordination/lifecycle`.
+pub type GetProjectFollowUpResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/project/coordination/lifecycle`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeProjectFollowUpParams {
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/project/coordination/lifecycle`.
+pub type ChangeProjectFollowUpResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/project/coordination/lifecycle`.
+pub type ChangeProjectFollowUpResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/projects/dags`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmitProjectDagParams {
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/projects/dags`.
+pub type AdmitProjectDagResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/projects/dags`.
+pub type AdmitProjectDagResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/projects/dags/verify`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyProjectDagNodeParams {
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/projects/dags/verify`.
+pub type VerifyProjectDagNodeResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/projects/dags/verify`.
+pub type VerifyProjectDagNodeResponseN409 = Problem;
+
+/// Path and query parameters of `GET /api/v4/projects/topology-board`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetProjectsTopologyBoardParams {
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `GET /api/v4/projects/topology-board`.
+pub type GetProjectsTopologyBoardResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `GET /api/v4/projects/topology-board`.
+pub type GetProjectsTopologyBoardResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/projects/decisions/{decision_id}/resolve`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveProjectDecisionParams {
+    #[serde(rename = "decision_id")]
+    pub decision_id: String,
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/projects/decisions/{decision_id}/resolve`.
+pub type ResolveProjectDecisionResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/projects/decisions/{decision_id}/resolve`.
+pub type ResolveProjectDecisionResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/projects/memos/{memo_id}/rework`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReworkProjectMemoParams {
+    #[serde(rename = "memo_id")]
+    pub memo_id: String,
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/projects/memos/{memo_id}/rework`.
+pub type ReworkProjectMemoResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/projects/memos/{memo_id}/rework`.
+pub type ReworkProjectMemoResponseN409 = Problem;
+
+/// Path and query parameters of `POST /api/v4/projects/directives/{directive_id}/revoke`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeProjectDirectiveParams {
+    #[serde(rename = "directive_id")]
+    pub directive_id: String,
+    #[serde(rename = "project_path")]
+    pub project_path: String,
+}
+
+/// `200` JSON response of `POST /api/v4/projects/directives/{directive_id}/revoke`.
+pub type RevokeProjectDirectiveResponseN200 = serde_json::Map<String, serde_json::Value>;
+
+/// `409` JSON response of `POST /api/v4/projects/directives/{directive_id}/revoke`.
+pub type RevokeProjectDirectiveResponseN409 = Problem;
 
 /// `200` JSON response of `GET /api/v4/project/coordination`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

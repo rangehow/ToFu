@@ -17,6 +17,16 @@ import type { RouterOfficeFacts, RouterOwnerQuestionConfirmation, RouterOwnerQue
 // Bound read-only navigation demand; writes keep their own acknowledgement policy.
 const COORDINATION_READ_TIMEOUT_MS = 12_000;
 
+export type FollowUpAction = 'pause' | 'archive' | 'resume';
+export interface ProjectFollowUp {
+  state: 'active' | 'paused' | 'archiving' | 'archived';
+  revision: number;
+  reason: string;
+  openNodes: { nodeId: string; title: string }[];
+  openDecisionIds: string[];
+  openAssignmentIds: string[];
+}
+
 export function createProjectEndpoints(ports: EndpointPorts) {
   const { request, get, post, patch, _idempotentResponseWrite } = ports;
   const setPaths = createProjectPathWrite(request);
@@ -98,6 +108,12 @@ export function createProjectEndpoints(ports: EndpointPorts) {
       get('/api/v4/project/board', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'null' }),
     coordination: (path: string, signal?: AbortSignal) =>
       get<CoordinationBinding>('/api/v4/project/coordination', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+    projectFollowUp: (path: string) =>
+      get<ProjectFollowUp>('/api/v4/project/coordination/lifecycle',
+        { query: { project_path: path }, onError: 'throw' }),
+    changeProjectFollowUp: (path: string, action: FollowUpAction, expectedRevision: number, reason: string) =>
+      post<ProjectFollowUp>('/api/v4/project/coordination/lifecycle', { action, expectedRevision, reason },
+        { query: { project_path: path }, headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     workerConversations: (path: string, cursor?: string, signal?: AbortSignal) =>
       get<CoordinatorConversationPage>('/api/v4/project/coordination/conversations',
         { query: { path, ...(cursor ? { cursor } : {}) }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),

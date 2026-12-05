@@ -51,7 +51,8 @@ use crate::routes::{
     is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
     random_hex, require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -259,32 +260,350 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    matches!(
-        (method, path),
-        (&Method::POST | &Method::DELETE, "/api/v4/project/recent")
-            | (
-                &Method::POST,
-                "/api/v4/project/recent/relink"
-                    | "/api/v4/project/git-root-hint"
-                    | "/api/v4/project/browse"
-                    | "/api/v4/project/mkdir"
-                    | "/api/v4/project/charter/decision/promote"
-                    | "/api/v4/project/brain/watch/add"
-                    | "/api/v4/project/brain/watch/update"
-                    | "/api/v4/project/brain/watch/delete"
-                    | "/api/v4/project/brain/checkers/register"
-                    | "/api/v4/project/coordination/bind"
-                    | "/api/v4/project/coordination/create"
-                    | "/api/v4/project/coordination/reports/read"
-                    | "/api/v4/project/coordination/report-links"
-                    | "/api/v4/project/coordination/responsibilities/pause"
-                    | "/api/v4/project/coordination/responsibilities/cancel"
-                    | "/api/v4/project/coordination/responsibilities/reconcile"
-                    | "/api/v4/project/coordination/shared-files/read"
-                    | "/api/v4/project/coordination/shared-files/refresh"
-                    | "/api/v4/project/coordination/shared-files/register",
-            )
+    (*method == Method::POST && matches!(path, LIFECYCLE_PATH | DAG_ADMISSION_PATH | DAG_VERIFICATION_PATH))
+        || claims_dispatch_dag_mutation(method, path)
+        || matches!(
+            (method, path),
+            (&Method::POST | &Method::DELETE, "/api/v4/project/recent")
+                | (
+                    &Method::POST,
+                    "/api/v4/project/recent/relink"
+                        | "/api/v4/project/git-root-hint"
+                        | "/api/v4/project/browse"
+                        | "/api/v4/project/mkdir"
+                        | "/api/v4/project/charter/decision/promote"
+                        | "/api/v4/project/brain/watch/add"
+                        | "/api/v4/project/brain/watch/update"
+                        | "/api/v4/project/brain/watch/delete"
+                        | "/api/v4/project/brain/checkers/register"
+                        | "/api/v4/project/coordination/bind"
+                        | "/api/v4/project/coordination/create"
+                        | "/api/v4/project/coordination/reports/read"
+                        | "/api/v4/project/coordination/report-links"
+                        | "/api/v4/project/coordination/responsibilities/pause"
+                        | "/api/v4/project/coordination/responsibilities/cancel"
+                        | "/api/v4/project/coordination/responsibilities/reconcile"
+                        | "/api/v4/project/coordination/shared-files/read"
+                        | "/api/v4/project/coordination/shared-files/refresh"
+                        | "/api/v4/project/coordination/shared-files/register",
+                )
+        )
+}
+
+// ── Project dispatch DAG endpoints (api_v4.yaml, plural `/projects/…`) ─────
+//
+// These four native endpoints are the only owner surface for the DAG pump:
+// the topology board read, redline resolution, optimistic-memo rework and
+// directive revocation. Every mutation is one bounded head-CAS commit (see
+// `crate::project_dispatch_service`).
+
+const DAG_VERIFICATION_PATH: &str = "/api/v4/projects/dags/verify";
+const DAG_ADMISSION_PATH: &str = "/api/v4/projects/dags";
+const LIFECYCLE_PATH: &str = "/api/v4/project/coordination/lifecycle";
+const TOPOLOGY_BOARD_PATH: &str = "/api/v4/projects/topology-board";
+const DECISION_RESOLVE_PREFIX: &str = "/api/v4/projects/decisions/";
+const MEMO_REWORK_PREFIX: &str = "/api/v4/projects/memos/";
+const DIRECTIVE_REVOKE_PREFIX: &str = "/api/v4/projects/directives/";
+
+/// `<prefix><id><suffix>` with a non-empty id of the dispatch identity charset.
+fn dispatch_path_id<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if rest.is_empty()
+        || rest.len() > 256
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn claims_dispatch_dag_mutation(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && (dispatch_path_id(path, DECISION_RESOLVE_PREFIX, "/resolve").is_some()
+            || dispatch_path_id(path, MEMO_REWORK_PREFIX, "/rework").is_some()
+            || dispatch_path_id(path, DIRECTIVE_REVOKE_PREFIX, "/revoke").is_some())
+}
+
+fn dispatch_error_response(
+    method: &Method,
+    error: &crate::project_dispatch_service::DispatchError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    use crate::project_dispatch_service::DispatchError;
+    match error {
+        DispatchError::Invalid(message) => v4_bad_request(method, message, path, request_id),
+        DispatchError::NotFound(message) => v4_not_found(method, message, path, request_id),
+        DispatchError::Conflict(message) => v4_conflict(method, message, path, request_id),
+        DispatchError::Unavailable(message) => crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_host_unavailable",
+            message,
+            path,
+            request_id,
+        ),
+        DispatchError::Storage(storage) => {
+            v4_storage_problem(method, storage, path, request_id, false)
+        }
+    }
+}
+
+fn dispatch_body_option(body: &[u8], headers: &HeaderMap) -> Result<String, String> {
+    let parsed = parse_json_body(body, headers, false, true, None)?;
+    parsed
+        .get("chosenOptionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "chosenOptionId is required".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dispatch_dag_endpoints(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    use crate::project_dispatch_service as service;
+
+    let is_read = *method == Method::GET || *method == Method::HEAD;
+    if path == LIFECYCLE_PATH && (is_read || *method == Method::POST) {
+        let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+            Ok(owner) => owner,
+            Err(response) => return Some(*response),
+        };
+        let project = match service::query_project_path(query) {
+            Ok(project) => project,
+            Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
+        };
+        match read_coordination_binding(routes, owner, &project).await {
+            Ok(binding) if !binding.conversation_id.is_empty() => {}
+            Ok(_) => return Some(v4_not_found(method, "Project coordinator is not bound", path, request_id)),
+            Err(error) => return Some(project_error_response(method, path, request_id, error)),
+        }
+        let result = if is_read {
+            service::project_lifecycle(routes, owner, &project).await
+        } else {
+            let parsed = match parse_json_body(
+                body, headers, false, false, Some(&["action", "expectedRevision", "reason"]),
+            ) {
+                Ok(parsed) => parsed,
+                Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+            };
+            let action = parsed.get("action").cloned().and_then(|value| serde_json::from_value(value).ok());
+            let expected_revision = parsed.get("expectedRevision").and_then(Value::as_u64);
+            let reason = parsed.get("reason").and_then(Value::as_str).map(str::trim)
+                .filter(|reason| !reason.is_empty() && reason.chars().count() <= 4096);
+            let command_id = headers.get("idempotency-key").and_then(|value| value.to_str().ok())
+                .filter(|value| !value.trim().is_empty() && value.chars().count() <= 256);
+            let (Some(action), Some(expected_revision), Some(reason), Some(command_id)) =
+                (action, expected_revision, reason, command_id) else {
+                    return Some(v4_bad_request(method, "A valid action, expectedRevision, reason and Idempotency-Key are required", path, request_id));
+                };
+            service::change_project_lifecycle(routes, owner, &project, service::FollowUpChange {
+                action, expected_revision, reason, command_id, delegated: None,
+            }).await
+        };
+        return Some(match result {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => dispatch_error_response(method, &error, path, request_id),
+        });
+    }
+    if is_read && path == TOPOLOGY_BOARD_PATH {
+        let Some(owner_id) = require_owner_id(principal) else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        let project_path = match service::query_project_path(query) {
+            Ok(project_path) => project_path,
+            Err(error) => {
+                return Some(dispatch_error_response(method, &error, path, request_id));
+            }
+        };
+        let data =
+            match service::topology_board(routes, owner_id, &project_path, now_millis()).await {
+                Ok(data) => data,
+                Err(error) => {
+                    return Some(dispatch_error_response(method, &error, path, request_id));
+                }
+            };
+        return Some(v4_json_response(method, StatusCode::OK, &data, request_id));
+    }
+
+    if *method == Method::POST && path == DAG_VERIFICATION_PATH {
+        let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+            Ok(owner) => owner,
+            Err(response) => return Some(*response),
+        };
+        let project = match service::query_project_path(query) {
+            Ok(project) => project,
+            Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
+        };
+        let receipt = parse_json_body(body, headers, false, false, None).and_then(|parsed| {
+            serde_json::from_value(Value::Object(parsed)).map_err(|error| error.to_string())
+        });
+        let result = match receipt {
+            Ok(receipt) => service::verify_dag_node(routes, owner, &project, receipt).await,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+        return Some(match result {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => dispatch_error_response(method, &error, path, request_id),
+        });
+    }
+    if *method == Method::POST && path == DAG_ADMISSION_PATH {
+        let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
+            Ok(owner) => owner,
+            Err(response) => return Some(*response),
+        };
+        let project = match service::query_project_path(query) {
+            Ok(project) => project,
+            Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
+        };
+        if coordinator_conversation_id(routes, owner, &project).await.is_none() {
+            return Some(v4_not_found(method, "Available project coordinator not found", path, request_id));
+        }
+        let parsed = match parse_json_body(body, headers, false, false,
+            Some(&["expectedDagRevision", "nodes", "resumePaused"])) {
+            Ok(parsed) => parsed,
+            Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+        };
+        let specs = parsed.get("nodes").cloned()
+            .and_then(|nodes| serde_json::from_value::<Vec<tofu_project::dag_pump::NodeInputSpec>>(nodes).ok());
+        let expected = parsed.get("expectedDagRevision").and_then(Value::as_u64);
+        let key = headers.get("idempotency-key").and_then(|value| value.to_str().ok())
+            .filter(|value| !value.trim().is_empty() && value.chars().count() <= 256);
+        let (Some(specs), Some(expected), Some(key)) = (specs, expected, key) else {
+            return Some(v4_bad_request(method,
+                "nodes, expectedDagRevision and Idempotency-Key are required", path, request_id));
+        };
+        let resume = parsed.get("resumePaused") == Some(&Value::Bool(true));
+        let result = service::admit_dag(routes, owner, &project, expected, resume, &specs, key).await;
+        return Some(match result {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => dispatch_error_response(method, &error, path, request_id),
+        });
+    }
+    if !claims_dispatch_dag_mutation(method, path) {
+        return None;
+    }
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let project_path = match service::query_project_path(query) {
+        Ok(project_path) => project_path,
+        Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
+    };
+
+    if let Some(decision_id) = dispatch_path_id(path, DECISION_RESOLVE_PREFIX, "/resolve") {
+        let chosen = match dispatch_body_option(body, headers) {
+            Ok(chosen) => chosen,
+            Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
+        };
+        let data = match service::resolve_decision(
+            routes,
+            owner_id,
+            &project_path,
+            decision_id,
+            &chosen,
+            routes.dispatch_effects(),
+            now_millis(),
+        )
+        .await
+        {
+            Ok(data) => data,
+            Err(error) => {
+                return Some(dispatch_error_response(method, &error, path, request_id));
+            }
+        };
+        return Some(v4_json_response(method, StatusCode::OK, &data, request_id));
+    }
+
+    if let Some(memo_id) = dispatch_path_id(path, MEMO_REWORK_PREFIX, "/rework") {
+        let chosen = match dispatch_body_option(body, headers) {
+            Ok(chosen) => chosen,
+            Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
+        };
+        let parsed = match parse_json_body(body, headers, false, true, None) {
+            Ok(parsed) => parsed,
+            Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
+        };
+        // The caller may omit it; otherwise resolve the owner's Global Router
+        // conversation from the single coordination binding.
+        let source_router_conv_id = match parsed
+            .get("sourceRouterConvId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            Some(value) => value,
+            None => crate::routes::router::global_router_conversation_id(routes, owner_id)
+                .await
+                .unwrap_or_default(),
+        };
+        let data = match service::rework_memo(
+            routes,
+            owner_id,
+            &project_path,
+            memo_id,
+            &chosen,
+            source_router_conv_id,
+            routes.dispatch_effects(),
+            now_millis(),
+        )
+        .await
+        {
+            Ok(data) => data,
+            Err(error) => {
+                return Some(dispatch_error_response(method, &error, path, request_id));
+            }
+        };
+        return Some(v4_json_response(method, StatusCode::OK, &data, request_id));
+    }
+
+    let directive_id = dispatch_path_id(path, DIRECTIVE_REVOKE_PREFIX, "/revoke")?;
+    let parsed = match parse_json_body(body, headers, false, true, None) {
+        Ok(parsed) => parsed,
+        Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
+    };
+    let reason = match parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(reason) => reason.to_owned(),
+        None => {
+            return Some(v4_bad_request(
+                method,
+                "reason is required",
+                path,
+                request_id,
+            ))
+        }
+    };
+    let data = match service::revoke_directive(
+        routes,
+        owner_id,
+        &project_path,
+        directive_id,
+        &reason,
+        routes.dispatch_effects(),
+        now_millis(),
     )
+    .await
+    {
+        Ok(data) => data,
+        Err(error) => return Some(dispatch_error_response(method, &error, path, request_id)),
+    };
+    Some(v4_json_response(method, StatusCode::OK, &data, request_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +617,9 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    if let Some(response) = handle_dispatch_dag_endpoints(routes, method, path, query, headers, body, principal, request_id).await {
+        return Some(response);
+    }
     let route = match_route(path)?;
     match (method, route) {
         (&Method::GET | &Method::HEAD, ProjectsRoute::Recent) => {
@@ -1193,6 +1515,19 @@ async fn conversation_settings(
         .cloned()
         .unwrap_or_default();
     Ok(Some(settings))
+}
+
+/// The available project-coordinator conversation for `owner`/`project_path`,
+/// or `None` when the project is unbound. Single source for every "wake L1"
+/// path: the dispatch service and the router both read this binding.
+pub(crate) async fn coordinator_conversation_id(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: &str,
+) -> Option<String> {
+    let binding = read_coordination_binding(routes, owner, project_path).await.ok()?;
+    (binding.availability == "available" && !binding.conversation_id.is_empty())
+        .then_some(binding.conversation_id)
 }
 
 async fn read_coordination_binding(
@@ -6366,14 +6701,28 @@ async fn handle_coordination_responsibilities_reconcile(
     }
     let state = view.get("state").and_then(Value::as_str).unwrap_or("");
     if state == "publishing" {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "responsibility_busy",
+            "The responsibility is still publishing",
+            path,
+            request_id,
+        ));
     }
     if view
         .get("occurrences")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
     {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "responsibility_has_occurrences",
+            "The responsibility has live occurrences",
+            path,
+            request_id,
+        ));
     }
     if state != "active" {
         let auto_id = view
@@ -6383,7 +6732,14 @@ async fn handle_coordination_responsibilities_reconcile(
         if !auto_id.is_empty()
             && automation_def_is_enabled(routes, owner, tenant_opt, auto_id).await != Some(false)
         {
-            return None;
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "responsibility_automation_active",
+                "The responsibility automation is still active",
+                path,
+                request_id,
+            ));
         }
     }
     Some(v4_json_response(

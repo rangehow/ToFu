@@ -187,6 +187,7 @@ pub struct Prepared {
     pub environment: Env,
     pub storage_plan: Option<Value>,
     pub execution_plan: Option<Value>,
+    pub server: Option<server_binary::PreparedServer>,
 }
 
 enum SpawnError {
@@ -235,6 +236,7 @@ pub struct LifecycleManager {
     pub failure_window: f64,
     pub max_failures: i64,
     inner: Mutex<Inner>,
+    restart_preparation: Mutex<()>,
     closed: AtomicBool,
     /// `(closed, monitor_running)` synchronized with `close()` so the monitor
     /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
@@ -299,6 +301,7 @@ impl LifecycleManager {
                 last_bytecode_sweep_request: None,
             }),
             closed: AtomicBool::new(false),
+            restart_preparation: Mutex::new(()),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             precertifying: Arc::new(AtomicBool::new(false)),
             project,
@@ -1751,6 +1754,7 @@ impl LifecycleManager {
             environment: env,
             storage_plan,
             execution_plan,
+            server: None,
         })
     }
 
@@ -2082,16 +2086,6 @@ impl LifecycleManager {
         // The serving process is the Rust composition. Python runtime-replica
         // and bytecode-cache preparation belonged to the retired interpreter
         // worker; report that truth instead of preparing a runtime nobody runs.
-        s.state.insert(
-            "workerRuntime".into(),
-            json!({
-                "implementation": "rust",
-                "entrypoint": "tofu-server",
-                "python": null,
-                "replica": false,
-                "reason": "the serving worker is the Rust tofu-server composition; no Python runtime replica or bytecode cache is prepared",
-            }),
-        );
         s.state.insert("workerBytecodeCache".into(), json!({}));
         let args: Vec<String> = s
             .state
@@ -2099,21 +2093,34 @@ impl LifecycleManager {
             .and_then(Value::as_array)
             .map(|items| items.iter().map(value_text).collect())
             .unwrap_or_default();
-        let server_bin = match server_binary::discover(&self.project, &self.source_root, &env) {
-            Some(binary) => binary,
-            None => {
+        let prepared_server = prepared.server.as_ref();
+        let selected = if let Some(server) = prepared_server {
+            server.verify().map(|()| server.binary.clone())
+        } else {
+            server_binary::discover(&self.project, &self.source_root, &env).ok_or_else(|| {
+                format!("Rust serving binary 'tofu-server' not found; build it with: {}", server_binary::BUILD_HINT)
+            })
+        };
+        let server_bin = match selected {
+            Ok(binary) => binary,
+            Err(error) => {
                 return self.replacement_failed(
                     s,
                     source,
-                    &format!(
-                        "Rust serving binary 'tofu-server' not found; build it with: {}",
-                        server_binary::BUILD_HINT
-                    ),
+                    &error,
                     retry_inputs,
                     reset_failed_storage,
                 )
             }
         };
+        s.state.insert("workerRuntime".into(), json!({
+            "implementation": "rust", "entrypoint": "tofu-server", "replica": false,
+            "python": null,
+            "reason": "the serving worker is the Rust tofu-server composition; no Python runtime replica or bytecode cache is prepared",
+            "binaryPath": server_bin,
+            "binarySha256": prepared_server.map(|server| &server.sha256),
+            "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
+        }));
         let listen = server_binary::listen(
             env.get("BIND_HOST").map(String::as_str),
             self.port(s),
@@ -2728,6 +2735,7 @@ impl LifecycleManager {
         requested_at: Option<f64>,
         engine_override: Option<&Value>,
     ) -> Object {
+        let _preparation = self.restart_preparation.lock().unwrap_or_else(|error| error.into_inner());
         let started = Instant::now();
         let (launch_env, preparation_args, configuration) = {
             let mut s = self.lock();
@@ -2852,6 +2860,12 @@ impl LifecycleManager {
         }
         let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
+        let server = match server_binary::prepare_restart(&self.project, &self.source_root, &preparation_environment) {
+            Ok(server) => server,
+            Err(error) => {
+                return self.refuse_restart(&mut self.lock(), "server preparation", &error, Object::new());
+            }
+        };
         let mut retention_reason = String::new();
         let engine = preparation::run_frontend_preflight(
             &self.project,
@@ -2921,7 +2935,7 @@ impl LifecycleManager {
                 Object::new(),
             );
         }
-        let prepared = match self.prepare_resident_services(
+        let mut prepared = match self.prepare_resident_services(
             &preparation_environment,
             composition.execution_enabled,
             !retention_reason.is_empty(),
@@ -2937,6 +2951,7 @@ impl LifecycleManager {
                 );
             }
         };
+        prepared.server = Some(server.clone());
         if retention_reason.is_empty() {
             if let Err(error) = self
                 .storage
@@ -2968,6 +2983,9 @@ impl LifecycleManager {
         if !refusal.is_empty() {
             return self.refuse_restart(&mut s, "admission", &refusal, Object::new());
         }
+        if let Err(error) = server.verify() {
+            return self.refuse_restart(&mut s, "server preparation", &error, Object::new());
+        }
         // Stop and replacement must persist this state file; a volume refusing
         // its write (EDQUOT/ENOSPC) refuses here, while the old worker serves.
         if let Err(error) = self.save(&mut s) {
@@ -2992,6 +3010,8 @@ impl LifecycleManager {
         };
         s.state.insert("storageRetention".into(), retention);
         if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+            record.insert("serverBinarySha256".into(), json!(server.sha256));
+            record.insert("serverSourceRevision".into(), json!(server.source_revision));
             if !retention_reason.is_empty() {
                 record.insert("storageRetained".into(), json!(retention_reason));
             }
@@ -4097,6 +4117,18 @@ impl LifecycleManager {
                     self.settle_runtime_suspect(s);
                     self.request_pending_runtime_build(s);
                     self.remember_known_good(s);
+                    let runtime = s.state.obj_of("workerRuntime");
+                    let revision = runtime.str_of("sourceRevision");
+                    if !revision.is_empty() {
+                        let server = server_binary::PreparedServer {
+                            binary: PathBuf::from(runtime.str_of("binaryPath")),
+                            sha256: runtime.str_of("binarySha256").to_owned(),
+                            source_revision: Some(revision.to_owned()),
+                        };
+                        if let Err(error) = server_binary::retain_ready(&self.project, pid, &server) {
+                            mlog!(Warning, "Could not retain ready Rust executable: {error}");
+                        }
+                    }
                 }
                 let history = self.recent_failure_times(s, at);
                 s.state.insert("failureHistory".into(), json!(history));

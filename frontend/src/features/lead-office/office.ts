@@ -80,7 +80,29 @@ export function createLeadOffice(ports: LeadOfficePorts) {
   const stageHost = document.createElement('div'); stageHost.className = 'lead-office-stage';
   const status = document.createElement('div'); status.className = 'lead-office-status';
   status.setAttribute('role', 'status'); status.hidden = true;
-  root.append(stageHost, status);
+  const archived = document.createElement('details');
+  const archivedTitle = document.createElement('summary');
+  archivedTitle.textContent = t('projectCoordination.followUp.archiveView');
+  const archivedList = document.createElement('ul');
+  archived.append(archivedTitle, archivedList);
+  archived.hidden = true;
+  root.append(stageHost, status, archived);
+  function paintArchive() {
+    const entries = context?.altitude === 'headquarters'
+      ? projects?.filter(project => project.followUpState === 'archived') ?? [] : [];
+    archived.hidden = entries.length === 0;
+    archivedList.replaceChildren(...entries.map(project => {
+      const row = document.createElement('li');
+      const action = document.createElement('button');
+      action.type = 'button';
+      const folder = ports.folders().find(folder => folder.paths.includes(project.projectPath));
+      action.textContent = folder?.name ?? project.projectPath;
+      action.disabled = !project.coordinatorConversationId;
+      action.addEventListener('click', () => ports.openProject(project.projectPath, project.coordinatorConversationId));
+      row.append(action);
+      return row;
+    }));
+  }
 
   const roleName = () => t(context?.altitude === 'headquarters' ? 'globalRouter.entry' : 'projectCoordination.coordinator');
   const projectFacts = (project: OfficeProject): string[] => {
@@ -159,13 +181,16 @@ export function createLeadOffice(ports: LeadOfficePorts) {
       altitude: context.altitude, leadId: context.leadId, lead: ports.leadActivity(context.leadId),
       board: context.board, report: context.report, assignments, live: ports.live,
       running: ports.runningWorkers(context.leadId), title: ports.title, current: ports.currentConversationId(),
-      projects: context.altitude === 'headquarters' ? projects : undefined, folders: ports.folders(),
+      projects: context.altitude === 'headquarters'
+        ? projects?.filter(project => project.followUpState !== 'archived') ?? projects : undefined,
+      folders: ports.folders(),
     });
     const key = JSON.stringify(next);
     if (key === viewKey) return;
     viewKey = key; view = next;
     root.dataset.altitude = context.altitude;
     root.setAttribute('aria-label', t(context.altitude === 'headquarters' ? 'leadOffice.headquartersTitle' : 'leadOffice.floorTitle'));
+    paintArchive();
     root.setAttribute('aria-busy', String(next.coverage === 'loading' || next.projectsCoverage === 'loading'));
     paintStatus(); repaint();
   }

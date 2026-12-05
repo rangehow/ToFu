@@ -670,6 +670,17 @@ pub fn dispatch_op_dispatch(
             )))
         })()),
 
+        "pd_dag_compile_and_pump" => Some(crate::dag_rpc::compile_and_pump(payload)),
+        "pd_dag_mark_running" => Some(crate::dag_rpc::mark_running(payload)),
+        "pd_dag_step_heartbeat" => Some(crate::dag_rpc::step_heartbeat(payload)),
+        "pd_dag_on_code_complete" => Some(crate::dag_rpc::on_code_complete(payload)),
+        "pd_dag_on_verified" => Some(crate::dag_rpc::on_verified(payload)),
+        "pd_dag_park_redline" => Some(crate::dag_rpc::park_redline(payload)),
+        "pd_dag_resolve_redline" => Some(crate::dag_rpc::resolve_redline(payload)),
+        "pd_dag_cancel_directive" => Some(crate::dag_rpc::cancel_directive(payload)),
+        "pd_dag_watchdog_sweep" => Some(crate::dag_rpc::watchdog_sweep(payload)),
+        "pd_dag_board_snapshot" => Some(crate::dag_rpc::board_snapshot(payload)),
+
         _ => crate::rpc_dispatch_repo::try_handle(op, payload),
     }
 }

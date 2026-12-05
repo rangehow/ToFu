@@ -2791,9 +2791,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
+    let background_poll_allowed = conversation_input_allowed && !conversation_id.is_empty()
+        && super::tools::command_background::permits_poll(&attempt_config);
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| spec["function"]["name"] != "kill"
-            && spec["function"]["name"] != "kill_background_command");
+        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
+            Some("kill" | "kill_background_command" | "poll" | "check_background_command")));
+    }
+    if background_poll_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::command_background::poll_specification());
+        }
     }
     if background_stop_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));

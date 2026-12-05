@@ -54,6 +54,119 @@ pub(in crate::engine) fn permits_stop(context: &Map<String, Value>) -> bool {
             })
 }
 
+pub(in crate::engine) fn poll_specification() -> Value {
+    json!({"type":"function","function":{
+        "name":"poll",
+        "description":"Read local background commands in this conversation. Omit handles to list active commands, or pass handles for status and completed output.",
+        "parameters":{"type":"object","properties":{
+            "id":{"type":"string"},
+            "ids":{"type":"array","items":{"type":"string"}},
+            "command_id":{"type":"string","description":"Legacy spelling for id."}
+        }}
+    }})
+}
+
+pub(in crate::engine) fn permits_poll(context: &Map<String, Value>) -> bool {
+    cfg!(target_os = "linux")
+        && ProductionToolPort::permits_owner_conversation_tools(context)
+        && !context.get("disabledTools").or_else(|| context.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| {
+                name == "poll" || name == "check_background_command"
+            }))
+}
+
+pub(super) fn poll(port: &ProductionToolPort, name: &str, args: &Value, cancel: &CancelToken) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    #[cfg(target_os = "linux")]
+    if port.command_poll_allowed {
+        if let Ok(delivery) = Delivery::owned(port) {
+            return poll_owned(port, &delivery, name, args);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (port, name, args);
+    ToolRun::RefusedBeforeEntry {
+        reason: "Background command snapshots require the owning saved conversation.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_owned(port: &ProductionToolPort, delivery: &Delivery, name: &str, args: &Value) -> ToolRun {
+    use crate::engine::resident::BackgroundCommandScope;
+    use tofu_tasks_handlers::handlers::{gateway_project, presenters};
+
+    let storage = &delivery.storage;
+    let conversation = &delivery.conversation;
+    let scope = BackgroundCommandScope::from_storage(storage).expect("admitted background storage");
+    let registry = port.registry.as_ref().expect("admitted background registry");
+    let legacy = name == "check_background_command";
+    let ids = if legacy {
+        let Some(id) = args["command_id"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return ToolRun::RefusedBeforeEntry { reason: "command_id is required.".into() };
+        };
+        vec![id.to_owned()]
+    } else {
+        presenters::normalize_poll_ids(args)
+    };
+    let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
+    if ids.is_empty() {
+        return ToolRun::Finished {
+            output: presenters::format_poll_dashboard(
+                &active.into_values().collect::<Vec<_>>(), &[], &[],
+            ),
+            is_error: false,
+        };
+    }
+
+    let selected = ids.iter().filter(|id| !active.get(id.as_str())
+        .is_some_and(|state| state["status"] == "running"))
+        .map(|id| format!("background:{id}")).collect();
+    let completed = match super::command_background_wake::background_rows(storage, conversation, &selected) {
+        Ok(rows) => rows,
+        Err(error) => return ToolRun::Finished {
+            output: format!("Background command results unavailable ({}).", error.code),
+            is_error: true,
+        },
+    };
+    let mut sections = Vec::new();
+    let mut unavailable = Vec::new();
+    for id in ids {
+        let key = format!("background:{id}");
+        let durable = completed.get(&key).and_then(|row| {
+            let content = row["payload"]["text"].as_str()?;
+            let result = gateway_project::background_completion_body(&id, content).unwrap_or(content);
+            Some(json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}))
+        });
+        let info = durable.as_ref().or_else(|| active.get(&id));
+        let Some(info) = info else {
+            unavailable.push(id);
+            continue;
+        };
+        if info["status"] != "completed" && presenters::coerce_wait_s(args, f64::MAX) > 0.0 {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Use an immediate background command snapshot. Results are also delivered to this conversation.".into(),
+            };
+        }
+        let text = if info["status"] == "publishing" {
+            format!("{id}: the command exited and its result is being saved.")
+        } else if legacy {
+            gateway_project::format_check_background_result(&id, info, &[], 0.0, 0.0, "")["tool_content"]
+                .as_str().unwrap_or_default().to_owned()
+        } else {
+            presenters::format_poll_command_section(info, false, None, None)
+        };
+        sections.push(text);
+    }
+    let is_error = sections.is_empty();
+    if !unavailable.is_empty() {
+        sections.push(format!("Background command(s) unavailable in this conversation: {}.", unavailable.join(", ")));
+    }
+    ToolRun::Finished { output: sections.join("\n\n"), is_error }
+}
+
 pub(super) fn kill(port: &ProductionToolPort, args: &Value, cancel: &CancelToken) -> ToolRun {
     #[cfg(target_os = "linux")]
     if port.command_stop_allowed && !port.conversation_id.is_empty() && !cancel.is_cancelled() {
@@ -105,8 +218,8 @@ fn kill_owned(
             reason: "A background command handle is required.".into(),
         };
     }
-    use crate::engine::resident::{BackgroundStopScope, BackgroundStopTarget};
-    let Some(scope) = BackgroundStopScope::from_storage(storage) else {
+    use crate::engine::resident::{BackgroundCommandScope, BackgroundStopTarget};
+    let Some(scope) = BackgroundCommandScope::from_storage(storage) else {
         return ToolRun::RefusedBeforeEntry {
             reason: "A background command is unavailable in this conversation.".into(),
         };
@@ -405,6 +518,11 @@ impl Completion {
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn captures_handoff(&self) -> bool {
         self.record.captures_handoff()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn storage_scope(&self) -> Option<crate::engine::resident::BackgroundCommandScope> {
+        crate::engine::resident::BackgroundCommandScope::from_storage(&self.delivery.storage)
     }
 
     #[cfg(target_os = "linux")]

@@ -74,6 +74,7 @@ const LINK_COMMANDS: &[&str] = &[
     tofu_resource_fabric::native_workspace::SEAL_MUTATION,
     tofu_resource_fabric::native_workspace::EXECUTE,
     tofu_resource_fabric::network::public_page::STREAM_COMMAND,
+    tofu_resource_fabric::network::tcp_service::OPEN_COMMAND,
     tofu_resource_fabric::native_workspace::CANCEL_EXECUTION,
 ];
 

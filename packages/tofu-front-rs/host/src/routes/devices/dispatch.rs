@@ -197,6 +197,8 @@ impl DesktopCommands {
         use tofu_resource_fabric::network::public_page::{STREAM_COMMAND, STREAM_FEATURE};
         let feature = if command == STREAM_COMMAND {
             Some(STREAM_FEATURE)
+        } else if command == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
+            Some(tofu_resource_fabric::network::tcp_service::FEATURE)
         } else {
             tofu_resource_fabric::native_workspace::feature_for_command(command)
         };

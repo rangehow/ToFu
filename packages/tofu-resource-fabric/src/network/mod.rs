@@ -8,6 +8,7 @@ pub mod public_page;
 pub mod relay_socket;
 pub mod reachability;
 pub mod service_exports;
+pub mod tcp_service;
 pub mod topology;
 
 pub use placement::{

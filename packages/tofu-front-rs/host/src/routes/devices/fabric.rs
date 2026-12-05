@@ -6,6 +6,8 @@
 
 pub(super) mod changes_api;
 mod public_page;
+#[cfg(unix)]
+pub(super) mod tcp;
 pub(super) use public_page::peer_public_page;
 #[cfg(target_os = "linux")]
 mod workspace_file;
@@ -166,6 +168,8 @@ async fn write_config_command(
     routes: &NativeRoutes, owner: i64, config: &Map<String, Value>,
     expected_version: i64, command_id: String,
 ) -> Result<i64, RouteStorageError> {
+    #[cfg(unix)]
+    let exports = config_list(config, "network_exports").map_err(integrity_err)?;
     let receipt = routes
         .command(
             "record.put",
@@ -184,6 +188,8 @@ async fn write_config_command(
     let rev = receipt["version"]
         .as_i64()
         .ok_or_else(|| integrity_err("Invalid resource configuration receipt"))?;
+    #[cfg(unix)]
+    routes.workspace_bridge.recheck_tcp_exports(owner, &exports, rev, now_millis() as f64 / 1000.0);
     routes.notify_devices_changed(owner);
     Ok(rev)
 }

@@ -9,6 +9,7 @@ use crate::{
     model_cutover::ModelCutover,
     network::{
         http_service::{self, HttpService},
+        tcp_service::{self, TcpService},
         public_page::{PublicWebScope, PublicWebShare},
         service_exports::{BridgeKind, DataPolicy, NetworkServiceExport},
     },
@@ -111,6 +112,13 @@ pub enum ChangeIntent {
         paired_nodes: bool,
     },
     RevokeHttpService {
+        service_id: ServiceId,
+    },
+    ShareTcpService {
+        service_id: ServiceId,
+        endpoint: String,
+    },
+    RevokeTcpService {
         service_id: ServiceId,
     },
     RegisterService {
@@ -458,7 +466,9 @@ impl ChangeIntent {
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
             | Self::ShareHttpService { .. }
-            | Self::RevokeHttpService { .. } => {
+            | Self::RevokeHttpService { .. }
+            | Self::ShareTcpService { .. }
+            | Self::RevokeTcpService { .. } => {
                 Err("Web sharing uses the paired-node export authority.".into())
             }
             Self::RegisterService { name, endpoint } => {
@@ -487,6 +497,16 @@ impl ChangeIntent {
             requirements.validate()?;
             return Ok(json!({"intent": self}));
         }
+        if let Self::ShareTcpService { service_id, endpoint, .. } = self {
+            let service = parse_tcp_service(service_id, endpoint)?;
+            let mut intent = json!(self);
+            intent["endpoint"] = json!(service.endpoint());
+            return Ok(json!({"intent": intent, "address": http_service::address(service_id)}));
+        }
+        if let Self::RevokeTcpService { service_id } = self {
+            validate_named_service_id(service_id)?;
+            return Ok(json!({"intent": self, "address": http_service::address(service_id)}));
+        }
         if let Self::ShareHttpService { service_id, endpoint, .. } = self {
             let service = parse_http_service(service_id, endpoint)?;
             let mut intent = json!(self);
@@ -494,7 +514,7 @@ impl ChangeIntent {
             return Ok(json!({"intent": intent, "address": http_service::address(service_id)}));
         }
         if let Self::RevokeHttpService { service_id } = self {
-            validate_http_service_id(service_id)?;
+            validate_named_service_id(service_id)?;
             return Ok(json!({"intent": self, "address": http_service::address(service_id)}));
         }
         if let Some((scope, endpoint, _)) = self.public_web_request() {
@@ -634,7 +654,9 @@ impl ChangeIntent {
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
             | Self::ShareHttpService { .. }
-            | Self::RevokeHttpService { .. } => unreachable!("handled before registration"),
+            | Self::RevokeHttpService { .. }
+            | Self::ShareTcpService { .. }
+            | Self::RevokeTcpService { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -660,8 +682,14 @@ impl ChangeIntent {
             return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
                 .apply(config, *workspace_write, *workspace_exec);
         }
+        if let Self::RevokeTcpService { service_id } = self {
+            validate_named_service_id(service_id)?;
+            let exports = without_tcp_service(&config, service_id)?;
+            config.insert("network_exports".into(), json!(exports));
+            return Ok(config);
+        }
         if let Self::RevokeHttpService { service_id } = self {
-            validate_http_service_id(service_id)?;
+            validate_named_service_id(service_id)?;
             let exports = without_http_service(&config, service_id)?;
             config.insert("network_exports".into(), json!(exports));
             return Ok(config);
@@ -756,7 +784,7 @@ pub fn parse_public_web_share(
         .ok_or_else(|| "Use a public HTTP(S) URL without a query, fragment, or credentials.".into())
 }
 
-fn validate_http_service_id(id: &ServiceId) -> Result<(), String> {
+fn validate_named_service_id(id: &ServiceId) -> Result<(), String> {
     http_service::parse_address(&http_service::address(id))
         .map(|_| ())
         .ok_or_else(|| "Use a valid service ID.".into())
@@ -765,6 +793,41 @@ fn validate_http_service_id(id: &ServiceId) -> Result<(), String> {
 pub fn parse_http_service(id: &ServiceId, endpoint: &str) -> Result<HttpService, String> {
     HttpService::parse(id, endpoint.trim())
         .ok_or_else(|| "Provide a service ID and an exact HTTP(S) endpoint without credentials, query or fragment.".into())
+}
+
+pub fn parse_tcp_service(id: &ServiceId, endpoint: &str) -> Result<TcpService, String> {
+    TcpService::parse(id, endpoint.trim())
+        .ok_or_else(|| "Use a service ID and an exact tcp://host:port endpoint.".into())
+}
+
+fn without_tcp_service(
+    config: &Map<String, Value>,
+    id: &ServiceId,
+) -> Result<Vec<NetworkServiceExport>, String> {
+    let mut exports = crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")?;
+    exports.retain(|export| TcpService::from_export(export).is_none_or(|service| service.id() != id));
+    Ok(exports)
+}
+
+pub fn share_tcp_service(
+    mut config: Map<String, Value>,
+    service: &TcpService,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+) -> Result<Map<String, Value>, String> {
+    let mut exports = without_tcp_service(&config, service.id())?;
+    add_service_exports(&mut exports, home, providers, true, ExportScope {
+        target: service.target(),
+        service_scope: tcp_service::FEATURE,
+        protocol: tcp_service::PROTOCOL,
+        data: DataPolicy {
+            max_classification: crate::network::DataClassification::Internal,
+            allow_source_egress: true,
+            ..Default::default()
+        },
+    });
+    config.insert("network_exports".into(), json!(exports));
+    Ok(config)
 }
 
 fn without_http_service(
@@ -788,7 +851,7 @@ pub fn share_http_service(
         target: service.target(),
         service_scope: http_service::FEATURE,
         protocol: service.protocol(),
-        classification: crate::network::DataClassification::Internal,
+        data: DataPolicy { max_classification: crate::network::DataClassification::Internal, ..Default::default() },
     });
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
@@ -809,7 +872,7 @@ pub fn share_public_web(
         target: share.target(),
         service_scope: share.scope().service_scope(),
         protocol: share.page().protocol(),
-        classification: crate::network::DataClassification::Public,
+        data: DataPolicy::default(),
     });
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
@@ -819,7 +882,7 @@ struct ExportScope<'a> {
     target: &'a str,
     service_scope: &'a str,
     protocol: &'a str,
-    classification: crate::network::DataClassification,
+    data: DataPolicy,
 }
 
 fn add_service_exports(
@@ -846,7 +909,7 @@ fn add_service_exports(
             allowed_consumers: if paired_nodes { Default::default() } else { [home.clone()].into() },
             allowed_task_scopes: Default::default(),
             max_hops: 1,
-            data_policy: DataPolicy { max_classification: scope.classification, ..Default::default() },
+            data_policy: scope.data.clone(),
             expires_at: None,
             revoked: false,
         });

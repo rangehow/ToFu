@@ -49,36 +49,26 @@ fn create_and_check(sqlite: bool) {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let reported = Arc::clone(&calls);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let provider_phase = Arc::clone(&phase);
     let provider = MockHttpServer::start(move |mut socket| {
         let body = read_http_post_json(&mut socket);
         let last = body["messages"].as_array().unwrap().last().unwrap();
-        let content = last["content"].to_string();
-        let output =
-            if last["role"] == "tool" || content.contains("Resume the literal timer fixture") {
-                sse_text("Timer fixture finished.") + &sse_finish("stop")
-            } else {
-                let phase = if content.contains("disabled literal timer") {
-                    "disabled"
-                } else if content.contains("unsupported literal timer") {
-                    "unsupported"
-                } else {
-                    "valid"
-                };
-                let advertised = body["tools"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|tool| tool["function"]["name"] == "timer_create");
-                reported.lock().unwrap().push((phase, advertised));
-                let code = if phase == "unsupported" {
-                    "true;false"
-                } else {
-                    "true"
-                };
-                sse_tool_call("make-literal-timer", "timer_create", &json!({
+        let phase = provider_phase.load(Ordering::Acquire);
+        let output = if last["role"] == "tool" || phase == 3 {
+            sse_text("Timer fixture finished.") + &sse_finish("stop")
+        } else {
+            let advertised = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["function"]["name"] == "timer_create");
+            reported.lock().unwrap().push((phase, advertised));
+            let code = if phase == 1 { "true;false" } else { "true" };
+            sse_tool_call("make-literal-timer", "timer_create", &json!({
                 "condition_command":code,"continuation_message":"Resume the literal timer fixture",
             }).to_string()) + &sse_finish("tool_calls")
-            };
+        };
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &(output + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
@@ -107,15 +97,19 @@ fn create_and_check(sqlite: bool) {
             .unwrap()
     };
     let mut source = None;
-    for (phase, enabled, count) in [
+    for (index, (label, enabled, count)) in [
         ("disabled", false, 0),
         ("unsupported", true, 0),
         ("valid", true, 1),
-    ] {
-        let command = format!("create-literal-{phase}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        phase.store(index, Ordering::Release);
+        let command = format!("create-literal-{label}");
         let payload = json!({
             "conversation_id":conv,"user_id":OWNER_ID,"command_id":command,
-            "input_projection":{"content":format!("Create a {phase} literal timer")},
+            "input_projection":{"content":format!("Create a {label} literal timer")},
             "config":{"model":"gpt-4.1","schedulerEnabled":enabled},
             "dispatch_mode":"conversation_executor","dispatch_worker":true,"now":now_unix_ms(),
             "conversation_defaults":{"allowCreate":true,"title":"Timer fixture","settings":{}},
@@ -134,14 +128,14 @@ fn create_and_check(sqlite: bool) {
             let row = read_turn_record(&client, OWNER_ID, conv, turn_id).ok()?;
             (row["status"] == "completed").then_some(row)
         });
-        assert_eq!(read_timers().as_array().unwrap().len(), count, "{phase}");
-        if phase == "valid" {
+        assert_eq!(read_timers().as_array().unwrap().len(), count, "{label}");
+        if label == "valid" {
             source = Some(attempt.clone());
         }
     }
     let calls = calls.lock().unwrap();
-    for (phase, advertised) in [("disabled", false), ("unsupported", true), ("valid", true)] {
-        assert!(calls.contains(&(phase, advertised)), "{calls:?}");
+    for (index, advertised) in [(0, false), (1, true), (2, true)] {
+        assert!(calls.contains(&(index, advertised)), "{calls:?}");
     }
     drop(calls);
 
@@ -177,6 +171,7 @@ fn create_and_check(sqlite: bool) {
         .command("timer.create", late.as_object(), Some("late-timer"), None)
         .is_err());
 
+    phase.store(3, Ordering::Release);
     let response = app.request(
         "POST",
         &format!("/api/v4/timer/{timer_id}/check"),

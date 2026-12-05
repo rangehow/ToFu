@@ -123,16 +123,17 @@ impl AdmissionDraft {
         )
     }
 
-    /// Request an atomic, non-dispatched Attempt for a tool-free consultation.
+    /// Request an atomic, non-dispatched Attempt for a native project grant.
     /// The selected storage authority rechecks the live evidence before birth.
-    pub fn consultation_birth_payload(&self) -> Option<Value> {
+    pub fn native_birth_payload(&self) -> Option<Value> {
         let request = &self.assignment["request"];
-        if !tool_free_consultation_profile(&request["profile"])
+        if (!tool_free_consultation_profile(&request["profile"])
+            && tofu_contracts::project_file_grant::FileGrantLimits::from_request(request).is_none())
             || ["delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
             || ["attachments", "acceptance"].iter().any(|field| {
                 request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })
-            || tofu_contracts::project_dispatch::text_references(
+            || tofu_contracts::project_dispatch::dependency_references(
                 request, self.assignment["id"].as_str()?,
             ).is_none()
         {
@@ -540,7 +541,7 @@ mod tests {
             panic!("ready grant should return an admission draft");
         };
         assert_eq!(admission.command_id(), "project-dispatch:job");
-        assert_eq!(admission.consultation_birth_payload(), Some(json!({
+        assert_eq!(admission.native_birth_payload(), Some(json!({
             "user_id":4,"conversation_id":"worker","command_id":"project-dispatch:job",
             "dispatch_mode":"project_dispatch_birth_v1","expected_conversation_revision":12,
             "project_birth":{"project_path":PROJECT,"tenant":"tenant-1","assignment_id":"job","assignment_version":23}

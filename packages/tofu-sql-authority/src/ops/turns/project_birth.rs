@@ -4,10 +4,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::project_dispatch::{
     dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
-    DependencyScope, DispatchDocument, TextDependency, LINKED_REWORK_CONFIG,
-    TextDependencyGraph,
+    DependencyScope, DispatchDocument, ProjectDependency, LINKED_REWORK_CONFIG,
+    ProjectDependencyGraph,
 };
 use tofu_contracts::project_model_settlement::ModelSettlement;
+use tofu_contracts::project_file_grant::{FileGrantEffect, FileGrantLimits, MARKER as FILE_GRANT};
 
 use super::core::{now_ms, turn_identity};
 use crate::codec::load;
@@ -90,6 +91,58 @@ pub(in crate::ops) fn settle_model_request(
     Ok(json!({"ok":true}))
 }
 
+pub(in crate::ops) fn apply_file_grant_effect(
+    session: &Session<'_>, owner: i64, project: &str, key: &str, effect: &FileGrantEffect,
+) -> OpResult<Value> {
+    use super::read::{attempt_get, turn_get};
+    session.lock_key("turn_conversation", &format!("{owner}:{}", effect.conversation_id));
+    let job = super::super::worker_jobs::claimed_job(session, &effect.task_id, owner, &json!(effect.worker_claim))?;
+    if job["taskKind"] != "conversation-attempt" || job["payload"]["attemptId"] != effect.attempt_id
+        || (!effect.is_settlement() && job["cancelRequestedAtMs"].as_i64().is_some_and(|when| when > 0))
+    {
+        return fail("database_conflict", "Project file effect escaped its worker job");
+    }
+    let turn_args = json!({"user_id":owner,"conversation_id":effect.conversation_id,"turn_id":effect.turn_id,"include_projection":false});
+    let attempt_args = json!({"user_id":owner,"attempt_id":effect.attempt_id,"include_execution_config":true});
+    let turn = turn_get(session, turn_args.as_object().expect("Turn payload"))?;
+    let attempt = attempt_get(session, attempt_args.as_object().expect("Attempt payload"))?;
+    if !effect.matches_attempt(&attempt, &turn, owner as u64, project) {
+        return fail("database_conflict", "Project file effect escaped its live Attempt");
+    }
+    let Some(mut document) = assignment_document(session, key, &effect.assignment_id)? else {
+        return fail("database_conflict", "Project file effect assignment disappeared");
+    };
+    let row = document.record();
+    if !effect.is_settlement() {
+        let Some(coordinator) = row["request"]["coordinatorId"].as_str() else {
+            return fail("database_conflict", "Project file Coordinator is missing");
+        };
+        let Some(created) = row["grant"]["createdAt"].as_f64() else {
+            return fail("database_conflict", "Project file grant date is missing");
+        };
+        let binding = record(session, BINDINGS, key)?;
+        if !tofu_contracts::project_dispatch::coordination_binding_matches(
+            &binding["value"], binding["version"].as_u64().unwrap_or_default(), owner as u64, project,
+            coordinator, &row["grant"]["bindingRevision"],
+        ) {
+            return fail("database_conflict", "Project file coordination binding changed");
+        }
+        validate_live(session, owner, &effect.conversation_id, project, coordinator, &row["grant"],
+            &row["request"]["authorizationSource"], created, key)?;
+        check_dependencies(session, owner, row, key, true)?;
+    }
+    let update = match effect.apply(row, &attempt["config"], now_ms() as f64 / 1000.0,
+        |bytes| format!("{:x}", Sha256::digest(bytes))) {
+        Ok(update) => update,
+        Err(reason) => return fail("database_conflict", reason),
+    };
+    if row[update.field] != update.entries {
+        document.record_mut()[update.field] = update.entries;
+        put_assignment(session, key, &document)?;
+    }
+    Ok(json!({"ok":true,"receipt":update.receipt}))
+}
+
 pub(in crate::ops) fn verify_linked_rework(
     session: &Session<'_>,
     owner: i64,
@@ -114,7 +167,7 @@ fn check_dependencies(
     let Some(project) = request["projectPath"].as_str() else {
         return fail("database_conflict", "Missing project consultation dependency identity");
     };
-    let Some(mut graph) = TextDependencyGraph::new(row) else {
+    let Some(mut graph) = ProjectDependencyGraph::new(row) else {
         return fail("database_conflict", "Invalid project consultation prerequisites");
     };
     if graph.is_empty() {
@@ -126,7 +179,7 @@ fn check_dependencies(
         let Some(document) = assignment_document(session, project_key, &id)? else {
             continue;
         };
-        let mut node = TextDependency { assignment: document.into_record(), ..Default::default() };
+        let mut node = ProjectDependency { assignment: document.into_record(), ..Default::default() };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
             assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
@@ -148,7 +201,15 @@ fn check_dependencies(
                         "user_id":owner,"attempt_id":attempt_id,"include_execution_config":true,
                     });
                     let attempt = super::read::attempt_get(session, attempt.as_object().unwrap())?;
-                    if attempt["config"][CONSULTATION] == request_fingerprint(&assignment["request"]) {
+                    let files = assignment["request"]["profile"]["mode"] == "files";
+                    let marker = if files { FILE_GRANT } else { CONSULTATION };
+                    if attempt["config"][marker] == request_fingerprint(&assignment["request"]) {
+                        if let Some(task) = attempt["taskId"].as_str().filter(|_| files) {
+                            session.lock_key("integration.workspace", &format!("{owner}|{project}|{task}"));
+                            node.workspace = crate::ops::integration::owned_workspace(
+                                session, owner, project, task,
+                            )?;
+                        }
                         node.attempt = attempt;
                     }
                     let turn = json!({
@@ -234,6 +295,7 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     let grant = &row["grant"];
     let frozen = &row["request"];
     let source = &frozen["authorizationSource"];
+    let file_limits = FileGrantLimits::from_request(frozen).filter(|_| tenant.is_null());
     let budget = &frozen["budget"];
     let Some(coordinator) = frozen["coordinatorId"].as_str().filter(|id| !id.is_empty()) else {
         return fail("database_protocol_error", "Missing Coordinator conversation");
@@ -268,13 +330,13 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         || coordinator == recipient
         || source["conversationId"] != coordinator
         || !source.as_object().is_some_and(|source| source.len() == 3)
-        || !tool_free_consultation_profile(&frozen["profile"])
+        || (file_limits.is_none() && !tool_free_consultation_profile(&frozen["profile"]))
         || ["delegation", "coordinatorWake"].iter().any(|field| !frozen[*field].is_null())
         || ["attachments", "acceptance"]
             .iter()
             .any(|field| frozen.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)))
     {
-        return fail("database_conflict", "Project grant does not admit a new tool-free consultation");
+        return fail("database_conflict", "Project grant does not admit this native worker");
     }
     validate_live(session, owner, recipient.as_str(), project, coordinator, grant, source, created, &project_key)?;
     require_responsibility(session, &project_key, row, now_ms())?;
@@ -298,6 +360,12 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
             }
         },
     });
+    if let Some(limits) = file_limits {
+        let config = pair["config"].as_object_mut().expect("project Attempt config");
+        config.remove(CONSULTATION);
+        config.insert(FILE_GRANT.into(), json!(request_fingerprint(frozen)));
+        config.insert("executionLimits".into(), json!(limits));
+    }
     if !frozen["reworkOf"].is_null() {
         pair["config"][LINKED_REWORK_CONFIG] = Value::Bool(true);
     }
@@ -455,7 +523,7 @@ fn associated_grant(
         || admission["owner"] != owner
         || admission["tenant"] != *tenant
         || admission["recipientId"] != conversation
-        || !config[CONSULTATION].is_string()
+        || (!config[CONSULTATION].is_string() && !config[FILE_GRANT].is_string())
     {
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
@@ -476,7 +544,10 @@ fn associated_grant(
         || !tofu_contracts::project_dispatch::queue_grant_matches(&row["grant"], admission, cancel_only)
         || row["request"]["projectPath"] != project
         || row["request"]["recipientId"] != conversation
-        || config[CONSULTATION] != request_fingerprint(&row["request"])
+        || {
+            let marker = if row["request"]["profile"]["mode"] == "files" { FILE_GRANT } else { CONSULTATION };
+            config[marker] != request_fingerprint(&row["request"])
+        }
     {
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }

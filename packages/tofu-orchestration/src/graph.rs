@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use serde_json::{json, Map, Value};
 
 use crate::specs::{
-    py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH, SCHEMA_ID,
+    py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH,
 };
 
 // ── GraphNavigator ──────────────────────────────────────────────────────
@@ -524,216 +524,29 @@ pub fn expand_subflows(
     resolved_refs: &Map<String, Value>,
     depth: usize,
 ) -> Result<Value, String> {
-    if depth > MAX_SUBFLOW_DEPTH {
-        return Err(format!(
-            "subflow nesting exceeds MAX_SUBFLOW_DEPTH ({MAX_SUBFLOW_DEPTH})"
-        ));
-    }
-    let nodes = definition
-        .as_object()
-        .and_then(|o| o.get("nodes"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let edges = definition
-        .as_object()
-        .and_then(|o| o.get("edges"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    use tofu_contracts::orchestration_subflow::{self, SubflowExpansionError};
 
-    let has_inline = nodes.iter().any(|node| {
-        node.as_object().is_some_and(|o| {
-            o.get("type").and_then(Value::as_str) == Some("subflow")
-                && resolve_node_runtime_param(node, "scope").as_str() == Some("inline")
-        })
-    });
-    if !has_inline {
-        return Ok(definition.clone());
-    }
-
-    let mut out_nodes: Vec<Value> = Vec::new();
-    let mut out_edges: Vec<Value> = edges.into_iter().filter(Value::is_object).collect();
-
-    for node in nodes {
-        let is_subflow = node
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(Value::as_str)
-            == Some("subflow");
-        if !is_subflow {
-            out_nodes.push(node);
-            continue;
+    orchestration_subflow::expand_subflows(definition, resolved_refs, depth, &|result| {
+        layout_definition_in_place(result, 230, 150, 40, 30);
+    })
+    .map_err(|error| match error {
+        SubflowExpansionError::Depth => {
+            format!("subflow nesting exceeds MAX_SUBFLOW_DEPTH ({MAX_SUBFLOW_DEPTH})")
         }
-        if resolve_node_runtime_param(&node, "scope").as_str() == Some("isolated") {
-            out_nodes.push(node);
-            continue;
+        SubflowExpansionError::InvalidReference { node, reference } => format!(
+            "subflow {} ref {} did not resolve to a definition",
+            py_repr(&node),
+            py_repr(&reference),
+        ),
+        SubflowExpansionError::UnresolvedReference { node, reference } => format!(
+            "subflow {} has a ref {} but no resolver was supplied to expand it",
+            py_repr(&node),
+            py_repr(&reference),
+        ),
+        SubflowExpansionError::InconsistentBranchEdges => {
+            "subflow expansion could not preserve ordered branch edges".to_owned()
         }
-        let subflow_id_val = node.get("id").cloned().unwrap_or(Value::Null);
-        let subflow_id = subflow_id_val.as_str().unwrap_or("").to_string();
-        let params = node
-            .get("params")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let child_raw = match params.get("definition") {
-            Some(c) if !c.is_null() => c.clone(),
-            _ => {
-                let ref_val = params.get("ref").cloned().unwrap_or(Value::Null);
-                let ref_str = ref_val.as_str().filter(|s| !s.is_empty());
-                match ref_str.and_then(|r| resolved_refs.get(r)) {
-                    Some(resolved) if resolved.is_object() => resolved.clone(),
-                    Some(_) => {
-                        return Err(format!(
-                            "subflow {} ref {} did not resolve to a definition",
-                            py_repr(&subflow_id_val),
-                            py_repr(&ref_val),
-                        ));
-                    }
-                    None => {
-                        return Err(format!(
-                            "subflow {} has a ref {} but no resolver was supplied to expand it",
-                            py_repr(&subflow_id_val),
-                            py_repr(&ref_val),
-                        ));
-                    }
-                }
-            }
-        };
-
-        let child = expand_subflows(&child_raw, resolved_refs, depth + 1)?;
-        let child_nodes: Vec<Value> = child
-            .get("nodes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(Value::is_object)
-            .collect();
-        let child_edges: Vec<Value> = child
-            .get("edges")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(Value::is_object)
-            .collect();
-
-        let prefix = format!("{subflow_id}/");
-        let prefixed = |cid: &str| format!("{prefix}{cid}");
-
-        let child_starts: HashSet<String> = child_nodes
-            .iter()
-            .filter(|c| c.get("kind").and_then(Value::as_str) == Some("start"))
-            .filter_map(|c| c.get("id").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-        let child_stops: HashSet<String> = child_nodes
-            .iter()
-            .filter(|c| c.get("kind").and_then(Value::as_str) == Some("stop"))
-            .filter_map(|c| c.get("id").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-
-        let mut entries: Vec<String> = child_edges
-            .iter()
-            .filter(|e| {
-                e.get("from")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| child_starts.contains(s))
-            })
-            .filter_map(|e| e.get("to").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-        let exits: Vec<String> = child_edges
-            .iter()
-            .filter(|e| {
-                e.get("to")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| child_stops.contains(s))
-            })
-            .filter_map(|e| e.get("from").and_then(Value::as_str))
-            .map(ToString::to_string)
-            .collect();
-
-        // A start-to-stop child has no interior node. Retain its start as a
-        // barrier so the surrounding graph can splice through the child.
-        if child_nodes.len() == 2
-            && child_edges.len() == 1
-            && entries.first().is_some_and(|id| child_stops.contains(id))
-            && exits.first().is_some_and(|id| child_starts.contains(id))
-        {
-            let passthrough = &exits[0];
-            out_nodes.push(json!({"id": prefixed(passthrough), "type": "control", "kind": "barrier"}));
-            entries[0] = passthrough.clone();
-        }
-
-        for child_node in &child_nodes {
-            let cid = child_node.get("id").and_then(Value::as_str).unwrap_or("");
-            if child_starts.contains(cid) || child_stops.contains(cid) {
-                continue;
-            }
-            let mut spliced = child_node.clone();
-            if let Some(so) = spliced.as_object_mut() {
-                so.insert("id".into(), json!(prefixed(cid)));
-            }
-            out_nodes.push(spliced);
-        }
-
-        for child_edge in &child_edges {
-            let source = child_edge.get("from").and_then(Value::as_str).unwrap_or("");
-            let target = child_edge.get("to").and_then(Value::as_str).unwrap_or("");
-            if child_starts.contains(source)
-                || child_stops.contains(target)
-                || child_stops.contains(source)
-                || child_starts.contains(target)
-            {
-                continue;
-            }
-            out_edges.push(json!({
-                "from": prefixed(source),
-                "to": prefixed(target),
-            }));
-        }
-
-        let mut rewired: Vec<Value> = Vec::new();
-        for edge in out_edges {
-            let from_s = edge.get("from").and_then(Value::as_str);
-            let to_s = edge.get("to").and_then(Value::as_str);
-            if to_s == Some(subflow_id.as_str()) {
-                for entry in &entries {
-                    rewired.push(json!({
-                        "from": edge.get("from").cloned().unwrap_or(Value::Null),
-                        "to": prefixed(entry),
-                    }));
-                }
-            } else if from_s == Some(subflow_id.as_str()) {
-                for exit_id in &exits {
-                    rewired.push(json!({
-                        "from": prefixed(exit_id),
-                        "to": edge.get("to").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-            } else {
-                rewired.push(edge);
-            }
-        }
-        out_edges = rewired;
-    }
-
-    let schema = definition
-        .get("schema")
-        .cloned()
-        .unwrap_or_else(|| json!(SCHEMA_ID));
-    let name = definition.get("name").cloned().unwrap_or_else(|| json!(""));
-    let mut result = json!({
-        "schema": schema,
-        "name": name,
-        "nodes": out_nodes,
-        "edges": out_edges,
-    });
-    layout_definition_in_place(&mut result, 230, 150, 40, 30);
-    Ok(result)
+    })
 }
 
 // ── Dry-run plan compiler (plan.py) ─────────────────────────────────────

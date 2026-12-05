@@ -276,6 +276,12 @@ pub(super) fn ordinary_config(
         ordinary.insert("modelRef".into(), Value::Object(reference));
     }
     ordinary.insert("chatMode".into(), json!("chat"));
+    ordinary.insert(
+        tofu_contracts::working_facts_records::ATTEMPT_SCOPE.into(),
+        tofu_contracts::working_facts_records::capture_attempt_scope(
+            owner as u64, principal.tenant_id.as_deref(), conversation_id,
+        ),
+    );
     let identity = match capture_execution_identity(
         identity_contract(),
         &ordinary,

@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { renderResourceCatalog, resourceChatPrompt } from './resource_catalog';
+import { prefillWorkUnitComposer } from '../../conversation/ui/work-unit/composer';
 import { setLanguage, t } from '../../i18n';
 import en from '../../i18n/generated/en.generated.json';
 import type { DevicesStore } from './live';
@@ -326,6 +327,15 @@ it('opens discovery requests and existing workspace bindings in the same catalog
   expect(selection.registration).toEqual({ kind: 'workspace', node: 'gpu-01' });
   expect(resourceChatPrompt(selection)).toContain('new-directory');
   expect(resourceChatPrompt(selection)).not.toContain('New Reports');
+  const composer = document.createElement('textarea');
+  composer.id = 'userInput';
+  composer.value = 'Existing draft';
+  document.body.append(composer);
+  const prompt = resourceChatPrompt(selection);
+  prefillWorkUnitComposer(document, prompt, vi.fn());
+  prefillWorkUnitComposer(document, prompt, vi.fn());
+  expect(composer.value).toBe(`Existing draft\n\n${prompt}`);
+  composer.remove();
 
   const unreviewed = find('tofu://service/new-service');
   expect(unreviewed.querySelector('summary')?.textContent).toContain(t('devicesPage.fabric.discovered'));

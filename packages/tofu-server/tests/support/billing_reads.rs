@@ -1,4 +1,4 @@
-//! Payment and redemption reads through the public HTTP and durable authorities.
+//! Billing account reads through public HTTP and the durable authorities.
 
 use super::knowledge_batch_upload::json_response;
 use super::*;
@@ -96,6 +96,17 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
         );
         assert_eq!(row["owner_user_id"], owner);
     }
+    for (account, amount) in [(ACCOUNT, 12_000), (OTHER, 34_000)] {
+        let ledger_id = format!("{account}-deposit");
+        command(
+            "billing.wallet.apply",
+            json!({
+                "user_id":account,"kind":"topup","amount_micro":amount,"ref_type":"deposit",
+                "ref_id":ledger_id,"ledger_id":ledger_id,
+            }),
+            &ledger_id,
+        );
+    }
     for (id, token, account, scope) in [
         ("billing-self", SELF_TOKEN, ACCOUNT, "conversations"),
         ("billing-admin", ADMIN_TOKEN, ACCOUNT, "admin"),
@@ -152,6 +163,30 @@ fn verify(root: PathBuf, connection: Value) {
             .env("TOFUDB_OWNER_ID", OWNER.to_string());
     });
     let get = |path, token| request_with_token(server.address, "GET", path, Some(token));
+    let wallet = get("/api/v4/billing/wallet", SELF_TOKEN);
+    let ledger = get("/api/v4/billing/ledger?kinds=topup", SELF_TOKEN);
+    assert!(
+        wallet.starts_with("HTTP/1.1 200 ") && ledger.starts_with("HTTP/1.1 200 "),
+        "wallet: {wallet}\nledger: {ledger}"
+    );
+    let wallet = json_response(&wallet, 200);
+    assert_eq!(wallet["data"]["user_id"], ACCOUNT);
+    assert_eq!(wallet["data"]["balance_micro"], 12_000);
+    let ledger = json_response(&ledger, 200);
+    assert_eq!(ledger["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(ledger["data"]["entries"][0]["id"], format!("{ACCOUNT}-deposit"));
+    assert_eq!(ledger["data"]["entries"][0]["amount_micro"], 12_000);
+    for route in ["/api/v4/billing/wallet", "/api/v4/billing/ledger"] {
+        let foreign = format!("{route}?user_id={OTHER}");
+        json_response(&get(&foreign, SELF_TOKEN), 403);
+        let own = json_response(&get(&foreign, ADMIN_TOKEN), 200);
+        let amount = if route.ends_with("wallet") {
+            &own["data"]["balance_micro"]
+        } else {
+            &own["data"]["entries"][0]["amount_micro"]
+        };
+        assert_eq!(*amount, 34_000, "{route} {own}");
+    }
     let first = json_response(
         &get(
             "/api/v4/billing/payments?status=pending&limit=1",

@@ -1,4 +1,4 @@
-//! Provider wire projection: tool preflight, the three protocol emitters and
+//! Provider wire projection: tool preflight, protocol emitters and
 //! sealing (`lib/llm/_sse_core.py::prepare_request`, `lib/tools/gateway.py`
 //! `sanitize_wire_tools`, `lib/llm/{openai,anthropic,responses}_outbound`).
 //!
@@ -125,7 +125,20 @@ fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
 
 // ── Anthropic Messages ─────────────────────────────────────────────────────
 
-fn anthropic_content_blocks(content: Option<&Value>) -> Result<Vec<Value>> {
+fn owned_image_url(image_url: Option<&Value>) -> Result<&str> {
+    image_url.and_then(|image| image["url"].as_str())
+        .ok_or_else(|| Error::Unsupported("verified image payload is missing".into()))
+}
+
+fn inline_image_data(image_url: Option<&Value>) -> Result<(&str, &str)> {
+    owned_image_url(image_url)?
+        .strip_prefix("data:")
+        .and_then(|data| data.split_once(";base64,"))
+        .filter(|(mime, data)| mime.starts_with("image/") && !data.is_empty())
+        .ok_or_else(|| Error::Unsupported("verified image payload is malformed".into()))
+}
+
+fn anthropic_content_blocks(content: Option<&Value>, owned_images: bool) -> Result<Vec<Value>> {
     match content {
         Some(Value::String(text)) => Ok(if py_blank(text) {
             Vec::new()
@@ -142,6 +155,17 @@ fn anthropic_content_blocks(content: Option<&Value>) -> Result<Vec<Value>> {
                     Some("text") => {
                         let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                         let mut converted = json!({"type": "text", "text": text});
+                        if truthy(block.get("cache_control")) {
+                            converted["cache_control"] = block["cache_control"].clone();
+                        }
+                        out.push(converted);
+                    }
+                    Some("image_url") if owned_images => {
+                        let (mime, data) = inline_image_data(block.get("image_url"))?;
+                        let mut converted = json!({
+                            "type":"image",
+                            "source":{"type":"base64","media_type":mime,"data":data},
+                        });
                         if truthy(block.get("cache_control")) {
                             converted["cache_control"] = block["cache_control"].clone();
                         }
@@ -235,7 +259,7 @@ fn object_arguments(arguments: Option<&Value>) -> Result<Value> {
     }
 }
 
-fn to_anthropic(body: &Msg) -> Result<Msg> {
+fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     for key in [
         "tool_choice",
@@ -321,8 +345,8 @@ fn to_anthropic(body: &Msg) -> Result<Msg> {
         match role {
             "system" | "developer" => {
                 let blocks = match content {
-                    Some(value) if truthy(Some(value)) => anthropic_content_blocks(Some(value))?,
-                    _ => anthropic_content_blocks(Some(&json!("")))?,
+                    Some(value) if truthy(Some(value)) => anthropic_content_blocks(Some(value), false)?,
+                    _ => anthropic_content_blocks(Some(&json!("")), false)?,
                 };
                 system.extend(blocks);
             }
@@ -331,7 +355,7 @@ fn to_anthropic(body: &Msg) -> Result<Msg> {
                 let tool_content = match content {
                     Some(Value::String(text)) => json!(text),
                     other => {
-                        let mut blocks = anthropic_content_blocks(other)?;
+                        let mut blocks = anthropic_content_blocks(other, false)?;
                         if blocks.is_empty() {
                             json!("")
                         } else {
@@ -361,7 +385,7 @@ fn to_anthropic(body: &Msg) -> Result<Msg> {
                     Some(value) if truthy(Some(value)) => value.clone(),
                     _ => json!(""),
                 };
-                let mut blocks = anthropic_content_blocks(Some(&text))?;
+                let mut blocks = anthropic_content_blocks(Some(&text), false)?;
                 if let Some(Value::Array(calls)) = message.get("tool_calls") {
                     for call in calls {
                         let function = call.get("function").cloned().unwrap_or(json!({}));
@@ -388,7 +412,7 @@ fn to_anthropic(body: &Msg) -> Result<Msg> {
                     Some(value) if truthy(Some(value)) => value.clone(),
                     _ => json!(""),
                 };
-                let mut blocks = anthropic_content_blocks(Some(&text))?;
+                let mut blocks = anthropic_content_blocks(Some(&text), owned_images)?;
                 if blocks.is_empty() {
                     blocks.push(json!({"type": "text", "text": "[empty message]"}));
                 }
@@ -461,7 +485,7 @@ fn responses_effort(body: &Msg, route: &RouteSpec<'_>) -> Result<Option<String>>
     Ok(effort)
 }
 
-fn to_responses(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
+fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     // Without a selected route, the GPT-5.6 family opens stateful legacy
@@ -594,6 +618,9 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
                             "type": part_type,
                             "text": block.get("text").cloned().unwrap_or(json!("")),
                         })),
+                        Some("image_url") if role == "user" && owned_images => {
+                            parts.push(json!({"type":"input_image","image_url":owned_image_url(block.get("image_url"))?}));
+                        }
                         Some("image_url") if role == "user" => return unsupported("image input"),
                         _ => {}
                     }
@@ -680,7 +707,7 @@ fn gemini_text_from_content(content: Option<&Value>) -> String {
     }
 }
 
-fn to_gemini(body: &Msg) -> Result<Msg> {
+fn to_gemini(body: &Msg, owned_images: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     let mut out = Msg::new();
     let mut system_parts: Vec<Value> = Vec::new();
@@ -698,14 +725,28 @@ fn to_gemini(body: &Msg) -> Result<Msg> {
                 }
             }
             "user" => {
-                let text = if text.is_empty() {
-                    "[empty message]".to_owned()
-                } else {
-                    text
-                };
+                let mut parts = Vec::new();
+                if owned_images {
+                    if let Some(Value::Array(blocks)) = message.get("content") {
+                        for block in blocks {
+                            match block["type"].as_str() {
+                                Some("text") => parts.push(json!({"text":block["text"]})),
+                                Some("image_url") => {
+                                    let (mime, data) = inline_image_data(block.get("image_url"))?;
+                                    parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    let text = if text.is_empty() { "[empty message]".to_owned() } else { text };
+                    parts.push(json!({"text":text}));
+                }
                 contents.push(json!({
                     "role": "user",
-                    "parts": [{"text": text}],
+                    "parts": parts,
                 }));
             }
             "assistant" => {
@@ -950,7 +991,20 @@ impl Protocol {
 /// `prepare_request` for an api-key route without OAuth: the final tool
 /// projection (tool-name budget, preflight), cache breakpoints, protocol
 /// translation, declared gateway shape and headers, then sealing.
-pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Result<SealedRequest> {
+pub fn prepare(body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Result<SealedRequest> {
+    prepare_scoped(body, protocol, route, false)
+}
+
+/// The resident supplies only image payloads it resolved under the current owner.
+pub(crate) fn prepare_with_owned_images(
+    body: Msg, protocol: Protocol, route: &RouteSpec<'_>,
+) -> Result<SealedRequest> {
+    prepare_scoped(body, protocol, route, true)
+}
+
+fn prepare_scoped(
+    mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>, owned_images: bool,
+) -> Result<SealedRequest> {
     crate::route::check_profile(route.inference_profile)?;
     let model = body
         .get("model")
@@ -1006,7 +1060,7 @@ pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Resu
             } else {
                 format!("{base}/v1/messages")
             };
-            let mut payload = to_anthropic(&body)?;
+            let mut payload = to_anthropic(&body, owned_images)?;
             apply_gateway_anthropic_shape(&mut payload, route);
             let mut headers = vec![
                 ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -1038,7 +1092,7 @@ pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Resu
             ];
             headers.extend(extra);
             (
-                to_responses(&body, route)?,
+                to_responses(&body, route, owned_images)?,
                 format!("{base}/responses"),
                 headers,
             )
@@ -1050,7 +1104,7 @@ pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Resu
                 headers.push(("x-goog-api-key".to_owned(), api_key.to_owned()));
             }
             headers.extend(extra);
-            (to_gemini(&body)?, url, headers)
+            (to_gemini(&body, owned_images)?, url, headers)
         }
     };
     merge_affinity_headers(

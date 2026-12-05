@@ -1,0 +1,114 @@
+//! Publish a live Coordinator's text report and attention head in one SQL transaction.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::coordinator_report::{self, Publication, ReportScope};
+use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE;
+
+use crate::error::{fail, OpResult};
+use crate::ops::project_dispatch::{record_get, record_put};
+use crate::payload::Payload;
+use crate::session::Session;
+
+const DENIED: &str = "Report publication requires the current bound Coordinator attempt";
+
+fn digest(input: &str) -> String {
+    format!("{:x}", Sha256::digest(input.as_bytes()))
+}
+
+fn locked_record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
+    session.lock_key("record", &format!("{namespace}:{key}"));
+    record_get(session, namespace, key)
+}
+
+pub(crate) fn require_scope(session: &Session<'_>, scope: &ReportScope) -> OpResult<()> {
+    let Ok(owner) = i64::try_from(scope.owner) else {
+        return fail("database_protocol_error", "Invalid Coordinator owner");
+    };
+    let Some(row) = session.fetch_one_for_update(
+        "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
+        &crate::params![&scope.coordinator_id, owner],
+    )?
+    else {
+        return fail("database_conflict", DENIED);
+    };
+    if !scope.matches_conversation_settings(&crate::codec::load(row.get("settings_json"))?) {
+        return fail("database_conflict", DENIED);
+    }
+    let binding_key = format!("{owner}:{}", digest(&scope.project_path));
+    let binding = locked_record(session, COORDINATION_BINDING_NAMESPACE, &binding_key)?;
+    if !scope.matches_binding(&binding["value"], binding["version"].as_u64().unwrap_or(0)) {
+        return fail("database_conflict", DENIED);
+    }
+    Ok(())
+}
+
+pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let report: Publication = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| crate::error::StorageError::protocol("Invalid Coordinator report publication"))?;
+    if !report.valid() {
+        return fail("database_protocol_error", "Invalid Coordinator report publication");
+    }
+    let scope = &report.scope;
+    let Ok(owner) = i64::try_from(scope.owner) else {
+        return fail("database_protocol_error", "Invalid Coordinator owner");
+    };
+    let conversation = &scope.coordinator_id;
+    super::require_owner_publication_claim(
+        session,
+        &report.attempt_id,
+        &report.task_id,
+        owner,
+        &json!(report.worker_claim),
+    )?;
+    if !super::current_main_attempt(session, owner, conversation, &report.turn_id, &report.attempt_id, &report.task_id)?
+        .is_some_and(|(config, _, mode)| mode == "conversation_executor" && report.authorized_attempt(&config))
+    {
+        return fail("database_conflict", DENIED);
+    }
+    require_scope(session, scope)?;
+    let namespace = coordinator_report::head_namespace();
+    let key = coordinator_report::head_key(scope.owner, &scope.project_path, digest);
+    let head = locked_record(session, namespace, &key)?;
+    let report_turn = report.report_turn_id(digest);
+    let existing = super::read::turn_get(
+        session,
+        json!({
+            "conversation_id":conversation, "user_id":owner, "turn_id":report_turn,
+        })
+        .as_object()
+        .expect("Turn read payload"),
+    )?;
+    let appended = existing.is_null();
+    let turn = if appended {
+        super::append_settled_with_change(
+            session,
+            json!({
+                "conversation_id":conversation, "user_id":owner, "turn_id":report_turn,
+                "command_id":report_turn, "actor":"assistant", "kind":report.report_kind(),
+                "projection":report.projection(),
+            })
+            .as_object()
+            .expect("Turn append payload"),
+        )?["turn"]
+            .clone()
+    } else {
+        existing
+    };
+    let Some(pointer) = report.pointer(&turn, &report_turn) else {
+        return fail("database_conflict", "Report idempotency key conflicts with its original message");
+    };
+    let change = report
+        .advance_head(&head["value"], &pointer)
+        .map_err(|message| crate::error::StorageError::new("database_integrity", message))?;
+    if appended {
+        let Some(value) = change else {
+            return fail("database_integrity", coordinator_report::INVALID_HEAD);
+        };
+        let version = head["version"].as_i64().unwrap_or(0);
+        record_put(session, namespace, &key, version, &value)?;
+    } else if change.is_some() {
+        return fail("database_integrity", coordinator_report::INVALID_HEAD);
+    }
+    Ok(report.receipt(&report_turn))
+}

@@ -5020,6 +5020,12 @@
       "receiptRequired": true
     },
     {
+      "name": "project.coordinator.report.publish",
+      "kind": "command",
+      "table": "storage_records",
+      "receiptRequired": true
+    },
+    {
       "name": "project.dispatch.commit",
       "kind": "command",
       "table": "storage_records",

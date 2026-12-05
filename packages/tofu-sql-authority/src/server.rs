@@ -445,6 +445,9 @@ impl Server {
                 if self.backend.backend_name() == "sqlite" {
                     health["ownerScopedProjectIntegration"] = json!(1);
                     health["ownerScopedAssignmentPublication"] = json!(1);
+                    if !self.read_only_preview {
+                        health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
+                    }
                     health["ownerScopedTurnEvents"] = json!(1);
                     health["ownerScopedConversationAttemptBounds"] = json!(1);
                     health["ownerScopedConversationAttemptEvents"] = json!(1);

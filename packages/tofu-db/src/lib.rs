@@ -55,6 +55,7 @@ mod compaction_archive;
 pub mod control;
 pub mod control_ops;
 mod conversation_header;
+mod coordinator_report_publication;
 mod credential;
 pub mod daemon;
 mod desktop_pairing;

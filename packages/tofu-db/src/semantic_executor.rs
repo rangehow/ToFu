@@ -8213,6 +8213,35 @@ fn compile_timer(
     })
 }
 
+fn compile_coordinator_report(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    let payload = payload_object(&admitted.request.payload)?;
+    let report: tofu_contracts::coordinator_report::Publication =
+        serde_json::from_value(Value::Object(payload.clone()))
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    if !report.valid() {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    if report.scope.owner != admitted.request.owner_id {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
+    Ok(TransactionIr {
+        tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+        owner_user_id: report.scope.owner,
+        operation: admitted.operation.name.to_owned(),
+        operation_kind: admitted.operation.kind,
+        steps: vec![TransactionIrStep::CoordinatorReport {
+            report,
+            updated_at_ms: now_unix_ms.max(1),
+            slot: 0,
+        }],
+        result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+        command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+    })
+}
+
 fn compile_project_brain(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -12583,6 +12612,8 @@ fn compile_admitted_transaction(
         compile_model_routing(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("provider.") {
         compile_provider(admitted, now_unix_ms)?
+    } else if admitted.operation.name == tofu_contracts::coordinator_report::PUBLISH_OPERATION {
+        compile_coordinator_report(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("project.dispatch.") {
         project_dispatch::compile(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("record.") {

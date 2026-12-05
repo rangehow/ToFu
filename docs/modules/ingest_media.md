@@ -142,7 +142,12 @@ polling reports completion. The same transcript is available after restarting
 the API process. With `force`, a model or validation failure leaves the
 existing saved script available. A restart of the API process
 can interrupt work before publication. Paid models and new audio production
-still require their execution and charging owners.
+still require their execution and charging owners. The public abort route
+resolves the original task ID within the caller's owner and tenant. Before
+publication begins, it waits for the local provider transport to close and
+for the worker to record `aborted`. A repeated stop returns that confirmation.
+A stop during or after publication reports a conflict and preserves the saved
+script.
 
 **Podcast tab reads.** Status compiles the authenticated owner's available
 speech routes from the model-routing catalog. Saved podcasts use the exact

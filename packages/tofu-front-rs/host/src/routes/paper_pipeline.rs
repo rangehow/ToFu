@@ -59,7 +59,7 @@ pub(crate) struct PaperTaskRecord {
     pub(crate) owner_user_id: i64,
     tenant: String,
     report_language: Option<String>,
-    report_stop: Option<PaperReportStopSignal>,
+    stop_signal: Option<PaperTaskStopSignal>,
     podcast_scope: Option<podcast::Scope>,
     pub(crate) paper_hash: String,
     pub(crate) status: String,
@@ -73,12 +73,12 @@ pub(crate) struct PaperTaskRecord {
 }
 
 #[derive(Clone, Debug)]
-struct PaperReportStopSignal {
+struct PaperTaskStopSignal {
     requested: tokio::sync::watch::Sender<bool>,
     exited: tokio::sync::watch::Receiver<bool>,
 }
 
-pub(crate) enum PaperReportStop {
+pub(crate) enum PaperTaskStop {
     Confirmed,
     NotFound,
     Terminal,
@@ -220,36 +220,52 @@ fn insert_paper_task(guard: &mut HashMap<String, PaperTaskRecord>, rec: PaperTas
     guard.insert(rec.task_id.clone(), rec);
 }
 
-pub(crate) async fn stop_paper_report(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancellablePaperKind {
+    Report,
+    Podcast,
+}
+
+impl CancellablePaperKind {
+    fn matches(self, task: &PaperTaskRecord) -> bool {
+        match self {
+            Self::Report => task.kind == "report",
+            Self::Podcast => task.kind == "podcast" && task.podcast_scope.is_some(),
+        }
+    }
+}
+
+pub(crate) async fn stop_paper_task(
     owner_id: i64,
     tenant: &str,
     task_id: &str,
-) -> PaperReportStop {
+    kind: CancellablePaperKind,
+) -> PaperTaskStop {
     let mut exited = {
         let tasks = task_registry()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let Some(task) = tasks
             .get(task_id)
-            .filter(|task| task.kind == "report" && task.is_owned_by(owner_id, tenant))
+            .filter(|task| kind.matches(task) && task.is_owned_by(owner_id, tenant))
         else {
-            return PaperReportStop::NotFound;
+            return PaperTaskStop::NotFound;
         };
         if task.status == "aborted" {
-            return PaperReportStop::Confirmed;
+            return PaperTaskStop::Confirmed;
         }
-        if !task.is_live() {
-            return PaperReportStop::Terminal;
+        if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing") {
+            return PaperTaskStop::Terminal;
         }
-        let Some(signal) = &task.report_stop else {
-            return PaperReportStop::Unavailable;
+        let Some(signal) = &task.stop_signal else {
+            return PaperTaskStop::Unavailable;
         };
         signal.requested.send_replace(true);
         signal.exited.clone()
     };
 
     if exited.wait_for(|exited| *exited).await.is_err() {
-        return PaperReportStop::Unavailable;
+        return PaperTaskStop::Unavailable;
     }
     let tasks = task_registry()
         .lock()
@@ -258,9 +274,9 @@ pub(crate) async fn stop_paper_report(
         .get(task_id)
         .is_some_and(|task| task.aborted && task.status == "aborted")
     {
-        PaperReportStop::Confirmed
+        PaperTaskStop::Confirmed
     } else {
-        PaperReportStop::Unavailable
+        PaperTaskStop::Unavailable
     }
 }
 
@@ -273,7 +289,7 @@ fn finish_paper_task(task_id: &str, outcome: Result<Option<Value>, String>) -> O
         return None;
     }
     let stop_requested = task
-        .report_stop
+        .stop_signal
         .as_ref()
         .is_some_and(|signal| *signal.requested.borrow());
     let outcome = if stop_requested {
@@ -818,18 +834,31 @@ async fn run_paper_llm_text(
         Some(4096),
         None,
     );
+    let content = request_paper_chat_text(&target, url, hdrs, req_body, stop, 120, 8 * 1024 * 1024).await?;
+    Ok(content.map(|text| (text, target.model_id)))
+}
+
+async fn request_paper_chat_text(
+    target: &crate::routes::http_client::ResolvedProviderTarget,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    timeout_seconds: u64,
+    response_limit: usize,
+) -> Result<Option<String>, String> {
     let response = match stop {
         Some(signal) => {
-            post_bytes_until_stopped(&url, &hdrs, req_body, 120, 8 * 1024 * 1024, signal).await
+            post_bytes_until_stopped(&url, &headers, body, timeout_seconds, response_limit, signal).await
         }
         None => request_bytes(
             "POST",
             &url,
-            &hdrs,
-            Some(req_body),
-            120,
+            &headers,
+            Some(body),
+            timeout_seconds,
             false,
-            8 * 1024 * 1024,
+            response_limit,
         )
         .await
         .map(Some),
@@ -843,7 +872,7 @@ async fn run_paper_llm_text(
     }
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
     let (content, _, _) = extract_completion_parts(&target.protocol, &parsed, &target.model_id);
-    Ok(Some((content, target.model_id)))
+    Ok(Some(content))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -869,7 +898,7 @@ fn spawn_paper_background_task(
         let (requested, cancellation) = tokio::sync::watch::channel(false);
         let (finished, exited) = tokio::sync::watch::channel(false);
         (
-            Some(PaperReportStopSignal { requested, exited }),
+            Some(PaperTaskStopSignal { requested, exited }),
             Some(cancellation),
             Some(finished),
         )
@@ -885,7 +914,7 @@ fn spawn_paper_background_task(
             .as_str()
             .filter(|_| kind == "report")
             .map(str::to_owned),
-        report_stop: stop.clone(),
+        stop_signal: stop.clone(),
         podcast_scope: None,
         paper_hash: paper_hash.clone(),
         status: "running".to_owned(),

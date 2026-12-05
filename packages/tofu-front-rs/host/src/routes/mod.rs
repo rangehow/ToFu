@@ -1170,9 +1170,12 @@ impl NativeRoutes {
     ) -> Option<Response<BoxBody>> {
         // Durable roles expose the orchestration ID. Ephemeral role aliases
         // retain the same owner-only scope as their orchestration entry.
-        if orchestrations_ext::hides_text_role_task_alias(
-            path, principal.is_some_and(|auth| auth.tenant_id.is_some()),
-        ) {
+        let tenant_labeled = principal.is_some_and(|auth| auth.tenant_id.is_some());
+        if orchestrations_ext::task_alias_id(path).is_some_and(|task| {
+            orchestrations_ext::hides_text_role_task_alias(&task, tenant_labeled)
+                || (tenant_labeled && self.route_store().bound_sqlite_owner().is_some()
+                    && tofu_contracts::headless_client_sqlite::is_task_id(&task))
+        }) {
             return Some(v4_not_found(method, "Task not found", path, request_id));
         }
         if let Some(response) = pages::handle(self, method, path, headers, request_id).await {

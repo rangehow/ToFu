@@ -499,6 +499,7 @@ pub struct ControlFlowRun {
     pub inspection: Value,
     pub result: Value,
     pub events: [Value; 2],
+    pub branch_events: Vec<Value>,
 }
 
 struct LinearFlow {
@@ -508,7 +509,7 @@ struct LinearFlow {
     context: String,
     start_event: Value,
     role_nodes: Vec<Value>,
-    has_branches: bool,
+    branch_events: Vec<Value>,
     human_gate: Option<String>,
 }
 
@@ -547,7 +548,7 @@ fn prepare_linear_flow(
     let mut node_id = start_id.as_str();
     let mut visited = 0;
     let mut role_nodes = Vec::new();
-    let mut has_branches = false;
+    let mut branch_events = Vec::new();
     let mut human_gate = None;
     loop {
         let step = walk_step(
@@ -565,11 +566,14 @@ fn prepare_linear_flow(
         match (step["type"].as_str(), step["kind"].as_str(), successors) {
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
-            (Some("control"), Some("stop"), 0) if has_branches || visited == graph.nodes.len() => break,
+            (Some("control"), Some("stop"), 0) if !branch_events.is_empty() || visited == graph.nodes.len() => break,
             (Some("control"), Some("branch"), count) if admit_branch && count > 0
                 && (count == 1 || classifier.is_null() || classifier == "") =>
             {
-                has_branches = true;
+                branch_events.push(json!({
+                    "type":"branch_pick","node_id":node_id,"chosen":step["next"],
+                    "options":count,"how":"first-edge",
+                }));
             }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
@@ -593,7 +597,7 @@ fn prepare_linear_flow(
         context: start["context"].as_str().unwrap_or_default().to_owned(),
         start_event: start["flow_start_event"].clone(),
         role_nodes,
-        has_branches,
+        branch_events,
         human_gate,
     })
 }
@@ -938,7 +942,7 @@ fn plan_text_roles(
         start_event: plan.start_event,
         context: plan.context,
         roles,
-        has_branches: plan.has_branches,
+        has_branches: !plan.branch_events.is_empty(),
     })
 }
 
@@ -989,7 +993,27 @@ pub fn execute_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    let plan = prepare_linear_flow(definition, input, false, false, false)?;
+    run_control_flow(definition, input, false)
+}
+
+/// Start deterministic branches through the existing first-edge graph walk.
+/// The linear recovery entry continues to use its existing journal contract.
+pub fn start_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    run_control_flow(definition, input, true)
+}
+
+fn run_control_flow(
+    definition: &Value,
+    input: &str,
+    admit_branch: bool,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
+    if !plan.branch_events.is_empty() && contains_subflow(&plan.definition) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
@@ -1010,6 +1034,7 @@ pub fn execute_control_flow(
             plan.start_event,
             finish["flow_complete_event"].clone(),
         ],
+        branch_events: plan.branch_events,
     })
 }
 

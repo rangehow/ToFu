@@ -124,6 +124,37 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn source_installer_refuses_an_incomplete_checkout_before_writing() {
+    let scratch = TempDir::new("rust-installer-preflight");
+    let checkout = scratch.path().join("workspace");
+    for package in ["tofu-server", "tofu-manager"] {
+        let directory = checkout.join("packages").join(package);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("Cargo.toml"), "").unwrap();
+    }
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    let output = Command::new("bash")
+        .arg(installer)
+        .arg("--dir")
+        .arg(&checkout)
+        .args([
+            "--no-update",
+            "--no-launch",
+            "--non-interactive",
+            "--result-json",
+        ])
+        .arg(scratch.path().join("result.json"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("complete native Tofu checkout"), "{stderr}");
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+}
+
 #[derive(Clone, Debug)]
 struct RecordedRequest {
     method: String,

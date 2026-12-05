@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tofu_contracts::headless_client_sqlite as client_tools;
 use tofu_orchestration::runner_policy::project_child_event;
 use tofu_storage_client::StorageV2Client;
 
@@ -122,6 +123,10 @@ impl HeadlessTaskStore {
             "key": self.task_id, "user_id": self.client.owner_id(), "expected_version": state.version,
             "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": record,
         });
+        if record[client_tools::RECORD_SCOPE] == true {
+            payload[client_tools::CHECKPOINT_SCOPE] = json!(true);
+            payload["tenant_id"] = json!("");
+        }
         if let Some(claim) = &self.worker_claim {
             payload["worker_claim"] = claim.to_json();
         }
@@ -226,7 +231,14 @@ impl DurableStore for HeadlessTaskStore {
                 },
             }), None)?
         } else {
-            self.command("event.append_batch", &json!({"events": rows}), None)?
+            let mut payload = json!({"events": rows});
+            let command = (state.record[client_tools::RECORD_SCOPE] == true).then(|| {
+                payload[client_tools::EVENT_BATCH_SCOPE] = json!(true);
+                payload["tenant_id"] = json!("");
+                payload["user_id"] = json!(self.client.owner_id());
+                format!("headless-task:{}:event-batch:{start}", self.task_id)
+            });
+            self.command("event.append_batch", &payload, command.as_deref())?
         };
         let confirmed = reply["results"].as_array().is_some_and(|items| {
             items.len() == events.len()

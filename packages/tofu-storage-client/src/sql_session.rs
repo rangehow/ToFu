@@ -116,6 +116,7 @@ impl SessionConnector for SqlConnector {
             chat_stream_checkpoint: false,
             chat_stream_stop: false,
             free_agent_checkpoint: false,
+            headless_client_tools: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -195,6 +196,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::headless_completion_sqlite::STOP_CAPABILITY] == 1;
         session.free_agent_checkpoint = session.blocking_chat_events
             && health[tofu_db::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
+        session.headless_client_tools = session.blocking_chat_events
+            && health[tofu_db::headless_client_sqlite::CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -250,6 +253,7 @@ struct SqlSession {
     chat_stream_checkpoint: bool,
     chat_stream_stop: bool,
     free_agent_checkpoint: bool,
+    headless_client_tools: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -902,7 +906,19 @@ impl SessionTransport for SqlSession {
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
-        use tofu_db::headless_completion_sqlite as blocking_chat;
+        use tofu_db::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+        let client_tool_checkpoint = operation == "task_results.checkpoint"
+            && payload.contains_key(client_tools::CHECKPOINT_SCOPE);
+        let client_tool_events = operation == "event.append_batch"
+            && payload.contains_key(client_tools::EVENT_BATCH_SCOPE);
+        if (client_tool_checkpoint && !client_tools::checkpoint(payload, self.owner))
+            || (client_tool_events && client_tools::event_batch(payload, self.owner).is_none())
+        {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped headless client-tool write"));
+        }
+        if (client_tool_checkpoint || client_tool_events) && !self.headless_client_tools {
+            return Ok(refusal("database_unsupported", "SQL Sidecar headless client-tool scope is unavailable"));
+        }
         let blocking_chat_checkpoint = operation == "task_results.checkpoint"
             && payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
         if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
@@ -930,6 +946,13 @@ impl SessionTransport for SqlSession {
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
+            "orchestration.run.create"
+                if payload.len() == 8 && payload.get("completed_control_flow").is_some_and(Value::is_object)
+                    && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                    && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
+                    && ["run_id", "orch_id", "name", "input", "created_by"]
+                        .iter()
+                        .all(|field| payload.get(*field).is_some_and(Value::is_string)) => Some("command"),
             "record.get" if role_record => Some("query"),
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
@@ -1310,6 +1333,8 @@ impl SessionTransport for SqlSession {
         } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint {
             Some("command")
         } else if free_agent_checkpoint && self.free_agent_checkpoint {
+            Some("command")
+        } else if client_tool_checkpoint || client_tool_events {
             Some("command")
         } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && !free_agent_checkpoint
             && self.blocking_chat_completion

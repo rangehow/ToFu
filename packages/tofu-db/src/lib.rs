@@ -63,7 +63,7 @@ pub use tofu_contracts::{account_patch, account_read};
 pub use tofu_contracts::conversation_task_read;
 pub use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 pub use tofu_contracts::desktop_device_waits;
-pub use tofu_contracts::headless_completion_sqlite;
+pub use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 pub use tofu_contracts::research_protocol_draft;
 pub use tofu_contracts::ui_language;
 pub use tofu_contracts::desktop_pairing as desktop_pairing_contract;

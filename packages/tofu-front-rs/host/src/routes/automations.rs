@@ -4028,11 +4028,19 @@ async fn handle_definition_publish(
                     .get("publicationCommand")
                     .and_then(Value::as_object);
                 let cmd_match = saved.version == expected_rev + 1
-                    && saved_cmd.and_then(|c| c.get("id")).and_then(Value::as_str) == Some(req_id)
-                    && saved_cmd
-                        .and_then(|c| c.get("digest"))
-                        .and_then(Value::as_str)
-                        == Some(digest.as_str());
+                    && saved_cmd.is_some_and(|command| {
+                        command.get("id").and_then(Value::as_str) == Some(req_id)
+                            && command.get("expectedVersion").and_then(is_strict_int) == Some(expected_rev)
+                            && command.get("requestedBy").and_then(Value::as_str) == Some(approved_by.as_str())
+                    })
+                    && saved.value.get("deleted") == Some(&Value::Bool(false))
+                    && saved.value.get("definition") == Some(def_val)
+                    && saved.value.get("compiled").is_some_and(|compiled| {
+                        compiled["digest"] == digest && compiled["stepOrder"] == json!(ordered)
+                    })
+                    && saved.value.get("grant").is_some_and(|grant| {
+                        grant["principal"] == grant_principal && grant["approvedBy"] == approved_by
+                    });
                 if cmd_match {
                     return Some(match definition_view(&saved) {
                         Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
@@ -4045,13 +4053,7 @@ async fn handle_definition_publish(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
 
-    let Some(def_row) = res.get("definition") else {
-        return Some(
-            AutoErr::integrity("Invalid automation record envelope")
-                .into_response(method, path, request_id),
-        );
-    };
-    let saved = match decode_entity(&scope, entity_id, def_row) {
+    let saved = match decode_entity(&scope, entity_id, &res) {
         Ok(Some(e)) => e,
         Ok(None) => {
             return Some(

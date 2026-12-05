@@ -13,6 +13,7 @@ pub mod error_envelope;
 pub mod experiments;
 pub mod feishu;
 pub mod file_history;
+pub mod json_store;
 pub mod key_stats;
 pub mod llm_sanitize;
 pub mod model_catalog;

@@ -52,6 +52,7 @@ mod distribution;
 mod dispatch;
 mod fabric;
 mod poll;
+mod wake;
 pub(crate) mod pairing_redeem;
 pub(in crate::routes) use dispatch::DesktopCommands;
 pub(super) use fabric::ResourcePresence;

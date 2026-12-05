@@ -30,6 +30,7 @@ pub mod search;
 pub mod storage_tools;
 pub mod tool_role_policy;
 mod resource_tools;
+pub(crate) mod resource_download;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
 pub(super) mod device_wait;
@@ -758,6 +759,7 @@ impl ProductionToolPort {
             },
             ToolRoute::Web => match call.name.as_str() {
                 "web_fetch" | "fetch_url" => web::tool_web_fetch(&self.web_config, &args, cancel),
+                resource_download::NAME => self.download_file(&args, cancel),
                 "web_search" => {
                     let managed_search = self
                         .managed_search_host
@@ -1156,6 +1158,95 @@ mod tests {
                 is_error: false,
             },
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn download_publishes_only_a_complete_shared_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::{
+                public_page::PublicPageHead,
+                relay_socket::{socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_UPLOAD_FRAME},
+            },
+            workspace_mutation::WorkspaceUploadRequest,
+        };
+
+        let root = temp_workspace("shared-download");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", unavailable.local_addr().unwrap());
+        drop(unavailable);
+        let url = "http://assets.example/data.bin";
+        let payload: Vec<u8> = (0..2_500_000).map(|position| (position % 251) as u8).collect();
+        let shared = payload.clone();
+        let uri = "tofu://workspace/project/files/data.bin";
+
+        let peer = thread::spawn(move || {
+            for (bytes, complete) in [(shared.as_slice(), true), (b"incomplete".as_slice(), false), (shared.as_slice(), true)] {
+                let (mut socket, _) = relay.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut prefix = [0; 10];
+                socket.read_exact(&mut prefix).unwrap();
+                assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+                let mut request = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(request[0], PUBLIC_STREAM_FRAME);
+                assert_eq!(&request[1..], url.as_bytes());
+                let head = PublicPageHead {
+                    status: 200, content_type: "application/octet-stream".into(),
+                    location: None, content_length: Some(bytes.len() as u64),
+                }.encode().unwrap();
+                socket.write_all(&[1]).unwrap();
+                for chunk in [head.as_slice(), bytes] {
+                    socket.write_all(&(chunk.len() as u32).to_be_bytes()).unwrap();
+                    socket.write_all(chunk).unwrap();
+                }
+                if complete {
+                    socket.write_all(&0_u32.to_be_bytes()).unwrap();
+                }
+            }
+            let (mut socket, _) = relay.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut prefix = [0; 10];
+            socket.read_exact(&mut prefix).unwrap();
+            assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+            let mut head = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
+            socket.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], WORKSPACE_UPLOAD_FRAME);
+            let request: WorkspaceUploadRequest = serde_json::from_slice(&head[1..]).unwrap();
+            assert_eq!(request.uri, uri);
+            assert_eq!(request.file.bytes, shared.len() as u64);
+            assert!(!request.file.overwrite);
+            let mut body = Vec::new();
+            socket.read_to_end(&mut body).unwrap();
+            assert!(body == shared);
+            socket.write_all(&[0]).unwrap();
+            write!(socket, "wrote {} bytes to {uri}", body.len()).unwrap();
+        });
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.proxy_url = Some(proxy);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        assert_eq!(port.effect_class("download_file"), EffectClass::Mutating);
+        let call = |overwrite| ToolCall {
+            id: "download".into(), name: "download_file".into(),
+            arguments: json!({"url":url,"path":"data.bin","overwrite":overwrite}).to_string(),
+        };
+        let cancel = CancelToken::new();
+        assert!(matches!(port.run(&call(false), &cancel), ToolRun::Finished { is_error: false, .. }));
+        assert!(fs::read(root.join("data.bin")).unwrap() == payload);
+        assert!(matches!(port.run(&call(true), &cancel), ToolRun::Finished { is_error: true, .. }));
+        assert!(fs::read(root.join("data.bin")).unwrap() == payload);
+        let registered = ToolCall {
+            id: "registered-download".into(), name: "download_file".into(),
+            arguments: json!({"url":url,"path":uri}).to_string(),
+        };
+        assert!(matches!(port.run(&registered, &cancel), ToolRun::Finished { output, is_error: false }
+            if output == format!("wrote {} bytes to {uri}", payload.len())));
+        peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

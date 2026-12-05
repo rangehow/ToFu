@@ -1014,6 +1014,13 @@ impl TaskExecutionPort for NativeExecution {
         Ok(tofu_core_rs::engine::tools::command::execute_registered_checker(project, definition))
     }
 
+    fn integration_worker_available(&self, owner: i64) -> bool {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedProjectIntegration");
+        self.supports_orchestration_jobs(owner, tofu_front_host::PROJECT_INTEGRATION_JOB_KIND, capability)
+    }
+
     fn compact_idle_conversation(
         &self,
         owner: i64,

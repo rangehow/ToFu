@@ -99,7 +99,9 @@ The default `tofu node fetch` streams the full public response to stdout.
 Home uses the same placement and authorization check for previews and
 streams. The paired data plane carries transfer bytes and the desktop
 command returns a completion receipt. Older providers and JSON clients
-use the bounded response.
+use the bounded response. The native `download_file` tool uses the same
+authorized shared stream on a DNS or TCP failure and stages the complete
+response before publishing to the requested workspace.
 See [Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers

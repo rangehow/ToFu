@@ -3,7 +3,7 @@
 use super::{invalid, open_relative_directory, permissions, reject_special_modes};
 use crate::{
     path::normalize_relative,
-    workspace_mutation::{looks_binary, FileMutation},
+    workspace_mutation::{looks_binary, FileMutation, FileUpload},
 };
 use rustix::fs::{
     flock, fstat, linkat, openat, renameat, statat, unlinkat, AtFlags, FileType, FlockOperation,
@@ -97,6 +97,21 @@ fn stage_file<'a>(
 /// Apply one file intent while holding the physical parent directory lock.
 /// Different registered aliases for the same directory serialize here.
 pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::Result<String> {
+    publish_file(root, relative, FileSource::Mutation(operation))
+}
+
+pub fn upload_file(
+    root: &Path, relative: &str, file: FileUpload, mut input: impl Read,
+) -> io::Result<String> {
+    publish_file(root, relative, FileSource::Upload(file, &mut input))
+}
+
+enum FileSource<'a> {
+    Mutation(FileMutation),
+    Upload(FileUpload, &'a mut dyn Read),
+}
+
+fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Result<String> {
     let relative = normalize_relative(relative).map_err(io::Error::other)?;
     if relative.is_empty() {
         return Err(invalid("A workspace file path is required."));
@@ -129,12 +144,8 @@ pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::
     };
 
     let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref())?;
-    let receipt = match operation {
-        FileMutation::Write {
-            content,
-            append,
-            overwrite,
-        } => {
+    let receipt = match source {
+        FileSource::Mutation(FileMutation::Write { content, append, overwrite }) => {
             if append && entry.is_some() {
                 io::copy(&mut open_current()?, &mut output)?;
             } else if !overwrite && entry.is_some() {
@@ -146,7 +157,7 @@ pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::
             output.write_all(content.as_bytes())?;
             format!("wrote {} bytes", content.len())
         }
-        FileMutation::Edit { edits } => {
+        FileSource::Mutation(FileMutation::Edit { edits }) => {
             if edits.is_empty() {
                 return Err(invalid("edit_file edits array must not be empty"));
             }
@@ -163,6 +174,16 @@ pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::
             }
             output.write_all(text.as_bytes())?;
             format!("applied {count} replacement(s)")
+        }
+        FileSource::Upload(file, input) => {
+            if !file.overwrite && entry.is_some() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file already exists and overwrite is false"));
+            }
+            let bytes = io::copy(&mut (&mut *input).take(file.bytes), &mut output)?;
+            if bytes != file.bytes || input.read(&mut [0])? != 0 {
+                return Err(invalid("The uploaded file length does not match the completed download."));
+            }
+            format!("wrote {bytes} bytes")
         }
     };
     output.sync_all()?;

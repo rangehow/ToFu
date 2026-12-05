@@ -483,6 +483,7 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let proxy_bytes = bytes.clone();
     let origin = tokio::spawn(async move {
+        let mut downloads = 0;
         loop {
             let (socket, _) = proxy.accept().await.unwrap();
             let mut proxy_io = BufReader::new(socket);
@@ -509,7 +510,8 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
                 );
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
-                break;
+                downloads += 1;
+                if downloads == 2 { break; }
             }
         }
     });
@@ -535,6 +537,10 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
+    let routes = NativeRoutes::with_store(store.clone());
+    let _relay = resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
+        pid == std::process::id()
+    }).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
         upstream: "http://127.0.0.1:1".parse().unwrap(),
@@ -548,7 +554,7 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
             ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
         ]) }),
         AuthMode::MultiUser, false,
-    ))).with_native_routes(NativeRoutes::with_store(store.clone()));
+    ))).with_native_routes(routes);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move { let _ = serve(listener, host, stopped).await; });
 
@@ -602,6 +608,19 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
         .kill_on_drop(true).output().await.unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, bytes);
+    let home_data = directory.0.clone();
+    let (length, from_home) = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let stream = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
+        let page = PublicPage::parse(file_url).unwrap();
+        let (head, mut body) = relay_socket::request_public_stream(stream, 1, &page).unwrap().unwrap();
+        assert_eq!(head.status, 200);
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).unwrap();
+        (head.content_length, bytes)
+    }).await.unwrap();
+    assert_eq!(length, Some(bytes.len() as u64));
+    assert_eq!(from_home, bytes);
     origin.await.unwrap();
     provider.kill().await.unwrap();
     stop.send(()).unwrap();

@@ -401,6 +401,8 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             std::fs::remove_file(target.join("entering")).unwrap();
         }
 
+        let asset = "tofu://workspace/fixture-project/files/download.bin";
+        verify_workspace_upload(&data, asset, &target.join("download.bin")).await;
         use tofu_resource_fabric::workspace_mutation::{FileMutation, TextEdit};
         let uri = "tofu://workspace/fixture-project/files/notes.txt";
         let text = "before".repeat(16 * 1024);

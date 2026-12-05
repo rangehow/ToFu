@@ -289,6 +289,10 @@ pub trait TaskExecutionPort: Send + Sync {
             "The native project checker service is unavailable."))
     }
 
+    fn integration_worker_available(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
         _billing: Option<&CompactionBilling>,

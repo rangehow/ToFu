@@ -947,6 +947,10 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
         if !coordinator_report::advances_read_pointer(&head["value"], &value) {
             return fail("database_forbidden", "Coordinator report acknowledgement changed stored evidence");
         }
+        session.hint_conversation_change(
+            owner as i64,
+            value["scope"]["coordinatorId"].as_str().expect("validated report Coordinator"),
+        );
     }
     if let Some(flag) = payload.get(coordinator_report::create_link_flag()) {
         let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);

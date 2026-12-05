@@ -253,3 +253,42 @@ pub(crate) fn publish(
         &report.receipt_with_files(&report_turn, files),
     )?)
 }
+
+/// A report acknowledgement advances the durable Office projection without
+/// writing a conversation-sync sequence. Publish only its conversation scope.
+pub(crate) fn note_read_acknowledgement(
+    database: &crate::authority::AuthorityDatabase,
+    transaction: &mut crate::authority::AuthorityTransaction,
+    key: &crate::entity::EntityKey,
+    logical_key: &str,
+    value_json: &[u8],
+    expected_version: Option<u64>,
+) -> std::io::Result<()> {
+    let Ok(proposed) = serde_json::from_slice::<Value>(value_json) else {
+        return Ok(());
+    };
+    let Ok(scope) = serde_json::from_value::<ReportScope>(proposed["scope"].clone()) else {
+        return Ok(());
+    };
+    if scope.owner != transaction.owner_user_id()
+        || scope.coordinator_id.is_empty()
+        || scope.binding_revision == 0
+        || coordinator_report::head_key(scope.owner, &scope.project_path, digest) != logical_key
+        || proposed["readOrdinal"] != proposed["latest"]["ordinal"]
+    {
+        return Ok(());
+    }
+    let Some((retained, version)) = crate::versioned_document::get_value_with_version(
+        database, transaction, key, coordinator_report::head_namespace(), logical_key,
+    )? else {
+        return Ok(());
+    };
+    let retained = serde_json::from_slice::<Value>(&retained)
+        .map_err(|_| integrity(coordinator_report::INVALID_HEAD))?;
+    if expected_version == Some(version)
+        && coordinator_report::advances_read_pointer(&retained, &proposed)
+    {
+        transaction.note_conversation_watch_hint(scope.coordinator_id);
+    }
+    Ok(())
+}

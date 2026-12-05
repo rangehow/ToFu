@@ -150,6 +150,18 @@ fn report_attachment(path: &str, content: &str) -> Value {
     })
 }
 
+fn pdf_attachment() -> Value {
+    const CONTENT: &str = "%PDF-1.4\n";
+    let envelope = json!({
+        "data":"JVBERi0xLjQK","encoding":"base64","kind":"response_file","version":1,
+    });
+    json!({
+        "path":"decision.pdf", "format":"file", "content":envelope.to_string(),
+        "info":{"version":1,"kind":"attachment","filename":"decision.pdf","mime":"application/pdf",
+            "sizeBytes":CONTENT.len(),"sha256":digest(CONTENT),"scriptRisk":false},
+    })
+}
+
 fn read_report_artifacts(client: &StorageV2Client) -> Value {
     client
         .query(
@@ -227,6 +239,7 @@ fn verify(
             worker_id: "coordinator-report-worker".into(),
             fencing_token: 1,
         },
+        files: Vec::new(),
     };
     let job = seed(
         "worker_job.claim_next",
@@ -380,7 +393,7 @@ fn verify(
     let mut attached_report = serde_json::to_value(&third).unwrap();
     attached_report["files"] = json!([
         report_attachment("findings.md", "# Findings\nVerified evidence"),
-        report_attachment("decision.md", "# Decision\nProceed"),
+        pdf_attachment(),
     ]);
     assert_eq!(
         client
@@ -423,9 +436,12 @@ fn verify(
     let artifacts = read_report_artifacts(client);
     let artifacts = artifacts.as_array().unwrap();
     assert_eq!(artifacts.len(), 2);
-    for (file, filename) in files.iter().zip(["findings.md", "decision.md"]) {
+    for (file, (filename, kind)) in files
+        .iter()
+        .zip([("findings.md", "document"), ("decision.pdf", "file")])
+    {
         assert_eq!(file["filename"], filename);
-        assert_eq!(file["kind"], "document");
+        assert_eq!(file["kind"], kind);
         assert!(artifacts
             .iter()
             .any(|artifact| artifact["id"] == file["artifactId"]));

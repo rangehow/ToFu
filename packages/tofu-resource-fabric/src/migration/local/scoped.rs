@@ -32,18 +32,54 @@ impl<'a> ScopedFilesystem<'a> {
 
     pub fn read_file(&self, request: &FileRead) -> io::Result<FilePrefix> {
         validate_limit(request.max_bytes)?;
-        self.require(FileAccess::Read(&request.relative))?;
-        let (parent, name) = self.parent(&request.relative, false)?;
+        self.with_read_file(&request.relative, |file| {
+            read_open_file_prefix(file, request.max_bytes)
+        })
+    }
+
+    /// Verify a sealed file version against the original physical workspace.
+    pub fn digest_file(
+        &self,
+        relative: &str,
+        root_identity: [u64; 2],
+        mut check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<String> {
+        let root = fstat(&self.directory)?;
+        if root_identity != [root.st_dev as u64, root.st_ino as u64] {
+            return Err(io::Error::other("The file witness workspace changed"));
+        }
+        self.with_read_file(relative, |mut file| {
+            let mut digest = Sha256::new();
+            let mut buffer = [0; 8192];
+            loop {
+                check()?;
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buffer[..count]);
+            }
+            Ok(format!("{:x}", digest.finalize()))
+        })
+    }
+
+    fn with_read_file<T>(
+        &self,
+        relative: &str,
+        read: impl FnOnce(&File) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.require(FileAccess::Read(relative))?;
+        let (parent, name) = self.parent(relative, false)?;
         let file = open_regular_file(&parent, name)?;
         let before = fstat(&file)?;
-        let bytes = read_open_file_prefix(&file, request.max_bytes)?;
-        self.require(FileAccess::Read(&request.relative))?;
-        self.check_parent(&request.relative, &parent)?;
+        let value = read(&file)?;
+        self.require(FileAccess::Read(relative))?;
+        self.check_parent(relative, &parent)?;
         let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if !super::mutation::same_entry(&before, &current) {
             return Err(io::Error::other("The scoped file changed during its read"));
         }
-        Ok(bytes)
+        Ok(value)
     }
 
     pub fn mutate_file(&self, relative: &str, mutation: FileMutation) -> io::Result<String> {
@@ -139,6 +175,58 @@ mod tests {
             append: false,
             overwrite: true,
         }
+    }
+
+    #[test]
+    fn sealed_digest_rejects_root_replacement_and_changes_during_read() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("result.txt");
+        fs::write(&file, "before").unwrap();
+        let meta = fs::metadata(&root).unwrap();
+        let identity = [meta.dev(), meta.ino()];
+        let authorization = |access: FileAccess<'_>| match access {
+            FileAccess::Read("result.txt") => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        };
+        let scope = ScopedFilesystem::open(&root, &authorization).unwrap();
+        assert_eq!(
+            scope
+                .digest_file("result.txt", identity, || Ok(()))
+                .unwrap(),
+            format!("{:x}", Sha256::digest(b"before")),
+        );
+        assert!(scope.digest_file("other.txt", identity, || Ok(())).is_err());
+        let mut mutated = false;
+        assert!(scope
+            .digest_file("result.txt", identity, || {
+                if !mutated {
+                    mutated = true;
+                    fs::write(&file, "after")?;
+                }
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(
+            scope
+                .digest_file("result.txt", identity, || Ok(()))
+                .unwrap(),
+            format!("{:x}", Sha256::digest(b"after")),
+        );
+
+        fs::rename(&root, root.with_file_name("old-project")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(&file, "after").unwrap();
+        assert!(scope
+            .digest_file("result.txt", identity, || Ok(()))
+            .is_err());
+        let replacement = ScopedFilesystem::open(&root, &authorization).unwrap();
+        assert!(replacement
+            .digest_file("result.txt", identity, || Ok(()))
+            .is_err());
     }
 
     #[test]

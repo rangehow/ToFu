@@ -52,6 +52,9 @@ under the existing work-item ref. The authority compares the whole registered
 workspace snapshot before recording the new checkpoint. A definite stale
 receipt restores the accepted pin. When an acknowledgement is uncertain, the
 pin and ref history keep the Git objects reachable for recovery.
+A local SHA-1 fixture measured one 141-byte reflog entry for the initial pin.
+Repeating the identical pin added zero bytes. Git's configured reflog expiry
+governs retention of the prior pins.
 Delivered or merged rows without records remain visibly unverified. Acceptance
 is scoped to the recorded candidate; it does not turn working-tree delivery
 into a gated operation. Artifact/research/creative acceptance remains with its

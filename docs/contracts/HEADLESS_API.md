@@ -303,6 +303,12 @@ The native v4 direct relay requires a successful upstream status and a provider
 terminal event. A refusal or truncated stream emits a JSON error event before
 the final `[DONE]` delimiter.
 
+A structured `model` selection on `/api/v4/chat/stream-direct` uses the
+owner's canonical routing catalog and sends the deployment's wire model ID.
+This path requires an eligible loopback provider with local identity and
+explicit zero USD input, output, cache-read and cache-write rates. When no
+such route is configured, the server returns 503 before opening the SSE stream.
+
 Handoff decision record (owner decision 2026-11-03). Problem: keeping every
 command in the foreground let one command (a server started without
 detaching, an interactive program, a hung build) hold the request until its

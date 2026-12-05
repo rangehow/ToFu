@@ -837,16 +837,27 @@ async fn handle_chat_stream_direct(
     let tools = obj.get("tools");
     let tenant = tenant_id_str(Some(ctx));
 
-    let target = match resolve_owner_provider_target(
-        routes,
-        owner_id,
-        &tenant,
-        requested_model,
-        preferred_provider,
-        "chat",
-    )
-    .await
-    {
+    let structured = match structured_chat_selection(&obj) {
+        Ok(selection) => selection,
+        Err(message) => return v4_bad_request(method, message, path, request_id),
+    };
+    let resolved = if let Some(selection) = structured.as_ref() {
+        super::http_client::resolve_owner_free_local_chat_selection(
+            routes, owner_id, &tenant, selection,
+        )
+        .await
+    } else {
+        resolve_owner_provider_target(
+            routes,
+            owner_id,
+            &tenant,
+            requested_model,
+            preferred_provider,
+            "chat",
+        )
+        .await
+    };
+    let target = match resolved {
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };

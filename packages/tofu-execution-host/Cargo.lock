@@ -1433,6 +1433,7 @@ dependencies = [
  "tofu-scheduler",
  "tofu-search-native",
  "tofu-storage-client",
+ "tofu-tasks-core",
  "tofu-tasks-handlers",
  "tofu-tools",
  "tofu-turn-lifecycle",

@@ -13,8 +13,7 @@
 //!
 //! Intentionally kept proxied to Python:
 //! - Legacy unmigrated memory stores (present `.tofu/skills/global`, flat
-//!   `.tofu/skills/*.md`, or package dirs inside `memories/global`) and files
-//!   with nested YAML `metadata:` blocks fall through cleanly to Python.
+//!   `.tofu/skills/*.md`, or package dirs inside `memories/global`).
 
 use crate::auth::AuthContext;
 use crate::routes::skills::{self, SkillToggleError};
@@ -41,7 +40,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use working_fact_sources::QuotedSources;
 
 use tofu_contracts::working_facts_records::{self, RecordError, ScopedRecord};
-use tofu_memory::working_facts::commands::{ProposalError, RecordProposal};
+use tofu_memory::working_facts::commands::{ProposalAuthor, ProposalError, RecordProposal};
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
@@ -556,9 +555,8 @@ async fn handle_update_working_facts(
     let target_id = if let Some(proposal) = proposal {
         match proposal.apply(
             &mut facts_map,
-            &subject_id,
-            "",
-            now,
+            ProposalAuthor { subject: &subject_id, task: "", now_ms: now },
+            || random_hex(16).map(|hex| format!("wf_{hex}")),
             |source| quoted.state(source),
             |source| quoted.quote(source).is_some(),
         ) {
@@ -581,6 +579,9 @@ async fn handle_update_working_facts(
             }
             Err(ProposalError::InvalidSnapshot) => {
                 return Some(v4_internal_error(method, "Working facts graph is invalid", path, request_id));
+            }
+            Err(ProposalError::AllocationFailed(message)) => {
+                return Some(v4_internal_error(method, &message, path, request_id));
             }
         }
     } else {
@@ -1146,7 +1147,15 @@ pub(crate) fn has_pending_legacy_migration(data_dir: &Path, project_path: &Path)
 
 pub(crate) enum FrontmatterOutcome {
     Parsed(BTreeMap<String, Value>, String),
-    NeedsYamlFallback,
+    Nested(BTreeMap<String, Value>, String),
+}
+
+impl FrontmatterOutcome {
+    pub(crate) fn into_parts(self) -> (BTreeMap<String, Value>, String) {
+        match self {
+            Self::Parsed(meta, body) | Self::Nested(meta, body) => (meta, body),
+        }
+    }
 }
 
 pub(crate) fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
@@ -1228,7 +1237,7 @@ pub(crate) fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
             continue;
         }
 
-        // Case A2: nested YAML block (`key:` + indented lines) -> proxy fallback.
+        // Nested YAML uses the package metadata parser.
         if val.is_empty() {
             let mut has_indented = false;
             let mut j = i + 1;
@@ -1243,7 +1252,8 @@ pub(crate) fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
                 j += 1;
             }
             if has_indented {
-                return FrontmatterOutcome::NeedsYamlFallback;
+                let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(text);
+                return FrontmatterOutcome::Nested(meta.into_iter().collect(), body);
             }
             meta.insert(key.to_owned(), Value::String(String::new()));
             i = j;
@@ -1415,9 +1425,12 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 enum FlatFileOutcome {
-    Ok(Value),
+    Ok {
+        record: Value,
+        metadata: Option<Value>,
+        nested_frontmatter: bool,
+    },
     Skip,
-    Fallback,
 }
 
 fn read_flat_memory_file(
@@ -1447,10 +1460,9 @@ fn read_flat_memory_file(
             }
         }
     }
-    let (meta, body) = match parse_frontmatter(&text) {
-        FrontmatterOutcome::Parsed(m, b) => (m, b),
-        FrontmatterOutcome::NeedsYamlFallback => return FlatFileOutcome::Fallback,
-    };
+    let parsed = parse_frontmatter(&text);
+    let nested_frontmatter = matches!(&parsed, FrontmatterOutcome::Nested(..));
+    let (mut meta, body) = parsed.into_parts();
 
     let memory_id = filepath
         .file_stem()
@@ -1688,7 +1700,11 @@ fn read_flat_memory_file(
         "ineligible_reasons".to_owned(),
         Value::Array(reasons.into_iter().map(Value::String).collect()),
     );
-    FlatFileOutcome::Ok(sort_json_value(&Value::Object(record)))
+    FlatFileOutcome::Ok {
+        record: sort_json_value(&Value::Object(record)),
+        metadata: meta.remove("metadata"),
+        nested_frontmatter,
+    }
 }
 
 fn collect_package_ids(dir: &Path, seen_ids: &mut HashSet<String>) {
@@ -1748,7 +1764,7 @@ fn scan_flat_memories(
                 continue;
             }
             match read_flat_memory_file(&filepath, store_scope, !summary, include_filepath) {
-                FlatFileOutcome::Ok(mem) => {
+                FlatFileOutcome::Ok { record: mem, .. } => {
                     seen_ids.insert(id.to_owned());
                     let keep = match scope_filter {
                         "global" => store_scope == "global",
@@ -1760,7 +1776,6 @@ fn scan_flat_memories(
                     }
                 }
                 FlatFileOutcome::Skip => {}
-                FlatFileOutcome::Fallback => return None,
             }
         }
     }
@@ -1769,7 +1784,7 @@ fn scan_flat_memories(
 
 /// Load active, enabled flat memories (with bodies) for BM25 search routes
 /// (`routes/agents.rs` and `GET /api/v4/owner-memory`). Returns `None` to fall
-/// through to Python when legacy migration or nested YAML frontmatter exists.
+/// through when legacy migration is pending.
 pub(crate) fn load_eligible_flat_memories(
     routes: &NativeRoutes,
     project_override: Option<&Path>,
@@ -1879,9 +1894,8 @@ async fn handle_get_memory(
         for (filepath, scope) in candidates {
             if filepath.exists() {
                 return match read_flat_memory_file(&filepath, scope, true, false) {
-                    FlatFileOutcome::Ok(mem) => ProbeOutcome::Found(mem),
+                    FlatFileOutcome::Ok { record, .. } => ProbeOutcome::Found(record),
                     FlatFileOutcome::Skip => ProbeOutcome::NotFound,
-                    FlatFileOutcome::Fallback => ProbeOutcome::Fallback,
                 };
             }
         }
@@ -2631,7 +2645,10 @@ fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {
     }
 }
 
-fn serialize_memory_markdown(mem: &Map<String, Value>) -> (String, String) {
+fn serialize_memory_markdown(
+    mem: &Map<String, Value>,
+    metadata: Option<&Value>,
+) -> (String, String) {
     let stamp = utc_iso_secs_now();
     let mut lines: Vec<String> = Vec::with_capacity(16);
     lines.push("---".to_owned());
@@ -2697,6 +2714,10 @@ fn serialize_memory_markdown(mem: &Map<String, Value>) -> (String, String) {
         if let Some(val) = mem.get(key).filter(|v| json_is_truthy(Some(v))) {
             push_entry(&mut lines, key, val);
         }
+    }
+    if let Some(metadata) = metadata {
+        lines.push("metadata:".to_owned());
+        lines.push(format!("  {metadata}"));
     }
     lines.push("---".to_owned());
     let body = mem.get("body").and_then(Value::as_str).unwrap_or("");
@@ -2830,6 +2851,7 @@ enum LocatedMemory {
         filepath: PathBuf,
         scope: &'static str,
         record: Map<String, Value>,
+        metadata: Option<Value>,
     },
     Package {
         directory: PathBuf,
@@ -2894,18 +2916,16 @@ fn locate_flat_memory_on_disk(
             continue;
         }
         return match read_flat_memory_file(&filepath, scope, true, false) {
-            FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
-                filepath,
-                scope,
-                record,
-            },
-            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip
-                if lookup == FlatMemoryLookup::MergeSource =>
-            {
-                LocatedMemory::Fallback
+            // The merge creates a new document and removes the originals. Preserve
+            // the existing refusal for nested authoring until merge can retain it.
+            FlatFileOutcome::Ok { nested_frontmatter: true, .. }
+                if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+            FlatFileOutcome::Ok { record: Value::Object(record), metadata, .. } => {
+                LocatedMemory::Flat { filepath, scope, record, metadata }
             }
-            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
-            FlatFileOutcome::Fallback => LocatedMemory::Fallback,
+            FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip
+                if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+            FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip => LocatedMemory::NotFound,
         };
     }
     let proj_pkg = project_path.join(".tofu").join("skills").join(memory_id);
@@ -2920,7 +2940,7 @@ fn locate_flat_memory_on_disk(
 
 /// Load all enabled, eligible flat lessons (including inactive/disproved/superseded
 /// and sensitive lessons) for `GET /api/v4/owner-memory`. Returns `None` when
-/// legacy migration or nested YAML frontmatter requires Python fallback.
+/// a legacy store migration is pending.
 pub(crate) fn load_all_lesson_records(
     data_dir: &Path,
     project_path: &Path,
@@ -2957,7 +2977,7 @@ pub(crate) fn load_all_lesson_records(
 
 /// Find one flat lesson by id for `GET /api/v4/owner-memory/{item_id}`.
 /// Returns `Ok(Some(map))` if found, `Ok(None)` if absent or package, or `Err(())`
-/// when legacy migration or nested YAML requires Python fallback.
+/// when a legacy store migration is pending.
 pub(crate) fn find_lesson_by_id(
     data_dir: &Path,
     project_path: &Path,
@@ -3081,7 +3101,7 @@ async fn handle_create_memory(
             .to_owned();
         let (final_id, filepath) = allocate_memory_id(&dirpath, &base_id);
         record.insert("id".to_owned(), Value::String(final_id));
-        let (md, stamp) = serialize_memory_markdown(&record);
+        let (md, stamp) = serialize_memory_markdown(&record, None);
         record.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
             return WriteOutcome::IoError(err.to_string());
@@ -3169,13 +3189,14 @@ async fn handle_update_memory(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let (filepath, scope, mut target) =
+        let (filepath, scope, mut target, metadata) =
             match locate_flat_memory(&data_dir, &project_path, &id_clean) {
                 LocatedMemory::Flat {
                     filepath,
                     scope,
                     record,
-                } => (filepath, scope, record),
+                    metadata,
+                } => (filepath, scope, record, metadata),
                 LocatedMemory::Package { .. } => {
                     return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
                 }
@@ -3193,7 +3214,7 @@ async fn handle_update_memory(
             let next_prov = edited_provenance(&target, &edit_prov);
             target.insert("provenance".to_owned(), Value::Object(next_prov));
         }
-        let (md, stamp) = serialize_memory_markdown(&target);
+        let (md, stamp) = serialize_memory_markdown(&target, metadata.as_ref());
         target.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
             return UpdateOutcome::IoError(err.to_string());
@@ -3343,12 +3364,13 @@ async fn handle_toggle_memory(
         } else {
             locate_flat_memory(&data_dir, &project_path, &id_clean)
         };
-        let (filepath, scope, mut target) = match located {
+        let (filepath, scope, mut target, metadata) = match located {
             LocatedMemory::Flat {
                 filepath,
                 scope,
                 record,
-            } => (filepath, scope, record),
+                metadata,
+            } => (filepath, scope, record, metadata),
             LocatedMemory::Package { directory, scope } => {
                 return match skills::toggle_memory_skill_package(
                     &data_dir,
@@ -3379,7 +3401,7 @@ async fn handle_toggle_memory(
             .unwrap_or(true);
         let next_enabled = explicit_enabled.unwrap_or(!cur_enabled);
         target.insert("enabled".to_owned(), Value::Bool(next_enabled));
-        let (md, stamp) = serialize_memory_markdown(&target);
+        let (md, stamp) = serialize_memory_markdown(&target, metadata.as_ref());
         target.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
             return ToggleOutcome::IoError(err.to_string());
@@ -3528,6 +3550,7 @@ async fn handle_merge_memories(
                     filepath,
                     scope,
                     record,
+                    ..
                 } => sources.push((sid.clone(), filepath, scope, record)),
                 LocatedMemory::Package { .. } => {
                     package.get_or_insert(sid.as_str());
@@ -3600,7 +3623,7 @@ async fn handle_merge_memories(
             .to_owned();
         let (final_id, merged_path) = allocate_memory_id(&dirpath, &base_id);
         merged.insert("id".to_owned(), Value::String(final_id));
-        let (md, stamp) = serialize_memory_markdown(&merged);
+        let (md, stamp) = serialize_memory_markdown(&merged, None);
         merged.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&merged_path, &md, false) {
             return MergeOutcome::IoError(err.to_string());
@@ -3742,9 +3765,7 @@ mod tests {
     #[test]
     fn frontmatter_parser_matches_python_rules() {
         let md = "---\nname: Rust Route Test\ndescription: >\n  Line one\n  line two\nenabled: true\ntags: [rust, api]\nprovenance: {\"source_class\": \"owner_stated\"}\n---\n\nHello body.\n";
-        let FrontmatterOutcome::Parsed(meta, body) = parse_frontmatter(md) else {
-            panic!("expected parsed frontmatter");
-        };
+        let (meta, body) = parse_frontmatter(md).into_parts();
         assert_eq!(
             meta.get("name").and_then(Value::as_str),
             Some("Rust Route Test")
@@ -3763,12 +3784,12 @@ mod tests {
     }
 
     #[test]
-    fn nested_yaml_block_triggers_clean_proxy_fallback() {
+    fn nested_yaml_block_uses_native_package_metadata() {
         let md = "---\nname: Pkg\nmetadata:\n  openclaw:\n    always: true\n---\nBody\n";
-        assert!(matches!(
-            parse_frontmatter(md),
-            FrontmatterOutcome::NeedsYamlFallback
-        ));
+        let (meta, body) = parse_frontmatter(md).into_parts();
+        assert_eq!(meta.get("name"), Some(&json!("Pkg")));
+        assert_eq!(meta["metadata"]["openclaw"]["always"], true);
+        assert_eq!(body, "Body\n");
     }
 
     #[test]
@@ -3812,11 +3833,9 @@ mod tests {
             "provenance".to_owned(),
             json!({"source_class": "owner_stated", "note": "a {b}"}),
         );
-        let (md, _) = serialize_memory_markdown(&mem);
+        let (md, _) = serialize_memory_markdown(&mem, None);
         assert!(md.contains(r"\u007bb\u007d"));
-        let FrontmatterOutcome::Parsed(meta, body) = parse_frontmatter(&md) else {
-            panic!("expected parsed frontmatter");
-        };
+        let (meta, body) = parse_frontmatter(&md).into_parts();
         assert_eq!(meta["provenance"]["note"], json!("a {b}"));
         assert_eq!(body.trim(), "Body text");
     }

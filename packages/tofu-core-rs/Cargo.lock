@@ -2402,6 +2402,7 @@ dependencies = [
  "tofu-server",
  "tofu-sql-authority",
  "tofu-storage-client",
+ "tofu-tasks-core",
  "tofu-tasks-handlers",
  "tofu-tools",
  "tofu-turn-lifecycle",

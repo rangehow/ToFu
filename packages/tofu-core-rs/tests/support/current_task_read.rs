@@ -1958,3 +1958,129 @@ fn public_async_agent_requires_provider_terminal_evidence() {
     backend.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn public_compat_blocking_requires_provider_terminal_evidence() {
+    const PRIVATE_PROVIDER_ERROR: &str = "Private upstream error details";
+    const COMPLETE: &str = "The provider completed the request.";
+    let root = unique_test_dir("compat-blocking-terminal");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    let credential = json!({
+        "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": "compat-blocking-terminal",
+        "name": "Compatibility terminal evidence", "prefix": "tofu_live_", "scopes": ["chat"],
+        "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
+        "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
+    });
+    client.command(
+        "credential.create", credential.as_object(), Some("compat-terminal-owner"), None,
+    ).unwrap();
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["stream"], false);
+        observed.fetch_add(1, Ordering::SeqCst);
+        let response = match request["messages"][0]["content"].as_str() {
+            Some("provider error") => json!({"error": {"message": PRIVATE_PROVIDER_ERROR}}),
+            Some("invalid JSON") => {
+                let body = "{";
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                return;
+            }
+            Some("partial OpenAI") => json!({
+                "choices": [{"message": {"content": "A fragment."}, "finish_reason": null}],
+            }),
+            Some("complete OpenAI") => json!({
+                "id": "original-openai", "object": "chat.completion",
+                "choices": [{"message": {"role": "assistant", "content": COMPLETE}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11},
+            }),
+            Some("partial Anthropic") => json!({
+                "type": "message", "content": [{"type": "text", "text": "A fragment."}], "stop_reason": null,
+            }),
+            Some("complete Anthropic") => json!({
+                "id": "original-anthropic", "type": "message", "role": "assistant",
+                "content": [{"type": "text", "text": COMPLETE}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 6},
+            }),
+            other => panic!("Unexpected compatibility provider request {other:?}"),
+        }
+        .to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &root.join("data/config"), &provider.base_url());
+    let app = ComposedHttp::start(&root, &storage);
+    let mut invalid_responses = Vec::new();
+    let mut verify = |partial, complete, same_protocol_route: &str, original_id| {
+        for (route, error_type) in [
+            ("/v1/chat/completions", "upstream_error"),
+            ("/v1/messages", "api_error"),
+        ] {
+            let body = |prompt| json!({
+                "model": "off-1", "max_tokens": 64, "messages": [{"role": "user", "content": prompt}],
+            });
+            for prompt in ["provider error", "invalid JSON", partial] {
+                let (status, failure) = app.request_receipt(
+                    "POST", route, &format!("Authorization: Bearer {TOKEN}"),
+                    Some(body(prompt)), &[200, 502],
+                );
+                if status != 502 || failure["error"]["type"] != error_type {
+                    invalid_responses.push((same_protocol_route.to_owned(), route, prompt, status, failure));
+                } else {
+                    assert!(!failure.to_string().contains(PRIVATE_PROVIDER_ERROR));
+                }
+            }
+
+            let response = app.request("POST", route, TOKEN, Some(body(complete)), 200);
+            if route == same_protocol_route {
+                assert_eq!(response["id"], original_id);
+            }
+            if route == "/v1/messages" {
+                assert_eq!(response["type"], "message");
+                assert_eq!(response["content"][0]["text"], COMPLETE);
+                assert_eq!(response["stop_reason"], "end_turn");
+            } else {
+                assert_eq!(response["object"], "chat.completion");
+                assert_eq!(response["choices"][0]["message"]["content"], COMPLETE);
+                assert!(matches!(response["choices"][0]["finish_reason"].as_str(), Some("stop" | "end_turn")));
+            }
+        }
+    };
+    verify("partial OpenAI", "complete OpenAI", "/v1/chat/completions", "original-openai");
+
+    let owner = json!({"owner_user_id": OWNER_ID, "tenant_id": ""});
+    let current = client.query("model_routing.get", owner.as_object(), None, None).unwrap();
+    let expected = current["revision"].as_u64().unwrap();
+    let mut catalog = current["document"].clone();
+    catalog["revision"] = json!(expected + 1);
+    catalog["connections"][0]["protocol"] = json!("anthropic");
+    let change = json!({
+        "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": expected,
+        "document": catalog, "updated_at": 12.0,
+    });
+    client.command(
+        "model_routing.commit", change.as_object(), Some("compat-terminal-anthropic"), None,
+    ).unwrap();
+    verify("partial Anthropic", "complete Anthropic", "/v1/messages", "original-anthropic");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 16);
+    assert!(invalid_responses.is_empty(), "Incorrect compatibility responses: {invalid_responses:?}");
+    drop(app);
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}

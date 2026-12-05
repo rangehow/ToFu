@@ -307,7 +307,6 @@ tofu://home/workspace/<resource>/<relative>
   existing chat tools a portable read target. Directory listing, edits and
   commands still use their current project execution paths.
 
-
 ## SSH adapter & agentless discovery
 
 `packages/tofu-resource-fabric/src/adapters/ssh.rs` uses the system OpenSSH

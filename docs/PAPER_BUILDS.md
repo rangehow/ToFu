@@ -310,16 +310,19 @@ Unverified builds remain readable with source following disabled.
 
 ## Overleaf artifact producer
 
-The built-in MCP catalog launches the maintained upstream
-`overleaf-mcp-plus[compile]==0.3.2` stdio server through `uvx`. The launch
-includes `--exclude-newer-package overleaf-mcp-plus=false` so the reviewed
-exact pin is exempt from the supply cutoff while transitive requirements keep
-it. The repository-local Python wrapper that added paper-build MCP tools was
-retired with the Python tree; host-side Overleaf selection, capability
+The built-in MCP catalog launches the native `tofu-overleaf-mcp` lease server.
+It spawns the maintained upstream `overleaf-mcp-plus[compile]==0.3.2` server
+with `--exclude-newer-package overleaf-mcp-plus=false` so the reviewed exact
+pin is exempt from the supply cutoff while transitive requirements keep it, and
+then forwards every upstream project tool. It adds the bounded
+`paper_build_bundle`, `paper_read_artifact` and `paper_release_build` tools
+whose manifests, chunk envelopes and release receipts come from the existing
+`tofu-ops-tools` Overleaf operations. Host-side Overleaf selection, capability
 validation and chunk planning remain in `packages/tofu-paper/`. Previously
-shipped Overleaf launch commands, including the retired `tofu-overleaf-mcp`
-wrapper, migrate to this argv while preserving credentials, disabled tools and
-server enablement. Custom commands stay intact.
+shipped Overleaf launch commands, including the interim upstream `uvx` shapes
+and the retired Python wrapper, migrate to the native launcher while preserving
+credentials, disabled tools and server enablement. Custom commands stay
+intact.
 
 `POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;

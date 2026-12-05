@@ -37,6 +37,7 @@ build-native: ## Build the native application, storage, execution and frontend b
 	$(CARGO) build --locked --release --target-dir packages/tofu-mcp/target --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host
 	$(CARGO) build --locked --release --target-dir packages/tofu-project/target --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli
 	$(CARGO) build --locked --release --target-dir packages/tofu-tasks-runtime/target --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
+	$(CARGO) build --locked --release --target-dir target --manifest-path packages/tofu-overleaf-mcp-rs/Cargo.toml
 
 test: ## Run the root Cargo workspace tests
 	$(RUST_TEST) --workspace

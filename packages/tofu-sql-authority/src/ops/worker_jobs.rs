@@ -764,6 +764,41 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     }))
 }
 
+pub(crate) fn admit_timer_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> OpResult<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+
+    let job_id = evaluation_job_id(owner as u64, timer, admission.poll_count);
+    let job = claimed_job(session, &job_id, owner, &json!({
+        "worker_id": admission.worker_claim.worker_id,
+        "fencing_token": admission.worker_claim.fencing_token,
+    }))?;
+    if job["taskKind"] != EVALUATION_JOB_KIND
+        || job["payload"]["timerId"] != timer
+        || job["payload"]["pollCount"] != admission.poll_count
+        || job["cancelRequestedAtMs"] != 0
+    {
+        return fail("database_conflict", "Worker claim cannot evaluate this timer");
+    }
+    if job["replayCursor"] != 0 {
+        return Ok(false);
+    }
+    let fence = admission.worker_claim.fencing_token as i64;
+    let changed = session.execute(
+        "UPDATE storage_worker_jobs SET replay_cursor=1 \
+         WHERE task_id=? AND user_id=? AND fencing_token=? AND replay_cursor=0",
+        &params![&job_id, owner, fence],
+    )?;
+    if changed != 1 {
+        return fail("database_conflict", "Timer evaluation admission lost its worker claim");
+    }
+    Ok(true)
+}
+
 pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;

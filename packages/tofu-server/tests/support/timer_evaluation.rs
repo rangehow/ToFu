@@ -1,0 +1,175 @@
+//! The timer authority accepts only one evaluation under the exact live Worker lease.
+
+use super::*;
+use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+use tofu_storage_client::StorageV2Client;
+
+fn open_fixture(root: &Path, connection: Value) -> Arc<StorageV2Client> {
+    let connection_path = root.join("evaluation-storage.json");
+    std::fs::write(&connection_path, connection.to_string()).unwrap();
+    Arc::new(tofu_front_host::storage_auth::open_storage_client(&connection_path, 1).unwrap())
+}
+
+fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str)) {
+    let timer = "evaluation";
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let now = "2026-12-04T09:00:00";
+    for id in [timer, "ready", "inactive", "exhausted"] {
+        seed(
+            "timer.create",
+            json!({
+                "timer_id":id,"user_id":1,"conv_id":"timer-conversation",
+                "check_instruction":"Evaluate once","continuation_message":"Fixture continuation",
+                "created_at":now,"updated_at":now,"max_polls":if id == timer { 0 } else { 1 },
+            }),
+            id,
+        );
+    }
+    for (id, decision) in [("ready", "ready"), ("exhausted", "wait")] {
+        seed(
+            "timer.poll.commit",
+            json!({
+                "timer_id":id,"user_id":1,"poll_id":format!("{id}.p1"),
+                "poll_time":now,"decision":decision,
+            }),
+            &format!("{id}-poll"),
+        );
+    }
+    seed(
+        "timer.cancel",
+        json!({"timer_id":"inactive","user_id":1,"now":now}),
+        "cancel-evaluation",
+    );
+    let job_id = evaluation_job_id(1, timer, 0);
+    let call = |op, request: Value, id| storage.command(op, request.as_object(), Some(id), None);
+    let update = |timer: &str, owner, count, worker: &str, fence| {
+        json!({
+            "timer_id":timer,"user_id":owner,
+            "evaluation":{"poll_count":count,"worker_claim":{"worker_id":worker,"fencing_token":fence}},
+        })
+    };
+    call(
+        "worker_job.enqueue",
+        json!({
+            "task_id":job_id,"task_kind":EVALUATION_JOB_KIND,"user_id":1,"now_ms":now_ms,
+            "idempotency_key":job_id,"payload":{"timerId":timer,"pollCount":0},
+        }),
+        "evaluation-job",
+    )
+    .unwrap();
+    assert!(call(
+        "timer.update",
+        update(timer, 1, 0, "evaluation-worker", 1),
+        "before-lease"
+    )
+    .is_err());
+
+    let lease = call("worker_job.claim_next", json!({
+        "user_id":1,"worker_id":"evaluation-worker","now_ms":now_ms,"task_kinds":[EVALUATION_JOB_KIND],
+    }), "evaluation-lease").unwrap();
+    assert_eq!(lease["taskId"], job_id);
+    let fence = lease["fencingToken"].as_u64().unwrap();
+    assert!(call(
+        "timer.update",
+        update(timer, 1, 0, "wrong-worker", fence),
+        "wrong-worker"
+    )
+    .is_err());
+    assert!(call(
+        "timer.update",
+        update(timer, 1, 0, "evaluation-worker", fence + 1),
+        "wrong-fence"
+    )
+    .is_err());
+    assert!(call(
+        "timer.update",
+        update(timer, 2, 0, "evaluation-worker", fence),
+        "wrong-owner"
+    )
+    .is_err());
+    for (id, count, outcome) in [
+        ("other", 0, "missing"),
+        ("inactive", 0, "inactive"),
+        ("ready", 1, "ready"),
+        ("exhausted", 1, "exhausted"),
+        (timer, 1, "stale_poll"),
+    ] {
+        let request = update(id, 1, count, "evaluation-worker", fence);
+        let result = call("timer.update", request, &format!("refused:{id}")).unwrap();
+        assert_eq!(result["outcome"], outcome);
+    }
+
+    let exact = update(timer, 1, 0, "evaluation-worker", fence);
+    let outcomes = thread::scope(|scope| {
+        let manual = scope.spawn(|| call("timer.update", exact.clone(), "evaluation-manual"));
+        let due = scope.spawn(|| call("timer.update", exact.clone(), "evaluation-due"));
+        [
+            manual.join().unwrap().unwrap(),
+            due.join().unwrap().unwrap(),
+        ]
+    });
+    assert!(
+        outcomes.iter().any(|value| value["outcome"] == "admitted"),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|value| value["outcome"] == "already_admitted"),
+        "{outcomes:?}"
+    );
+    let query = |op, request: Value| storage.query(op, request.as_object(), None, None).unwrap();
+    let timer = query("timer.get", json!({"timer_id":timer,"user_id":1}));
+    assert_eq!(timer["poll_count"], 0);
+    assert_eq!(timer["status"], "active");
+    assert_eq!(
+        query(
+            "timer.poll.log",
+            json!({"timer_id":"evaluation","user_id":1})
+        ),
+        json!([])
+    );
+    assert_eq!(
+        query("worker_job.get", json!({"user_id":1,"task_id":job_id}))["replayCursor"],
+        1
+    );
+}
+
+#[test]
+fn sqlite_timer_evaluation_requires_one_live_owned_worker_lease() {
+    let root = scratch("sqlite-timer-evaluation");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let storage = open_fixture(
+        &root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+    );
+    exercise_admission(&storage, |op, payload, id| {
+        sidecar.seed(op, payload, id);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_timer_evaluation_requires_one_live_owned_worker_lease() {
+    let root = scratch("tofudb-timer-evaluation");
+    let authority = start_native_authority(&root, false);
+    let storage = open_fixture(
+        &root,
+        json!({
+            "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+            "ownerId":1,"tenantId":1,
+        }),
+    );
+    exercise_admission(&storage, |op, payload, id| {
+        storage
+            .command(op, payload.as_object(), Some(id), None)
+            .unwrap();
+    });
+}

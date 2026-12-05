@@ -81,6 +81,8 @@ mod desktop_registry_reads;
 mod timer_sqlite;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
+#[path = "support/timer_evaluation.rs"]
+mod timer_evaluation;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

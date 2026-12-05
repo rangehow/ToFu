@@ -679,6 +679,9 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "SQLite credential creation requires a bridge token"));
         }
         let timer_kind = match operation {
+            "timer.get" if payload.contains_key("model_transport") && !self.worker_owner_scope => {
+                return Ok(refusal("database_forbidden", "Timer model observations require the Worker owner"));
+            }
             "timer.active.count" | "timer.history" | "timer.list" | "timer.get" | "timer.poll.log" => {
                 Some("query")
             }

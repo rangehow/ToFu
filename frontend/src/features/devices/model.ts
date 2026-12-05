@@ -483,6 +483,8 @@ export type ResourceChangeIntent =
   | { operation: 'register_service'; name: string; endpoint: string }
   | { operation: 'share_public_page'; endpoint: string }
   | { operation: 'revoke_public_page'; endpoint: string }
+  | { operation: 'share_public_site'; endpoint: string }
+  | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }

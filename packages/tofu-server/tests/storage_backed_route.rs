@@ -94,6 +94,8 @@ mod research_manuscript_scaffold;
 mod research_protocol_draft;
 #[path = "support/research_direction_reads.rs"]
 mod research_direction_reads;
+#[path = "support/research_mcp_capabilities.rs"]
+mod research_mcp_capabilities;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

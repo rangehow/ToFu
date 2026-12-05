@@ -7795,6 +7795,14 @@ fn compile_timer(
                 updated_at_ms: now_unix_ms.max(1),
             }
         }
+        "timer.get" if payload.contains_key("model_transport") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let request = serde_json::from_value(payload["model_transport"].clone())
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            crate::timer::Request::ReadModelObservation { timer_id: timer_id(&payload)?, request }
+        }
         "timer.get" => crate::timer::Request::Get {
             timer_id: timer_id(&payload)?,
             creator_evidence: payload.get("creator_evidence").and_then(Value::as_bool) == Some(true),

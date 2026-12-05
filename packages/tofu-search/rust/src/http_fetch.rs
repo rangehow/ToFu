@@ -30,16 +30,18 @@ use crate::fusion::{
 };
 use crate::passages::select_relevant_passages;
 use crate::providers_api::{build_provider_request, parse_provider_response};
+use crate::public_job_boards::{ashby_board_scope, ashby_feed_url, rank_ashby_postings};
 use crate::pyurl;
 use crate::quality::{
     is_established_evidence, partition_fetchable, unrelated_serp_evidence, RowFields,
 };
 use crate::query_plan::{
     bing_accept_language, bing_market_for_query, is_cjk_query, plan_domain_subtypes, plan_query,
+    site_scopes,
 };
 use crate::readability::{
     decode_html_bytes, extract_readable_document, parse_bing_html, parse_brave_html,
-    parse_charset_from_ct, parse_ddg_html, ContentQuality,
+    parse_charset_from_ct, parse_ddg_html, parse_yahoo_japan_html, ContentQuality,
 };
 use crate::safety::{
     check_url_fetchable_async, is_text_asset_ct, looks_like_text_asset, normalize_code_hosting_url,
@@ -63,6 +65,7 @@ pub const DEFAULT_API_UA: &str = "TofuSearch/0.12 (+https://github.com/tofu-sear
 const MAX_REDIRECTS: usize = 10;
 const DEFAULT_CACHE_TTL_SECS: u64 = 600;
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 200;
+const YAHOO_JAPAN_SEARCH_URL: &str = "https://search.yahoo.co.jp/search";
 
 #[derive(Debug, Clone, Default)]
 pub struct EndpointOverrides {
@@ -1074,6 +1077,66 @@ impl SearchRuntime {
         }
     }
 
+    async fn search_ashby_board(
+        &self,
+        board: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let url = ashby_feed_url(board).ok_or("Invalid public Ashby board")?;
+        let response = self
+            .fetch_raw(
+                Method::GET,
+                &url,
+                &[("Accept".into(), "application/json".into())],
+                &[],
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 || response.final_url != url {
+            return Err(format!("Ashby public board HTTP {}", response.status));
+        }
+        rank_ashby_postings(
+            &String::from_utf8_lossy(&response.body),
+            board,
+            query,
+            limit,
+        )
+    }
+
+    async fn search_yahoo_japan(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let response = self
+            .fetch_raw(
+                Method::GET,
+                YAHOO_JAPAN_SEARCH_URL,
+                &[
+                    ("User-Agent".into(), DEFAULT_API_UA.into()),
+                    ("Accept-Language".into(), "ja-JP,ja;q=0.9".into()),
+                ],
+                &[("p".into(), query.into())],
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status == 429 {
+            return Err("rate_limited".into());
+        }
+        if response.status != 200 {
+            return Err(format!("Yahoo Japan HTTP {}", response.status));
+        }
+        let (html, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
+        parse_yahoo_japan_html(&html, max_results)
+    }
+
     pub async fn search_bing(
         &self,
         query: &str,
@@ -2000,8 +2063,54 @@ impl SearchRuntime {
             "Brave" => self.search_brave(q, limit, freshness).await,
             "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
             "Marginalia" => self.search_marginalia(q, limit).await,
+            "Ashby public board" => {
+                let scopes = site_scopes(q);
+                let boards: std::collections::BTreeSet<_> = scopes
+                    .iter()
+                    .filter(|scope| !scope.excluded)
+                    .filter_map(|scope| ashby_board_scope(&scope.scope))
+                    .collect();
+                let results = join_all(
+                    boards
+                        .into_iter()
+                        .map(|board| self.search_ashby_board(board, q, limit)),
+                )
+                .await;
+                let mut rows = Vec::new();
+                let mut failures = Vec::new();
+                let mut completed_board = false;
+                for result in results {
+                    match result {
+                        Ok(postings) => {
+                            rows.extend(postings);
+                            completed_board = true;
+                        }
+                        Err(error) => failures.push(error),
+                    }
+                }
+                if !completed_board && !failures.is_empty() {
+                    return Err(failures.join("; "));
+                }
+                let mut warnings = Vec::new();
+                if !failures.is_empty() {
+                    warnings.push("upstream_unavailable".into());
+                }
+                if !freshness.is_empty() {
+                    warnings.push("freshness_unsupported".into());
+                }
+                return Ok((rows, warnings));
+            }
             "Mwmbl" => {
                 let rows = self.search_mwmbl(q, limit).await?;
+                let warnings = if freshness.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["freshness_unsupported".into()]
+                };
+                return Ok((rows, warnings));
+            }
+            "Yahoo Japan" => {
+                let rows = self.search_yahoo_japan(q, limit).await?;
                 let warnings = if freshness.is_empty() {
                     Vec::new()
                 } else {
@@ -2097,6 +2206,13 @@ impl SearchRuntime {
             list.push("Brave".into());
             list.push("Marginalia".into());
             list.push("Mwmbl".into());
+            if plan
+                .site_scopes
+                .iter()
+                .any(|scope| !scope.excluded && ashby_board_scope(&scope.scope).is_some())
+            {
+                list.push("Ashby public board".into());
+            }
             list
         };
         let mut selected = HashSet::new();

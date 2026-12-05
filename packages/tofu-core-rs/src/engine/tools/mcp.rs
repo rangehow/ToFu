@@ -19,6 +19,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -338,12 +339,52 @@ impl McpHostClient {
             ));
         }
         let proc = self.ensure_started()?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let waiter: PendingSlot = Arc::new((Mutex::new(None), Condvar::new()));
-        proc.pending
+        self.request_on_process(&proc, method, params, cancel, None)
+    }
+
+    /// Read the catalog from an already-running owner-bound child.
+    pub(crate) fn live_catalog_snapshot(
+        &self,
+        owner: u64,
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        let process = self
+            .process
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::clone(&waiter));
+            .clone();
+        let process = process
+            .filter(|_| self.has_native_network(owner))
+            .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
+        self.request_on_process(
+            &process,
+            "catalog.live_snapshot",
+            json!({"owner_user_id": owner}),
+            None,
+            Some(Instant::now() + budget),
+        )
+    }
+
+    fn request_on_process(
+        &self,
+        proc: &LiveProcess,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> Result<Value, McpCallError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let waiter: PendingSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut pending = proc.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if proc.closed.load(Ordering::SeqCst) {
+                return Err(McpCallError::new(
+                    "unavailable",
+                    "Owner MCP host stream closed",
+                ));
+            }
+            pending.insert(id, Arc::clone(&waiter));
+        }
 
         let req = json!({
             "id": id,
@@ -387,7 +428,25 @@ impl McpHostClient {
         let (lock, cv) = &*waiter;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() {
-            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(guard);
+                    proc.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    return Err(McpCallError::new(
+                        "unavailable",
+                        "MCP catalog acknowledgement timed out",
+                    ));
+                }
+                (guard, _) = cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+            } else {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
         }
         guard
             .take()

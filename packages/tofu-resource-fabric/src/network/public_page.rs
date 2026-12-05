@@ -1,13 +1,13 @@
-//! Identifies one publicly routable page and selects a registered, authorized
-//! one-hop provider for credential-free reads when Home cannot connect.
+//! Binds public HTTP reads to exact-page or same-origin grants and selects a
+//! registered, authorized one-hop provider when Home cannot connect.
 
 use super::placement::{
     place_network_with_exports, NetworkPlacementDecision, NetworkPlacementRequest,
 };
-use super::service_exports::{BridgeKind, DataClassification};
+use super::service_exports::{BridgeKind, DataClassification, NetworkServiceExport};
 use crate::discovery::NodeManifest;
 use crate::domain::Inventory;
-use crate::error::Result;
+use crate::error::{codes, FabricError, Result};
 use crate::ids::NodeId;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -15,6 +15,9 @@ use url::{Host, Url};
 
 pub const FEATURE: &str = "fabric_public_page";
 pub const SERVICE_SCOPE: &str = "public_web_read";
+pub const SITE_FEATURE: &str = "fabric_public_site";
+const SITE_SERVICE_SCOPE: &str = "public_site_read";
+const SITE_TARGET_PREFIX: &str = "public-site:";
 pub const MAX_TARGET_BYTES: usize = 512;
 /// Existing Desktop buffered-result envelope, including JSON and base64.
 pub const MAX_REPLY_BYTES: usize = 500_000;
@@ -60,14 +63,93 @@ impl PublicPage {
     pub fn protocol(&self) -> &str {
         self.0.scheme()
     }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PublicWebScope {
+    Page,
+    Site,
+}
+
+impl PublicWebScope {
+    pub fn feature(self) -> &'static str {
+        match self {
+            Self::Page => FEATURE,
+            Self::Site => SITE_FEATURE,
+        }
+    }
+
+    pub fn service_scope(self) -> &'static str {
+        match self {
+            Self::Page => SERVICE_SCOPE,
+            Self::Site => SITE_SERVICE_SCOPE,
+        }
+    }
+}
+
+/// The declared target is also the observation key. A site probes its root
+/// under a distinct key so evidence or consent for the root page stays exact.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PublicWebShare {
+    scope: PublicWebScope,
+    probe_page: PublicPage,
+    target: String,
+}
+
+impl PublicWebShare {
+    pub fn for_request(mut page: PublicPage, scope: PublicWebScope) -> Option<Self> {
+        let target = match scope {
+            PublicWebScope::Page => page.target().to_owned(),
+            PublicWebScope::Site => {
+                page.0.set_path("/");
+                format!("{SITE_TARGET_PREFIX}{}", page.target())
+            }
+        };
+        (target.len() <= MAX_TARGET_BYTES).then_some(Self {
+            scope,
+            probe_page: page,
+            target,
+        })
+    }
+
+    pub fn parse(endpoint: &str, scope: PublicWebScope) -> Option<Self> {
+        Self::for_request(PublicPage::parse(endpoint)?, scope)
+    }
+
+    pub fn from_target(target: &str) -> Option<Self> {
+        let share = match target.strip_prefix(SITE_TARGET_PREFIX) {
+            Some(origin) => Self::parse(origin, PublicWebScope::Site)?,
+            None => Self::parse(target, PublicWebScope::Page)?,
+        };
+        (share.target == target).then_some(share)
+    }
+
+    pub fn scope(&self) -> PublicWebScope {
+        self.scope
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn page(&self) -> &PublicPage {
+        &self.probe_page
+    }
+
+    pub fn matches_export(&self, export: &NetworkServiceExport) -> bool {
+        export.bridge_kind == BridgeKind::ServiceRelay
+            && export.service_scope == self.scope.service_scope()
+            && export.target == self.target
+            && export.protocol == self.probe_page.protocol()
+    }
 
     pub fn is_declared_by(&self, manifest: &NodeManifest, now: f64) -> bool {
         !manifest.is_expired(now)
             && manifest.network.as_ref().is_some_and(|network| {
                 network.exported_services.iter().any(|declaration| {
                     declaration.bridge_kind == BridgeKind::ServiceRelay
-                        && declaration.target == self.target()
-                        && declaration.protocol == self.protocol()
+                        && declaration.target == self.target
+                        && declaration.protocol == self.probe_page.protocol()
                 })
             })
     }
@@ -115,14 +197,19 @@ pub fn is_forbidden_hostname(host: &str) -> bool {
         || host == "metadata"
 }
 
+pub fn public_web_shares(page: &PublicPage) -> impl Iterator<Item = PublicWebShare> + '_ {
+    [PublicWebScope::Page, PublicWebScope::Site]
+        .into_iter()
+        .filter_map(|scope| PublicWebShare::for_request(page.clone(), scope))
+}
+
 /// The caller checks the current paired connection and its credential binding.
-/// Placement also requires the provider's own matching manifest declaration.
 pub fn place_public_page(
     inventory: &Inventory,
     page: &PublicPage,
-    provider_is_connected: impl Fn(&NodeId) -> bool,
+    provider_supports_scope: impl Fn(&NodeId, PublicWebScope) -> bool,
     now: f64,
-) -> Result<NetworkPlacementDecision> {
+) -> Result<(NetworkPlacementDecision, PublicWebScope)> {
     let consumer = &inventory.home.node_id;
     let request = NetworkPlacementRequest {
         task_id: None,
@@ -135,18 +222,33 @@ pub fn place_public_page(
         data_classification: DataClassification::Public,
         requires_source_egress: false,
         preferred_provider_nodes: Vec::new(),
-        // The caller has already attempted the ordinary network path.
+        // Home already attempted the ordinary network path.
         excluded_provider_nodes: [consumer.clone()].into(),
     };
-    place_network_with_exports(inventory, &request, now, |export| {
-        export.service_scope == SERVICE_SCOPE
-            && export.bridge_kind == BridgeKind::ServiceRelay
-            && export.data_policy.allowed_environments.is_empty()
-            && provider_is_connected(&export.provider_node_id)
-            && inventory
-                .manifest(&export.provider_node_id)
-                .is_some_and(|manifest| page.is_declared_by(manifest, now))
-    })
+    let shares: Vec<_> = public_web_shares(page).collect();
+    let decision = place_network_with_exports(inventory, &request, now, |export| {
+        export.data_policy.allowed_environments.is_empty()
+            && shares.iter().any(|share| {
+                share.matches_export(export)
+                    && provider_supports_scope(&export.provider_node_id, share.scope())
+                    && inventory
+                        .manifest(&export.provider_node_id)
+                        .is_some_and(|manifest| share.is_declared_by(manifest, now))
+            })
+    })?;
+    let scope = inventory
+        .network_exports
+        .iter()
+        .find_map(|export| {
+            (decision.export_id.as_deref() == Some(export.id.as_str()))
+                .then(|| shares.iter().find(|share| share.matches_export(export)))
+                .flatten()
+                .map(PublicWebShare::scope)
+        })
+        .ok_or_else(|| {
+            FabricError::new(codes::INVALID, "web placement requires an approved export")
+        })?;
+    Ok((decision, scope))
 }
 
 /// The paired node returns only fields needed to extract a page. The relay
@@ -164,6 +266,38 @@ pub struct PublicPageReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_identity_is_the_canonical_origin_and_never_the_root_page() {
+        let site =
+            PublicWebShare::parse("https://A.Example:443/article", PublicWebScope::Site).unwrap();
+        assert_eq!(site.page().target(), "https://a.example/");
+        assert_eq!(PublicWebShare::from_target(site.target()).unwrap(), site);
+        assert_ne!(
+            PublicWebShare::parse(site.page().target(), PublicWebScope::Page)
+                .unwrap()
+                .target(),
+            site.target()
+        );
+        assert!(PublicWebShare::from_target("public-site:https://a.example/article").is_none());
+
+        for address in ["https://a.example/other", "https://a.example:443/"] {
+            assert_eq!(
+                PublicWebShare::parse(address, PublicWebScope::Site),
+                Some(site.clone())
+            );
+        }
+        for address in [
+            "http://a.example/",
+            "https://a.example:8443/",
+            "https://sub.a.example/",
+        ] {
+            assert_ne!(
+                PublicWebShare::parse(address, PublicWebScope::Site),
+                Some(site.clone())
+            );
+        }
+    }
 
     #[test]
     fn identity_preserves_the_exact_public_page() {

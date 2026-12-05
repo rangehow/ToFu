@@ -446,10 +446,12 @@ part of the generated foreground command retry policy. See
 
 Request Inspector discovers retained evidence through `GET /api/v4/tasks/by-conv/{conversationId}`. New turn-native rows come from the owner-filtered, metadata-only `turn.timing_trace.list` operation before any limit; its cursor query never selects trace JSON or message content and returns at most 100 attempts plus `hasMore`. Durable `task_results` remains the fallback for legacy/non-attempt tasks. Task detail is then read through `GET /api/v4/tasks/{taskId}/trace`, where a matching attempt is sufficient even after hot task-registry and event-retention expiry. Private task-result field-codec envelopes never cross this API: full legacy reads hydrate the original value, while compact replay may decode only the metadata/error or explicitly requested terminal fields it returns. `GET /api/v4/tasks/{taskId}/requests` folds ONE run's request rounds; a delegating run (Goal mode workers run as swarm agents) merges each `{taskId}#agent:{agentId}` child's rounds into the parent list. Merged rows carry `sourceTaskId`, and child request-list plus per-round payload/state/raw-archive reads MUST address that child task id — the parent's own event log holds no snapshots for rounds it delegated. Every inspector child route first verifies the authenticated owner against the durable parent and then verifies the exact child against persisted structural snapshot metadata; a string-shaped or foreign child ID is 404. Child merging is bounded to 32 streams per fold; if more valid children exist the response explicitly reports `coverage:partial` with `coverageReason:child-limit` rather than presenting the truncated list as complete. A run whose flow markers exist but whose round list is empty reports `coverage:full` (nothing ambiguous to disclose); `flow-untagged` requires actual untagged rows. The per-round endpoint matches the exact `(taskId, roundNum, turn, kind)` address. It restores one proxy-added percent-encoding layer only for minted `<phase>:<32-hex-token>` turns and `parent#agent:child` inspector streams; it never drops the turn filter to guess a different attempt. A confirmed absent or expired snapshot returns 404; an event-store read failure returns retryable 503. The browser must keep those outcomes distinct.
 
-For a native conversation Attempt, the owner’s request-round endpoint reads
-the resident round-entry and usage receipts. It returns `metadataOnly: true`,
-the exact round entry timestamp and, after a usage receipt commits, its model
-and numerical token counts. Explicit turn selections require matching evidence.
+For a native conversation Attempt, the owner's request-round endpoints read the
+resident round-entry and usage receipts. Both the list and individual round
+return `metadataOnly: true` on each round, with its entry timestamp and, after a
+usage receipt commits, its model and numerical token counts. The list covers the
+exact Attempt's retained receipts in round order. It is empty before the first
+round starts. Explicit turn selections require matching evidence.
 
 `GET /api/v4/conversations/{id}/debug-messages` provides a read-only
 approximation from the owner's saved transcript and an optional explicit

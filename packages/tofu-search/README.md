@@ -602,18 +602,12 @@ non-ASCII host in the authority classifier (Python's IDNA 2003 codec) and
 strings holding lone surrogates keep the Python path. The kernels release the
 GIL and start no threads; trafilatura itself stays Python.
 
-The native wheel is the same `tofu-search` distribution (name, version,
-dependencies, extras, `tofu-search-mcp`) plus the extension, built locally:
-
-```bash
-uv tool install maturin
-python rust/scripts/build_wheel.py --out dist   # abi3 wheel, installs on CPython >= 3.10
-```
-
-The native path is selected only on CPython 3.12.13-3.12.x, where the parser
-behaviour matches; the pure Python path remains the fallback everywhere else.
-The pure wheel (`uv build`, setuptools) is unchanged. Network, browser,
-trafilatura, PDF, engines, MCP and orchestration code remains Python.
+The PyO3 extension and its `rust/scripts/build_wheel.py` build were retired
+with the Python tree; this section describes the historical binding. The Rust
+crate is now a plain `rlib` plus the `tofu-search-cli` / `tofu-search-mcp`
+binaries. Verify it from `rust/` with `cargo test`, `cargo clippy
+--all-targets --all-features -- -D warnings` and `cargo fmt --check`; the
+committed HTML corpus golden remains the extraction oracle.
 
 ### Deterministic code-recovery contract
 

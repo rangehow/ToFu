@@ -657,6 +657,22 @@ pub fn start_attempt(
     worker_process: Option<Value>,
     command_id: &str,
 ) -> Result<Value, StoreError> {
+    start_attempt_with_project_grant(
+        client, owner_user_id, attempt_id, task_id, claim, worker_process, false, command_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_attempt_with_project_grant(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    attempt_id: &str,
+    task_id: &str,
+    claim: &WorkerClaim,
+    worker_process: Option<Value>,
+    segmented_project_grant: bool,
+    command_id: &str,
+) -> Result<Value, StoreError> {
     if owner_user_id == 0 || client.owner_id() != owner_user_id {
         return Err(refused("Storage client owner does not match start owner"));
     }
@@ -666,6 +682,9 @@ pub fn start_attempt(
         "user_id": owner_user_id,
         "worker_claim": claim.to_json(),
     });
+    if segmented_project_grant {
+        payload[tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER] = Value::Bool(true);
+    }
     if let Some(process) = worker_process {
         payload["worker_process"] = process;
     }

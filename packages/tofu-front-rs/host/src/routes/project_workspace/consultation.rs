@@ -10,8 +10,10 @@ use crate::routes::{now_millis, RouteStorageError};
 use sha2::{Digest, Sha256};
 use tofu_project::dispatch_continuation_delegation::cont_execution_status;
 use tofu_contracts::project_dispatch::{
-    result_revision, text_references, DependencyScope, TextDependency, TextDependencyGraph,
+    result_revision, segmented_ready, text_references, DependencyScope, DispatchDocument,
+    TextDependency, TextDependencyGraph, SEGMENTED_GRANTS_CAPABILITY,
 };
+use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_project::dispatch_repo_core::{
     repo_record_review_apply, svc_build_view, svc_project_result, svc_validate_bound_exec,
 };
@@ -122,6 +124,7 @@ struct Dispatch<'a> {
     principal: RetryPrincipal<'a>,
     now: f64,
     text_dependencies: bool,
+    segmented_grants: bool,
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -200,6 +203,31 @@ impl Dispatch<'_> {
         Ok(record["value"].clone())
     }
 
+    async fn dispatch_document(&self, collection: &str, id: &str) -> Result<Option<DispatchDocument>, Error> {
+        let optional = |record| match record {
+            Err(Error::Missing) => Ok(Value::Null),
+            otherwise => otherwise,
+        };
+        let hashed = seg_key(id);
+        let (direct, segmented) = tokio::join!(
+            self.document(collection, id),
+            self.document(collection, &hashed),
+        );
+        DispatchDocument::resolve_envelopes(id, &hashed, optional(direct)?, optional(segmented)?)
+            .map_err(|_| Error::Refused(RetryRefusal::InvalidRecord))
+    }
+
+    async fn active_document(&self, collection: &str, id: &str) -> Result<DispatchDocument, Error> {
+        let document = self.dispatch_document(collection, id).await?.ok_or(Error::Missing)?;
+        if document.is_segmented() {
+            let head = self.document("head", "root").await?;
+            if !segmented_ready(&head["value"]) {
+                return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+        }
+        Ok(document)
+    }
+
     async fn conversation(&self, id: &str) -> Result<Conversation, Error> {
         let conversation = self
             .routes
@@ -251,8 +279,8 @@ impl Dispatch<'_> {
             project: &self.project,
         };
         while let Some(id) = graph.next_assignment() {
-            let assignment = match self.document("assignments", &id).await {
-                Ok(row) => row["value"].clone(),
+            let assignment = match self.active_document("assignments", &id).await {
+                Ok(document) => document.into_record(),
                 Err(Error::Missing) => continue,
                 Err(error) => return Err(error),
             };
@@ -292,8 +320,7 @@ impl Dispatch<'_> {
         Ok(graph.states(&scope, binding))
     }
 
-    async fn candidate(&self, id: &str, record: Value, binding: &Value) -> Result<Candidate, Error> {
-        let row = &record["value"];
+    async fn candidate(&self, id: &str, row: &Value, version: u64, binding: &Value) -> Result<Candidate, Error> {
         self.require_owner(row)?;
         let request = &row["request"];
         let text = |field| {
@@ -314,9 +341,6 @@ impl Dispatch<'_> {
                 })),
             )
             .await?;
-        let version = record["version"]
-            .as_u64()
-            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
         let dependencies = if supported(row, self.text_dependencies) {
             self.dependency_states(row, binding).await?
         } else {
@@ -398,18 +422,18 @@ impl Dispatch<'_> {
                     Ok(response) => response["projectExecution"].clone(),
                     Err(error) if error.http_status() == StatusCode::CONFLICT => {
                         // Another retry may have finished atomic birth after our read.
-                        let current = self.document("assignments", id).await?;
-                        self.require_owner(&current["value"])?;
-                        if current["value"]["request"] != row["request"]
-                            || current["value"]["grant"] != row["grant"]
+                        let current = self.active_document("assignments", id).await?.into_record();
+                        self.require_owner(&current)?;
+                        if current["request"] != row["request"]
+                            || current["grant"] != row["grant"]
                         {
                             return Err(Error::Refused(RetryRefusal::InvalidRecord));
                         }
-                        let execution = current["value"]["execution"].clone();
+                        let execution = current["execution"].clone();
                         if execution.is_null() {
-                            return Ok(("deferred", current["value"].clone()));
+                            return Ok(("deferred", current));
                         }
-                        view = current["value"].clone();
+                        view = current;
                         execution
                     }
                     Err(error) => return Err(error.into()),
@@ -476,8 +500,8 @@ impl Dispatch<'_> {
             .ok_or(Error::InvalidInput)?;
         let note = input["note"].as_str().filter(|note| note.chars().count() <= 2048)
             .ok_or(Error::InvalidInput)?;
-        let envelope = self.document("assignments", id).await?;
-        let row = &envelope["value"];
+        let document = self.active_document("assignments", id).await?;
+        let row = document.record();
         self.require_owner(row)?;
         if row["grant"]["revoked"] != false {
             return Err(Error::Refused(RetryRefusal::Revoked));
@@ -506,17 +530,17 @@ impl Dispatch<'_> {
                 "attempt_id":turn["currentAttemptId"],"projection_revision":turn["projectionRevision"],
                 "status":turn["status"],
             });
-            self.commit_assignment(id, &envelope, &updated, &[witness]).await?;
+            self.commit_assignment(document, &updated, &[witness]).await?;
         }
         Ok(assignment_view(&updated, &execution))
     }
 
-    async fn commit_assignment(&self, id: &str, envelope: &Value, updated: &Value, witnesses: &[Value]) -> Result<(), Error> {
-        let version = envelope["version"].as_u64()
-            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+    async fn commit_assignment(&self, mut document: DispatchDocument, updated: &Value, witnesses: &[Value]) -> Result<(), Error> {
+        let version = document.version;
+        *document.record_mut() = updated.clone();
         let payload = json!({
             "user_id":self.principal.owner,"project_path":self.project,"turn_witnesses":witnesses,
-            "changes":[{"collection":"assignments","id":id,"expected_version":version,"value":updated}],
+            "changes":[{"collection":"assignments","id":document.storage_id,"expected_version":version,"value":document.stored_value()}],
         });
         let digest = Sha256::digest(payload.to_string().as_bytes());
         let receipt = self.routes.command(
@@ -529,8 +553,8 @@ impl Dispatch<'_> {
     }
 
     async fn revoke(&self, id: &str, expected_revision: i64) -> Result<Value, Error> {
-        let envelope = self.document("assignments", id).await?;
-        let mut row = envelope["value"].clone();
+        let document = self.active_document("assignments", id).await?;
+        let mut row = document.record().clone();
         self.require_owner(&row)?;
         if !supported(&row, true) {
             return Err(Error::Unsupported);
@@ -542,7 +566,7 @@ impl Dispatch<'_> {
             (Some(revision), Some(false)) if revision == expected_revision => {
                 row["grant"]["revision"] = json!(next_revision);
                 row["grant"]["revoked"] = json!(true);
-                self.commit_assignment(id, &envelope, &row, &[]).await?;
+                self.commit_assignment(document, &row, &[]).await?;
             }
             _ => return Err(Error::Refused(RetryRefusal::InvalidRecord)),
         }
@@ -569,15 +593,16 @@ impl Dispatch<'_> {
     }
 
     async fn assignment(&self, id: &str) -> Result<Value, Error> {
-        let row = self.document("assignments", id).await?;
-        self.require_owner(&row["value"])?;
-        if !supported(&row["value"], self.text_dependencies) {
+        let document = self.active_document("assignments", id).await?;
+        self.require_owner(document.record())?;
+        if (document.is_segmented() && !self.segmented_grants)
+            || !supported(document.record(), self.text_dependencies) {
             return Err(Error::Unsupported);
         }
         let binding = self
             .record("project.coordination.binding.v1", &self.project)
             .await?;
-        let candidate = self.candidate(id, row, &binding).await?;
+        let candidate = self.candidate(id, document.record(), document.version, &binding).await?;
         let plan = plan_assignment_retry(
             self.principal,
             &self.project,
@@ -594,8 +619,8 @@ impl Dispatch<'_> {
     }
 
     async fn batch(&self, id: &str) -> Result<Value, Error> {
-        let manifest = self.document("batches", id).await?;
-        let manifest = &manifest["value"];
+        let document = self.active_document("batches", id).await?;
+        let manifest = document.record();
         let members = manifest["assignmentIds"]
             .as_array()
             .filter(|members| {
@@ -608,8 +633,11 @@ impl Dispatch<'_> {
         let mut candidates = Vec::with_capacity(members.len());
         for member in members {
             let id = identity(member).map_err(|_| Error::Refused(RetryRefusal::ManifestChanged))?;
-            let row = self.document("assignments", id).await?;
-            candidates.push(self.candidate(id, row, &binding).await?);
+            let child = self.active_document("assignments", id).await?;
+            if child.is_segmented() && !self.segmented_grants {
+                return Err(Error::Unsupported);
+            }
+            candidates.push(self.candidate(id, child.record(), child.version, &binding).await?);
         }
         let witnesses = candidates
             .iter()
@@ -694,6 +722,7 @@ fn context<'a>(
         },
         now: now_seconds(),
         text_dependencies: false,
+        segmented_grants: false,
     })
 }
 
@@ -778,5 +807,6 @@ async fn available_context<'a>(
         return Err(Error::Unsupported);
     }
     context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
+    context.segmented_grants = capability[SEGMENTED_GRANTS_CAPABILITY] == 1;
     Ok(context)
 }

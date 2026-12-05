@@ -66,7 +66,7 @@ use super::session::{
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
     dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
-    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt,
+    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted, start_attempt_with_project_grant,
     verify_worker_claim_state, worker_cancellation_requested, CheckpointArchive, PreparedTurnEvent,
     SteerRequeue, StorageCredentialRedactor, StorageIdentity, StorageProjection,
     StorageV2DurableStore, WorkerClaim,
@@ -211,18 +211,19 @@ pub(super) fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let close_paren = stat.rfind(')')?;
-        stat[close_paren + 1..]
-            .split_whitespace()
-            .nth(19)?
-            .parse::<u64>()
-            .ok()
+        proc_start_ticks(&stat)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn proc_start_ticks(stat: &str) -> Option<u64> {
+    let close_paren = stat.rfind(')')?;
+    stat[close_paren + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
 fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {
@@ -2411,13 +2412,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     // Commit durable worker entry before any model/tool effect.
     let worker_process = current_worker_process();
-    let started = match start_attempt(
+    let started = match start_attempt_with_project_grant(
         &ctx.client,
         ctx.owner_user_id,
         attempt_id,
         task_id,
         &claim,
         worker_process,
+        attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,

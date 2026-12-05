@@ -554,6 +554,20 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
+            if let Some(attempt_id) = tofu_contracts::conversation_task_read::attempt_id(&task_id) {
+                let Some(owner) = require_owner_id(principal) else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                return Some(super::conversations_ext::abort_attempt(
+                    routes,
+                    owner,
+                    attempt_id,
+                    method,
+                    path,
+                    request_id,
+                    super::conversations_ext::AttemptAbortView::Task(&task_id),
+                ).await);
+            }
             if let Some(execution) = routes.task_execution() {
                 let Some(owner_id) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));

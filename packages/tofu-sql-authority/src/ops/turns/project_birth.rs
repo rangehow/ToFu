@@ -2,7 +2,10 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::project_dispatch::{dependency_states_permit, DependencyScope, TextDependency, TextDependencyGraph};
+use tofu_contracts::project_dispatch::{
+    dependency_states_permit, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
+    TextDependencyGraph,
+};
 
 use super::core::{now_ms, turn_identity};
 use crate::codec::load;
@@ -16,12 +19,41 @@ pub(super) const MODE: &str = "project_dispatch_birth_v1";
 pub(super) const CONSULTATION: &str = "_projectConsultationV1";
 const ADMISSION: &str = "_projectDispatchAdmission";
 const DOCUMENTS: &str = "project.dispatch.documents.v2";
+const HEADS: &str = "project.dispatch.heads.v2";
 const BINDINGS: &str = "project.coordination.binding.v1";
 const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pending_abort.v1"];
 
 fn record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     session.lock_key("record", &format!("{namespace}:{key}"));
     record_get(session, namespace, key)
+}
+
+fn assignment_document(
+    session: &Session<'_>, project_key: &str, id: &str,
+) -> OpResult<Option<DispatchDocument>> {
+    let hashed = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let direct = record(session, DOCUMENTS, &format!("{project_key}:assignments:{id}"))?;
+    let segmented = record(session, DOCUMENTS, &format!("{project_key}:assignments:{hashed}"))?;
+    let Ok(document) = DispatchDocument::resolve_envelopes(id, &hashed, direct, segmented) else {
+        return fail("database_conflict", "Project assignment identity has inconsistent storage evidence");
+    };
+    if document.as_ref().is_some_and(DispatchDocument::is_segmented)
+        && !segmented_ready(&record_get(session, HEADS, project_key)?["value"])
+    {
+        return fail("database_conflict", "Project grant cutover has not finished");
+    }
+    Ok(document)
+}
+
+fn put_assignment(session: &Session<'_>, project_key: &str, document: &DispatchDocument) -> OpResult<()> {
+    let Ok(version) = i64::try_from(document.version) else {
+        return fail("database_integrity", "Project consultation version is unavailable");
+    };
+    record_put(
+        session, DOCUMENTS, &format!("{project_key}:assignments:{}", document.storage_id),
+        version, document.stored_value(),
+    )?;
+    Ok(())
 }
 
 fn check_dependencies(
@@ -44,8 +76,10 @@ fn check_dependencies(
     let binding = record(session, BINDINGS, project_key)?;
     let scope = DependencyScope { owner: owner as u64, tenant: &row["grant"]["tenant"], project };
     while let Some(id) = graph.next_assignment() {
-        let row = record(session, DOCUMENTS, &format!("{project_key}:assignments:{id}"))?;
-        let mut node = TextDependency { assignment: row["value"].clone(), ..Default::default() };
+        let Some(document) = assignment_document(session, project_key, &id)? else {
+            continue;
+        };
+        let mut node = TextDependency { assignment: document.into_record(), ..Default::default() };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
             assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
@@ -130,7 +164,6 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
 
     let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
-    let assignment_key = format!("{project_key}:assignments:{id}");
     let receipt_key = format!("{project_key}:birth_receipts:{id}");
     let identity = json!({
         "assignment_version":version, "tenant":tenant, "conversation":recipient,
@@ -145,11 +178,12 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
             "projectExecution":receipt["value"]["execution"], "_needsStart":false,"idempotentReplay":true
         }));
     }
-    let assignment = record(session, DOCUMENTS, &assignment_key)?;
-    if assignment["version"] != version {
+    let Some(mut assignment) = assignment_document(session, &project_key, id)?
+        .filter(|assignment| i64::try_from(assignment.version).ok() == Some(version))
+    else {
         return fail("database_conflict", "Project assignment version changed");
-    }
-    let mut row = assignment["value"].clone();
+    };
+    let row = assignment.record();
     let grant = &row["grant"];
     let frozen = &row["request"];
     let source = &frozen["authorizationSource"];
@@ -195,8 +229,8 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_conflict", "Project grant does not admit a new tool-free consultation");
     }
     validate_live(session, owner, recipient.as_str(), project, coordinator, grant, source, created, &project_key)?;
-    check_dependencies(session, owner, &row, &project_key, false)?;
-    let pair = json!({
+    check_dependencies(session, owner, row, &project_key, false)?;
+    let mut pair = json!({
         "user_id":owner,"conversation_id":recipient,"command_id":command,
         "expected_conversation_revision":conversation_revision,"input_actor":"virtual_user",
         "require_lane_idle":true,"reject_if_human_queued":true,
@@ -215,6 +249,9 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
             }
         },
     });
+    if assignment.is_segmented() {
+        pair["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] = Value::Bool(true);
+    }
     let mut response = super::write::create_pair(session, pair.as_object().unwrap())?;
     if response["aborted"] == true {
         return fail("database_conflict", "Project participant stopped after grant");
@@ -228,8 +265,8 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_conflict", "Project Turn command has a different birth association");
     }
     let execution = json!({"turnId":turn_id,"attemptId":attempt_id});
-    row["execution"] = execution.clone();
-    record_put(session, DOCUMENTS, &assignment_key, version, &row)?;
+    assignment.record_mut()["execution"] = execution.clone();
+    put_assignment(session, &project_key, &assignment)?;
     record_put(session, DOCUMENTS, &receipt_key, 0, &json!({"request":identity,"execution":execution}))?;
     response["projectExecution"] = execution;
     response["_needsStart"] = json!(false);
@@ -333,10 +370,8 @@ fn request_fingerprint(request: &Value) -> String {
 }
 
 struct AssociatedGrant {
-    key: String,
     project_key: String,
-    version: i64,
-    row: Value,
+    document: DispatchDocument,
 }
 
 /// Read the current segmented grant and its immutable attempt birth receipt
@@ -363,12 +398,13 @@ fn associated_grant(
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
     let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
-    let key = format!("{project_key}:assignments:{expected_assignment}");
     let receipt_key = format!("{project_key}:birth_receipts:{expected_assignment}");
     // Keep record order aligned with birth.
     let receipt = record(session, DOCUMENTS, &receipt_key)?;
-    let assignment = record(session, DOCUMENTS, &key)?;
-    let row = &assignment["value"];
+    let Some(document) = assignment_document(session, &project_key, expected_assignment)? else {
+        return fail("database_conflict", "Project consultation is no longer the staged association");
+    };
+    let row = document.record();
     let execution = json!({"turnId":attempt.text("turn_id"),"attemptId":attempt.text("attempt_id")});
     if receipt["value"]["execution"] != execution
         || row["execution"] != execution
@@ -383,11 +419,8 @@ fn associated_grant(
     {
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
-    let Some(version) = assignment["version"].as_i64() else {
-        return fail("database_integrity", "Project consultation version is unavailable");
-    };
     check_dependencies(session, owner, row, &project_key, true)?;
-    Ok(AssociatedGrant { key, project_key, version, row: row.clone() })
+    Ok(AssociatedGrant { project_key, document })
 }
 
 pub(super) fn check_queue_association(
@@ -410,13 +443,18 @@ pub(super) fn reserve_model(
     config: &Value,
     task_id: &str,
     now: i64,
+    project_segmented_grants: bool,
 ) -> OpResult<Value> {
     let admission = &config[ADMISSION];
     let Some(id) = admission["assignmentId"].as_str() else {
         return fail("database_conflict", "Missing project consultation identity");
     };
-    let AssociatedGrant { key, project_key, version, mut row } =
+    let AssociatedGrant { project_key, mut document } =
         associated_grant(session, owner, attempt, config, id, &admission["tenant"])?;
+    if document.is_segmented() && !project_segmented_grants {
+        return fail("database_conflict", "The worker cannot settle a segmented project grant");
+    }
+    let row = document.record();
     let grant = &row["grant"];
     let request = &row["request"];
     let budget = &request["budget"];
@@ -464,7 +502,7 @@ pub(super) fn reserve_model(
         "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
     });
     let result = json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens});
-    row["modelAttempts"] = json!([event]);
-    record_put(session, DOCUMENTS, &key, version, &row)?;
+    document.record_mut()["modelAttempts"] = json!([event]);
+    put_assignment(session, &project_key, &document)?;
     Ok(result)
 }

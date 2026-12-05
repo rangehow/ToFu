@@ -985,6 +985,7 @@ pub enum TransactionIrStep {
         automation_context: Option<crate::automation_events::TaskStartedContext>,
         worker_claim: Option<crate::worker_job::PublicationClaim>,
         worker_process: Option<Value>,
+        project_segmented_grants: bool,
         committed_at_ms: u64,
         slot: usize,
     },
@@ -5120,6 +5121,7 @@ impl TransactionIr {
                     worker_process,
                     committed_at_ms,
                     slot,
+                    ..
                 } => {
                     if let Some(context) = automation_context {
                         context.validate()?;
@@ -7096,7 +7098,8 @@ fn prepare_transaction_ir_mode(
                     serde_json::to_vec(&serde_json::json!({
                         "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
                         "projectConsultationDispatch": 1,
-                        "projectConsultationTextDependencies": 1
+                        "projectConsultationTextDependencies": 1,
+                        (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1
                     }))
                     .map_err(|_| {
                         io::Error::new(
@@ -8398,6 +8401,7 @@ fn prepare_transaction_ir_mode(
                 automation_context,
                 worker_claim,
                 worker_process,
+                project_segmented_grants,
                 committed_at_ms,
                 slot,
             } => {
@@ -8410,6 +8414,7 @@ fn prepare_transaction_ir_mode(
                     automation_context.as_ref(),
                     worker_claim.as_ref(),
                     worker_process.as_ref(),
+                    *project_segmented_grants,
                 )?));
             }
             TransactionIrStep::TurnEventsList {

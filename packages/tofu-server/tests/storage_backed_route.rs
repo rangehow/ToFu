@@ -1679,9 +1679,11 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000001",
     }), None);
     assert_eq!(index["value"]["id"], id);
-    assert_eq!(read(id)["grant"]["bindingRevision"], 8);
-    assert_eq!(read(id)["grant"]["revision"], 1);
-    assert_eq!(read(id)["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
+    let stored = read(&tofu_project::dispatch_repo_ext::seg_key(id));
+    assert!(read(id).is_null());
+    assert_eq!(stored["record"]["grant"]["bindingRevision"], 8);
+    assert_eq!(stored["record"]["grant"]["revision"], 1);
+    assert_eq!(stored["record"]["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
 }
 
 #[test]

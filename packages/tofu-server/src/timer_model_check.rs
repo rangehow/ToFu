@@ -10,6 +10,7 @@ use std::{
 use http::{StatusCode, Uri};
 use serde_json::{json, Value};
 use tofu_core_lib::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
+use tofu_core_lib::network_auth::route_specs::{NetworkRoutePolicy, ProxyEnvironment};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
@@ -51,6 +52,10 @@ pub(crate) fn check(
     if request.owner != client.owner_id() {
         return Err(unavailable());
     }
+    // The shared transport refuses missing or invalid saved policy. Detect
+    // that configuration failure before creating a financial hold.
+    NetworkRoutePolicy::load(config_dir, ProxyEnvironment::capture(), [], 0)
+        .map_err(|_| unavailable())?;
     let mut lookup = RouteLookup::for_model(request.owner, &request.model);
     lookup.tenant_id = request.tenant;
     lookup.preferred_provider_id = request.preferred_provider;

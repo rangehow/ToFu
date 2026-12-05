@@ -163,6 +163,7 @@ fn exercise(sqlite: bool, public_check: bool) {
         }
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("server_config.json"), "{}").unwrap();
         std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
     }
     let start_api = || {
@@ -240,8 +241,24 @@ fn exercise(sqlite: bool, public_check: bool) {
             Some(token),
             "{}",
         );
-        let result = json_response(&reply, 200);
+        if !reply.starts_with("HTTP/1.1 200") {
+            let phases = authority
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(op, _)| op == "timer.update")
+                .map(|(_, payload)| {
+                    payload["model_transport"]["action"]
+                        .as_str()
+                        .unwrap_or("admit")
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            eprintln!("Timer fixture observed phases: {phases:?}");
+        }
         endpoint.join().unwrap();
+        let result = json_response(&reply, 200);
         assert_eq!(result["decision"], "wait");
         assert_eq!(result["reason"], "Condition is still waiting");
         let payload = json!({"timer_id":"model-only","user_id":owner});

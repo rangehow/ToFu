@@ -520,21 +520,27 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         root.join("engine.stderr"),
     );
 
-    for (conversation, input_marker, expected_status, expected_tokens) in [
-        ("summary-accepted", "COMPLETE-SOURCE", "completed", 330),
-        ("summary-declined", "INCOMPLETE-SOURCE", "failed", 241),
-    ] {
-        let (turn_id, _, _) = enqueue_turn(
+    // The ordinary resident adds its own tool schemas. Leave enough space
+    // for those schemas while the long message still requires compaction.
+    let cases = [
+        ("summary-schema-floor", "SCHEMA-FLOOR", 1800, "failed", 0, 0),
+        ("summary-accepted", "COMPLETE-SOURCE", 8000, "completed", 330, 2),
+        ("summary-declined", "INCOMPLETE-SOURCE", 8000, "failed", 241, 1),
+    ];
+    for (conversation, input_marker, window, expected_status, expected_tokens, expected_requests) in
+        cases
+    {
+        let (turn_id, _, task_id) = enqueue_turn(
             &client,
             conversation,
             "Latest question.",
             json!({
                 "model": "gpt-4.1",
-                "contextWindow": 1800,
+                "contextWindow": window,
                 "maxTokens": 200,
                 "messages": [
                     {"role": "system", "content": "Task system prompt."},
-                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(1400))},
+                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(3000))},
                     {"role": "assistant", "content": "Previous answer."},
                     {"role": "user", "content": "Latest question."}
                 ]
@@ -547,8 +553,21 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         });
         assert_eq!(turn["status"], expected_status, "{turn}");
         assert_eq!(turn["settlement"]["usage"]["totalTokens"], expected_tokens);
-        let expected_requests = if expected_status == "completed" { 2 } else { 1 };
         assert_eq!(turn["projection"]["usage"]["rounds"], expected_requests);
+        if expected_requests == 0 {
+            assert_eq!(turn["settlement"]["finishReason"], "context_limit");
+            let events = read_all_task_events(&client, &task_id).unwrap();
+            assert!(
+                events.iter().any(|record| {
+                    let event = &record["event"];
+                    event["type"] == "done"
+                        && event["error"]["detail"]
+                            .as_str()
+                            .is_some_and(|detail| detail.starts_with("ToolSchemaFloor"))
+                }),
+                "{events:?}"
+            );
+        }
 
         let archives = list_compaction_archives(&client, OWNER_ID, conversation).unwrap();
         let rows = archives

@@ -111,7 +111,10 @@ fn native_swarm_dispatch_runs_and_settles_one_fenced_local_worker() {
                 .iter()
                 .find(|m| m["role"] == "tool" && m["tool_call_id"] == "spawn-one")
                 .and_then(|m| m["content"].as_str())
-                .map(|text| serde_json::from_str::<Value>(text).unwrap());
+                .map(|text| {
+                    serde_json::from_str::<Value>(text)
+                        .unwrap_or_else(|error| panic!("Invalid Swarm tool reply {text:?}: {error}"))
+                });
             if child {
                 assert!(request["tools"].is_null() || request["tools"] == json!([]));
                 publish.send(("child", request)).unwrap();

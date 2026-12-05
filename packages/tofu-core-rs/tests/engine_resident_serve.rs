@@ -2971,7 +2971,7 @@ fn exercise_resident_local_background(
             } else if stop {
                 "printf 'launched\\n' >> background-started; (trap '' TERM; exec /bin/sleep 120) & printf '%s' \"$!\" > resistant-child; printf captured-before-stop; until test -f background-release; do sleep .05; done"
             } else if crash {
-                "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; printf '%02400d' 0 >&2; printf outside-preview >&2; exit 7"
+                "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; printf '%02400d' 0 >&2; printf 'outside-%s' preview >&2; exit 7"
             } else {
                 "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
             };
@@ -3263,7 +3263,7 @@ fn exercise_resident_local_background(
     assert_eq!(completion["timedOut"], false);
     let result = completion["resultPreview"].as_str().unwrap();
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
-    assert!(!result.contains("outside-preview"), "{result}");
+    assert!(!result.contains("outside-preview"), "receipt preview included the output tail");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
     if handoff_enabled {

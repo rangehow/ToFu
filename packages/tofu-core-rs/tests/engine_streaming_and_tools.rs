@@ -46,6 +46,7 @@ use tofu_core_rs::engine::provider_wire::{
 use tofu_core_rs::engine::storage_v2::{
     dispatch_attempt_worker, read_all_task_events, read_turn_record,
 };
+use tofu_core_rs::engine::tools::storage_tools::{tool_spawn_agents, StorageToolContext};
 use tofu_core_rs::engine::tools::{
     http_fetch, is_forbidden_ip, ProductionToolPort, SearchCliClient, SearchProviderKind,
     WebToolConfig, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
@@ -1993,7 +1994,7 @@ fn schedule_tools_full_lifecycle_against_real_tofudb() {
 }
 
 #[test]
-fn subagent_swarm_and_artifact_tools_full_lifecycle_against_real_tofudb() {
+fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
     let dir = unique_test_dir("swarm-crud");
     let db = IsolatedTofuDb::start(&dir.join("db"));
     let client = db.client();
@@ -2001,21 +2002,33 @@ fn subagent_swarm_and_artifact_tools_full_lifecycle_against_real_tofudb() {
         .with_storage(Arc::clone(&client), "conv-swarm");
     let cancel = CancelToken::new();
 
-    // 1. Spawn two durable subagents in `swarm.*`.
-    let spawned: Value = match port.run(
+    let roster = json!({"agents":[
+        {"agent_id":"researcher-1","role":"researcher","objective":"Survey Rust TLS"},
+        {"agent_id":"tester-1","role":"tester","objective":"Write unit tests"},
+    ]});
+    let launch = port.run(
         &ToolCall {
-            id: "a1".into(),
+            id: "unadmitted".into(),
             name: "spawn_agents".into(),
-            arguments: json!({
-                "agents": [
-                    {"agent_id": "researcher-1", "role": "researcher", "objective": "Survey Rust TLS"},
-                    {"agent_id": "tester-1", "role": "tester", "objective": "Write unit tests"}
-                ]
-            })
-            .to_string(),
+            arguments: roster.to_string(),
         },
         &cancel,
-    ) {
+    );
+    assert!(matches!(launch, ToolRun::RefusedBeforeEntry { reason }
+        if reason.contains("requires an admitted zero-price local model")));
+    let lookup = json!({"swarm_key":format!("swarm:{OWNER_ID}:conv-swarm")});
+    assert!(client.query("swarm.session.get", lookup.as_object(), None, None).unwrap().is_null());
+
+    // Seed the retained storage-only representation, then exercise its actual
+    // management and artifact tools through the current port.
+    let fixture = StorageToolContext {
+        client: &client,
+        owner_user_id: OWNER_ID,
+        conversation_id: "conv-swarm",
+        task_id: "t-swarm",
+        call_id: "retained-roster",
+    };
+    let spawned: Value = match tool_spawn_agents(&fixture, &roster, &cancel) {
         ToolRun::Finished { output, is_error } => {
             assert!(!is_error, "{output}");
             serde_json::from_str(&output).unwrap()

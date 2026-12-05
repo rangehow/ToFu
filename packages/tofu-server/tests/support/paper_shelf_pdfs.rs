@@ -114,10 +114,18 @@ fn seed(root: &Path, put: impl Fn(Value, &str) -> Value) {
         }),
         "arxiv-sibling",
     );
+    put(
+        json!({
+            "id":"missing-paper","user_id":1,"title":"Temporarily missing",
+            "pdf_filename":"missing.pdf","created_at":1,"updated_at":1,
+        }),
+        "missing-paper",
+    );
 }
 
 fn verify(root: PathBuf, connection: Value) {
     let papers = root.join("uploads/papers");
+    let connection_file = root.join("storage-connection.json");
     let server = start_server_at_connection(root, connection, |_, _| {});
     let read = |id: &str| get(server.address, &format!("{LIBRARY}/{id}"));
     let short = json_response(&read("short-paper"), 200);
@@ -138,4 +146,39 @@ fn verify(root: PathBuf, connection: Value) {
     }
     assert!(papers.join("truncated.pdf").is_file());
     assert!(papers.join("envelope-only.pdf").is_file());
+
+    let client = tofu_front_host::storage_auth::open_storage_client(&connection_file, 1).unwrap();
+    let stale = json!({
+        "id":"short-paper","user_id":1,
+        "expected_reference":{"pdf_filename":"short.pdf","paper_hash":"","updated_at":0}
+    });
+    let outcome = client
+        .command(
+            "paper.library.delete",
+            stale.as_object(),
+            Some("stale-prune-scope"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome["deleted"], false);
+    json_response(&read("short-paper"), 200);
+
+    let prune = format!("{LIBRARY}/prune-broken");
+    let result = json_response(&request(server.address, "POST", &prune), 200);
+    assert_eq!(result["data"]["pruned"], 2);
+    let mut ids = result["data"]["ids"].as_array().unwrap().clone();
+    ids.sort_unstable_by_key(Value::to_string);
+    assert_eq!(
+        ids,
+        vec![json!("envelope-only-paper"), json!("truncated-paper")]
+    );
+    json_response(&read("short-paper"), 200);
+    json_response(&read("regular-paper"), 200);
+    assert!(papers.join("truncated.pdf").is_file());
+    std::fs::write(papers.join("missing.pdf"), synthetic_pdf("q\nQ\n")).unwrap();
+    json_response(&read("missing-paper"), 200);
+    assert_eq!(
+        json_response(&request(server.address, "POST", &prune), 200)["data"]["pruned"],
+        0
+    );
 }

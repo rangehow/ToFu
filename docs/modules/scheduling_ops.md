@@ -61,8 +61,9 @@ records the exact owned Worker, poll receipt and settlement in one transaction.
 `true` can then deliver the continuation and `false` leaves the timer active.
 An attended, authenticated wallet can also check a model-only timer using the
 conversation's selected metered Chat model. The literal evaluation starts no
-subprocess. Compound shell commands, regex predicates, hybrid conditions and
-unattended model checks still return `timer_readiness_unavailable`.
+subprocess. Compound shell commands, regex predicates and hybrid conditions
+still return `timer_readiness_unavailable`. The background scheduler only
+evaluates due literals and resumes recorded ready verdicts.
 
 The resident `timer_manage` tool is available in owner conversations with
 scheduling enabled through a full-access conversation submission. Plan mode

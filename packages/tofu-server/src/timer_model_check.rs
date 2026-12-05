@@ -9,6 +9,7 @@ use std::{
 
 use http::{StatusCode, Uri};
 use serde_json::{json, Value};
+use tofu_core_lib::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
@@ -212,10 +213,12 @@ pub(crate) fn check(
         return Err(pending());
     };
     if !tool_calls.is_empty()
+        || validate_reported_usage_counters(&usage).is_err()
         || !model_step(
             "observe",
             Some(json!({
-                "text":redactor.redact(&text),"finish_reason":finish_reason,"usage":usage,
+                "text":redactor.redact(&text),"finish_reason":finish_reason,
+                "usage":billable_usage_evidence(&usage),
             })),
         )
         .is_ok_and(|observed| observed["outcome"] == "observed")

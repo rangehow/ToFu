@@ -1627,6 +1627,13 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Conversation sync read escaped the configured owner"));
         }
+        let conversation_diagnostic = self.backend == "sqlite" && operation == "conversation.diagnostic";
+        if conversation_diagnostic
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.contains_key("tenant_id"))
+        {
+            return Ok(refusal("database_forbidden", "Conversation diagnostic escaped the configured owner"));
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -1937,7 +1944,7 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
-            || resume_plan_read {
+            || resume_plan_read || conversation_diagnostic {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

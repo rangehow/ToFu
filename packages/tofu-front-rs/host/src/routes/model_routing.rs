@@ -603,6 +603,18 @@ async fn handle_conversation_diagnostic(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if routes.store.bound_sqlite_owner().is_some_and(|owner| {
+        u64::try_from(owner_id).ok() != Some(owner) || !tenant_id_str(principal).is_empty()
+    }) {
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "SQLite conversation diagnostics require the configured owner in the default tenant",
+            path,
+            request_id,
+        );
+    }
 
     const ALLOWED_QUERY: [&str; 6] = [
         "kind",

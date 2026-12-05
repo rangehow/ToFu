@@ -41,7 +41,7 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
         1
     );
     let server = start_server_at_connection(
-        root,
+        root.clone(),
         json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
                "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
         |_, command| {
@@ -54,6 +54,22 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
         &request_with_token(server.address, "GET", &path, Some(TENANT_TOKEN)),
         403,
     );
+
+    let client = tofu_front_host::storage_auth::open_storage_client(
+        &root.join("storage-connection.json"),
+        1,
+    )
+    .unwrap();
+    let rejected_scopes = [
+        json!({"conv_id":FOREIGN,"user_id":2,"kind":"header"}),
+        json!({"conv_id":CONVERSATION,"user_id":1,"kind":"header","tenant_id":"fixture-tenant"}),
+    ];
+    for payload in rejected_scopes {
+        let denied = client
+            .query("conversation.diagnostic", payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
 }
 
 #[cfg(target_os = "linux")]

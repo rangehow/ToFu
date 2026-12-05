@@ -253,9 +253,8 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
             route,
             128,
             json!({"prompt_tokens":10,"completion_tokens":2}),
+            json!({"ready":true,"reason":"Original metered result"}),
         );
-        let mut observed = observed;
-        observed["text"] = json!("{\"ready\":true,\"reason\":\"Original metered result\"}");
         assert_eq!(step("observe", Some(observed))["outcome"], "observed");
         let mut new_catalog = catalog.clone();
         new_catalog["revision"] = json!(2);
@@ -965,6 +964,7 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
                 route,
                 payer["price"]["output_tokens"].as_u64().unwrap(),
                 usage.clone(),
+                json!({"ready":true}),
             ))
         } else {
             None
@@ -1142,10 +1142,11 @@ fn read_provider_response(
     route: ResolvedProviderRoute,
     max_tokens: u64,
     usage: Value,
+    readiness: Value,
 ) -> Value {
     let address = listener.local_addr().unwrap();
     let endpoint = thread::spawn(move || {
-        serve_model_response(listener, usage, json!({"ready":true}), None);
+        serve_model_response(listener, usage, readiness, None);
     });
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, max_tokens);

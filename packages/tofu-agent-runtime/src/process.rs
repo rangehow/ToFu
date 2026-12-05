@@ -175,6 +175,7 @@ pub struct JsonLineProcess {
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
     reader: Option<JoinHandle<()>>,
+    streaming_writer: Mutex<Option<JoinHandle<()>>>,
     jsonrpc: Option<String>,
 }
 
@@ -255,6 +256,7 @@ impl JsonLineProcess {
             closed,
             approvals,
             reader: Some(reader),
+            streaming_writer: Mutex::new(None),
             jsonrpc: version,
         })
     }
@@ -355,9 +357,14 @@ impl JsonLineProcess {
             if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
             }
-            self.write_message(serde_json::json!({
+            let frame = serde_json::json!({
                 "id": id, "method": method, "params": params
-            }))?;
+            });
+            if deadline.is_some() {
+                self.start_bounded_stream_write(id, frame)?;
+            } else {
+                self.write_message(frame)?;
+            }
             loop {
                 match self.next_message_with_deadline(deadline)? {
                     Incoming::Response {
@@ -379,6 +386,37 @@ impl JsonLineProcess {
             *streaming = None;
         }
         result
+    }
+
+    fn start_bounded_stream_write(&self, id: u64, frame: Value) -> Result<(), RuntimeError> {
+        let mut slot = self
+            .streaming_writer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return Err(RuntimeError::unavailable("agent_cli_input_busy"));
+        }
+        if let Some(previous) = slot.take() {
+            let _ = previous.join();
+        }
+        // A CLI can stop reading without closing stdin. Keep the caller in
+        // the deadline/cancellation-aware receive loop even while stdin is full.
+        let stdin = Arc::clone(&self.stdin);
+        let version = self.jsonrpc.clone();
+        let events = self.cancel_tx.clone();
+        let writer = std::thread::Builder::new()
+            .name("tofu-agent-runtime-writer".into())
+            .spawn(move || {
+                if let Err(error) = write_message(&stdin, version.as_deref(), frame) {
+                    let _ = events.try_send(Incoming::Response {
+                        id,
+                        result: Err(error),
+                    });
+                }
+            })
+            .map_err(|_| RuntimeError::unavailable("agent_cli_writer_failed"))?;
+        *slot = Some(writer);
+        Ok(())
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
@@ -439,6 +477,14 @@ impl JsonLineProcess {
         self.approvals.cancel_all();
         if let Some(mut child) = self.child.take() {
             terminate_group(&mut child);
+        }
+        if let Some(writer) = self
+            .streaming_writer
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = writer.join();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();

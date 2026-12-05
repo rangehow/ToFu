@@ -1,0 +1,381 @@
+//! Exercise a published report and the owned Global Router handoff.
+#![cfg(target_os = "linux")]
+
+use super::checkpoint_continue::wait_for_resident_ready;
+use super::knowledge_batch_upload::json_response;
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{connect, connect_authority, launch_server};
+use super::*;
+use sha2::{Digest, Sha256};
+use tofu_db::coordinator_report::{
+    Publication, ReportRequest, ReportScope, WorkerClaim, ATTEMPT_SCOPE, PUBLISH_OPERATION,
+};
+use tofu_db::router_report_notice::{
+    Delivery, Reservation, ATTEMPT_DESTINATION, DELIVER_OPERATION, JOB_KIND,
+};
+
+const SOURCE: &str = "relay-project-coordinator";
+const ROUTER: &str = "relay-global-router";
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn sqlite_public_report_reaches_its_bound_global_router() {
+    verify(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_public_report_reaches_its_bound_global_router() {
+    verify(false);
+}
+
+fn verify(sqlite: bool) {
+    let root = scratch("coordinator-router-report-relay");
+    let sqlite_authority = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = match &sqlite_authority {
+        Some(sql) => {
+            let connection = json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+                "backend":"sqlite","protocol":"storage.v1","ownerId":1});
+            let client = connect_authority(&root, &connection);
+            (connection, client)
+        }
+        None => connect(&root, native.as_ref().unwrap()),
+    };
+    let seed = |op: &str, body: Value, id: &str| match &sqlite_authority {
+        Some(sql) => sql.seed(op, body, id),
+        None => client
+            .command(op, body.as_object(), Some(id), None)
+            .unwrap(),
+    };
+    let source_path = root.join("project");
+    let router_path = root.join("data/router/1");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::create_dir_all(&router_path).unwrap();
+    let source_path = source_path.canonicalize().unwrap();
+    let router_path = router_path.canonicalize().unwrap();
+    let project = source_path.to_str().unwrap();
+    for (conversation, canonical) in [(SOURCE, project), (ROUTER, router_path.to_str().unwrap())] {
+        seed(
+            "conversation.create",
+            json!({
+                "user_id":1,"conv_id":conversation,"settings":{"projectPath":canonical},
+            }),
+            &format!("{conversation}-create"),
+        );
+        seed(
+            "record.put",
+            json!({
+                "namespace":"project.coordination.binding.v1","user_id":1,"key":format!("1:{}", digest(canonical)),
+                "value":{"user_id":1,"projectPath":canonical,"conversationId":conversation},"expected_version":0,
+            }),
+            &format!("{conversation}-binding"),
+        );
+    }
+    let server = launch_server(&root, &connection, true);
+    let router = json_response(&get(server.address, "/api/v4/router"), 200);
+    assert_eq!(router["data"]["conversationId"], ROUTER, "{router}");
+    assert_eq!(router["data"]["availability"], "available", "{router}");
+    let scope = ReportScope {
+        owner: 1,
+        project_path: project.into(),
+        coordinator_id: SOURCE.into(),
+        binding_revision: 1,
+    };
+    let router_scope = ReportScope {
+        owner: 1,
+        project_path: router_path.to_str().unwrap().into(),
+        coordinator_id: ROUTER.into(),
+        binding_revision: 1,
+    };
+    let principal = json!({"kind":"user","subject_id":"report-relay-owner","owner_user_id":1,
+        "tenant_id":if sqlite { Value::Null } else { json!("1") }, "scopes":[]});
+    let pair = seed(
+        "turn.create_pair",
+        json!({
+            "user_id":1,"conversation_id":SOURCE,"command_id":"report-relay-pair",
+            "input_projection":{"content":"Post the fixture report."},"dispatch_mode":"conversation_executor","dispatch_worker":true,
+            "dispatch_principal":principal,"config":{"model":"fixture",
+                ATTEMPT_SCOPE:scope, ATTEMPT_DESTINATION:router_scope,
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+        }),
+        "report-relay-pair",
+    );
+    let attempt = &pair["attempt"];
+    let task = attempt["taskId"].as_str().unwrap();
+    let job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"task_kinds":["conversation-attempt"],"worker_id":"relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
+        }),
+        "relay-fixture-claim",
+    );
+    assert_eq!(job["taskId"], task, "{job}");
+    let report = Publication {
+        scope,
+        request: ReportRequest {
+            kind: "progress".into(),
+            title: "Project relay fixture".into(),
+            message: "Verified internal notice body".into(),
+            idempotency_key: "relay-fixture-report".into(),
+        },
+        turn_id: pair["turn"]["turnId"].as_str().unwrap().into(),
+        attempt_id: attempt["attemptId"].as_str().unwrap().into(),
+        task_id: task.into(),
+        worker_claim: WorkerClaim {
+            worker_id: "relay-fixture-worker".into(),
+            fencing_token: job["fencingToken"].as_u64().unwrap(),
+        },
+        files: Vec::new(),
+    };
+    seed(
+        "turn.attempt.start",
+        json!({
+            "user_id":1,"attempt_id":report.attempt_id,"task_id":task,"worker_claim":report.worker_claim,
+        }),
+        "relay-fixture-start",
+    );
+    let publish = |report: &Publication| {
+        client
+            .command(
+                PUBLISH_OPERATION,
+                serde_json::to_value(&report).unwrap().as_object(),
+                Some(&report.command_id(digest)),
+                None,
+            )
+            .unwrap()
+    };
+    let mut held_report = report.clone();
+    held_report.request.idempotency_key = "quiet-report".into();
+    let held = publish(&held_report);
+    let reservation = |turn: &Value| {
+        Reservation::from_attempt(
+            &report.scope,
+            turn.as_str().unwrap(),
+            &json!({ATTEMPT_DESTINATION:router_scope}),
+        )
+        .unwrap()
+    };
+    let held_task = reservation(&held["turnId"]).task_id(digest);
+    let held_job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"task_kinds":[JOB_KIND],"worker_id":"quiet-relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
+        }),
+        "quiet-report-claim",
+    );
+    assert_eq!(held_job["taskId"], held_task);
+    let quiet_end = now_ms() + 60 * 60 * 1_000;
+    let quiet_delivery = Delivery {
+        user_id: 1,
+        task_id: held_task.clone(),
+        worker_claim: WorkerClaim {
+            worker_id: "quiet-relay-fixture-worker".into(),
+            fencing_token: held_job["fencingToken"].as_u64().unwrap(),
+        },
+        quiet_until_ms: Some(quiet_end),
+    };
+    assert_eq!(
+        client
+            .command(
+                DELIVER_OPERATION,
+                serde_json::to_value(&quiet_delivery).unwrap().as_object(),
+                Some("quiet-report-delivery"),
+                None,
+            )
+            .unwrap(),
+        json!({"outcome":"held","availableAtMs":quiet_end})
+    );
+    let read_job = |task: &str| {
+        client
+            .query(
+                "worker_job.get",
+                json!({"user_id":1,"task_id":task}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(read_job(&held_task)["status"], "suspended");
+    let receipt = publish(&report);
+    let report_id = receipt["turnId"].as_str().unwrap();
+    assert_eq!(receipt, report.receipt(report_id));
+    let source = client
+        .query(
+            "turn.get",
+            json!({
+                "user_id":1,"conversation_id":SOURCE,"turn_id":report_id,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        source["projection"]["content"],
+        "Project relay fixture\n\nVerified internal notice body"
+    );
+    let active_task = reservation(&receipt["turnId"]).task_id(digest);
+    assert_eq!(read_job(&active_task)["status"], "queued");
+    // A child-local timezone makes noon independent of the host's quiet hours.
+    let utc_hour = (now_ms() / 3_600_000) % 24;
+    let timezone = format!("Etc/GMT{:+}", utc_hour as i64 - 12);
+    let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    provider.set_nonblocking(true).unwrap();
+    client
+        .command(
+            "model_routing.commit",
+            super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1)
+                .as_object(),
+            Some("relay-fixture-local-model"),
+            None,
+        )
+        .unwrap();
+    drop(server);
+    let state = root.join("data/execution-service.json");
+    let log = root.join("router-relay-resident.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TZ", timezone)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address: provider.local_addr().unwrap(),
+        data_dir: root.clone(),
+        stderr: Arc::default(),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    loop {
+        let job = read_job(&active_task);
+        if job["status"] == "succeeded" {
+            assert_eq!(job["resultRef"], active_task);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "Router report stayed unserved: {job}\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(publish(&report), receipt);
+    assert_eq!(read_job(&held_task)["status"], "suspended");
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let destination = client
+        .query(
+            "turn.sync.snapshot",
+            json!({
+                "user_id":1,"conversation_id":ROUTER,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let turns = destination["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{destination}");
+    assert_eq!(turns[0]["turnId"], active_task);
+    assert_eq!(turns[0]["projection"]["origin"]["initiator"], "peer");
+    assert_eq!(
+        turns[0]["projection"]["origin"]["sourceConversationId"],
+        SOURCE
+    );
+    let content = turns[0]["projection"]["content"].as_str().unwrap();
+    assert!(content.contains(report_id) && content.contains("Verified internal notice body"));
+    assert!(content.contains("This notice includes the report title and message."));
+    assert!(content.contains("the Project Router conversation for attachments or other evidence."));
+    assert!(
+        destination["attempts"].as_array().unwrap().is_empty(),
+        "{destination}"
+    );
+
+    drop(resident);
+    let mut stale_report = report.clone();
+    stale_report.request.idempotency_key = "stale-router-binding".into();
+    let stale_receipt = publish(&stale_report);
+    let stale_task = reservation(&stale_receipt["turnId"]).task_id(digest);
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","user_id":1,
+            "key":format!("1:{}", digest(&router_scope.project_path)), "expected_version":1,
+            "value":{"user_id":1,"projectPath":router_scope.project_path,"conversationId":ROUTER},
+        }),
+        "replace-router-binding-epoch",
+    );
+    let stale_job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"task_kinds":[JOB_KIND],"worker_id":"stale-relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
+        }),
+        "stale-router-report-claim",
+    );
+    assert_eq!(stale_job["taskId"], stale_task);
+    let mut stale_delivery = Delivery {
+        user_id: 2,
+        task_id: stale_task.clone(),
+        worker_claim: WorkerClaim {
+            worker_id: "stale-relay-fixture-worker".into(),
+            fencing_token: stale_job["fencingToken"].as_u64().unwrap(),
+        },
+        quiet_until_ms: None,
+    };
+    let deliver = |request: &Delivery, command| {
+        client.command(
+            DELIVER_OPERATION,
+            serde_json::to_value(request).unwrap().as_object(),
+            Some(command),
+            None,
+        )
+    };
+    assert_eq!(
+        deliver(&stale_delivery, "foreign-router-report-delivery")
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    stale_delivery.user_id = 1;
+    assert_eq!(
+        deliver(&stale_delivery, "stale-router-report-delivery").unwrap(),
+        json!({"outcome":"destination_changed"})
+    );
+    assert_eq!(read_job(&stale_task)["status"], "succeeded");
+    assert_eq!(
+        client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id":1,"conversation_id":ROUTER,"turn_id":stale_task,
+                })
+                .as_object(),
+                None,
+                None
+            )
+            .unwrap(),
+        Value::Null
+    );
+}

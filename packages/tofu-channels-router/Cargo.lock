@@ -1087,6 +1087,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tofu-contracts",
  "tofu-db",
  "tofu-storage-client",
  "url",

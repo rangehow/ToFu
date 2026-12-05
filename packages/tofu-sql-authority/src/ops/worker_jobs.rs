@@ -291,6 +291,12 @@ fn worker_job_active_list(session: &Session<'_>, payload: &Payload) -> OpResult<
 fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use crate::ops::workflows::text_role;
     let kind = required_text(payload, "task_kind", 128)?;
+    if kind == tofu_contracts::router_report_notice::JOB_KIND
+        || payload.get("task_id").and_then(Value::as_str)
+            .is_some_and(|task| task.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX))
+    {
+        return fail("database_protocol_error", "Router report jobs require their report publication");
+    }
     if kind == text_role::TASK_KIND
         || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
     {
@@ -668,6 +674,14 @@ const DEFER_FIELDS: &[&str] = &[
 /// Release a proved claim into indexed durable nonterminal waiting. An exact
 /// lost-ACK replay performs no write.
 fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    defer_job(session, payload, false)
+}
+
+pub(crate) fn defer_router_report(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    defer_job(session, payload, true)
+}
+
+fn defer_job(session: &Session<'_>, payload: &Payload, router_report: bool) -> OpResult<Value> {
     let fields: BTreeSet<&str> =
         payload.keys().map(String::as_str).filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id" | "automation_clock")).collect();
     if fields != DEFER_FIELDS.iter().copied().collect::<BTreeSet<&str>>() {
@@ -684,7 +698,7 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         Some(Value::Bool(true)) => true,
         _ => return fail("database_protocol_error", "Invalid automation clock marker"),
     };
-    if !automation_clock && available - now_ms > MAX_CLOCK_SKEW_MS {
+    if !router_report && !automation_clock && available - now_ms > MAX_CLOCK_SKEW_MS {
         return fail("database_protocol_error", "Worker defer exceeds its scheduling bound");
     }
     session.lock_key("worker_job", &task_id);
@@ -692,6 +706,9 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
     let task_kind = col_str(&row, "task_kind")?;
+    if router_report && task_kind != tofu_contracts::router_report_notice::JOB_KIND {
+        return fail("database_conflict", "Worker claim cannot defer a non-Router job");
+    }
     if automation_clock && (task_kind != "automation-clock" || cursor > now_ms) {
         return fail("database_protocol_error", "Calendar horizon requires an owned clock job");
     }

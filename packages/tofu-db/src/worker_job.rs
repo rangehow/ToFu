@@ -1462,6 +1462,24 @@ pub(crate) fn require_native_swarm_claim(
     Ok(job.response())
 }
 
+pub(crate) fn require_router_notice_job(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    claim: &PublicationClaim,
+) -> io::Result<Value> {
+    let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot relay this Router report");
+    claim.validate()?;
+    let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
+    if job.user_id != tx.owner_user_id() || job.tenant_id != tx.tenant_id().to_string()
+        || job.task_kind != tofu_contracts::router_report_notice::JOB_KIND || job.cancel_requested_at_ms > 0
+        || !live_claim_matches(database, &job, &claim.worker_id, claim.fencing_token, database.worker_lease_now_ms()?)
+    {
+        return Err(refused());
+    }
+    Ok(job.response())
+}
+
 pub(crate) fn require_research_harvest_claim(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

@@ -453,7 +453,21 @@ reaches only the owner's command chat (R9).
 **Alternatives rejected:** polling project conversations (paid polling); routing
 every report to 大象 directly (no judgment, violates low-disturbance norms).
 
-**Current state.** `CoordinatorReports._deliver` calls `relay_project_report`
+**Native text notice.** The report writer reserves one owner-scoped Worker
+job in the same transaction as the report Turn. Its payload references the
+immutable source Turn and the available Global Router binding observed at
+Coordinator admission. The resident defers this job to the local quiet-hours
+end when needed. At delivery, the storage authority rechecks the destination
+binding, reads the original report, and commits one settled `peer` notice
+and the job outcome together. Its deterministic identity preserves the
+original Router relay key across retries and reopens. A missing report or a
+replaced destination settles without adding a notice. Scope excludes the
+Router home and Watchdog, and publication requires an existing owned Router.
+This text-only phase creates no model Attempt or channel delivery. Active
+steering, idle model wake, attachments and question relays are separate
+capabilities.
+
+**Historical delivery.** `CoordinatorReports._deliver` called `relay_project_report`
 after the report Turn and attention pointer commit and before the publication
 intent retires, so boot recovery replays a relay interrupted by a crash. The
 notice is one `dispatch_scheduled_turn` input stamped `peer` with

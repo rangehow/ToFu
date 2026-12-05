@@ -531,6 +531,27 @@ pub(crate) async fn global_router_conversation_id(
         .then_some(binding.conversation_id)
 }
 
+pub(crate) async fn coordinator_report_destination(
+    routes: &NativeRoutes,
+    owner: i64,
+    source: &Value,
+) -> Option<tofu_contracts::coordinator_report::ReportScope> {
+    let home = router_home_location(routes, owner);
+    if source["projectPath"] == home || source["projectPath"] == watchdog_location(routes, owner) {
+        return None;
+    }
+    let binding = read_coordination_binding(routes, owner, &home).await.ok()?;
+    if binding.availability != "available" || source["coordinatorId"] == binding.conversation_id {
+        return None;
+    }
+    Some(tofu_contracts::coordinator_report::ReportScope {
+        owner: u64::try_from(owner).ok()?,
+        project_path: home,
+        coordinator_id: binding.conversation_id,
+        binding_revision: u64::try_from(binding.revision).ok()?,
+    })
+}
+
 fn parse_unique_query(
     query: Option<&str>,
     allowed: &[&str],

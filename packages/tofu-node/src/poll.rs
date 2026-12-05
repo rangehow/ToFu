@@ -355,7 +355,21 @@ impl Executor {
         if commands::is_streamed(&cmd_type) {
             return self.start_streamed(cmd_id, cmd_type, params);
         }
-        let mut result = if cmd_type == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
+        use tofu_resource_fabric::network::public_page::{PROBE_COMMAND, STREAM_COMMAND};
+        let delegated_web = cmd_type == PROBE_COMMAND
+            || (matches!(cmd_type.as_str(), "egress_http" | STREAM_COMMAND) && params["delegated"] == true);
+        let mut result = if delegated_web && !crate::config::delegates_public_web(
+            &crate::config::load(), workspace_link.0, workspace_link.1, workspace_link.2,
+        ) {
+            json!({"error": "This pairing has no public web delegation on the node."})
+        } else if cmd_type == PROBE_COMMAND {
+            match commands::egress::probe_delegated_web_share(&params) {
+                Ok(result) => result,
+                Err(error) => json!({"error": error}),
+            }
+        } else if cmd_type == "egress_http" && delegated_web {
+            commands::egress::delegated_web_read(&params)
+        } else if cmd_type == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
             #[cfg(unix)]
             let result = crate::tcp_forward::open_provider(workspace_link.1, workspace_link.2, &params);
             #[cfg(not(unix))]
@@ -364,9 +378,9 @@ impl Executor {
                 Ok(()) => json!({"connected": true}),
                 Err(error) => json!({"error": error}),
             }
-        } else if cmd_type == tofu_resource_fabric::network::public_page::STREAM_COMMAND {
+        } else if cmd_type == STREAM_COMMAND {
             let (_, base, credential) = workspace_link;
-            match commands::egress::stream_public_page(&cmd_id, base, credential, &params) {
+            match commands::egress::stream_public_page(&cmd_id, base, credential, &params, delegated_web) {
                 Ok(result) => result,
                 Err(error) => json!({"error": error}),
             }
@@ -539,7 +553,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         };
         let active_ids = runtime.active_command_ids();
         let cur_perms = current(&permissions);
-        let cur_roots = crate::config::share_roots();
+        let local_config = crate::config::load();
+        let cur_roots = crate::config::share_roots_from(&local_config);
+        let public_web_delegated = cur_perms.allows("egress")
+            && crate::config::delegates_public_web(&local_config, agent_id, &url, &secret);
         frame.insert("execution_slots".into(), runtime.available_slots().into());
         frame.insert("capabilities".into(), cur_perms.capabilities());
         frame.insert("share_roots".into(), Value::Array(cur_roots.clone()));
@@ -563,6 +580,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                     active_tasks: active_count,
                 },
             );
+            if public_web_delegated {
+                frame.get_mut("protocol_features").expect("node inventory protocol features")
+                    [tofu_resource_fabric::network::public_page::DELEGATION_FEATURE] = json!(1);
+            }
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
         };
         // A present page is preferred over a direct route an SSO edge refuses.

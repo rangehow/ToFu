@@ -549,16 +549,22 @@ async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_download_a_public_file_through_the_stream() {
-    exercise_download(false).await;
+    exercise_download(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_and_home_can_read_an_exact_named_http_endpoint() {
-    exercise_download(true).await;
+    exercise_download(true, false).await;
 }
 
-async fn exercise_download(named: bool) {
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn one_owner_review_shares_a_site_through_a_delegated_node() {
+    exercise_download(false, true).await;
+}
+
+async fn exercise_download(named: bool, delegated: bool) {
     use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
@@ -577,6 +583,9 @@ async fn exercise_download(named: bool) {
     let service = HttpService::parse(&id, &format!("{proxy_url}/data.bin")).unwrap();
     let url = if named { address(&id) } else { public_file.to_owned() };
     let proxy_bytes = bytes.clone();
+    let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    use std::sync::atomic::Ordering;
+    let origin_heads = heads.clone();
     let origin = tokio::spawn(async move {
         let mut downloads = 0;
         loop {
@@ -595,6 +604,7 @@ async fn exercise_download(named: bool) {
             }
             let head_target = if named { "/data.bin" } else { site };
             if first == format!("HEAD {head_target} HTTP/1.1\r\n") {
+                origin_heads.fetch_add(1, Ordering::SeqCst);
                 proxy_io.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ).await.unwrap();
@@ -657,13 +667,30 @@ async fn exercise_download(named: bool) {
 
     let provider_config = directory.0.join("provider.json");
     let offer = if named { service.target().to_owned() } else { format!("public-site:{site}") };
-    std::fs::write(&provider_config, json!({
+    let mut local_provider = json!({
         "agent_id":"file-provider",
-        "resource_fabric":{"exported_services":[{
+        "attachments":[{"id":"provider-home","label":"Fixture","url":home,
+            "state":"active","secret":"file-provider-token"}]
+    });
+    if !delegated {
+        local_provider["resource_fabric"] = json!({"exported_services":[{
             "service_id":"files", "target":offer,
             "protocol":"http", "bridge_kind":"service_relay"
-        }]}
-    }).to_string()).unwrap();
+        }]});
+    }
+    std::fs::write(&provider_config, local_provider.to_string()).unwrap();
+    let change_delegation = |action: &'static str| {
+        let node_binary = &binary;
+        let config = &provider_config;
+        async move {
+            let output = Command::new(node_binary).args(["config", action, "provider-home", "--json"])
+                .env("TOFU_DESKTOP_CONFIG", config).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    };
+    if delegated {
+        change_delegation("delegate-public-web").await;
+    }
     let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
     let mut provider = Command::new(&binary)
         .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
@@ -700,11 +727,20 @@ async fn exercise_download(named: bool) {
     };
     let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
+    if delegated {
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        assert_eq!(heads.load(Ordering::SeqCst), 0);
+    }
     if named { assert_eq!(draft["data"]["preview"]["address"], url); }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
     let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    if delegated {
+        assert_eq!(heads.load(Ordering::SeqCst), 1);
+        let config = std::fs::read_to_string(&provider_config).unwrap();
+        assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
+    }
 
     let consumer_config = directory.0.join("consumer.json");
     std::fs::write(&consumer_config, json!({
@@ -714,7 +750,7 @@ async fn exercise_download(named: bool) {
     let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
     drop(closed_proxy);
-    let output = Command::new(binary).args(["fetch", &url])
+    let output = Command::new(&binary).args(["fetch", &url])
         .env("TOFU_DESKTOP_CONFIG", consumer_config)
         .env("http_proxy", unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
@@ -738,6 +774,10 @@ async fn exercise_download(named: bool) {
     }).await.unwrap();
     assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(from_home, bytes);
+    if delegated {
+        change_delegation("revoke-public-web").await;
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+    }
     if named {
         let revoke = json!({"operation":"revoke_http_service","service_id":id});
         let (status, _, draft) = send_raw(address, "POST", reviews, &admin, revoke.to_string().as_bytes()).await;

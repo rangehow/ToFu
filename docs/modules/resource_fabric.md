@@ -197,8 +197,9 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   when direct access is unavailable. When no authorized path exists, it refuses
   deterministically (`policy_denied` / `network_unavailable`) rather than
   falling back to an unauthorized node or multi-hop relay.
-- **Registered-target probing only**: `tofu-node/src/inventory/network.rs`
-  probes only explicitly registered targets — never scans LAN/subnet ranges.
+- **Explicit probe targets**: native discovery probes node-local declarations.
+  Public web confirmation can probe one reviewed public target on a node that
+  delegated this permission to the current pairing.
 ### Shared public webpage reads
 
 **Problem.** A paired node may have a working route to a public site when
@@ -208,9 +209,11 @@ page, every new path on the site requires a separate approval.
 **Decision.** On Linux Home, `web_fetch` and `fetch_url` try the ordinary
 connection first. After a DNS or TCP connection failure, Resource Fabric
 selects an eligible paired node. Its grant, current credential, egress
-ceiling, live connection, and matching reachability evidence must support the
-request. The node also checks its current local declaration before reading
-the page with its existing outbound route. A serving node reporting a DNS or
+ceiling and live connection must support the request. A local declaration
+uses fresh reachability evidence. A current delegation can also try an
+approved route with unknown or stale evidence. The node checks its local
+declaration or current pairing's delegation before reading the page with
+its outbound route. A serving node reporting a DNS or
 TCP connection failure lets Home select another currently authorized node
 for the same URL. Home attempts each provider at most once per read. Older
 nodes return a generic failure, which ends placement.
@@ -225,14 +228,23 @@ streaming reads, Home commits to the provider on the first stream bytes and
 requires the existing completion receipt. A redirect is admitted and
 authorized independently at its new destination.
 
-On the paired node, use `tofu node config share-site <URL>` or
-`tofu node config share-page <URL>` to advertise the scope. The node probes
-the declaration automatically. In ordinary chat, ask Tofu to share the
-site or page using its URL. The `resource_change` review displays the scope
-and its canonical URL. One confirmation creates provider grants for the
-connected eligible nodes that already offer that scope. Reading a page
-then needs only its URL. The resource center shows the site origin and
-current evidence in the network view.
+In ordinary chat, ask ToFu to share the site or page using its URL.
+The `resource_change` review displays the scope and canonical URL. A
+paired node can advertise one scope with `tofu node config share-site <URL>`
+or `tofu node config share-page <URL>`. Its inventory probes that declaration.
+
+A node operator can delegate public site approval once to a saved pairing
+with `tofu node config delegate-public-web <ATTACHMENT_ID>`. Use
+`tofu node config list-services` to see the attachment ID. The node's egress
+permission and Home's device ceiling still apply. Confirmation probes the
+exact reviewed scope on connected delegated nodes in parallel and creates
+grants for the qualifying providers. A draft has no network effect.
+Delegation adds no per-URL entry to node config. A new credential requires
+local consent again. `tofu node config revoke-public-web <ATTACHMENT_ID>`
+withdraws the pairing's delegation for subsequent requests. An explicit
+local site declaration remains independently usable under its own grant.
+Reading a shared page takes its URL. The resource center lists the site
+origin and the available reachability evidence.
 
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
@@ -260,6 +272,11 @@ leaves other approved exits unused when a probe becomes stale. Racing or
 replaying complete requests can send duplicate reads and switch away from a
 site's response. A typed connection failure keeps retries before the HTTP
 response and the first bytes of a stream.
+
+Treating a generic egress switch as standing consent would expand existing
+pairings' access. Recording remotely created per-site entries on the node
+would give the same Home approval two configuration lifecycles. Pairing
+consent and the existing Home grant remain independent.
 
 The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or

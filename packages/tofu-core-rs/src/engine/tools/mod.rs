@@ -115,6 +115,8 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
+    #[cfg(target_os = "linux")]
+    pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
@@ -170,6 +172,8 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             native_swarm: None,
+            #[cfg(target_os = "linux")]
+            swarm_sessions: None,
             guidance_turn_id: None,
             device_wait: None,
             timer_creation: None,

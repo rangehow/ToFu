@@ -93,6 +93,15 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
+                if ns == "project.coordination.binding.v1" {
+                    let after_key = payload["after_key"].as_str().unwrap_or_default();
+                    items.retain(|item| item["key"].as_str().is_some_and(|key| key > after_key));
+                    items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+                    if let Some(limit) = payload["limit"].as_u64().and_then(|value| usize::try_from(value).ok()) {
+                        items.truncate(limit);
+                    }
+                    return Ok(json!(items));
+                }
                 if matches!(
                     ns,
                     "desktop.node.v1"
@@ -615,6 +624,27 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
             .await
             .expect("desktop wait route");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn audit_mock_lists_coordination_bindings_in_the_native_array_shape() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    for path in ["/api/v4/router/projects", "/api/v4/router/office"] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                path,
+                None,
+                &HeaderMap::new(),
+                bytes::Bytes::new(),
+                Some(&admin),
+                "router-binding-audit",
+            )
+            .await
+            .expect("native Router read");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
 }
 

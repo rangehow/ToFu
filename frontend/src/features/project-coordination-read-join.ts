@@ -17,8 +17,35 @@ interface JoinedRead {
   result: Promise<unknown>;
 }
 
+interface AbortSubscription {
+  callers: Set<() => void>;
+  abort: () => void;
+}
+
 export function createSameTaskReadJoin() {
   const inFlight = new Map<string, JoinedRead>();
+  const subscriptions = new WeakMap<AbortSignal, AbortSubscription>();
+  const subscribe = (signal: AbortSignal, leave: () => void) => {
+    let subscription = subscriptions.get(signal);
+    if (!subscription) {
+      const callers = new Set<() => void>();
+      const abort = () => {
+        subscriptions.delete(signal);
+        for (const caller of callers) caller();
+        callers.clear();
+      };
+      subscription = { callers, abort };
+      subscriptions.set(signal, subscription);
+      signal.addEventListener('abort', abort, { once: true });
+    }
+    const { callers, abort } = subscription;
+    callers.add(leave);
+    return () => {
+      if (!callers.delete(leave) || callers.size !== 0) return;
+      subscriptions.delete(signal);
+      signal.removeEventListener('abort', abort);
+    };
+  };
   const beginEpoch = () => {
     // A reconnect starts a new read generation. Requests from the old
     // generation may belong to a dead socket and must not be joined by a
@@ -62,13 +89,13 @@ export function createSameTaskReadJoin() {
         if (inFlight.get(key) === joined) inFlight.delete(key);
         joined.shared.abort(signal.reason);
       };
+      const unsubscribe = signal.aborted ? undefined : subscribe(signal, leave);
+      if (!unsubscribe) leave();
       joined.result.then(value => {
-        signal.removeEventListener('abort', leave); resolve(value as T);
+        unsubscribe?.(); resolve(value as T);
       }, (error: unknown) => {
-        signal.removeEventListener('abort', leave); reject(error);
+        unsubscribe?.(); reject(error);
       });
-      if (signal.aborted) leave();
-      else signal.addEventListener('abort', leave, { once: true });
     });
   } as (<T>(identity: readonly unknown[], signal: AbortSignal | undefined,
     read: (signal: AbortSignal) => Promise<T>, retainUntilSettled?: boolean) => Promise<T>) & { beginEpoch: () => void };

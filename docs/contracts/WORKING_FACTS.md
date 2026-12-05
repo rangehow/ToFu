@@ -407,11 +407,11 @@ checked by `scripts/gen_working_facts_contract.py --check`.
 ## Verification
 
 The native resident case
-`working_facts::resident_file_and_tool_quotes_round_trip_on_both_authorities` in
+`working_facts::resident_file_tool_and_requirement_quotes_round_trip_on_both_authorities` in
 `engine_resident_serve` starts the public Turn route and real execution process
 on both TofuDB and SQLite. It checks exact UTF-8 quoting, refusal of a fabricated
-quote, independent historical tool evidence, live file freshness and rejection
-of a write after the Attempt settles.
+quote, independent historical tool evidence, file and requirement freshness,
+and rejection of a write after the Attempt settles.
 The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
 decision CAS, lost acknowledgements and continued Turn requirements.
 

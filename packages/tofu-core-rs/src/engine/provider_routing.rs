@@ -1111,9 +1111,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .get("context_window")
                 .and_then(Value::as_u64)
                 .filter(|&window| window > 0);
-            let explicit_zero_price =
-                tofu_contracts::direct_model_pricing::usd_rates(&candidate.offering["actual_pricing"])
-                    == Some([0.0; 4]);
+            let explicit_zero_price = candidate
+                .offering
+                .get("actual_pricing")
+                .and_then(tofu_contracts::direct_model_pricing::usd_rates)
+                == Some([0.0; 4]);
 
             resolved.push(ResolvedProviderRoute {
                 provider_id: candidate.provider_id,

@@ -1181,28 +1181,33 @@ fn verify_parallel_join(
 fn walk_nested_passive_fork(
     graph: &GraphNavigator,
     stage: &tofu_contracts::orchestration_parallel_control::PassiveForkStage<'_>,
-    inner: &tofu_contracts::orchestration_parallel_control::PassiveNestedFork<'_>,
     context: &str,
     events: &mut Vec<Value>,
 ) -> Result<String, ControlFlowRunError> {
+    use std::borrow::Cow;
+
     let fork = &stage.fork;
     verify_parallel_join(graph, fork, stage.boundary)?;
     events.push(fork.event());
-    let mut inner_context = None;
+    let mut nested = stage.nested.iter().peekable();
+    let mut outputs = Vec::with_capacity(fork.branches.len());
     for &arm in &fork.branches {
-        if arm == inner.arm_id {
+        if let Some(inner) = nested.next_if(|inner| inner.arm_id == arm) {
             walk_passive_segment(graph, arm, inner.fork.fork_id, None)?;
-            inner_context = Some(walk_passive_fork(
-                graph, &inner.fork, fork.join_id, context, events,
-            )?);
+            let merged = walk_passive_fork(graph, &inner.fork, fork.join_id, context, events)?;
+            outputs.push(Cow::Owned(merged));
         } else {
             walk_passive_segment(graph, arm, fork.join_id, None)?;
+            outputs.push(Cow::Borrowed(context));
         }
     }
+    if nested.next().is_some() {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
     walk_passive_segment(graph, fork.join_id, stage.boundary, None)?;
-    let inner_context = inner_context.as_deref().ok_or(ControlFlowRunError::RequiresResidentExecutor)?;
-    let outputs = fork.branches.iter().map(|arm| if *arm == inner.arm_id { inner_context } else { context });
-    Ok(tofu_contracts::orchestration_parallel_control::merge_outputs(context, outputs))
+    Ok(tofu_contracts::orchestration_parallel_control::merge_outputs(
+        context, outputs.iter().map(|output| output.as_ref()),
+    ))
 }
 
 fn walk_passive_segment<'a>(
@@ -1291,10 +1296,10 @@ fn start_parallel_control_flow(
     walk_passive_segment(&graph, proof.start_id, proof.stages[0].fork.fork_id, None)?;
     let mut events = Vec::with_capacity(proof.stages.len());
     for stage in &proof.stages {
-        context = if let Some(inner) = &stage.nested {
-            walk_nested_passive_fork(&graph, stage, inner, &context, &mut events)?
-        } else {
+        context = if stage.nested.is_empty() {
             walk_passive_fork(&graph, &stage.fork, stage.boundary, &context, &mut events)?
+        } else {
+            walk_nested_passive_fork(&graph, stage, &context, &mut events)?
         };
     }
     Ok(finish_control_flow(

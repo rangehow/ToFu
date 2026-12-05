@@ -455,6 +455,7 @@ async fn repo_get(
         Value::String(format!("{}{entity_id}", scope.prefix)),
     );
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
     let row = routes
         .query("record.get", payload)
         .await
@@ -474,6 +475,7 @@ async fn repo_page(
     payload.insert("prefix".to_owned(), Value::String(scope.prefix.clone()));
     payload.insert("limit".to_owned(), Value::from(limit as i64));
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
     if !after.is_empty() {
         if !is_valid_entity_id(after) {
             return Err(AutoFetchErr::Domain(AutoErr::bad_request(
@@ -837,6 +839,7 @@ async fn fetch_skill_source_binding(
         Value::String(format!("{}{SKILL_SOURCE_ID}", scope.prefix)),
     );
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
     let row = routes
         .query("record.get", payload)
         .await
@@ -1349,6 +1352,7 @@ async fn handle_definition_runs(
     );
     payload.insert("limit".to_owned(), Value::from(limit as i64));
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
     let raw = match routes.query("record.list", payload).await {
         Ok(v) => v,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
@@ -1596,6 +1600,7 @@ async fn handle_presentations(
         Value::String(NS_PRESENTATION.to_owned()),
     );
     list_payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
+    list_payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
     list_payload.insert("prefix".to_owned(), Value::String(pres_prefix.clone()));
     list_payload.insert("limit".to_owned(), Value::from(limit as i64));
     if !after.is_empty() {

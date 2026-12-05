@@ -7869,20 +7869,31 @@ gets a passive mailbox original with
 a stable identity. Submission and later input confirmation are read back
 from the mailbox.
 
-Problem: responsibility must not silently renew a grant. Decision:
-`responsibilities.py` / `responsibilities_adapter.py` and
-`project_responsibility_v1.schema.json` freeze the original authenticated human,
-explicit mode/tool/path scope, finite run count, aggregate allowance and deadline.
-Existing automation triggers own occurrences; each permanently reserves its full
-per-run token ceiling before child authorization. Unknown ACK stays unknown,
-fully debited; no refund, reset or rollover. Pause/cancel disables the definition;
-cancel withdraws children, and live source/binding/Stop checks remain. Alternative
-rejected: a second scheduler or refunds split authority or restore uncertain credit.
+`project_responsibility_v1.schema.json` freezes the original authenticated
+human, explicit assignment scope, finite run count, aggregate allowance and
+deadline. The native HTTP route publishes the standing grant, automation rule
+and its trigger state in one transaction in TofuDB and the SQLite Sidecar.
+The transaction verifies the coordination record's storage revision, the exact
+human Turn projection and both participants. The read routes validate this
+owner-scoped record and project only the authenticated tenant's views.
 
-Both native HTTP read routes load the existing owner-scoped responsibility
-record. They verify the stored owner, project, original human principal and
-reservation evidence before projecting the requested tenant's views. The
-reservation planner uses the same allowance and receipt checks as readback.
+The existing automation scheduler supplies the occurrence identity. Its
+fenced transition to dispatching permanently debits the run's full token
+ceiling and adds the single child grant and its history index in the same
+transaction. Replaying the same transition uses that child. The existing
+consultation executor creates the Turn, claims its worker job and issues one
+tool-free model request with the frozen budget. Both birth and model entry
+recheck the parent grant and the original human source. Settlement links the
+exact Attempt, and incomplete usage leaves the occurrence unresolved with
+its full debit. This keeps replay from repeating a model call whose outcome
+or charge is uncertain.
+
+Pause and cancel update the standing grant and disable its automation rule in
+one transaction. Pause preserves accepted work. Cancellation withdraws further
+child admission and signals the exact bound job. A staged Attempt receives a
+cancellation-only job after its assignment grant has been revoked. A separate
+scheduler would split ownership of triggers and recovery, and a refund would
+restore credit whose charge could still be outstanding.
 An exact occurrence replay keeps its original command, deadline and debit.
 
 Problem: filenames/model labels cannot prove shared knowledge. Decision:

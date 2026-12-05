@@ -119,6 +119,25 @@ pub fn seg_build_changes(
     result
 }
 
+/// Append a grant to the canonical dispatch head and produce its durable
+/// documents and order indexes. The caller commits them with the head CAS.
+pub fn append_document(
+    head: &mut Value,
+    field: &str,
+    row: &Value,
+    hash: impl Fn(&str) -> String,
+) -> Option<Vec<Value>> {
+    let increment = |number: &Value| number.as_i64()?.checked_add(1);
+    let sequence = increment(&head["nextSequence"])?;
+    let count = increment(&head["counts"][field])?;
+    if seg_collection(field).is_none() || seg_identity(field, row).is_empty() {
+        return None;
+    }
+    head["nextSequence"] = json!(sequence);
+    head["counts"][field] = json!(count);
+    Some(seg_build_changes(field, row, sequence, 0, true, &json!({}), hash))
+}
+
 pub fn copy_batch(
     original: &Value,
     state_in: &Value,

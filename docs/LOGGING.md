@@ -1296,6 +1296,9 @@ visible even when legacy error-log fallback succeeds. Correlation counts use
 admitted occurrence deltas after all owner/selector filters; legacy text reports
 null because it cannot prove structured attribution. No field's absence alone
 establishes a defect: a process-wide engine event can have no request identity.
+When an unfiltered administrator query finds no matching incident, the native
+HTTP report can use `error.log` and its numeric rotations for the same time
+window. The journal and text scans share the report's byte budget.
 For a larger offline evidence window, use `--scan-bytes 67108864` (64 MiB maximum);
 retention and scan limits still prevent certifying an arbitrary historical window.
 Conversation storage failures record the operation, declared route conversation,

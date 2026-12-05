@@ -668,6 +668,8 @@ pub(crate) fn execute(
         {
             return Err(conflict("automation cancellation requires settlement"));
         }
+        crate::automation_responsibility::reserve(db, tx, &existing["value"], &req.run, &req.tenant_id)?;
+        crate::automation_responsibility::settle(db, tx, &existing["value"], &req.run, &req.tenant_id)?;
         let saved = put(
             db,
             tx,
@@ -708,7 +710,8 @@ pub(crate) fn execute(
         || req.run["definitionRevision"].as_u64() != req.definition_revision
         || req.run["definitionDigest"].as_str() != req.definition_digest.as_deref()
         || d["deleted"] == true
-        || (d["definition"]["enabled"] != true && req.run["trigger"]["kind"] != "manual")
+        || (d["definition"]["enabled"] != true && (req.run["trigger"]["kind"] != "manual"
+            || d["compiled"]["actions"].get("project.responsibility.run").is_some()))
     {
         return Err(conflict("automation definition changed before admission"));
     }

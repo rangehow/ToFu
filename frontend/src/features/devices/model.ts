@@ -551,6 +551,7 @@ export type ResourceChangeIntent =
   | { operation: 'revoke_http_service'; service_id: string }
   | { operation: 'share_tcp_service'; service_id: string; endpoint: string; audience?: 'paired_nodes' | 'home_commands' | 'home_and_paired_nodes' }
   | { operation: 'revoke_tcp_service'; service_id: string }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; endpoint: string; providers: string[] }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
@@ -573,7 +574,10 @@ export interface NamedServiceOfferSelector {
 
 export type DiscoveredResourceReview =
   | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
-  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector };
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector }
+  | { operation: 'extend_named_service_access'; service_id: string; consumer: string; grant: string };
+
+export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
 
 export type ResourceChangeRequest = ResourceChangeIntent | DiscoveredResourceReview;
 

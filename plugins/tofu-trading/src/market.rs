@@ -57,6 +57,18 @@ pub struct MarketHistory {
 }
 
 impl MarketHistory {
+    pub fn trading_dates(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> impl Iterator<Item = NaiveDate> + '_ {
+        (start <= end)
+            .then(|| self.dates.range(start..=end))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
     pub fn new(bars: impl IntoIterator<Item = Bar>) -> Result<Self, MarketError> {
         let mut history = Self {
             by_symbol: BTreeMap::new(),

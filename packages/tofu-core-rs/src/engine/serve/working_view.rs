@@ -176,8 +176,8 @@ impl WorkingView {
         ))
     }
 
-    pub(super) fn carries_scheduled_request(&self, request_id: &str) -> bool {
-        self.scheduled_request_id.as_deref() == Some(request_id)
+    pub(super) fn scheduled_request_id(&self) -> Option<&str> {
+        self.scheduled_request_id.as_deref()
     }
 
     pub(super) fn stored_scheduled_request(

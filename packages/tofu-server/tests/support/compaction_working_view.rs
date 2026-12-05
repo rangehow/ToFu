@@ -12,6 +12,7 @@ enum ModelQuote {
     TrustedAutomatic,
     Free,
     FreeDuringActiveRetry,
+    RepricedDuringActiveRetry,
     Paid,
     PaidBeyondWindow { scheduled: bool },
     ToolSchemasFillWindow { scheduled: bool },
@@ -45,6 +46,16 @@ fn native_scheduled_compaction_applies_to_the_active_text_reply_retry() {
 #[test]
 fn sqlite_scheduled_compaction_applies_to_the_active_text_reply_retry() {
     exercise_compaction_view(true, ModelQuote::FreeDuringActiveRetry, false);
+}
+
+#[test]
+fn native_scheduled_compaction_checks_the_active_text_reply_retry_price_again() {
+    exercise_compaction_view(false, ModelQuote::RepricedDuringActiveRetry, false);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_checks_the_active_text_reply_retry_price_again() {
+    exercise_compaction_view(true, ModelQuote::RepricedDuringActiveRetry, false);
 }
 
 #[test]
@@ -108,10 +119,13 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
         ModelQuote::Free
         | ModelQuote::FreeDuringActiveRetry
+        | ModelQuote::RepricedDuringActiveRetry
         | ModelQuote::ToolSchemasFillWindow { .. } => Some(0),
     };
-    let schedule_during_wire = matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
-    let scheduled_unavailable = matches!(model_quote, ModelQuote::Paid);
+    let reprice_during_wire = matches!(model_quote, ModelQuote::RepricedDuringActiveRetry);
+    let schedule_during_wire =
+        reprice_during_wire || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
+    let scheduled_unavailable = reprice_during_wire || matches!(model_quote, ModelQuote::Paid);
     let ordinary_automatic = matches!(model_quote, ModelQuote::PaidBeyondWindow { .. });
     let tool_schema_floor = matches!(model_quote, ModelQuote::ToolSchemasFillWindow { .. });
     let marker_requested = !matches!(
@@ -186,7 +200,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    if let Some(price) = scheduled_price {
+    let registered_route = if let Some(price) = scheduled_price {
         let catalog = json!({
             "contract_version":"tofu.model-routing/v2","revision":1,
             "creators":[{"creator_id":"local","name":"Local"}],
@@ -211,11 +225,14 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         seed(
             "model_routing.commit",
             json!({
-                "owner_user_id":owner,"tenant_id":"","expected_revision":0,"document":catalog,"updated_at":11.0,
+                "owner_user_id":owner,"tenant_id":"","expected_revision":0,"document":catalog.clone(),"updated_at":11.0,
             }),
             "working-view-registered-route",
         );
-    }
+        Some(catalog)
+    } else {
+        None
+    };
     seed(
         "conversation.create",
         json!({
@@ -425,6 +442,19 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let scheduled_request = if schedule_during_wire {
         first_wire.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
         let request = schedule();
+        if reprice_during_wire {
+            let mut catalog = registered_route.unwrap();
+            catalog["revision"] = json!(2);
+            catalog["offerings"][0]["actual_pricing"]["cache_write"] = json!(1);
+            let result = seed(
+                "model_routing.commit",
+                json!({
+                    "owner_user_id":owner,"tenant_id":"","expected_revision":1,"document":catalog,"updated_at":12.0,
+                }),
+                "reprice-the-active-reply",
+            );
+            assert_eq!(result["revision"], 2, "{result}");
+        }
         release_first_wire.send(()).unwrap();
         Some(request)
     } else {
@@ -475,7 +505,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             None,
         )
         .unwrap();
-    if schedule_during_wire && checkpoint.is_null() {
+    if schedule_during_wire && !scheduled_unavailable && checkpoint.is_null() {
         let observed: Vec<_> = requests.try_iter()
             .map(|request| json!({
                 "summary":request_contains(&request, "Summarize the following conversation segment:"),
@@ -527,13 +557,12 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     if scheduled_unavailable {
         serving.join().unwrap();
         let observed: Vec<_> = requests.try_iter().collect();
-        assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0]["model"], "exact-registered-wire");
-        assert!(request_contains(&observed[0], "Old assistant detail"));
-        assert!(!request_contains(
-            &observed[0],
-            "Summarize the following conversation segment:"
-        ));
+        assert_eq!(observed.len(), if schedule_during_wire { 2 } else { 1 });
+        assert!(observed
+            .iter()
+            .all(|call| call["model"] == "exact-registered-wire"
+                && request_contains(call, "Old assistant detail")
+                && !request_contains(call, "Summarize the following conversation segment:")));
         assert!(checkpoint.is_null(), "{checkpoint}");
         let marker = read_marker();
         assert_eq!(marker["version"], 1);

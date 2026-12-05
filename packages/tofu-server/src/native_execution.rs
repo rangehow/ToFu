@@ -1002,6 +1002,18 @@ impl TaskExecutionPort for NativeExecution {
         self.orchestration_job_availability(owner, job_kind, capability, DurableJobAvailability::Unsupported)
     }
 
+    fn run_project_checker(
+        &self, owner: i64, project: &std::path::Path, definition: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let authenticated = u64::try_from(owner).is_ok_and(|owner| {
+            self.compaction_storage.as_ref().is_some_and(|(client, _)| client.owner_id() == owner)
+        });
+        if !authenticated {
+            return Err(Self::failure(HostError::UnauthorizedOwner));
+        }
+        Ok(tofu_core_rs::engine::tools::command::execute_registered_checker(project, definition))
+    }
+
     fn compact_idle_conversation(
         &self,
         owner: i64,

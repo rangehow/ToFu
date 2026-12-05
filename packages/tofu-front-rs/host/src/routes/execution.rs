@@ -281,6 +281,14 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
+    fn run_project_checker(
+        &self, _owner: i64, _project: &std::path::Path, _definition: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
+            "project_checker_unavailable", "Project checker unavailable",
+            "The native project checker service is unavailable."))
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
         _billing: Option<&CompactionBilling>,

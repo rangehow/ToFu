@@ -1786,7 +1786,7 @@ fn handle_integration_post(
 }
 
 async fn handle_checker_run(
-    _routes: &NativeRoutes,
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1794,9 +1794,9 @@ async fn handle_checker_run(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(
         body,
         headers,
@@ -1808,28 +1808,79 @@ async fn handle_checker_run(
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
     };
     let explicit = parsed.get("path").and_then(Value::as_str).unwrap_or("");
-    if active_project_path_opt(explicit).is_none() {
+    let Some(project) = active_project_path_opt(explicit) else {
         return Some(v4_bad_request(
             method,
             "No active project path",
             path,
             request_id,
         ));
-    }
+    };
     let checker_id = parsed
         .get("checkerId")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if checker_id.is_empty() {
+    if checker_id.is_empty() || checker_id.chars().count() > 128 {
         return Some(v4_bad_request(
             method,
-            "checkerId is required",
+            "A valid checkerId is required",
             path,
             request_id,
         ));
     }
-    None
+    let Some(version) = parsed.get("version").and_then(Value::as_i64).filter(|version| *version > 0) else {
+        return Some(v4_bad_request(method, "A positive checker version is required", path, request_id));
+    };
+    let work = match parsed.get("workId") {
+        None => "",
+        Some(Value::String(work)) if work.chars().count() <= 128 => work,
+        _ => return Some(v4_bad_request(method, "Invalid workId", path, request_id)),
+    };
+    let project_key = project.to_string_lossy().into_owned();
+    let projection = match super::projects::read_brain_projection(routes, owner, &project_key).await {
+        Ok(projection) => projection,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let definition = projection.get("checkers").and_then(Value::as_array)
+        .and_then(|checkers| checkers.iter().find(|checker| {
+            checker["checkerId"] == checker_id && checker["version"] == version
+        }));
+    let Some(definition) = definition else {
+        return Some(v4_bad_request(method, "Unknown checker version", path, request_id));
+    };
+    let definition = match tofu_turn_lifecycle::project_domain::validate_checker_definition(definition) {
+        Ok(definition) => definition,
+        Err(_) => return Some(v4_internal_error(method, "project_checker_definition_invalid", path, request_id)),
+    };
+    let Some(port) = routes.task_execution().cloned() else {
+        return Some(v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, "project_checker_unavailable",
+            "The native project checker service is unavailable", path, request_id));
+    };
+    let label = definition["label"].clone();
+    let outcome = tokio::task::spawn_blocking(move || port.run_project_checker(owner, &project, &definition)).await;
+    let mut result = match outcome {
+        Ok(Ok(Value::Object(result))) => result,
+        Ok(Err(error)) => return Some(v4_problem_with_code(method, error.status, &error.code, &error.detail, path, request_id)),
+        _ => return Some(v4_internal_error(method, "project_checker_result_invalid", path, request_id)),
+    };
+    result.extend(Map::from_iter([
+        ("checker_id".into(), json!(checker_id)), ("version".into(), json!(version)),
+        ("label".into(), label), ("work_id".into(), json!(work)),
+        ("reason".into(), json!("manual")), ("timestamp".into(), json!((now_seconds() * 1000.0) as u64)),
+    ]));
+    let result = tofu_turn_lifecycle::domain_batch2_ops::build_checker_result(&Value::Object(result));
+    let Ok(id) = random_hex(16) else {
+        return Some(v4_internal_error(method, "internal_error", path, request_id));
+    };
+    let saved = super::projects::brain_command(
+        routes, "project_brain.checker.result", &project_key, owner,
+        format!("project-checker-run:{id}"), Map::from_iter([("result".into(), result.clone())]),
+    ).await;
+    Some(match saved {
+        Ok(_) => v4_json_response(method, StatusCode::OK, &json!({"result":result}), request_id),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    })
 }
 
 async fn handle_coordination_dispatch_post(

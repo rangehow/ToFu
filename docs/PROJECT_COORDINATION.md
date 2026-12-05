@@ -40,6 +40,12 @@ durable effect acknowledgement reproduces on the frozen reference as well.
 
 ## Owners and contracts
 
+Project Brain runs an explicitly selected checker version with its registered
+argument vector and deadline. The working directory resolves inside the chosen
+project. The command owner reaps the process group on timeout, and the selected
+storage authority records the exact version and outcome for the requesting
+owner before the browser receives the result.
+
 | Concern | Sole owner / authority |
 |---|---|
 | Coordinator metadata | `lib/conversations/project_coordination.py`; `contracts/project_coordination_v1.schema.json` |

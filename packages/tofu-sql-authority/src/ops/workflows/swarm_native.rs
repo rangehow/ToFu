@@ -52,16 +52,27 @@ pub(super) fn launch(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     )?;
     let Some(row) = row else { return refusal() };
     let config = codec::load(row.get("config_json"))?;
+    let principal = &config["_conversationExecutionIdentity"]["principal"];
     if row.text("lane_id") != "main"
         || config["model"] != launch.price.model
+        || principal["kind"] != "user"
+        || principal["owner_user_id"] != owner
+        || !principal["tenant_id"].is_null()
         || config["planMode"] == true
         || config["plan_mode"] == true
         || config.get("_turnPrincipalTenantId").is_some_and(|tenant| !tenant.is_null() && tenant != "")
-        || config
-            .get("canonicalProjectPath")
-            .or_else(|| config.get("projectPath"))
-            .and_then(Value::as_str)
-            .is_some_and(|project| !project.is_empty())
+        || [
+            "_projectDispatchAdmission",
+            "_projectConsultationV1",
+            tofu_contracts::project_file_grant::MARKER,
+            tofu_contracts::automation_agent::ATTEMPT_FIELD,
+            "_resumeSource",
+        ]
+        .iter()
+        .any(|key| !config[*key].is_null())
+        || ["dagNodeId", "dag_node_id"]
+            .iter()
+            .any(|key| config[*key].as_str().is_some_and(|node| !node.trim().is_empty()))
     {
         return refusal();
     }

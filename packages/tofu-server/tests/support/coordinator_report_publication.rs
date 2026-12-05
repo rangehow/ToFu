@@ -323,6 +323,7 @@ fn verify(sqlite: bool, publish: bool) {
     let followup = json_response(&request_with_body(
         cold_api.address, "POST", &path, None,
         &json!({"commandId":"report-coordinator-followup","message":"Check the next project step.",
+            "parentTurnId":receipt["turnId"],"requireParentIsLaneTail":true,
             "config":{"model":MODEL,"projectPath":project,"projectPaths":[project]}}).to_string(),
     ), 200);
     assert_eq!(

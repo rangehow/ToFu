@@ -757,50 +757,14 @@ pub fn rec_referenced_grants(rows: &[Value], conversation_id: &str, timestamp: f
 //  Segmented (`segmented.py`)
 // ═══════════════════════════════════════════════════════════════════
 
-const SEG_FIELDS: &[(&str, &str)] = &[
-    ("assignments", "assignments"),
-    ("batches", "batches"),
-    ("coordinatorSettlements", "settlements"),
-    ("requestBudgets", "requests"),
-    ("scopeChanges", "scope_changes"),
-];
-
-fn seg_collection(field: &str) -> Option<&'static str> {
-    SEG_FIELDS
-        .iter()
-        .find(|(f, _)| *f == field)
-        .map(|(_, c)| *c)
-}
-
-fn seg_identity<'a>(field: &str, row: &'a Value) -> &'a str {
-    let key_name = match field {
-        "coordinatorSettlements" => "sourceAttemptId",
-        "scopeChanges" => "changeId",
-        _ => "id",
-    };
-    row.get(key_name).and_then(Value::as_str).unwrap_or("")
-}
+use tofu_contracts::project_dispatch_cutover::{seg_collection, seg_identity, SEG_FIELDS};
 
 pub fn seg_key(identity: &str) -> String {
     sha256_hex(identity.as_bytes())
 }
 
 pub fn seg_recovery_metadata(request: &Value) -> Value {
-    let recip = request
-        .get("recipientId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let cont = request
-        .get("delegation")
-        .and_then(|d| d.get("policy"))
-        .and_then(|p| p.get("continuation"))
-        .is_some_and(|v| {
-            !v.is_null() && v != &Value::Bool(false) && v.as_object().is_none_or(|m| !m.is_empty())
-        });
-    json!({
-        "recipientKey": seg_key(recip),
-        "continuation": cont,
-    })
+    tofu_contracts::project_dispatch_cutover::seg_recovery_metadata(request, seg_key)
 }
 
 pub fn seg_recovery_candidates(
@@ -890,69 +854,9 @@ pub fn seg_build_changes(
     is_new: bool,
     metadata: &Value,
 ) -> Vec<Value> {
-    let ident = seg_identity(field, row);
-    let Some(collection) = seg_collection(field) else {
-        return Vec::new();
-    };
-    let mut val = metadata.as_object().cloned().unwrap_or_default();
-    val.insert("sequence".into(), json!(sequence));
-    val.insert("record".into(), row.clone());
-    let mut result = vec![json!({
-        "collection": collection,
-        "id": seg_key(ident),
-        "expected_version": version,
-        "value": Value::Object(val),
-    })];
-    if is_new {
-        let mut prefixes = vec![format!("{collection}:order:")];
-        if field == "assignments" {
-            if let Some(del) = row
-                .get("request")
-                .and_then(|q| q.get("delegation"))
-                .and_then(Value::as_object)
-            {
-                if let Some(aid) = del.get("attemptId").and_then(Value::as_str) {
-                    prefixes.push(format!("assignments:source:{}:", seg_key(aid)));
-                }
-                if let Some(budget) = del
-                    .get("policy")
-                    .and_then(|p| p.get("requestBudgetId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    prefixes.push(format!("assignments:budget:{}:", seg_key(budget)));
-                }
-            }
-        }
-        for prefix in prefixes {
-            let mut idx = Map::new();
-            idx.insert("id".into(), Value::String(ident.to_owned()));
-            idx.insert("sequence".into(), json!(sequence));
-            if prefix == "assignments:order:" {
-                idx.insert(
-                    "recovery".into(),
-                    seg_recovery_metadata(row.get("request").unwrap_or(&Value::Null)),
-                );
-            }
-            if field == "coordinatorSettlements"
-                && row.get("stopReport").is_some_and(|v| {
-                    !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
-                })
-                && row
-                    .get("reportTurnId")
-                    .is_none_or(|v| v.is_null() || v == &Value::String(String::new()))
-            {
-                idx.insert("stopReport".into(), Value::Bool(true));
-            }
-            result.push(json!({
-                "collection": "indexes",
-                "id": format!("{prefix}{sequence:020}"),
-                "expected_version": 0,
-                "value": Value::Object(idx),
-            }));
-        }
-    }
-    result
+    tofu_contracts::project_dispatch_cutover::seg_build_changes(
+        field, row, sequence, version, is_new, metadata, seg_key,
+    )
 }
 
 pub fn seg_plan_commit(

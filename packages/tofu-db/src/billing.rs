@@ -30,6 +30,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::timer_management::{
+    model_check_request_owner, EvaluationClaim, ModelCheckPayer, MODEL_CHECK_REQUEST_PREFIX,
+};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     io,
@@ -56,7 +59,7 @@ pub struct LedgerListRequest {
     pub kinds: BTreeSet<String>,
     pub since_ts: Option<u64>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct WalletApplyRequest {
     pub user_id: String,
     pub amount_micro: i64,
@@ -655,6 +658,7 @@ pub(crate) fn ledger_append(
     t: &mut AuthorityTransaction,
     e: &LedgerEntry,
 ) -> io::Result<Vec<u8>> {
+    reject_timer_wallet_mutation(&e.ref_id)?;
     guard_native_reservation(db, t, e, false)?;
     let (e, _) = append(db, t, e)?;
     encode(&entry_value(&e))
@@ -673,6 +677,14 @@ pub(crate) fn ledger_find(
         || !text(rid, 300, false)
     {
         return Err(err(io::ErrorKind::InvalidInput, "invalid billing lookup"));
+    }
+    if rid.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        let owner = t.owner_user_id();
+        if model_check_request_owner(rid) != Some(owner)
+            || crate::tenant_user::account_id_for_owner(db, t, owner)?.as_deref() != Some(user)
+        {
+            return Err(err(io::ErrorKind::PermissionDenied, "Timer billing escaped the wallet owner"));
+        }
     }
     let p = LedgerEntry {
         id: String::new(),
@@ -867,6 +879,47 @@ pub(crate) fn wallet_apply(
     t: &mut AuthorityTransaction,
     q: &WalletApplyRequest,
 ) -> io::Result<Vec<u8>> {
+    reject_timer_wallet_mutation(&q.ref_id)?;
+    wallet_apply_inner(db, t, q)
+}
+
+fn reject_timer_wallet_mutation(request: &str) -> io::Result<()> {
+    if request.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        return Err(err(io::ErrorKind::PermissionDenied, "Timer billing requires its exact evaluation authority"));
+    }
+    Ok(())
+}
+
+/// Runs inside the same authority transaction as the live timer Worker entry.
+pub(crate) fn apply_model_check_hold(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    claim: &EvaluationClaim,
+    held: i64,
+    at_seconds: u64,
+) -> io::Result<bool> {
+    let refused = || err(io::ErrorKind::InvalidData, "Unexpected timer wallet entry");
+    let [reserve, admission] = payer.wallet_entries(claim, held, at_seconds).ok_or_else(refused)?;
+    let apply = |transaction: &mut AuthorityTransaction, entry| -> io::Result<Value> {
+        let entry = serde_json::from_value(entry)?;
+        serde_json::from_slice(&wallet_apply_inner(db, transaction, &entry)?).map_err(Into::into)
+    };
+    let reserved = apply(t, reserve)?;
+    if reserved["insufficient"] == true {
+        return Ok(false);
+    }
+    if reserved["applied"] != true || apply(t, admission)?["applied"] != true {
+        return Err(refused());
+    }
+    Ok(true)
+}
+
+fn wallet_apply_inner(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    q: &WalletApplyRequest,
+) -> io::Result<Vec<u8>> {
     let mut e = LedgerEntry {
         id: q.ledger_id.clone(),
         user_id: q.user_id.clone(),
@@ -915,6 +968,7 @@ pub(crate) fn wallet_settle(
     t: &mut AuthorityTransaction,
     q: &WalletSettleRequest,
 ) -> io::Result<Vec<u8>> {
+    reject_timer_wallet_mutation(&q.ref_id)?;
     if ledger_find(db, t, &q.user_id, "debit", "task", &q.ref_id)?.is_some() {
         return encode(
             &json!({"applied":false,"wallet":wallet_value(&read_wallet(db,t,&q.user_id)?)}),

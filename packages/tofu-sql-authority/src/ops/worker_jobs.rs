@@ -863,6 +863,18 @@ pub(crate) fn admit_timer_evaluation(
     Ok(true)
 }
 
+pub(crate) fn timer_evaluation_cursor(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> OpResult<u64> {
+    let (_, job) = timer_evaluation_job(session, owner, timer, admission)?;
+    job["replayCursor"].as_u64().ok_or_else(|| {
+        crate::error::StorageError::new("database_integrity", "Invalid timer evaluation cursor").into()
+    })
+}
+
 pub(crate) fn settle_timer_evaluation(
     session: &Session<'_>,
     owner: i64,

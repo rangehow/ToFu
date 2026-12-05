@@ -7875,7 +7875,21 @@ fn compile_timer(
                 serde_json::from_value(payload["literal_check"].clone())
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             crate::timer::Request::LiteralCheck {
-                timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
+                timer_id: timer_id(&payload)?, request, workspace: None, updated_at_ms: now_unix_ms.max(1),
+            }
+        }
+        "timer.update" if payload.contains_key("workspace_check") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "workspace_check")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let workspace: tofu_contracts::timer_management::WorkspaceFileCheck =
+                serde_json::from_value(payload["workspace_check"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            crate::timer::Request::LiteralCheck {
+                timer_id: timer_id(&payload)?,
+                request: workspace.check.clone(),
+                workspace: Some(workspace),
+                updated_at_ms: now_unix_ms.max(1),
             }
         }
         "timer.update" if payload.contains_key("paid_recover") => {

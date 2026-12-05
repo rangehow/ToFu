@@ -60,10 +60,16 @@ untouched. On SQLite and TofuDB, a stored `code` timer with the exact predicate
 records the exact owned Worker, poll receipt and settlement in one transaction.
 `true` can then deliver the continuation and `false` leaves the timer active.
 An attended, authenticated wallet can also check a model-only timer using the
-conversation's selected metered Chat model. The literal evaluation starts no
-subprocess. Compound shell commands, regex predicates and hybrid conditions
-still return `timer_readiness_unavailable`. The background scheduler only
-evaluates due literals and resumes recorded ready verdicts.
+conversation's selected metered Chat model. On Unix, an authenticated owner
+can manually Check `test -f RELATIVE_PATH` in the creating conversation's
+managed workspace. The path must contain plain relative components. The
+checker inspects only regular-file metadata through the existing workspace
+descriptor walk, refuses symlinks and runs no shell. Missing files and other
+file types produce `wait`. Both authorities confirm the timer's original
+creator evidence and current workspace consent before committing the result.
+Compound shell commands, regex predicates and hybrid conditions still return
+`timer_readiness_unavailable`. The background scheduler evaluates due
+literals and resumes recorded ready verdicts.
 
 The resident `timer_manage` tool is available in owner conversations with
 scheduling enabled through a full-access conversation submission. Plan mode
@@ -79,8 +85,9 @@ exact `true` or `false` code predicate and a continuation for automatic checks.
 Storage authorizes creation against the current running main-lane Attempt and
 its Worker fence. The timer binds to that Attempt's conversation, and retrying
 the tool call uses the same timer and receipt. Check can still evaluate the
-timer before its next deadline. Other types of newly created readiness
-conditions remain unavailable.
+timer before its next deadline. An owner conversation with a managed
+workspace can also create the exact file predicate for manual checks. The
+creation receipt labels it `manual`.
 
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
@@ -392,7 +399,7 @@ A manual check that has observed a committed ready verdict can return the same o
 
 Cancelling a timer also cancels its queued evaluation Worker or notifies its live lease through Worker control, in the same storage transaction. An acknowledgement must present that exact live fence and cannot introduce a result or advance the poll cursor. Successful evaluation still publishes through the poll ledger.
 
-On creation within an authenticated managed conversation workspace, both Rust authorities can retain one private reference to the exact creating Turn and Attempt. It commits with the timer and carries IDs only. The dual-store fixture reference is 175 JSON bytes before storage overhead. An owner-scoped `timer.get` with `creator_evidence: true` returns the reference while that timer is active and the owning conversation still allows scheduling in its managed workspace. A future detached runner must independently revalidate the persisted Attempt identity and managed workspace against the current authority. Script and model execution require separate resident admission.
+On creation within an authenticated managed conversation workspace, both Rust authorities can retain one private reference to the exact creating Turn and Attempt. It commits with the timer and carries IDs only. The dual-store fixture reference is 175 JSON bytes before storage overhead. An owner-scoped `timer.get` with `creator_evidence: true` returns the reference while that timer is active and the owning conversation still allows scheduling in its managed workspace. The file checker revalidates the persisted Attempt identity and managed workspace on every observation. General script execution requires separate resident authorization and containment.
 
 The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. The native literal checker uses these same Worker and poll transitions inside its authority transaction. Other evaluators still require a resident owner to claim the matching Worker before executing a process or calling a model.
 

@@ -293,6 +293,28 @@ fn read_document(
     read_document_for_owner(database, tx, timer_id, tx.owner_user_id())
 }
 
+fn current_creator_evidence(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    document: &Map<String, Value>,
+) -> io::Result<Option<Value>> {
+    let conversation = text_field(document, "conv_id")?;
+    let settings = crate::conversation_header::sync_header(database, tx, conversation)?;
+    if !settings.is_some_and(|(_, settings)| {
+        permits_timer_creator_evidence(conversation, &Value::Object(settings))
+    }) {
+        return Ok(None);
+    }
+    let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, timer_id.as_bytes())?;
+    let Some(bytes) = database.entity_get(tx, &key)? else { return Ok(None) };
+    let evidence = serde_json::from_slice(&bytes)?;
+    if !matches_timer_creator_evidence(document, &evidence) {
+        return Err(invalid_data("Timer creator evidence identity mismatch"));
+    }
+    Ok(Some(evidence))
+}
+
 pub(crate) fn cancelled_evaluation_frontier(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -619,6 +641,7 @@ pub enum Request {
     LiteralCheck {
         timer_id: String,
         request: tofu_contracts::timer_management::LiteralCheck,
+        workspace: Option<tofu_contracts::timer_management::WorkspaceFileCheck>,
         updated_at_ms: u64,
     },
     PaidCheck {
@@ -736,10 +759,13 @@ impl Request {
             {
                 timer_id.len() + request.evaluation.worker_claim.worker_id.len()
             }
-            Self::LiteralCheck { timer_id, request, updated_at_ms }
-                if request.valid() && *updated_at_ms != 0 =>
+            Self::LiteralCheck { timer_id, request, workspace, updated_at_ms }
+                if request.valid() && *updated_at_ms != 0
+                    && workspace.as_ref().is_none_or(|proof| !request.due && proof.valid()) =>
             {
                 timer_id.len() + request.now.len() + request.worker_id.len()
+                    + workspace.as_ref().map_or(0, |proof| proof.condition_command.len()
+                        + proof.creator_evidence.to_string().len())
             }
             Self::PaidCheck { timer_id, request, updated_at_ms }
                 if request.valid(owner, timer_id) && *updated_at_ms != 0 =>
@@ -1004,16 +1030,21 @@ pub(crate) fn execute(
             {
                 return Err(refused());
             }
+            let tenant = tx.tenant_id().to_string();
+            let evidence = permits_timer_creator_evidence(&creation.conversation_id, &settings)
+                .then(|| creation.creator_evidence(tx.owner_user_id(), Some(&tenant), &config)).flatten();
+            if tofu_contracts::timer_management::workspace_file_path(&creation.arguments.condition_command)
+                .is_some() && evidence.is_none()
+            {
+                return Err(refused());
+            }
             let receipt = execute(database, tx, &Request::Create {
                 timer_id: creation.timer_id.clone(), document: document.clone(),
                 updated_at_ms: *updated_at_ms,
             })?;
-            let tenant = tx.tenant_id().to_string();
-            if permits_timer_creator_evidence(&creation.conversation_id, &settings) {
-                if let Some(evidence) = creation.creator_evidence(tx.owner_user_id(), Some(&tenant), &config) {
-                    let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, creation.timer_id.as_bytes())?;
-                    database.entity_put(tx, key, serde_json::to_vec(&evidence)?)?;
-                }
+            if let Some(evidence) = evidence {
+                let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, creation.timer_id.as_bytes())?;
+                database.entity_put(tx, key, serde_json::to_vec(&evidence)?)?;
             }
             Ok(receipt)
         }
@@ -1050,19 +1081,8 @@ pub(crate) fn execute(
         Request::Get { timer_id, creator_evidence } => read_document(database, tx, timer_id)?
             .map(|mut document| {
                 if *creator_evidence && document["status"] == "active" {
-                    let conversation = text_field(&document, "conv_id")?;
-                    let settings = crate::conversation_header::sync_header(database, tx, conversation)?;
-                    if settings.is_some_and(|(_, settings)| {
-                        permits_timer_creator_evidence(conversation, &Value::Object(settings))
-                    }) {
-                        let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, timer_id.as_bytes())?;
-                        if let Some(bytes) = database.entity_get(tx, &key)? {
-                            let evidence = serde_json::from_slice(&bytes)?;
-                            if !matches_timer_creator_evidence(&document, &evidence) {
-                                return Err(invalid_data("Timer creator evidence identity mismatch"));
-                            }
-                            document.insert("creator_evidence".to_owned(), evidence);
-                        }
+                    if let Some(evidence) = current_creator_evidence(database, tx, timer_id, &document)? {
+                        document.insert("creator_evidence".to_owned(), evidence);
                     }
                 }
                 serde_json::to_vec(&document)
@@ -1115,9 +1135,10 @@ pub(crate) fn execute(
             start_paid_check(database, tx, timer_id, request, *updated_at_ms),
         Request::RecoverPaidCheck { timer_id, request, updated_at_ms } =>
             model_transport::recover_paid_check(database, tx, timer_id, request, *updated_at_ms),
-        Request::LiteralCheck { timer_id, request, updated_at_ms } => {
+        Request::LiteralCheck { timer_id, request, workspace, updated_at_ms } => {
             use tofu_contracts::timer_management::{
                 evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,
+                workspace_file_condition, workspace_file_result,
             };
             let response = |outcome: &str| {
                 Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
@@ -1131,7 +1152,18 @@ pub(crate) fn execute(
                     "outcome":outcome,"poll_count":timer["poll_count"],
                 })).unwrap()));
             }
-            let Some(ready) = literal_condition(&timer) else {
+            let (ready, (decision, reason)) = if let Some(proof) = workspace {
+                if workspace_file_condition(&timer).is_none()
+                    || timer["condition_command"] != proof.condition_command
+                    || current_creator_evidence(database, tx, timer_id, timer.as_object().unwrap())?
+                        .as_ref() != Some(&proof.creator_evidence)
+                {
+                    return response("unsupported");
+                }
+                (proof.ready, workspace_file_result(proof.ready))
+            } else if let Some(ready) = literal_condition(&timer) {
+                (ready, literal_result(ready))
+            } else {
                 return response("unsupported");
             };
             if request.due && literal_due_at(&timer).is_none_or(|due| due > *updated_at_ms) {
@@ -1140,7 +1172,6 @@ pub(crate) fn execute(
             let evaluation = crate::worker_job::start_timer_check(
                 database, tx, timer_id, request.poll_count, &request.worker_id, None, *updated_at_ms,
             )?;
-            let (decision, reason) = literal_result(ready);
             let poll_time = if request.due {
                 tofu_contracts::utc::format_timestamp_millis(*updated_at_ms)
             } else {

@@ -807,15 +807,23 @@ impl TaskExecutionPort for NativeExecution {
         serde_json::from_value(value).ok()
     }
 
-    fn connect_configured_mcp(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
+    fn connect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
+        #[derive(serde::Deserialize)]
+        struct ConnectionReceipt {
+            tools: Vec<String>,
+            reused: bool,
+        }
         let unavailable = || TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
             "The resident MCP owner could not confirm a connection.",
         );
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let params = match server {
+            Some(server) => json!({"tenantId": tenant, "server": server}),
+            None => json!({"tenantId": tenant}),
+        };
         let result = CommandControlClient::call(
-            &endpoint, "mcp_connect_configured", "", owner,
-            json!({"tenantId": tenant, "server": server}), None,
+            &endpoint, "mcp_connect_configured", "", owner, params, None,
         ).map_err(|_| unavailable())?;
         if let Some(error) = result["error"].as_str() {
             let (status, detail) = match error {
@@ -828,13 +836,23 @@ impl TaskExecutionPort for NativeExecution {
             };
             return Err(TaskExecutionFailure::new(status, error, "MCP connection unavailable", detail));
         }
-        let tools = result["tools"].as_array().filter(|rows| rows.iter().all(Value::is_string))
-            .ok_or_else(unavailable)?;
-        let reused = result["reused"].as_bool().ok_or_else(unavailable)?;
-        Ok(json!({
-            "server": server, "tools_count": tools.len(), "tool_names": tools,
-            "execution": {"state": "connected", "reused": reused},
-        }))
+        if let Some(server) = server {
+            let receipt: ConnectionReceipt = serde_json::from_value(result).map_err(|_| unavailable())?;
+            return Ok(json!({
+                "server": server, "tools_count": receipt.tools.len(), "tool_names": receipt.tools,
+                "execution": {"state": "connected", "reused": receipt.reused},
+            }));
+        }
+        let connections: std::collections::BTreeMap<String, ConnectionReceipt> =
+            serde_json::from_value(result["connections"].clone()).map_err(|_| unavailable())?;
+        let total_tools: usize = connections.values().map(|receipt| receipt.tools.len()).sum();
+        let mut servers = serde_json::Map::new();
+        let mut execution = serde_json::Map::new();
+        for (name, receipt) in connections {
+            execution.insert(name.clone(), json!({"state":"connected","reused":receipt.reused}));
+            servers.insert(name, json!({"tools":receipt.tools}));
+        }
+        Ok(json!({"servers":servers,"total_tools":total_tools,"execution":execution}))
     }
 
     fn supports_durable_research_review(&self, owner: i64) -> bool {

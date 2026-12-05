@@ -1,8 +1,11 @@
-//! Pure accounting and reporting for the optional trading simulation plugin.
+//! Historical replay, accounting and reporting for the optional trading plugin.
 
 pub mod fees;
 pub mod ledger;
+pub mod market;
 pub mod metrics;
+pub mod replay;
+pub mod risk;
 
 use std::fmt;
 

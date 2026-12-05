@@ -70,6 +70,10 @@ describe('live office reads follow push hints, never a timer', () => {
     await live.start();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(reads.sort()).toEqual(['assignments', 'progress', 'questions', 'reports', 'team']);
+    // An older server without office facts is a supported fallback, not an
+    // office failure: the derived reads above remain the source.
+    expect(live.state.factsStatus).toBe('ready');
+    expect(live.state.factsError).toBe('');
     live.stop();
   });
 

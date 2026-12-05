@@ -651,7 +651,7 @@ async fn approved_site_adopts_a_later_delegated_provider() {
 async fn exercise_download(named: bool, delegated: bool, follows_delegation: bool) {
     use super::tcp_forward::{fixture_change, workspace_command, workspace_placement};
     use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
-    use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
+    use tofu_resource_fabric::{network::http_service::{address, HttpService, PROTOCOL_MEDIA_TYPE}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -710,7 +710,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
                 downloads += 1;
-                if downloads == 2 + 2 * usize::from(follows_delegation) + usize::from(named) { break; }
+                if downloads == 2 + 2 * usize::from(follows_delegation || named) { break; }
             }
         }
     });
@@ -836,6 +836,11 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         ("Accept", STREAM_MEDIA_TYPE),
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
+    let protocol_headers = [peer_headers[0], peer_headers[1], ("Accept", PROTOCOL_MEDIA_TYPE)];
+    if named {
+        let (status, _, protocol) = send_raw(address, "POST", PEER_PAGE_PATH, &protocol_headers, peer_request.as_bytes()).await;
+        assert_eq!((status, protocol), (200, Value::Null));
+    }
     if follows_delegation {
         let query = json!({"network":public_file});
         let missing = workspace_placement(&directory.0, query.clone()).await.unwrap();
@@ -988,6 +993,27 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(gets.load(Ordering::SeqCst), 0);
     }
 
+    let consumer_config = directory.0.join("consumer.json");
+    std::fs::write(&consumer_config, json!({
+        "agent_id":"file-consumer",
+        "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
+    }).to_string()).unwrap();
+    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
+    drop(closed_proxy);
+    let mut web_forward = if named {
+        let spoof = json!({"node_id":"file-provider", "url":url}).to_string();
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &protocol_headers, spoof.as_bytes()).await.0, 403);
+        let counts = (heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst));
+        let forward = start_web_forward(&binary, &consumer_config, &url, &unavailable_proxy).await;
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), counts);
+        assert_ne!(forward.2, "/");
+        assert_eq!(read_forwarded_web(forward.1, "/").await, (404, Vec::new()));
+        Some(forward)
+    } else {
+        None
+    };
+
     let mut replacement = None;
     let scoped_id = ServiceId::parse("files-scoped").unwrap();
     let scoped_service = HttpService::parse(&scoped_id, replacement_service.endpoint()).unwrap();
@@ -1085,38 +1111,21 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(tokio::net::TcpStream::connect(local).await.is_err());
     }
 
-    let consumer_config = directory.0.join("consumer.json");
-    std::fs::write(&consumer_config, json!({
-        "agent_id":"file-consumer",
-        "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
-    }).to_string()).unwrap();
-    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
-    drop(closed_proxy);
     let output = Command::new(&binary).args(["fetch", &url])
         .env("TOFU_DESKTOP_CONFIG", &consumer_config)
         .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, bytes);
-    let mut web_forward = if follows_delegation {
-        let mut child = Command::new(&binary).args(["forward", site])
-            .env("TOFU_DESKTOP_CONFIG", &consumer_config)
-            .env("http_proxy", &unavailable_proxy).env("no_proxy", "127.0.0.1")
-            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
-        let mut url = String::new();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut url)).await.unwrap().unwrap();
-        let loopback = url.trim().strip_prefix("http://").unwrap().strip_suffix('/').unwrap()
-            .parse::<std::net::SocketAddr>().unwrap();
-        assert!(loopback.ip().is_loopback());
-        let (status, body) = read_forwarded_public_file(loopback).await;
+    if follows_delegation {
+        web_forward = Some(start_web_forward(&binary, &consumer_config, site, &unavailable_proxy).await);
+    }
+    if let Some((_, loopback, path)) = &web_forward {
+        let path = if named { path } else { "/data.bin" };
+        let (status, body) = read_forwarded_web(*loopback, path).await;
         assert_eq!(status, 200);
         assert_eq!(body, bytes);
-        Some((child, loopback))
-    } else {
-        None
-    };
+    }
     let home_data = directory.0.clone();
     let (length, from_home) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
@@ -1237,6 +1246,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        let (mut child, loopback, path) = web_forward.take().unwrap();
+        assert_eq!(read_forwarded_web(loopback, &path).await, (404, Vec::new()));
+        child.kill().await.unwrap();
         let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
         assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None, service_reviews }
             if detail.contains("is not approved for commands") && service_reviews.is_empty()));
@@ -1259,8 +1271,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(matches!(refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }
             if service_reviews.len() == 1 && service_reviews[0].advice() == revoked["network"]));
         assert!(!provider_root.join("unexpected-execution").exists());
-        let (mut child, loopback) = web_forward.take().unwrap();
-        let (status, body) = read_forwarded_public_file(loopback).await;
+        let (mut child, loopback, _) = web_forward.take().unwrap();
+        let (status, body) = read_forwarded_web(loopback, "/data.bin").await;
         assert_eq!(status, 404);
         assert!(body.is_empty());
         child.kill().await.unwrap();
@@ -1274,14 +1286,35 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     server.await.unwrap();
 }
 
-async fn read_forwarded_public_file(loopback: std::net::SocketAddr) -> (u16, Vec<u8>) {
+async fn start_web_forward(
+    binary: &std::ffi::OsStr,
+    config: &std::path::Path,
+    target: &str,
+    proxy: &str,
+) -> (tokio::process::Child, std::net::SocketAddr, String) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(binary).args(["forward", target])
+        .env("TOFU_DESKTOP_CONFIG", config)
+        .env("http_proxy", proxy).env("no_proxy", "127.0.0.1")
+        .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+    let mut url = String::new();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut url)).await.unwrap().unwrap();
+    let (authority, path) = url.trim().strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let loopback: std::net::SocketAddr = authority.parse().unwrap();
+    assert!(loopback.ip().is_loopback());
+    (child, loopback, format!("/{path}"))
+}
+
+async fn read_forwarded_web(loopback: std::net::SocketAddr, path: &str) -> (u16, Vec<u8>) {
     use http_body_util::{BodyExt, Empty};
     let socket = tokio::net::TcpStream::connect(loopback).await.unwrap();
     let (mut client, connection) = hyper::client::conn::http1::handshake(
         hyper_util::rt::TokioIo::new(socket),
     ).await.unwrap();
     let connection = tokio::spawn(connection);
-    let request = http::Request::get("/data.bin")
+    let request = http::Request::get(path)
         .header(http::header::HOST, loopback.to_string())
         .header(http::header::AUTHORIZATION, "Bearer loopback-only")
         .header(http::header::COOKIE, "local=value")

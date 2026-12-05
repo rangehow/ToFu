@@ -588,12 +588,31 @@ pub(crate) async fn handle(
             let operation = match route {
                 OAuthExtRoute::AntigravityVerify => super::oauth::AntigravityCliOperation::Probe,
                 OAuthExtRoute::AntigravityLogout => super::oauth::AntigravityCliOperation::Logout,
+                OAuthExtRoute::AntigravityLogin => {
+                    let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                        super::oauth::run_antigravity_cli(
+                            routes,
+                            super::oauth::AntigravityCliOperation::Login,
+                        )
+                        .await
+                    } else {
+                        json!({"state":"unsupported"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
                 _ => return None,
             };
-            Some(match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
-                Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
-                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
-            })
+            Some(
+                match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
+                    Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                },
+            )
         }
         OAuthExtRoute::AccountsCommands => {
             if !auth_ctx.has_scope("admin") {

@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "Изменение может подтвердить администратор.",
   "devicesPage.resources.inventory": "Список ресурсов",
   "devicesPage.resources.search": "Поиск ресурсов",
+  "devicesPage.resources.searchOrPaste": "Название, узел или общедоступный URL",
   "devicesPage.resources.workspace": "Хранилище",
   "devicesPage.resources.model": "Модель",
   "devicesPage.resources.compute": "Вычисления",

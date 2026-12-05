@@ -422,6 +422,29 @@ chosen scope describes public reads and keeps the destination explicit.
 Selecting a node in chat for every read would also duplicate the existing
 routing authority.
 
+### Local forwarding for named services
+
+**Problem.** A local application could use a stable named TCP address
+through `tofu node forward`, but a named HTTP address required a different
+client or an orchestrated command.
+
+**Decision.** Run `tofu node forward tofu://service/<id>` on a paired POSIX node.
+The selected Home returns the protocol from that node's current service
+grants in one metadata request. It contacts no provider and creates no
+record. The local listener prints an HTTP URL for a named HTTP read, or
+`host:port` for TCP. A named HTTP URL has one unguessable path for the exact
+reviewed endpoint. Each GET checks current authorization and resolves the
+provider again, so a move keeps the local URL and revocation stops new reads.
+The same approved provider can serve its own node's explicit local forward.
+The Home must be reachable at named-forward startup. Legacy Homes and
+addresses with no current protocol approval retain the TCP listener behavior.
+Ambiguous approvals require distinct IDs, as in `run_command.services`.
+
+**Alternatives considered.** Making the caller select HTTP or TCP would
+make the same logical service address behave differently across tools.
+Trying an actual GET or opening a TCP stream to identify the protocol
+would contact a provider before the application makes a request.
+
 ### Named TCP services
 
 **Problem.** Databases, SSH endpoints, and other application protocols need
@@ -867,6 +890,23 @@ logical address in the existing draft for the user to send. Registered
 workspaces supply the canonical URI for each binding and use the primary
 binding, or the sole binding, for the default chat action. Searching for
 another exact binding URI passes that binding to chat.
+
+**Problem.** Adding a public web resource from its address used to require
+a chat turn even when the catalog already had the address and could open a review.
+
+**Decision.** Administrators can paste a public HTTP(S) address into the
+catalog search. A new origin offers a site review. An address with a path
+also offers an exact-page review. Each action opens the existing owner
+approval for the displayed address, the paired-network audience, and
+current and future providers that delegate public web access. Typing only
+filters the catalog. The server validates the review and the owner confirms
+it. An existing exact page or covering site appears in the search results.
+Open in Chat on the covering site passes the searched page to the normal
+composer. New drafts use the same approval records as chat.
+
+**Alternatives considered.** Routing every pasted URL through the model
+would repeat an exact selection the user already made. Treating a page
+URL as a site share without asking would expand the scope of that selection.
 
 The same catalog includes recent paired-node directory and named service
 declarations in `resource_center.discovered`. These are displayed as

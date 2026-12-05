@@ -36,6 +36,7 @@ afterEach(() => {
 
 function mountedFixture(catalog?: {
   fabric: FabricSnapshot; create: NonNullable<DevicesStore['client']['createResourceChange']>;
+  confirm?: NonNullable<DevicesStore['client']['confirmResourceChange']>;
 }) {
   const sources: FleetSources = {
     nodes: { state: 'ok', value: [] }, permissions: { state: 'absent' }, defaults: { state: 'absent' },
@@ -49,9 +50,17 @@ function mountedFixture(catalog?: {
   const snapshot = { sources, fleet: projectFleet(sources), loading: false, disconnected: false,
     syncedAt: 1, restartedAt: null, staleSources: [], ceilingReviews: new Map() };
   const mutation = vi.fn(() => { throw new Error('No mutations or commands'); });
-  fixture.store = { snapshot: () => snapshot, subscribe: (listener: (value: DevicesSnapshot) => void) => { listener(snapshot); return () => {}; },
-    refresh: mutation, setCeilingTier: mutation, setCeiling: mutation, confirmCeilingReview: mutation,
-    discardCeilingReview: mutation, client: new Proxy({ createResourceChange: catalog?.create }, {
+  let publish: ((value: DevicesSnapshot) => void) | undefined;
+  fixture.store = { snapshot: () => snapshot, subscribe: (listener: (value: DevicesSnapshot) => void) => {
+    publish = listener;
+    listener(snapshot);
+    return () => { publish = undefined; };
+  },
+    refresh: catalog?.confirm ? async () => publish?.(snapshot) : mutation,
+    setCeilingTier: mutation, setCeiling: mutation, confirmCeilingReview: mutation,
+    discardCeilingReview: mutation, client: new Proxy({
+      createResourceChange: catalog?.create, confirmResourceChange: catalog?.confirm,
+    }, {
       get: (target, key) => Reflect.get(target, key) ?? mutation,
     }) } as unknown as DevicesStore;
   document.body.innerHTML = '<div id="devicesPageContainer"></div><div id="settingsModal" class="open"><input value="unsaved"><details><summary>Access</summary><div id="browserAccessList">Work grant · Personal grant</div></details></div>';
@@ -128,6 +137,55 @@ it('creates one catalog draft, opens it without reading it again, and retires la
     await Promise.resolve();
     expect(document.querySelector('dialog[open]')).toBeNull();
     expect(location.hash).toBe('#/chat');
+  } finally { mounted.restore(); }
+});
+
+it('reviews a pasted site through the owner dialog and returns focus to search after approval', async () => {
+  const endpoint = 'https://web.example.test/';
+  const intent = { operation: 'share_public_site', endpoint,
+    paired_nodes: true, follow_delegated_providers: true } as const;
+  const review: ResourceChange = { id: 'rch-' + 'b'.repeat(32), state: 'awaiting_confirmation',
+    base_revision: 1, revision: null, can_confirm: true, preview: { intent } };
+  const fabric: FabricSnapshot = {
+    available: true, can_manage: true, change_drafts: true, rev: 1, graph: null,
+    config: { home_roots: [], ssh_hosts: [], service_nodes: [], grants: [], workspaces: [], services: [],
+      network_exports: [], task_network_grants: [], ssh_manifests: [] },
+    resource_center: { counts: { nodes: 0, nodes_online: 0, resources: 0, model_services: 0,
+      workspaces: 0, services: 0 }, nodes: [], workspaces: [], services: [] },
+  };
+  const create = vi.fn(async () => review);
+  const confirm = vi.fn(async (): Promise<ResourceChange> => {
+    fabric.resource_center!.network_resources = [{
+      id: 'public-site:' + endpoint, kind: 'public_site', address: endpoint, name: endpoint,
+      access: ['home_web_read', 'paired_web_read'], follows_delegation: true,
+    }];
+    return { ...review, state: 'applied', revision: 2, can_confirm: false };
+  });
+  const mounted = mountedFixture({ fabric, create, confirm });
+  const search = () => document.querySelector<HTMLInputElement>('input[type="search"]')!;
+  try {
+    search().value = endpoint;
+    search().dispatchEvent(new Event('input'));
+    expect(create).not.toHaveBeenCalled();
+    const action = document.querySelector<HTMLButtonElement>('.resource-catalog__web-review button')!;
+    action.focus();
+    action.click();
+    await vi.waitFor(() => expect(location.hash).toBe('#/devices/changes/' + review.id));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    expect(create).toHaveBeenCalledExactlyOnceWith(intent);
+    expect(confirm).not.toHaveBeenCalled();
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    expect(dialog.textContent).toContain(endpoint);
+    expect(dialog.textContent).toContain(t('devicesPage.change.shareWithPairedNodes'));
+    [...dialog.querySelectorAll('button')].find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.querySelector('.resource-catalog__web-review')).toBeNull());
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(review.id, true);
+    dialog.querySelector<HTMLButtonElement>('.ui-dialog__footer button')!.click();
+    await vi.waitFor(() => expect(mounted.back).toHaveBeenCalledOnce());
+    mounted.deliverBack();
+    expect(document.activeElement).toBe(search());
+    expect(search().value).toBe(endpoint);
+    expect(document.querySelector('.resource-catalog summary')?.textContent).toContain(endpoint);
   } finally { mounted.restore(); }
 });
 

@@ -1,0 +1,264 @@
+//! A personal owner's Turn reaches a controlled ACP process and settles durably.
+#![cfg(target_os = "linux")]
+
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
+use super::knowledge_batch_upload::json_response;
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{connect, connect_authority};
+use super::*;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+
+const CONVERSATION: &str = "personal-antigravity-conversation";
+const MODEL: &str = "fixture-acp-model";
+const PROMPT: &str = "Return the fixture answer via ACP.";
+const REPLY: &str = "ACP answered through the resident.";
+
+#[test]
+fn sqlite_personal_owner_turn_reaches_antigravity_acp() {
+    verify(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_personal_owner_turn_reaches_antigravity_acp() {
+    verify(false);
+}
+
+fn verify(sqlite: bool) {
+    let root = scratch("antigravity-conversation");
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let connection = json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1});
+        let client = connect_authority(&root, &connection);
+        (connection, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let executable_dir = root.join("bin");
+    std::fs::create_dir(&executable_dir).unwrap();
+    let cli = executable_dir.join("agy");
+    let peer = r#"#!/bin/sh
+[ "$*" = 'acp --sandbox' ] || exit 69
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","models":{"currentModelId":"fixture-acp-model","availableModels":[{"modelId":"fixture-acp-model","name":"Fixture ACP Model"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'Wait for my Stop request via ACP.'*)
+      printf '%s\n' "$$" > "$0.waiting"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting for Stop."}}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' cancelled >> "$0.calls"
+      ;;
+    *'"method":"session/prompt"'*'Return the fixture answer via ACP.'*)
+      printf '%s\n' prompt >> "$0.calls"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP answered through the resident."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*'fixture-acp-model'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *) exit 70 ;;
+  esac
+done
+"#;
+    std::fs::write(&cli, peer).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let previous = std::env::var_os("PATH").unwrap_or_default();
+    let executable_path = std::env::join_paths(
+        std::iter::once(executable_dir.clone()).chain(std::env::split_paths(&previous)),
+    )
+    .unwrap();
+    let api = start_server_at_connection(root.clone(), connection, |_, command| {
+        command
+            .env("PATH", &executable_path)
+            .env("TOFU_AUTH_MODE", "private")
+            .env_remove("TOFU_PROJECT_PATH")
+            .env("TOFU_PROCESS_ROLE", "api");
+    });
+    let account = json!({
+        "provider":"antigravity","account_id":format!("oa_{}", "1".repeat(32)),
+        "subject_fingerprint":"a".repeat(64),"method":"local_cli","alias":"",
+        "expires_at":1_700_000_000,"is_default":true,"secret_reference":"","credential_id":"",
+    });
+    let mut aggregate = super::paper_podcast_reads::routing(api.address, false, 1);
+    aggregate["document"]["subscription_accounts"] = json!([account]);
+    client
+        .command(
+            "model_routing.commit",
+            aggregate.as_object(),
+            Some("personal-acp-binding"),
+            None,
+        )
+        .unwrap();
+    let conversation = json!({"user_id":1,"conv_id":CONVERSATION,"settings":{}});
+    client
+        .command(
+            "conversation.create",
+            conversation.as_object(),
+            Some("personal-acp-conversation"),
+            None,
+        )
+        .unwrap();
+    let endpoint = format!("/api/v4/conversations/{CONVERSATION}/turns");
+    let input = json!({"commandId":"submit-personal-acp","message":PROMPT,
+        "config":{"model":MODEL,"_antigravityAccountId":"client-forged",
+            "externalRuntime":{"runtime":"acp","subscription":"antigravity"}}});
+    let state = root.join("data/execution-service.json");
+    let log = root.join("resident-antigravity.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TOFU_AUTH_MODE", "private")
+            .env("HOME", &root)
+            .env("PATH", executable_path)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address: api.address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let token = "tofu_live_personal_acp_fixture_chat_only";
+    let admin = "tofu_admin_personal_acp_fixture";
+    for (id, bearer, prefix, scope) in [
+        ("acp-chat-fixture", token, "tofu_live_", "chat"),
+        ("acp-admin-fixture", admin, "tofu_admin_", "admin"),
+    ] {
+        let key = json!({"credential_id":id,"owner_user_id":1,"name":id,
+            "prefix":prefix,"secret_hash":format!("{:x}", Sha256::digest(bearer)),
+            "scopes":[scope],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0});
+        if let Some(sql) = &sql {
+            sql.seed("credential.create", key, id);
+        } else {
+            client
+                .command("credential.create", key.as_object(), Some(id), None)
+                .unwrap();
+        }
+    }
+    let denied = request_with_body(
+        api.address,
+        "POST",
+        &endpoint,
+        Some(token),
+        &input.to_string(),
+    );
+    assert!(denied.starts_with("HTTP/1.1 403 "), "{denied}");
+    let mut scheduled = input.clone();
+    scheduled["config"]["_scheduledJob"] = json!({"jobId":"not-an-interactive-request"});
+    let denied = request_with_body(
+        api.address,
+        "POST",
+        &endpoint,
+        Some(admin),
+        &scheduled.to_string(),
+    );
+    assert!(denied.starts_with("HTTP/1.1 501 "), "{denied}");
+    let calls = executable_dir.join("agy.calls");
+    assert!(!calls.exists());
+
+    let response = json_response(
+        &request_with_body(
+            api.address,
+            "POST",
+            &endpoint,
+            Some(admin),
+            &input.to_string(),
+        ),
+        200,
+    );
+    let attempt = response["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let turn = response["data"]["turn"]["turnId"].as_str().unwrap();
+    let observed =
+        tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
+    assert_eq!(
+        observed["config"]["_antigravityAccountId"],
+        format!("oa_{}", "1".repeat(32)),
+        "{observed}"
+    );
+    assert_eq!(
+        observed["config"]["_conversationExecutionIdentity"]["capabilities"],
+        json!(["external_runtime.local_cli.antigravity"]),
+        "{observed}"
+    );
+    assert_eq!(
+        observed["config"]["_conversationExecutionIdentity"]["capabilityBinding"],
+        json!({"conversationId":CONVERSATION,"turnId":turn,"attemptId":attempt}),
+        "{observed}"
+    );
+    wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+    let stored =
+        tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, CONVERSATION, turn).unwrap();
+    assert!(stored.to_string().contains(REPLY), "{stored}");
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), "prompt\n");
+
+    let mut slow = input.clone();
+    slow["commandId"] = json!("stop-personal-acp");
+    slow["message"] = json!("Wait for my Stop request via ACP.");
+    let submitted = json_response(
+        &request_with_body(
+            api.address,
+            "POST",
+            &endpoint,
+            Some(admin),
+            &slow.to_string(),
+        ),
+        200,
+    );
+    let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let witness_path = executable_dir.join("agy.waiting");
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let child_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&witness_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no visible ACP child\n{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stopped = request_with_body(
+        api.address,
+        "POST",
+        &format!("/api/v4/attempts/{attempt}/abort"),
+        Some(admin),
+        "{}",
+    );
+    assert!(stopped.starts_with("HTTP/1.1 200 "), "{stopped}");
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let saved =
+            tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, false).unwrap();
+        if saved["status"] == "interrupted" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && saved["status"] != "failed",
+            "{saved}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!Path::new(&format!("/proc/{child_pid}")).exists());
+}

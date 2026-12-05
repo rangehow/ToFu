@@ -435,9 +435,11 @@ impl RpcState {
                     req_str(p, "subject_id")?,
                     p.get("tenant_id").and_then(Value::as_str),
                     &str_vec(p, "principal_scopes"),
-                    p.get("issue_capabilities")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    if p.get("issue_capabilities").and_then(Value::as_bool) == Some(true) {
+                        execution_identity::CapabilityIssuance::Applicable
+                    } else {
+                        execution_identity::CapabilityIssuance::None
+                    },
                 )?;
                 Ok(Value::Object(out))
             }

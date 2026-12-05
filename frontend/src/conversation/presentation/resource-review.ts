@@ -81,11 +81,11 @@ export function toolResourceReviews(
         add({ request, label: 'tool.workspaceExecutionApprovalRequired' });
       }
     }
-    if (placement) {
-      add(publicWebReview(result.network));
-      if (execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
-        for (const item of execution.service_reviews) add(publicWebReview(item));
-      }
+    if (placement) add(publicWebReview(result.network));
+    const reviewRefusal = refused && (execution?.code === 'workspace_execution_approval_required'
+      || execution?.code === 'command_service_approval_required');
+    if ((placement || reviewRefusal) && execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
+      for (const item of execution.service_reviews) add(publicWebReview(item));
     }
     return [...reviews.values()];
   } catch {

@@ -2,7 +2,7 @@
 
 use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, MAX_REPLY_BYTES};
 use crate::placement_advice::AdviceRequest;
-use crate::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
+use crate::workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
@@ -107,6 +107,7 @@ pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
 pub const PLACEMENT_FRAME: u8 = 5;
 pub const COMMAND_WEB_CHECK_FRAME: u8 = 6;
 pub const COMMAND_NETWORK_FRAME: u8 = 7;
+pub const COMMAND_NETWORK_REVIEW_STATUS: u8 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -340,6 +341,21 @@ pub fn request_command_network(
             let mut message = String::new();
             control.take(u16::MAX.into()).read_to_string(&mut message)?;
             Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        }
+        COMMAND_NETWORK_REVIEW_STATUS => {
+            let mut body = Vec::new();
+            control.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut body)?;
+            if body.len() > MAX_REPLY_BYTES {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let reviews: CommandServiceReviews = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let reviewed = reviews.0.iter().filter(|review| {
+                review.for_home() && request.pages.contains(review.target())
+            }).map(|review| review.target()).collect::<std::collections::BTreeSet<_>>();
+            if reviewed.is_empty() || reviewed.len() != reviews.0.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, reviews))
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }

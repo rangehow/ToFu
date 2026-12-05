@@ -897,6 +897,14 @@ after all prerequisites are satisfied. An unavailable provider, explicit
 denial, or failed toolchain check remains a refusal. Command admission and
 each read recheck current permissions before using a route.
 
+When `run_command` is requested directly, the authenticated Home can send
+the same page reviews as a typed refusal before the command starts. Paired
+workspace commands and Home commands share the public route check. The Home
+service control returns these reviews before binding any command listeners.
+Ordinary chat opens the existing approval dialog from that refusal. The
+owner confirms each change before a later command attempt can use its route.
+Plain refusal text and received command output carry no review authority.
+
 **Alternatives considered.** Asking the model to query each network target
 separately repeats placement and leaves earlier results tied to an older
 workspace binding. Creating approval drafts from every preflight would

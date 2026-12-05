@@ -24,6 +24,13 @@ use tofu_resource_fabric::network::{
     },
     NetworkServiceExport,
 };
+#[cfg(target_os = "linux")]
+use tofu_resource_fabric::{
+    changes::{public_web_approval, PublicWebApproval, PublicWebReview, PublicWebReviewReason},
+    error::{codes, FabricError},
+    network::{NetworkTopology, ReachabilityState},
+    workspace_execution::CommandServiceReviews,
+};
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
@@ -53,19 +60,66 @@ impl NativeRoutes {
     pub(crate) async fn admit_home_command_network(
         &self, owner: i64, services: &tofu_resource_fabric::network::relay_socket::CommandNetworkRequest,
     ) -> std::io::Result<BTreeSet<ServiceId>> {
-        let named_http = if services.ids.is_empty() {
-            BTreeSet::new()
-        } else {
-            let home = NodeId::parse("home").expect("stable Home identity");
-            let (config, _) = load_config(self, owner).await
-                .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-            resolve_command_http(&config, &home, &services.ids)?
-        };
+        if services.ids.is_empty() && services.pages.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let (config, _) = load_config(self, owner).await
+            .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
+        let named_http = resolve_command_http(&config, &home, &services.ids)?;
         let pages = services.pages.iter().map(|url| PublicPage::parse(url).ok_or(std::io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?;
-        self.check_command_web(owner, None, pages).await?;
         self.check_command_http(owner, None, named_http.clone()).await?;
+        let reviews = self.command_web_reviews(owner, None, pages, &config, None).await?;
+        if !reviews.is_empty() {
+            let tcp = services.ids.difference(&named_http).cloned().collect::<BTreeSet<_>>();
+            if !tcp.is_empty() {
+                self.check_tcp_service_placement(owner, None, &home, &config, &tcp)
+                    .await.map_err(std::io::Error::other)?;
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, CommandServiceReviews(reviews)));
+        }
         Ok(named_http)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn command_web_reviews(
+        &self,
+        owner: i64,
+        source: Option<(&NodeId, &str)>,
+        pages: Vec<PublicPage>,
+        config: &Map<String, Value>,
+        inventory: Option<&Inventory>,
+    ) -> std::io::Result<Vec<PublicWebReview>> {
+        let pages: BTreeMap<_, _> = pages.into_iter().map(|page| (page.target().to_owned(), page)).collect();
+        let mut missing = Vec::new();
+        for page in pages.into_values() {
+            if self.command_web_provider_in_config(owner, source, &page, config).await
+                .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                .is_none()
+            {
+                missing.push(page);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current;
+        let inventory = match inventory {
+            Some(inventory) => inventory,
+            None => {
+                current = super::build_inventory(self, owner, config).await
+                    .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                    .map_err(std::io::Error::other)?;
+                &current
+            }
+        };
+        let home = &inventory.home.node_id;
+        let consumer = source.map_or(home, |(node, _)| node);
+        let now = now_millis() as f64 / 1000.0;
+        let topology = NetworkTopology::build(inventory, now).map_err(std::io::Error::other)?;
+        missing.iter().map(|page| public_route_requirement(config, home, consumer, page, &topology, now)
+            .map_err(std::io::Error::other)).collect()
     }
 
     /// Execute a request from the authenticated Home runtime. Read the live
@@ -444,6 +498,40 @@ impl NativeRoutes {
         }))
     }
 
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn public_route_requirement(
+    config: &Map<String, Value>,
+    home: &NodeId,
+    consumer: &NodeId,
+    page: &PublicPage,
+    topology: &NetworkTopology,
+    now: f64,
+) -> tofu_resource_fabric::error::Result<PublicWebReview> {
+    let target = page.target();
+    match topology.state(consumer, target, now) {
+        ReachabilityState::PolicyDenied => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("Network policy denies {target} from {consumer}."),
+        )),
+        ReachabilityState::AuthRequired => return Err(FabricError::new(
+            codes::AUTH_REQUIRED, format!("The site requires authentication for {target} from {consumer}."),
+        )),
+        _ => {}
+    }
+    let reason = match public_web_approval(config, home, consumer, page, now).map_err(|_| {
+        FabricError::new(codes::NETWORK_UNAVAILABLE, "The shared webpage permissions are unavailable.")
+    })? {
+        PublicWebApproval::Approved => return Err(FabricError::new(codes::NETWORK_UNAVAILABLE, format!(
+            "The public webpage is approved for {consumer}, but no provider is currently eligible for {target}."
+        ))),
+        PublicWebApproval::Restricted => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
+        )),
+        PublicWebApproval::Missing => PublicWebReviewReason::ShareMissing,
+        PublicWebApproval::HomeOnly => PublicWebReviewReason::PairedAudienceMissing,
+    };
+    Ok(PublicWebReview::new(page, home, consumer, reason))
 }
 
 #[cfg(target_os = "linux")]

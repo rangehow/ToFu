@@ -6,7 +6,7 @@ use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
 use super::*;
 
-const CONVERSATION: &str = "native-coordinator-report-publication";
+const CONVERSATION: &str = "coordinator-native-report-publication";
 const TITLE: &str = "Verified project checkpoint";
 const MESSAGE: &str = "The staged prototype passed the scoped verification.";
 const CALL: &str = "publish-report-fixture";
@@ -84,10 +84,24 @@ fn verify(sqlite: bool) {
         .unwrap();
     let initial = launch_server(&root, &connection, false);
     let path = format!("/api/v4/conversations/{CONVERSATION}/turns");
+    let unrelated = root.join("unrelated-project");
+    std::fs::create_dir(&unrelated).unwrap();
+    let escaped = request_with_body(
+        initial.address,
+        "POST",
+        &path,
+        None,
+        &json!({"commandId":"report-unrelated-project","message":"Attempt to change the workspace.",
+            "config":{"model":MODEL,"projectPath":unrelated,"projectPaths":[unrelated]}}).to_string(),
+    );
+    assert!(
+        escaped.starts_with("HTTP/1.1 403 ") || escaped.starts_with("HTTP/1.1 501 "),
+        "{escaped}",
+    );
     let submitted = json_response(&request_with_body(
         initial.address, "POST", &path, None,
         &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
-            "config":{"model":MODEL}}).to_string(),
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
     ), 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
     drop(initial);

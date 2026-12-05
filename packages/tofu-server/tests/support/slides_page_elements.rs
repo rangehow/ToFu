@@ -5,7 +5,7 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 
 const PAGE: &str = "/api/v4/slides/fixture-deck/pages/2/elements";
 
-fn materialize_deck(root: &Path) {
+pub(super) fn materialize_deck(root: &Path) {
     let job = root.join("data/slides/jobs/fixture-deck");
     let deck = job.join("deck");
     std::fs::create_dir_all(deck.join("pages")).unwrap();

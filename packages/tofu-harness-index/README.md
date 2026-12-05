@@ -66,6 +66,13 @@ assert_eq!(hits[0].doc_id, "mem_1");
 # Ok::<(), tofu_harness_index::IndexError>(())
 ```
 
+## Verification
+
+Run `make test-harness-index` from the repository root. The package's test
+profile optimizes the same vector and text kernels used in release builds.
+The suite checks the existing latency targets alongside recall, exact cached
+results, and branch isolation.
+
 ## License
 
 Dual-licensed under either of:

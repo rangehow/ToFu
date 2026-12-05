@@ -1157,16 +1157,52 @@ fn walk_passive_fork(
     context: &str,
     events: &mut Vec<Value>,
 ) -> Result<String, ControlFlowRunError> {
-    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
-    if graph.find_common_barrier_before(&branches, Some(end)).as_deref() != Some(fork.join_id) {
-        return Err(ControlFlowRunError::RequiresResidentExecutor);
-    }
+    verify_parallel_join(graph, fork, end)?;
     for entry in &fork.branches {
         walk_passive_segment(graph, entry, fork.join_id, None)?;
     }
     walk_passive_segment(graph, fork.join_id, end, None)?;
     events.push(fork.event());
     Ok(fork.merge_context(context))
+}
+
+fn verify_parallel_join(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    end: &str,
+) -> Result<(), ControlFlowRunError> {
+    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
+    if graph.find_common_barrier_before(&branches, Some(end)).as_deref() != Some(fork.join_id) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
+    Ok(())
+}
+
+fn walk_nested_passive_fork(
+    graph: &GraphNavigator,
+    stage: &tofu_contracts::orchestration_parallel_control::PassiveForkStage<'_>,
+    inner: &tofu_contracts::orchestration_parallel_control::PassiveNestedFork<'_>,
+    context: &str,
+    events: &mut Vec<Value>,
+) -> Result<String, ControlFlowRunError> {
+    let fork = &stage.fork;
+    verify_parallel_join(graph, fork, stage.boundary)?;
+    events.push(fork.event());
+    let mut inner_context = None;
+    for &arm in &fork.branches {
+        if arm == inner.arm_id {
+            walk_passive_segment(graph, arm, inner.fork.fork_id, None)?;
+            inner_context = Some(walk_passive_fork(
+                graph, &inner.fork, fork.join_id, context, events,
+            )?);
+        } else {
+            walk_passive_segment(graph, arm, fork.join_id, None)?;
+        }
+    }
+    walk_passive_segment(graph, fork.join_id, stage.boundary, None)?;
+    let inner_context = inner_context.as_deref().ok_or(ControlFlowRunError::RequiresResidentExecutor)?;
+    let outputs = fork.branches.iter().map(|arm| if *arm == inner.arm_id { inner_context } else { context });
+    Ok(tofu_contracts::orchestration_parallel_control::merge_outputs(context, outputs))
 }
 
 fn walk_passive_segment<'a>(
@@ -1255,7 +1291,11 @@ fn start_parallel_control_flow(
     walk_passive_segment(&graph, proof.start_id, proof.stages[0].fork.fork_id, None)?;
     let mut events = Vec::with_capacity(proof.stages.len());
     for stage in &proof.stages {
-        context = walk_passive_fork(&graph, &stage.fork, stage.boundary, &context, &mut events)?;
+        context = if let Some(inner) = &stage.nested {
+            walk_nested_passive_fork(&graph, stage, inner, &context, &mut events)?
+        } else {
+            walk_passive_fork(&graph, &stage.fork, stage.boundary, &context, &mut events)?
+        };
     }
     Ok(finish_control_flow(
         definition,

@@ -333,6 +333,7 @@ pub struct NativeRoutes {
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
     slide_template_import: Option<Arc<slides::TemplateImport>>,
     slide_page_inventory: Option<Arc<slides::PageInventory>>,
+    slide_page_html: Option<Arc<slides::PageHtml>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
@@ -451,6 +452,7 @@ impl NativeRoutes {
             presentation_page_html: None,
             slide_template_import: None,
             slide_page_inventory: None,
+            slide_page_html: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             dispatch_effects: None,
@@ -532,6 +534,13 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("slide page reader attaches before routes are shared")
             .slide_page_inventory = Some(read);
+        self
+    }
+
+    pub fn with_slide_page_html(mut self: Arc<Self>, render: Arc<slides::PageHtml>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("slide page renderer attaches before routes are shared")
+            .slide_page_html = Some(render);
         self
     }
 

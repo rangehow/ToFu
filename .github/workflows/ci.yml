@@ -22,6 +22,7 @@ jobs:
           - packages/tofu-mcp/Cargo.toml
           - packages/tofu-ops-tools/Cargo.toml
           - packages/tofu-runtime-ops/Cargo.toml
+          - packages/tofu-harness-index/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -86,6 +87,6 @@ jobs:
           cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
           cargo fetch --locked --manifest-path packages/tofu-tasks-runtime/Cargo.toml
       - run: npm ci
-      - run: make contracts-check test-frontend
+      - run: make contracts-check test-frontend test-sdk
         env:
           TOFU_CHROMIUM: /usr/bin/google-chrome

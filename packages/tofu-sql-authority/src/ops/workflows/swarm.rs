@@ -704,8 +704,20 @@ fn agent_row(agent: &Row) -> OpResult<Value> {
     }))
 }
 
+fn requested_read_owner(payload: &Payload) -> OpResult<Option<i64>> {
+    if !payload.contains_key("user_id") {
+        return Ok(None);
+    }
+    integer(payload, "user_id", None, Some(1), Some(i64::MAX)).map(Some)
+}
+
+fn config_owned_by(config: &Value, owner: i64) -> bool {
+    parse_require_user_id(config.get("user_id")) == Ok(Some(owner))
+}
+
 pub(super) fn session_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let swarm_key = required_text(payload, "swarm_key", 512)?;
+    let owner = requested_read_owner(payload)?;
     let include_agents = match payload.get("include_agents") {
         None => true,
         Some(Value::Bool(flag)) => *flag,
@@ -724,6 +736,9 @@ pub(super) fn session_get(session: &Session<'_>, payload: &Payload) -> OpResult<
     let config = codec::load(item.get("config_json"))?;
     if !specs.is_array() || !config.is_object() {
         return fail("database_integrity", "Durable swarm session JSON is invalid");
+    }
+    if owner.is_some_and(|owner| !config_owned_by(&config, owner)) {
+        return Ok(Value::Null);
     }
     let mut detail = Map::new();
     detail.insert("swarm_key".into(), item.require("swarm_key")?.to_json()?);
@@ -800,7 +815,12 @@ fn swarm_page_selectors(payload: &Payload, swarm_key: &str, after: &str) -> OpRe
     {
         return Ok(None);
     }
-    let run = required_text(payload, "expected_task_id", 4096)?;
+    let run = match payload.get("expected_task_id") {
+        // Legacy unstarted rows use the empty run sentinel. The owner,
+        // revision and cursor still bind the exact saved record.
+        Some(Value::String(task_id)) if task_id.is_empty() => String::new(),
+        _ => required_text(payload, "expected_task_id", 4096)?,
+    };
     let revision = integer(payload, "expected_updated_at", None, Some(0), Some(i64::MAX))?;
     let owner = integer(payload, "user_id", None, Some(1), Some(i64::MAX))?;
     let token = payload.get("snapshot_cut");
@@ -837,10 +857,7 @@ fn swarm_snapshot_cut(
         return changed();
     }
     let config = codec::load(header.get("config_json"))?;
-    let Some(Value::Object(config_map)) = Some(&config) else {
-        return changed();
-    };
-    if config_map.get("user_id").and_then(json::as_strict_int) != Some(owner) {
+    if !config_owned_by(&config, owner) {
         return changed();
     }
     let mut digest = Sha256::new();
@@ -881,6 +898,21 @@ pub(super) fn agents_page(session: &Session<'_>, payload: &Payload) -> OpResult<
         }
         None => None,
     };
+    if cut.is_none() {
+        if let Some(owner) = requested_read_owner(payload)? {
+            let row = session.fetch_one(
+                "SELECT config_json FROM swarm_sessions WHERE swarm_key = ?",
+                &params![&swarm_key],
+            )?;
+            let Some(row) = row else {
+                return Ok(json!({"agents":[],"next_after_agent_id":Value::Null}));
+            };
+            let config = codec::load(row.get("config_json"))?;
+            if !config_owned_by(&config, owner) {
+                return Ok(json!({"agents":[],"next_after_agent_id":Value::Null}));
+            }
+        }
+    }
     let remaining = session.fetch_all(
         concat!(
             "SELECT agent_id, LENGTH(CAST(agent_id AS BLOB)) + LENGTH(CAST(role AS BLOB)) + ",

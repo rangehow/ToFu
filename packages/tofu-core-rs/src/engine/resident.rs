@@ -2038,10 +2038,15 @@ impl ControlHandler for ResidentControlHandler {
                     .stop_agent_owned(request.owner_id, &request.task_id, agent_id)
                     .unwrap_or(Value::Null))
             }
-            "swarm_status" => Ok(self
-                .swarms
-                .status_owned(request.owner_id, &request.task_id)
-                .unwrap_or(Value::Null)),
+            "swarm_status" => {
+                if let Some(tenant) = request.params.get("tenantId") {
+                    let storage = self.storage_client.get().ok_or("control_unavailable")?;
+                    if tenant.as_u64() != storage.tenant_id() {
+                        return Err("control_refused".into());
+                    }
+                }
+                Ok(self.swarms.status_owned(request.owner_id, &request.task_id).unwrap_or(Value::Null))
+            }
             "browser_poll" | "browser_status" => {
                 use tofu_browser::bridge::BridgePort;
                 let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
@@ -2317,6 +2322,11 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty())
+        }
+        "swarm_status" => {
+            params.is_empty() || (params.len() == 1 && params.get("tenantId").is_some_and(|tenant| {
+                tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
+            }))
         }
         "swarm_agent_stop" => {
             params.len() == 1

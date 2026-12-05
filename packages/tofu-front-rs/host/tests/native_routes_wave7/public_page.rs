@@ -200,7 +200,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     // audience on the review. Binding a node name to an older credential fails.
     store.records.lock().unwrap().insert(
         ("desktop.node.v1".into(), "1:borrower".into()),
-        (json!({"version":1,"owner":1,"nodeId":"borrower","state":"active","credentialId":"borrower-key"}), 1),
+        (json!({"version":1,"owner":1,"nodeId":"borrower","state":"active","credentialId":"borrower-key","name":"Reader"}), 1),
     );
     let peer_call = |principal: super::AuthContext, node: &str| {
         let routes = Arc::clone(&routes);

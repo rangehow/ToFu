@@ -3222,6 +3222,11 @@ outside the verified project namespaces, tenant-bound SQL sessions, and worker
 operations that cannot enforce the configured owner. The public consultation
 capability requires an owner-scoped worker execution path.
 
+The authenticated SQLite transport serves Project Coordination progress and
+shared-file records by exact owner-prefixed key. Task history and report
+links use one owner and project partition per listing, including both
+pagination bounds. All four reads require the connection owner explicitly.
+
 A SQLite Sidecar advertising `ownerScopedManualCompaction: 1` also serves
 the Rust manual compaction route. The bridge maps its recovery records to
 owner-prefixed keys and allows compare-and-set writes in that namespace.

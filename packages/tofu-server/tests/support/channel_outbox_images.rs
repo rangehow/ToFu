@@ -76,7 +76,8 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         "artifact.create",
         json!({
             "user_id":1,"artifact_id":ARTIFACT,"conv_id":CONVERSATION,"source":"response_asset",
-            "format":"markdown","title":"Published original","content":stored_envelope,
+        "format":"markdown","title":"Published original","content":stored_envelope,
+        "task_id":"historical-channel-image-publication","created_at":2500,
             "meta":{"responseAsset":{"version":1,"ownerUserId":1,"alt":"Published original",
                 "mime":"image/png","width":1,"height":1,"sizeBytes":69,"sha256":PNG_SHA}},
         }),

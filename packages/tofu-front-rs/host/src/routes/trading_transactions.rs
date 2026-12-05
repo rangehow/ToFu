@@ -65,7 +65,7 @@ async fn read_transactions(
     owner: u64,
 ) -> Result<Vec<TradingTransaction>, ReadError> {
     let mut latest = BTreeMap::new();
-    visit_owned_rows(routes, owner, "trading_transactions", |row| {
+    visit_owned_rows(routes, owner, "trading_transactions", |row, _version| {
         let id = row["id"]
             .as_i64()
             .filter(|id| *id > 0)

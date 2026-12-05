@@ -67,13 +67,14 @@ async fn read_holdings(
     owner: u64,
 ) -> Result<Vec<TradingHolding>, ReadError> {
     let mut holdings = Vec::new();
-    visit_owned_rows(routes, owner, HOLDINGS, |data| {
+    visit_owned_rows(routes, owner, HOLDINGS, |data, version| {
         let id = data["id"]
             .as_i64()
             .filter(|id| *id > 0)
             .ok_or(ReadError::InvalidReceipt)?;
         holdings.push(TradingHolding {
             id: id.to_string(),
+            version: version.to_string(),
             symbol: data["symbol"]
                 .as_str()
                 .filter(|symbol| !symbol.is_empty())

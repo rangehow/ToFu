@@ -7484,5 +7484,7 @@
   "trading.sell": "売り",
   "trading.transactionsEmpty": "取引履歴はありません",
   "trading.addHolding": "保有銘柄を追加",
-  "trading.assetName": "銘柄名"
+  "trading.assetName": "銘柄名",
+  "trading.holdingActions": "操作",
+  "trading.confirmRemoveHolding": "この保有銘柄を削除し、取引履歴に売却を記録しますか？"
 }

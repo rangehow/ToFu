@@ -103,7 +103,7 @@ pub(super) async fn visit_owned_rows(
     routes: &NativeRoutes,
     owner: u64,
     table: &str,
-    mut visit: impl FnMut(&Value) -> Result<(), ReadError>,
+    mut visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let scope = trading_owned_table(table).ok_or(ReadError::InvalidReceipt)?;
     let prefix = trading_owner_prefix(owner, table).ok_or(ReadError::InvalidReceipt)?;
@@ -139,7 +139,12 @@ pub(super) async fn visit_owned_rows(
             if key <= last {
                 return Err(ReadError::InvalidReceipt);
             }
-            visit(retained_row(receipt, owner, table, &key).ok_or(ReadError::InvalidReceipt)?)?;
+            let data =
+                retained_row(receipt, owner, table, &key).ok_or(ReadError::InvalidReceipt)?;
+            let version = receipt["version"]
+                .as_u64()
+                .ok_or(ReadError::InvalidReceipt)?;
+            visit(data, version)?;
             last = key;
         }
         if page.len() < limit {

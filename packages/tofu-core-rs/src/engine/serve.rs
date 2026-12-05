@@ -103,6 +103,8 @@ mod research_harvest;
 mod research_survey_map;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
+#[path = "serve/project_file_worker.rs"]
+mod project_file_worker;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -2409,8 +2411,22 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     };
     let status = str_field(&attempt, "status").unwrap_or("");
+    let staged_file_grant = attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string();
     match status {
         "completed" | "truncated" => {
+            if staged_file_grant && status == "completed" {
+                let identity = StorageIdentity {
+                    owner_user_id: ctx.owner_user_id, conversation_id: conversation_id.to_owned(),
+                    task_id: task_id.to_owned(), turn_id: turn_id.to_owned(), attempt_id: attempt_id.to_owned(),
+                };
+                if let Err(error) = project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"])
+                    .and_then(|worker| worker.checkpoint())
+                {
+                    eprintln!("tofu-engine serve: could not recover project file checkpoint {task_id}: {error}");
+                    integration::defer_claimed_effect(ctx, &job, &claim);
+                    return;
+                }
+            }
             finish_worker_job(&ctx.client, task_id, &claim, "succeeded", json!({}));
             return;
         }
@@ -2468,7 +2484,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if attempt["config"]
         .as_object()
         .is_some_and(|config| config.contains_key(PROJECT_DISPATCH_ADMISSION_KEY))
-        && !staged_consultation
+        && !staged_consultation && !staged_file_grant
     {
         settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
         return;
@@ -2553,6 +2569,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    if staged_file_grant {
+        attempt_config = json!({"model":attempt["config"]["model"],"tools":[],
+            "autoTurnRetryMax":0,"streamingToolExec":false})
+            .as_object().expect("project file Attempt config").clone();
+    }
     let model = match attempt_config
         .get("model")
         .and_then(Value::as_str)
@@ -2624,6 +2645,18 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_id: turn_id.to_owned(),
         attempt_id: attempt_id.to_owned(),
     };
+    let file_worker = if staged_file_grant {
+        match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "project_file_workspace_unavailable", &error);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let restricted_project = consultation.is_some() || file_worker.is_some();
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
     let prepared_checkpoint = (attended_checkpoint && has_resume_source)
@@ -2663,7 +2696,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
+    let conversation_input_allowed = !restricted_project
+        && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
@@ -2688,7 +2722,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let timer_management_allowed = consultation.is_none()
+    let timer_management_allowed = !restricted_project
         && !attended_checkpoint
         && !conversation_id.is_empty()
         && ProductionToolPort::permits_timer_management(Some(&attempt_config));
@@ -2714,7 +2748,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     let device_wait_allowed = ctx.device_wait_available
         && !attended_checkpoint
-        && consultation.is_none()
+        && !restricted_project
         && super::tools::device_wait::enabled(&ctx.client, ctx.owner_user_id, conversation_id, &attempt_config)
         && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
             .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
@@ -2727,7 +2761,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([super::tools::device_wait::specification()]));
     }
 
-    let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
+    let resource_tools_allowed = !restricted_project && conversation_input_allowed && !conversation_id.is_empty();
     let response_publication = resource_tools_allowed
         .then(|| super::tools::response_documents::PublicationRoot::verify(
             &ctx.data_root,
@@ -2772,7 +2806,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             super::tools::resource_download::advertise(specs);
         }
     }
-    let web_search_enabled =        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
+    let web_search_enabled = !restricted_project && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
         if let Some(specs) = attempt_config
             .get_mut("tools")
@@ -2795,8 +2829,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = consultation
-        .is_none()
+    let browser = (!restricted_project)
         .then(|| {
             super::tools::browser::BrowserTools::for_turn(
                 &ctx.browser,
@@ -2812,6 +2845,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    if let Some(worker) = &file_worker {
+        attempt_config.insert("tools".into(), json!(worker.specs()));
+    }
     let mut provider = match build_provider_from_config(
         ctx,
         &attempt_config,
@@ -2837,7 +2873,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if consultation.is_some() {
+    if restricted_project {
         provider.retry.max_retries_per_endpoint = 0;
         provider.retry.max_total_attempts = 1;
         for targets in provider.routes.values_mut() {
@@ -2853,9 +2889,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         owner: ctx.owner_user_id,
         data_root: &ctx.data_root,
     };
-    let provider_port: &dyn ProviderPort = match &consultation_provider {
-        Some(provider) => provider,
-        None => &owned_attachment_provider,
+    let file_provider = file_worker.as_ref().map(|worker| project_file_worker::FileProvider::new(&provider, worker));
+    let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider) {
+        (Some(provider), _) => provider,
+        (_, Some(provider)) => provider,
+        _ => &owned_attachment_provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
     turn_web_cfg.search_enabled = web_search_enabled;
@@ -2953,7 +2991,17 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;
-    let tool_port: &dyn ToolPort = if consultation.is_some() { &no_tools } else { &tools };
+    let tool_port: &dyn ToolPort = match &file_worker {
+        Some(worker) => worker,
+        None if consultation.is_some() => &no_tools,
+        None => &tools,
+    };
+    let file_schemas = file_worker.as_ref().map(|worker| {
+        worker.specs().into_iter().map(|spec| {
+            let function = &spec["function"];
+            (function["name"].as_str().expect("file tool name").to_owned(), function["parameters"].clone())
+        }).collect::<HashMap<_, _>>()
+    });
 
     let offloader = StorageArtifactOffloader {
         client: Arc::clone(&ctx.client),
@@ -3028,7 +3076,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         context_budget,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
-        tool_schemas: consultation.is_none().then_some(&tools.tool_schemas),
+        tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
@@ -3077,7 +3125,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     ).with_recovery_history(resumed_usage, adopted.rolled_back));
                     match StorageV2DurableStore::new(
                         Arc::clone(&ctx.client),
-                        identity,
+                        identity.clone(),
                         CheckpointArchive {
                             archive_id: format!("ckpt-{attempt_id}"),
                             created_at_ms: now_unix_ms(),
@@ -3132,6 +3180,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     .unwrap_or(0);
                 let messages = if let Some(admission) = &consultation {
                     Ok(vec![Message::text(Role::User, admission.brief)])
+                } else if let Some(worker) = &file_worker {
+                    Ok(vec![Message::text(Role::User, worker.brief())])
                 } else {
                     load_initial_messages(
                         &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
@@ -3149,7 +3199,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                         ));
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
-                            identity,
+                            identity.clone(),
                             CheckpointArchive {
                                 archive_id: format!("ckpt-{attempt_id}"),
                                 created_at_ms: now_unix_ms(),
@@ -3220,6 +3270,15 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 json!({})
             };
             ctx.registry.set_status(task_id, terminal_status);
+            if terminal_status == "succeeded" && session_outcome.finish_reason.as_deref() != Some("length") {
+                if let Some(worker) = &file_worker {
+                    if let Err(error) = worker.checkpoint() {
+                        eprintln!("tofu-engine serve: could not checkpoint project file work {task_id}: {error}");
+                        integration::defer_claimed_effect(ctx, &job, &claim);
+                        return;
+                    }
+                }
+            }
             finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
         }
         Err((code, detail)) => {

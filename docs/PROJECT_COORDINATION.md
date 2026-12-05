@@ -8345,11 +8345,24 @@ that evidence inside their storage transactions. The birth config records
 that the predecessor was verified. An earlier Attempt without that evidence
 must recheck the predecessor before queueing or reserving model usage.
 
-Explicit execution profiles, delegated work, attachments, acceptance checks, and
-dependencies
-that require a file delivery receipt use separate admission evidence.
-An authority or assignment outside this scope receives
-`project_dispatch_scope_unavailable`.
+An authority advertising `projectFileGrantDispatch` also accepts owner-scoped
+`files` profiles on a canonical Git checkout. Both storage authorities freeze
+the accepted request and finite model limits in the Attempt. The resident uses
+the existing Turn kernel with first-party file tools. Each paid round and tool
+entry records an intent under the current worker claim. Missing provider usage
+or an unknown tool effect prevents further effect entry. A declared file tool
+call allowance is shared across rounds.
+
+The managed writer starts from the canonical Git base and preserves the local
+input snapshot in working-tree mode. It uses descriptor-relative I/O with no
+symlink following and a private-index checkpoint. Exact accepted review of the
+completed result and checkpoint enables publication. Direct candidate submission
+of the assignment workspace is rejected. The existing Git delivery owner applies
+the reviewed checkpoint and settles the publication receipt.
+
+Project-wide execution, delegated workers, attachments, acceptance checks and
+prerequisites requiring a file delivery receipt require separate admission
+evidence and can return `project_dispatch_scope_unavailable`.
 
 The route validates the authenticated chat owner, tenant, project binding,
 owned participants, source revision, and Stop records. TofuDB commits the Turn,

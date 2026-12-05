@@ -7,6 +7,7 @@
 
 pub(crate) mod migration;
 mod assignment;
+mod file_completion;
 
 use std::io;
 
@@ -1157,6 +1158,9 @@ fn transition_public(
     {
         return Err(conflict("revoked task cannot enter the integration queue"));
     }
+    if matches!(action, "submit" | "retry") && origin_document(&workspace.origin_raw)["_projectDispatchAdmission"].is_object() {
+        return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
+    }
     let mut job_id = None;
     match action {
         "checkpoint" => {
@@ -1176,6 +1180,11 @@ fn transition_public(
             let base = optional_text(&request.payload, "base_sha", 200)?;
             if !base.is_empty() {
                 workspace.base_sha = base;
+            }
+            if let Some(origin) = file_completion::origin(
+                database, tx, request, &old, &workspace.checkpoint_sha, now,
+            )? {
+                workspace.origin_raw = origin.to_string();
             }
             workspace.state = "checkpointed".to_owned();
             workspace.error.clear();

@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 
+pub const WRITE_STREAM_NAMESPACE: &str = "resource_fabric.workspace_write.v1";
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMutationRequest {
@@ -75,3 +77,50 @@ pub fn looks_binary(sample: &[u8]) -> bool {
         .count();
     non_text * 10 > inspect.len() * 3
 }
+
+/// One attempt in the Home's ordered stream for a logical binding.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationTicket {
+    pub stream: String,
+    pub sequence: u64,
+}
+
+impl MutationTicket {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.sequence == 0
+            || self.stream.len() != 32
+            || !self
+                .stream
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid workspace mutation ticket.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MutationReceipt {
+    Applied { summary: String },
+    Refused { detail: String },
+    NotStarted,
+    Unknown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteMutation {
+    pub ticket: MutationTicket,
+    pub relative: String,
+}
+
+#[cfg(unix)]
+mod checkpoint;
+#[cfg(unix)]
+pub use checkpoint::{apply_remote_mutation, seal_remote_mutation};

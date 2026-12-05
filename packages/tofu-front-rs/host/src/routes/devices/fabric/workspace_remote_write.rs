@@ -1,0 +1,499 @@
+//! Record a remote file effect before dispatch. A binding cannot cut over
+//! while the original provider could still enter its outstanding write.
+
+use super::{load_config, workspace_lease, NativeRoutes};
+use crate::routes::{desktop_workspace::Link, devices::registered_resource_node_link, random_hex};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::{io, os::fd::OwnedFd, path::Path, process::Command, time::Duration};
+use tofu_resource_fabric::{
+    access::SshAccess,
+    inventory::SshHostProjection,
+    migration::SshWorkspaceConnection,
+    native_workspace::{NativeWorkspaceMutation, MUTATE},
+    registered::config_list,
+    workspace::{DistributedWorkspace, ResolvedPath},
+    workspace_mutation::{
+        FileMutation, MutationReceipt, MutationTicket, RemoteMutation, WRITE_STREAM_NAMESPACE,
+    },
+    AccessKind, Inventory, NodeId, WorkspaceId,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
+enum Provider {
+    Native {
+        node: NodeId,
+        credential_id: String,
+        tenant: String,
+    },
+    Ssh {
+        node: NodeId,
+        identity: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteStream {
+    stream: String,
+    sequence: u64,
+    pending: Option<Provider>,
+}
+
+impl WriteStream {
+    fn ticket(&self) -> MutationTicket {
+        MutationTicket {
+            stream: self.stream.clone(),
+            sequence: self.sequence,
+        }
+    }
+}
+
+pub(super) struct Binding<'a> {
+    pub owner: i64,
+    pub workspace: &'a WorkspaceId,
+    pub alias: &'a str,
+}
+
+/// A direct registry edit can remove or retarget a binding without copying.
+/// Use the same settlement gate as the reviewed migration.
+pub(super) async fn guard_configuration_change(
+    routes: &NativeRoutes,
+    owner: i64,
+    previous: &Map<String, Value>,
+    next: &Map<String, Value>,
+) -> io::Result<Vec<OwnedFd>> {
+    let placement_fields = ["workspaces", "home_roots", "native_roots", "ssh_hosts"];
+    if placement_fields
+        .iter()
+        .all(|key| previous.get(*key) == next.get(*key))
+    {
+        return Ok(Vec::new());
+    }
+    let prior: Vec<DistributedWorkspace> =
+        config_list(previous, "workspaces").map_err(io::Error::other)?;
+    let next_bindings: Vec<DistributedWorkspace> =
+        config_list(next, "workspaces").map_err(io::Error::other)?;
+    let mut leases = Vec::new();
+    for workspace in &prior {
+        let next_workspace = next_bindings.iter().find(|entry| entry.id == workspace.id);
+        for binding in &workspace.bindings {
+            let same_binding = next_workspace
+                .and_then(|entry| entry.binding_for_alias(&binding.alias))
+                .is_some_and(|new| {
+                    new.node_id == binding.node_id && new.resource_id == binding.resource_id
+                });
+            if same_binding && !provider_configuration_changed(previous, next, &binding.node_id) {
+                continue;
+            }
+            let data = routes.data_dir();
+            let id = workspace.id.clone();
+            let alias = binding.alias.clone();
+            let lease = tokio::task::spawn_blocking(move || {
+                workspace_lease::acquire(
+                    &data,
+                    owner as u64,
+                    &id,
+                    &alias,
+                    rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                )
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(
+                        error.kind(),
+                        "A migration or a file change is still running on this workspace binding.",
+                    )
+                } else {
+                    error
+                }
+            })?;
+            Binding {
+                owner,
+                workspace: &workspace.id,
+                alias: &binding.alias,
+            }
+            .reconcile(routes)
+            .await?;
+            leases.push(lease);
+        }
+    }
+    Ok(leases)
+}
+
+fn provider_configuration_changed(
+    previous: &Map<String, Value>,
+    next: &Map<String, Value>,
+    node: &NodeId,
+) -> bool {
+    if node.as_str() == "home" {
+        return previous.get("home_roots") != next.get("home_roots");
+    }
+    ["native_roots", "ssh_hosts"].iter().any(|key| {
+        let matching = |config: &Map<String, Value>| -> Vec<Value> {
+            config
+                .get(*key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|row| row["node_id"] == node.as_str())
+                .cloned()
+                .collect()
+        };
+        matching(previous) != matching(next)
+    })
+}
+
+impl Binding<'_> {
+    fn key(&self) -> String {
+        format!("{}:{}:{}", self.owner, self.workspace, self.alias)
+    }
+
+    async fn read(&self, routes: &NativeRoutes) -> io::Result<Option<(WriteStream, i64)>> {
+        let query = json!({"namespace": WRITE_STREAM_NAMESPACE, "key": self.key(), "user_id": self.owner});
+        let row = routes
+            .query("record.get", query.as_object().unwrap().clone())
+            .await
+            .map_err(storage_error)?;
+        if row.is_null() {
+            return Ok(None);
+        }
+        let stream: WriteStream =
+            serde_json::from_value(row["value"].clone()).map_err(io::Error::other)?;
+        stream.ticket().validate()?;
+        let version = row["version"]
+            .as_i64()
+            .filter(|version| *version > 0)
+            .ok_or_else(|| {
+                io::Error::other("The workspace write record has no storage revision.")
+            })?;
+        Ok(Some((stream, version)))
+    }
+
+    async fn write(
+        &self,
+        routes: &NativeRoutes,
+        stream: &WriteStream,
+        expected: i64,
+    ) -> io::Result<i64> {
+        let request = json!({
+            "namespace": WRITE_STREAM_NAMESPACE, "key": self.key(), "user_id": self.owner,
+            "value": stream, "expected_version": expected,
+        });
+        let receipt = routes
+            .command("record.put", request.as_object().unwrap().clone(), None)
+            .await
+            .map_err(storage_error)?;
+        receipt["version"]
+            .as_i64()
+            .filter(|version| *version > expected)
+            .ok_or_else(|| io::Error::other("The workspace write could not be recorded."))
+    }
+
+    async fn lock(&self, routes: &NativeRoutes) -> io::Result<OwnedFd> {
+        let (data, owner, workspace, alias) = (
+            routes.data_dir(),
+            self.owner,
+            self.workspace.clone(),
+            self.alias.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || workspace_lease::acquire_remote_write(&data, owner as u64, &workspace, &alias))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(error.kind(), "A file change is still running in this workspace. Read the file after it settles.")
+                } else {
+                    error
+                }
+            })
+    }
+
+    pub(super) async fn reconcile(&self, routes: &NativeRoutes) -> io::Result<()> {
+        if !self
+            .read(routes)
+            .await?
+            .is_some_and(|(stream, _)| stream.pending.is_some())
+        {
+            return Ok(());
+        }
+        let _lock = self.lock(routes).await?;
+        self.read_settled(routes).await?;
+        Ok(())
+    }
+
+    /// The caller holds the write lease. The provider must prove that this
+    /// ticket can no longer publish, even if it cannot prove the outcome.
+    async fn read_settled(&self, routes: &NativeRoutes) -> io::Result<Option<(WriteStream, i64)>> {
+        let Some((mut stream, mut version)) = self.read(routes).await? else {
+            return Ok(None);
+        };
+        if let Some(provider) = stream.pending.as_ref() {
+            provider.seal(routes, self.owner, &stream.ticket()).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::NotConnected, format!(
+                    "A previous write is unconfirmed. Reconnect the original workspace provider {} to settle it.",
+                    provider.node(),
+                ))
+            })?;
+            stream.pending = None;
+            version = self.write(routes, &stream, version).await?;
+        }
+        Ok(Some((stream, version)))
+    }
+
+    pub(super) async fn mutate(
+        &self,
+        routes: &NativeRoutes,
+        tenant: &str,
+        inventory: &Inventory,
+        path: ResolvedPath,
+        root: String,
+        operation: FileMutation,
+    ) -> io::Result<MutationReceipt> {
+        let _lock = self.lock(routes).await?;
+        let previous = self.read_settled(routes).await?;
+        let endpoint = Endpoint::select(routes, self.owner, tenant, inventory, &path).await?;
+        let (mut stream, version) = match previous {
+            Some(previous) => previous,
+            None => (
+                WriteStream {
+                    stream: random_hex(16).map_err(io::Error::other)?,
+                    sequence: 0,
+                    pending: None,
+                },
+                0,
+            ),
+        };
+        stream.sequence = stream
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("The workspace write sequence is exhausted."))?;
+        stream.pending = Some(endpoint.provider(&path.node_id));
+        let entered = self.write(routes, &stream, version).await?;
+
+        let request = RemoteMutation {
+            ticket: stream.ticket(),
+            relative: path.relative,
+        };
+        let receipt = endpoint.mutate(routes, path.resource_id, root, request, operation).await
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
+                "The write on {} is unconfirmed. Read the file at its logical address before retrying.", path.node_id,
+            )))?;
+        // The provider has stopped this ticket. If clearing the Home record
+        // loses its reply, the next operation can seal the same ticket again.
+        stream.pending = None;
+        let _ = self.write(routes, &stream, entered).await;
+        Ok(receipt)
+    }
+}
+
+fn storage_error(_: crate::routes::RouteStorageError) -> io::Error {
+    io::Error::other("The workspace write record is unavailable.")
+}
+
+impl Provider {
+    fn node(&self) -> &NodeId {
+        match self {
+            Self::Native { node, .. } | Self::Ssh { node, .. } => node,
+        }
+    }
+
+    async fn seal(
+        &self,
+        routes: &NativeRoutes,
+        owner: i64,
+        ticket: &MutationTicket,
+    ) -> io::Result<MutationReceipt> {
+        match self {
+            Self::Native {
+                node,
+                credential_id,
+                tenant,
+            } => {
+                let link = registered_resource_node_link(routes, owner, tenant, node.as_str())
+                    .await
+                    .map_err(storage_error)?
+                    .filter(|link| link.credential == *credential_id)
+                    .ok_or(io::ErrorKind::NotConnected)?;
+                routes
+                    .workspace_bridge
+                    .seal_mutation(routes, &link, ticket)
+                    .await
+            }
+            Self::Ssh { node, identity } => {
+                let (config, _) = load_config(routes, owner).await.map_err(storage_error)?;
+                let hosts: Vec<SshHostProjection> =
+                    config_list(&config, "ssh_hosts").map_err(io::Error::other)?;
+                let ssh = hosts
+                    .into_iter()
+                    .find(|host| host.node_id == *node && ssh_identity(&host.ssh) == *identity)
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .ssh;
+                let connection = ssh_connection(ssh).await?;
+                run_ssh(connection.seal_mutation_command(ticket)?, None).await
+            }
+        }
+    }
+}
+
+enum Endpoint {
+    Native(Link),
+    Ssh {
+        identity: String,
+        connection: SshWorkspaceConnection,
+    },
+}
+
+impl Endpoint {
+    async fn select(
+        routes: &NativeRoutes,
+        owner: i64,
+        tenant: &str,
+        inventory: &Inventory,
+        path: &ResolvedPath,
+    ) -> io::Result<Self> {
+        let node = inventory
+            .node(&path.node_id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        for access in &path.access {
+            match access.kind {
+                AccessKind::Native => {
+                    let link =
+                        registered_resource_node_link(routes, owner, tenant, node.id.as_str())
+                            .await
+                            .map_err(storage_error)?;
+                    if let Some(link) = link.filter(|link| {
+                        routes
+                            .desktop_commands
+                            .workspace_operation_available(link, MUTATE)
+                    }) {
+                        return Ok(Self::Native(link));
+                    }
+                }
+                AccessKind::Ssh => {
+                    if let Some(ssh) = node
+                        .find_access(&access.id)
+                        .and_then(|entry| entry.ssh.clone())
+                    {
+                        let identity = ssh_identity(&ssh);
+                        return Ok(Self::Ssh {
+                            identity,
+                            connection: ssh_connection(ssh).await?,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotConnected, "This workspace has no available file write route. Check the node connection and tofu-node version."))
+    }
+
+    fn provider(&self, node: &NodeId) -> Provider {
+        match self {
+            Self::Native(link) => Provider::Native {
+                node: node.clone(),
+                credential_id: link.credential.clone(),
+                tenant: link.tenant.clone(),
+            },
+            Self::Ssh { identity, .. } => Provider::Ssh {
+                node: node.clone(),
+                identity: identity.clone(),
+            },
+        }
+    }
+
+    async fn mutate(
+        self,
+        routes: &NativeRoutes,
+        root_id: tofu_resource_fabric::ResourceId,
+        root: String,
+        request: RemoteMutation,
+        operation: FileMutation,
+    ) -> io::Result<MutationReceipt> {
+        match self {
+            Self::Native(link) => {
+                let command = NativeWorkspaceMutation {
+                    root_id,
+                    root_path: root,
+                    mutation: request,
+                };
+                routes
+                    .workspace_bridge
+                    .mutate(routes, &link, command, operation)
+                    .await
+            }
+            Self::Ssh { connection, .. } => {
+                let body = serde_json::to_vec(&operation).map_err(io::Error::other)?;
+                let command = connection.mutation_command(Path::new(&root), &request)?;
+                // Keep the pinned host trust file alive through execution.
+                run_ssh(command, Some(body)).await
+            }
+        }
+    }
+}
+
+fn ssh_identity(access: &SshAccess) -> String {
+    let identity = json!([
+        access.host,
+        access.port,
+        access.user,
+        access.host_key_sha256
+    ]);
+    format!("{:x}", Sha256::digest(identity.to_string()))
+}
+
+async fn ssh_connection(access: SshAccess) -> io::Result<SshWorkspaceConnection> {
+    tokio::task::spawn_blocking(move || SshWorkspaceConnection::prepare(&access))
+        .await
+        .map_err(io::Error::other)?
+}
+
+async fn run_ssh(command: Command, body: Option<Vec<u8>>) -> io::Result<MutationReceipt> {
+    let sending = body.is_some();
+    let mut command = tokio::process::Command::from(command);
+    let mut child = command.kill_on_drop(true).spawn()?;
+    let stdout = child.stdout.take().expect("piped SSH workspace receipt");
+    let mut stdin = child.stdin.take();
+    let exchange = async {
+        let send = async {
+            if let (Some(mut stdin), Some(body)) = (stdin.take(), body) {
+                // The remote helper can refuse before consuming stdin.
+                let _ = stdin.write_all(&body).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            stdout
+                .take(u64::from(u16::MAX) + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > usize::from(u16::MAX) {
+                return Err(io::Error::other("The SSH workspace receipt is too large."));
+            }
+            let status = child.wait().await?;
+            if status.success() {
+                serde_json::from_slice(&bytes).map_err(io::Error::other)
+            } else if sending && matches!(status.code(), Some(42 | 127)) {
+                // The installed legacy helper refuses unrecognized verbs
+                // before applying anything. 127 means the helper was absent.
+                Ok(MutationReceipt::Refused {
+                    detail: "The SSH workspace helper refused the request. Check that tofu-fabric supports workspace mutations.".into(),
+                })
+            } else {
+                Err(io::ErrorKind::NotConnected.into())
+            }
+        };
+        let (_, receipt) = tokio::join!(send, receive);
+        receipt
+    };
+    let deadline = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+    tokio::time::timeout(deadline, exchange)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}

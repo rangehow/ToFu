@@ -181,7 +181,7 @@
     }
 
     struct GenerationIoGate {
-        entered: std::sync::mpsc::SyncSender<()>,
+        entered: std::sync::Weak<std::sync::mpsc::SyncSender<()>>,
         armed: std::sync::atomic::AtomicBool,
         released: Mutex<bool>,
         wake: std::sync::Condvar,
@@ -204,7 +204,12 @@
         fn try_lock_exclusive(&mut self) -> io::Result<()> { self.inner.try_lock_exclusive() }
         fn sync_all(&mut self) -> io::Result<()> {
             if self.gate.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                self.gate.entered.send(()).map_err(|_| io::Error::other("test gate receiver closed"))?;
+                self.gate
+                    .entered
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("test gate sender closed"))?
+                    .send(())
+                    .map_err(|_| io::Error::other("test gate receiver closed"))?;
                 let released = self.gate.released.lock().unwrap();
                 if let Some(maximum_pause) = self.gate.maximum_pause {
                     let (released, _) = self.gate.wake.wait_timeout_while(
@@ -249,7 +254,8 @@
     fn generation_successor_commit_and_exact_reads_finish_while_real_prefix_fsync_is_paused() {
         let directory = tempfile::tempdir().unwrap();
         let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
-        let gate = Arc::new(GenerationIoGate { entered: entered_sender,
+        let entered_sender = Arc::new(entered_sender);
+        let gate = Arc::new(GenerationIoGate { entered: Arc::downgrade(&entered_sender),
             armed: std::sync::atomic::AtomicBool::new(false), released: Mutex::new(false), wake: std::sync::Condvar::new(),
             maximum_pause: Some(std::time::Duration::from_secs(10)) });
         let vfs = Arc::new(GenerationPausedVfs(Arc::clone(&gate), false));
@@ -409,7 +415,8 @@
         let Some(path) = std::env::var_os("TOFUDB_GENERATION_SIGKILL_CHILD_DIRECTORY") else { return; };
         let directory = PathBuf::from(path);
         let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
-        let gate = Arc::new(GenerationIoGate { entered: entered_sender,
+        let entered_sender = Arc::new(entered_sender);
+        let gate = Arc::new(GenerationIoGate { entered: Arc::downgrade(&entered_sender),
             armed: std::sync::atomic::AtomicBool::new(false), released: Mutex::new(false), wake: std::sync::Condvar::new(),
             maximum_pause: Some(std::time::Duration::from_secs(10)) });
         let vfs = Arc::new(GenerationPausedVfs(Arc::clone(&gate), false));

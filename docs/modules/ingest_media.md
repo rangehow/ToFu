@@ -112,6 +112,13 @@ The Rust paper library saves and deletes shelf entries through the selected
 storage authority. SQLite binds each command to the configured owner and
 uses the existing transaction receipt. An update preserves the stored
 creation time and fields omitted from the request.
+PDF upload publishes that same library record before acknowledging success.
+When the browser supplies a paper ID, upload and reader reopen use that ID.
+Uploading the same PDF again preserves its saved reader annotations.
+
+Library detail and shelf lists inspect the bounded cross-reference envelope
+of short local PDFs. Valid short files remain visible. Truncated uploads
+and missing files are filtered per entry, so other rows stay available.
 
 **Podcast admission — Problem:** the HTTP adapter coordinated report checks,
 cache selection, index registration and worker submission itself; registering

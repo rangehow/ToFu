@@ -214,8 +214,8 @@ pub trait TaskExecutionPort: Send + Sync {
         None
     }
 
-    fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Option<McpSettingsSnapshot> {
-        None
+    fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
+        Ok(None)
     }
 
     fn connect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {

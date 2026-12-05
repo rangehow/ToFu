@@ -72,7 +72,7 @@ async fn settings_snapshot(
             let principal = principal.clone();
             let port = port.clone();
             tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
-                .await.ok().flatten()
+                .await.ok()?.ok()?
         }
         _ => None,
     };

@@ -104,7 +104,7 @@ impl NativeExecution {
         self
     }
 
-    fn mcp_control(&self, principal: &AuthContext) -> Option<(ControlEndpoint, u64, Option<u64>)> {
+    fn mcp_storage_scope(&self, principal: &AuthContext) -> Option<(u64, Option<u64>)> {
         let owner = u64::try_from(principal.owner_user_id?).ok().filter(|owner| *owner > 0)?;
         let (storage, _) = self.compaction_storage.as_ref()?;
         if owner != storage.owner_id() {
@@ -116,6 +116,11 @@ impl NativeExecution {
         if !local_scope && principal.tenant_id != bound_tenant {
             return None;
         }
+        Some((owner, tenant))
+    }
+
+    fn mcp_control(&self, principal: &AuthContext) -> Option<(ControlEndpoint, u64, Option<u64>)> {
+        let (owner, tenant) = self.mcp_storage_scope(principal)?;
         let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
         Some((endpoint, owner, tenant))
     }
@@ -807,13 +812,21 @@ impl TaskExecutionPort for NativeExecution {
         serde_json::from_value(value).ok()
     }
 
-    fn mcp_settings_snapshot(&self, principal: &AuthContext) -> Option<tofu_front_host::routes::execution::McpSettingsSnapshot> {
-        let (endpoint, owner, tenant) = self.mcp_control(principal)?;
+    fn mcp_settings_snapshot(&self, principal: &AuthContext) -> Result<Option<tofu_front_host::routes::execution::McpSettingsSnapshot>, TaskExecutionFailure> {
+        let (owner, tenant) = self.mcp_storage_scope(principal).ok_or_else(|| TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
+            "The Settings request does not match the selected MCP owner and tenant.",
+        ))?;
+        let Some(endpoint) = self.resident_control.as_ref()
+            .and_then(|path| ControlEndpoint::from_current_service_state(path).ok())
+        else {
+            return Ok(None);
+        };
         let value = CommandControlClient::call(
             &endpoint, "mcp_catalog_snapshot", "", owner,
             json!({"tenantId": tenant, "view": "settings"}), None,
-        ).ok()?;
-        serde_json::from_value(value).ok()
+        ).ok();
+        Ok(value.and_then(|value| serde_json::from_value(value).ok()))
     }
 
     fn connect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {

@@ -168,6 +168,20 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         "mcp_runtime_unavailable"
     );
     assert!(!wire.exists());
+    owner_mcp_config(&root, json!({"offline":disabled}));
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        let foreign = request_with_token(
+            server.address,
+            "GET",
+            path,
+            Some("tofu_live_research_mcp_different-tenant"),
+        );
+        assert_eq!(
+            json_response(&foreign, 503)["code"],
+            "mcp_runtime_unavailable"
+        );
+    }
+    owner_mcp_config(&root, json!({"fixture":settings,"offline":disabled}));
     let cold_settings = request_with_token(
         server.address,
         "GET",

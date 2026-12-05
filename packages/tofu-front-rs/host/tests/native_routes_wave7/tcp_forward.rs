@@ -586,6 +586,7 @@ pub(super) async fn workspace_command(
             .map(|value| serde_json::from_value(value.clone())).transpose().unwrap().unwrap_or_default(),
         command: command.into(),
         timeout_seconds: Some(15.0),
+        home_only: false,
         services,
     };
     let data = data.to_path_buf();
@@ -635,6 +636,7 @@ async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &
         runtimes: Default::default(),
         command: script.into(),
         timeout_seconds: Some(45.0),
+        home_only: false,
         services,
     };
     let mut control = relay_socket::connect(data, Duration::from_secs(20)).unwrap();

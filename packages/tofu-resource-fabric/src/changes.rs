@@ -636,7 +636,7 @@ impl ChangeIntent {
                 workspace_exec,
                 native,
             } => {
-                verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
+                verify_workspace_exec(*workspace_exec, *workspace_write)?;
                 let registration =
                     WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
                 let address = format!(
@@ -724,7 +724,7 @@ impl ChangeIntent {
             native,
         } = self
         {
-            verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
+            verify_workspace_exec(*workspace_exec, *workspace_write)?;
             return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?.apply(
                 config,
                 *workspace_write,
@@ -1224,28 +1224,7 @@ impl<'a> WorkspaceRegistration<'a> {
                         && !existing.root.read_only
                 })
             {
-                let mut grants: Vec<crate::domain::Grant> =
-                    crate::registered::config_list(&config, "grants")?;
-                let write = crate::capability::capability(WORKSPACE_WRITE);
-                let execute = crate::capability::capability(crate::capability::WORKSPACE_EXEC);
-                let mut found = false;
-                for grant in &mut grants {
-                    if grant.node_id == share.node_id
-                        && grant.resource_id == share.root_id
-                        && !grant.revoked
-                        && grant.capabilities.contains(&write)
-                    {
-                        grant.capabilities.insert(execute.clone());
-                        found = true;
-                    }
-                }
-                if !found {
-                    return Err(
-                        "Approve workspace write access before adding command execution.".into(),
-                    );
-                }
-                config.insert("grants".into(), json!(grants));
-                return Ok(config);
+                return enable_workspace_execution(config, share.node_id.as_str(), share.root_id.as_str());
             }
             if roots.iter().any(|existing| {
                 existing.root.resource_id.as_ref() == Some(&share.root_id)
@@ -1267,6 +1246,12 @@ impl<'a> WorkspaceRegistration<'a> {
             )
         } else {
             let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
+            if execution && roots.iter().any(|existing| {
+                existing["path"] == self.root && existing["resource_id"] == self.resource
+                    && existing.get("read_only").and_then(Value::as_bool) != Some(true)
+            }) {
+                return enable_workspace_execution(config, "home", &self.resource);
+            }
             if roots.iter().any(|existing| {
                 existing["path"] == self.root || existing["resource_id"] == self.resource
             }) {
@@ -1308,15 +1293,31 @@ impl<'a> WorkspaceRegistration<'a> {
     }
 }
 
-fn verify_workspace_exec(
-    execution: bool,
-    write: bool,
-    native: Option<&NativeShare>,
-) -> Result<(), String> {
-    if execution && (!write || native.is_none()) {
-        return Err(
-            "Workspace execution requires a paired node and an explicitly writable root.".into(),
-        );
+fn enable_workspace_execution(
+    mut config: Map<String, Value>, node: &str, resource: &str,
+) -> Result<Map<String, Value>, String> {
+    let mut grants: Vec<crate::domain::Grant> = crate::registered::config_list(&config, "grants")?;
+    let write = crate::capability::capability(WORKSPACE_WRITE);
+    let execute = crate::capability::capability(crate::capability::WORKSPACE_EXEC);
+    let mut found = false;
+    for grant in &mut grants {
+        if grant.node_id.as_str() == node && grant.resource_id.as_str() == resource
+            && !grant.revoked && grant.capabilities.contains(&write)
+        {
+            grant.capabilities.insert(execute.clone());
+            found = true;
+        }
+    }
+    if !found {
+        return Err("Approve workspace write access before adding command execution.".into());
+    }
+    config.insert("grants".into(), json!(grants));
+    Ok(config)
+}
+
+fn verify_workspace_exec(execution: bool, write: bool) -> Result<(), String> {
+    if execution && !write {
+        return Err("Workspace execution requires an explicitly writable root.".into());
     }
     Ok(())
 }

@@ -1330,11 +1330,8 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         br#"{"source":"overleaf","conv_id":"conv-paper","request_id":"req-paper","subscriber_id":"sub-paper","project_id":"0123456789abcdef01234567","mcp_server":"overleaf","main_file":"main.tex"}"#,
     )
     .await;
-    assert_eq!(st, 409, "{body}");
-    assert!(
-        body.to_string().contains("paper_runtime_unavailable"),
-        "{body}"
-    );
+    assert_eq!(st, 503, "{body}");
+    assert_eq!(body["code"], "paper_runtime_unavailable");
     let (st, _, body) = send_raw(
         front_addr,
         "POST",

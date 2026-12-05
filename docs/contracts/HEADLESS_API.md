@@ -1519,11 +1519,10 @@ graph short- and long-term trends from the same scraper.
 
 ### Direct request settlement
 
-Direct relays with a positive paid hold use `request_settlement.py` after the
-same preflight reservation. Problem: absent usage previously normalized to zero,
-and a cold sweeper could refund dispatched work with no Task record. Decision:
-the shared wallet barrier acknowledges `request_admission` before provider entry;
-the single-call Rust port returns a grant to only the acknowledged contender.
+Missing usage previously normalized to zero, and a cold sweep could refund
+a dispatched request with no task record. The Rust wallet authority now
+acknowledges `request_admission` before the provider send and grants the
+single exchange only to the acknowledged contender.
 It binds the requested model and provider before any send and refuses a second
 execution path on the same hold. A receipt replay within that contender's
 invocation is safe; another invocation, including after restart, cannot obtain
@@ -1533,6 +1532,13 @@ the existing transport budget port observes every physical attempt, including
 retries and abandoned unsent plans. Pricing uses its sealed logical model and
 provider identity. Complete counters, valid cache fields and a verified provider
 outcome are required; default estimated prices cannot fund an invoice.
+For native paid OpenAI Chat streams, the raw usage object must accompany an
+explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
+usage, a provider error, or data after that marker leave usage unresolved.
+Resident stream reports expose the same evidence for a single physical call.
+SQLite client-tool Agent sessions still require an explicitly zero-price
+route. Their resident execution needs a wallet admission and settlement for
+each physical model request before paid routes can be admitted.
 Price conversion, component sums, margin and reserve estimates reject invalid
 values or charges outside the signed microcredit range before writing a hold
 or invoice.

@@ -198,8 +198,8 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   deterministically (`policy_denied` / `network_unavailable`) rather than
   falling back to an unauthorized node or multi-hop relay.
 - **Explicit probe targets**: native discovery probes node-local declarations.
-  Public web confirmation can probe one reviewed public target on a node that
-  delegated this permission to the current pairing.
+  A review of a fixed provider set can probe one public target on a node
+  that delegated this permission to the current pairing.
 ### Shared public webpage reads
 
 **Problem.** A paired node may have a working route to a public site when
@@ -236,15 +236,30 @@ or `tofu node config share-page <URL>`. Its inventory probes that declaration.
 A node operator can delegate public site approval once to a saved pairing
 with `tofu node config delegate-public-web <ATTACHMENT_ID>`. Use
 `tofu node config list-services` to see the attachment ID. The node's egress
-permission and Home's device ceiling still apply. Confirmation probes the
-exact reviewed scope on connected delegated nodes in parallel and creates
-grants for the qualifying providers. A draft has no network effect.
+permission and Home's device ceiling still apply. New chat reviews cover
+the exact URL or site and current and future nodes that delegate public web
+access to this Home. The confirmation acknowledges that provider scope
+and can settle while no provider is online. The first read uses current
+delegations and makes one real GET per attempted route. A later node can
+serve the same URL as soon as its delegation is visible and its live route
+can connect. A fixed-provider review continues to probe connected delegated
+nodes at confirmation and retains the providers it qualified. Existing
+approvals keep the scope originally reviewed. Reapprove the URL to change it.
+
 Delegation adds no per-URL entry to node config. A new credential requires
 local consent again. `tofu node config revoke-public-web <ATTACHMENT_ID>`
 withdraws the pairing's delegation for subsequent requests. An explicit
 local site declaration remains independently usable under its own grant.
-Reading a shared page takes its URL. The resource center lists the site
-origin and the available reachability evidence.
+Revoking a page or site removes both its fixed and delegating-provider
+approval for that exact scope. The resource center keeps the approved
+address visible while no delegated provider is usable and groups current
+providers under that address. Route evidence is reported separately.
+`resource_query` also returns the approved address and scope without a probe.
+
+The Home config stores one `delegated_public_web` row per reviewed scope.
+The loopback fixture's site row occupies 67 compact JSON bytes. Refresh,
+provider joins and reads add no durable rows. Renewal replaces the row
+and revocation removes it.
 
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
@@ -277,6 +292,9 @@ Treating a generic egress switch as standing consent would expand existing
 pairings' access. Recording remotely created per-site entries on the node
 would give the same Home approval two configuration lifecycles. Pairing
 consent and the existing Home grant remain independent.
+Pinning every serving node at approval would require repetitive reviews
+when a delegated node joins or recovers. Deriving live providers from an
+explicitly reviewed scope keeps that policy stable as nodes change.
 
 The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or

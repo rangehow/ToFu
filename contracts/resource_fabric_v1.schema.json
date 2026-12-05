@@ -553,7 +553,20 @@
         "workspaces": {"type": "array", "items": {"$ref": "#/$defs/workspaceSummary"}},
         "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}},
         "reachability_matrix": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityMatrix"},
-        "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}}
+        "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}},
+        "delegated_public_web": {
+          "type": "array",
+          "description": "Reviewed public web scopes served by current and future providers that delegate public web access to this Home.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["target", "paired_nodes"],
+            "properties": {
+              "target": {"type": "string", "minLength": 1, "maxLength": 512},
+              "paired_nodes": {"type": "boolean"}
+            }
+          }
+        }
       }
     }
   }

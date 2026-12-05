@@ -42326,6 +42326,21 @@ pub struct ResourcesConfirmChangeParams {
     pub change_id: String,
 }
 
+/// JSON request body of `POST /api/v4/resources/changes/{change_id}/confirm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesConfirmChangeRequest {
+    /// Set to true to acknowledge a review covering current and future delegated public web providers.
+    #[serde(
+        rename = "follow_delegated_providers",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub follow_delegated_providers: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// `200` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourcesConfirmChangeResponseN200 {

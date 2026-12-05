@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+mod command_access;
 mod draft;
 mod named_service;
 mod named_service_access;
@@ -30,6 +31,7 @@ mod named_service_move;
 mod paired_workspace;
 mod workspace_execution;
 
+pub use command_access::{CommandAccessItem, CommandAccessReview};
 pub use draft::DraftRequest;
 pub use named_service::{
     named_service_offers, named_service_protocols, NamedServiceOfferSelector, NamedServiceRequest,
@@ -107,6 +109,7 @@ pub enum ChangeIntent {
     },
     MoveNamedService { plan: NamedServiceMove },
     ExtendNamedServiceAccess { plan: NamedServiceAccess },
+    ApproveCommandAccess { review: CommandAccessReview },
     RollbackService {
         change_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,7 +513,8 @@ impl ChangeIntent {
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
             | Self::RevokeTcpService { .. }
-            | Self::ExtendNamedServiceAccess { .. } => {
+            | Self::ExtendNamedServiceAccess { .. }
+            | Self::ApproveCommandAccess { .. } => {
                 Err("Web sharing uses the paired-node export authority.".into())
             }
             Self::RegisterService { name, endpoint } => {
@@ -533,6 +537,9 @@ impl ChangeIntent {
     /// The eventual commit is reconstructed from the preview's original revision.
     /// The browser displays the returned intent so approval can cover the exact request.
     pub fn preview(&self) -> Result<Value, String> {
+        if let Self::ApproveCommandAccess { review } = self {
+            return review.preview();
+        }
         if let Self::MoveNamedService { plan } = self {
             return Ok(plan.preview());
         }
@@ -733,7 +740,8 @@ impl ChangeIntent {
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
             | Self::RevokeTcpService { .. }
-            | Self::ExtendNamedServiceAccess { .. } => unreachable!("handled before registration"),
+            | Self::ExtendNamedServiceAccess { .. }
+            | Self::ApproveCommandAccess { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -859,6 +867,9 @@ impl ChangeIntent {
     }
 
     pub fn follows_public_web_delegation(&self) -> bool {
+        if let Self::ApproveCommandAccess { review } = self {
+            return review.follows_public_web_delegation();
+        }
         matches!(
             self,
             Self::SharePublicPage {

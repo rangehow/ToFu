@@ -1,5 +1,6 @@
 /** Edit failures expose retained evidence without guessing that a patch ran. */
 import { describe, expect, it, vi } from 'vitest';
+import { parseToolResourceReviewRequest } from './resource-review';
 import { createToolResultPresentation } from './tool-result-presentation';
 
 const { JSDOM } = await vi.importActual<{
@@ -143,7 +144,7 @@ it('only opens a service-access review for its inspected recipient', () => {
   });
 });
 
-it('shows each distinct workspace and service review from one preflight', () => {
+it('groups distinct workspace and service reviews into one approval from a preflight', () => {
   const workspaceRequest = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
   const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,
     review_request: { operation: 'share_public_page', endpoint: target, follow_delegated_providers: true } });
@@ -161,13 +162,20 @@ it('shows each distinct workspace and service review from one preflight', () => 
   inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
     expect(document.querySelector('details')?.open).toBe(false);
     const buttons = [...document.querySelectorAll(selector)];
-    expect(buttons).toHaveLength(4);
-    expect(buttons.map(button => JSON.parse(button.getAttribute('data-tool-resource-review') || 'null')))
-      .toEqual([workspaceRequest, second.review_request, first.review_request, serviceRequest]);
-    expect(document.querySelector('.ptool-artifact-request')?.textContent).toContain(first.target);
-    expect(buttons[1].closest('details')).toBeNull();
-    expect(buttons[1].getAttribute('aria-label')).toContain(second.target);
-    expect(buttons[3].getAttribute('aria-label')).toContain(serviceRequest.service_id);
+    expect(buttons).toHaveLength(1);
+    const changes = [workspaceRequest, second.review_request, first.review_request, serviceRequest];
+    expect(parseToolResourceReviewRequest(buttons[0].getAttribute('data-tool-resource-review') || undefined)).toEqual({
+      operation: 'approve_command_access',
+      changes,
+    });
+    expect(parseToolResourceReviewRequest(JSON.stringify({
+      operation: 'approve_command_access',
+      changes: [...changes, { operation: 'register_ssh', host: 'unreviewed.example' }],
+    }))).toBeNull();
+    const listed = document.querySelector('.ptool-artifact-request')?.textContent;
+    expect(listed).toContain(first.target);
+    expect(listed).toContain(serviceRequest.service_id);
+    expect(buttons[0].closest('summary')).not.toBeNull();
   });
   const runnable = { ...result, execution: { ...execution, run_command: { cwd: workspaceRequest.workspace } } };
   inspect(presentation.renderGenericResultHtml({ ...placement, toolContent: JSON.stringify(runnable) }, {}, header), document => {

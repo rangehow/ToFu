@@ -64,7 +64,7 @@ fn sqlite_automation_project_put_has_owned_cas_and_replay() {
     let record = sidecar.query_fixture(
         "record.get",
         json!({
-            "namespace":"automation_target","key":canonical,
+            "namespace":tofu_db::generated_tofudb_ir::AUTOMATION_TARGET_NAMESPACE,"key":canonical,
         }),
     );
     assert_eq!(record["version"], 2);

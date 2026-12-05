@@ -404,15 +404,57 @@ fn tenant_user_set_role(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 
 fn tenant_user_authentication(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let email = py_strip(&required_text(payload, "email", 320)?).to_lowercase();
+    let owner = if payload.get(tofu_contracts::password_session::LOOKUP_SCOPE_FIELD) == Some(&Value::Bool(true)) {
+        Some(integer(payload, "user_id", None, Some(1), None)?)
+    } else {
+        None
+    };
     let row = session.fetch_one(
-        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ?"),
-        &params![email],
+        &format!("SELECT {TENANT_USER_COLUMNS}, password_hash FROM tenant_users WHERE email = ? AND (? IS NULL OR owner_user_id = ?)"),
+        &params![email, owner, owner],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
     Ok(json!({
         "user": tenant_user_document(&row)?,
         "password_hash": or_empty(&row, "password_hash")?,
     }))
+}
+
+pub(crate) fn mint_password_session(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use sha2::{Digest, Sha256};
+    use tofu_contracts::password_session::{scopes, PasswordSessionMint};
+    let mint: PasswordSessionMint = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid password session request"))?;
+    if !mint.valid() {
+        return protocol("Invalid password session request");
+    }
+    let owner = mint.owner_user_id as i64;
+    let account_id = mint.account_user_id.as_str();
+    let account = session.fetch_one(
+        "SELECT email, role, password_hash FROM tenant_users WHERE id = ? AND owner_user_id = ? AND status = 'active'",
+        &params![account_id, owner],
+    )?;
+    let Some(account) = account else {
+        return Ok(Value::Null);
+    };
+    let password_hash = account.text("password_hash");
+    let observed_digest = format!("{:x}", Sha256::digest(password_hash));
+    if account.text("role") != mint.role || observed_digest != mint.password_record_digest {
+        return Ok(Value::Null);
+    }
+    let email = account.text("email");
+    let key = json!({
+        "owner_user_id":owner,"account_user_id":account_id,"credential_id":mint.credential_id,
+        "name":format!("session:{email}"),"prefix":mint.prefix,"secret_hash":mint.secret_hash,
+        "scopes":scopes(&mint.role, mint.model_relay),"rate_limit_rpm":60,"rate_limit_tpd":0,
+        "created_at":mint.created_at,"metadata":{"origin":"login","email":email},
+    });
+    let created = credential_create(session, key.as_object().expect("password session credential object"))?;
+    session.execute(
+        "UPDATE tenant_users SET last_login_at = ? WHERE id = ? AND owner_user_id = ?",
+        &params![mint.created_at as i64, account_id, owner],
+    )?;
+    Ok(created)
 }
 
 fn tenant_user_record_login(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

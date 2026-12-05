@@ -13,9 +13,18 @@ const LEGACY_BCRYPT_HASH: &str = "bcrypt$$2b$04$abcdefghijklmnopqrstuuYqUj3vO3IU
 
 #[test]
 fn sqlite_password_session_authenticates_and_revokes() {
-    let root = scratch("sqlite-password-session");
+    verify_sqlite("sqlite-password-session", PASSWORD_HASH);
+}
+
+#[test]
+fn sqlite_legacy_bcrypt_session_authenticates_and_revokes() {
+    verify_sqlite("sqlite-legacy-bcrypt-session", LEGACY_BCRYPT_HASH);
+}
+
+fn verify_sqlite(fixture: &str, password_hash: &str) {
+    let root = scratch(fixture);
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
-    seed(PASSWORD_HASH, |payload| sidecar.seed("tenant.user.create", payload, ACCOUNT));
+    seed(password_hash, |payload| sidecar.seed("tenant.user.create", payload, ACCOUNT));
     verify(
         root,
         json!({

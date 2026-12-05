@@ -1127,21 +1127,6 @@ async fn handle_mint_user_key(
 }
 
 const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000;
-const BASE_SESSION_SCOPES: [&str; 13] = [
-    "chat",
-    "tasks",
-    "conversations",
-    "files",
-    "agents:paper",
-    "agents:translate",
-    "agents:memory",
-    "agents:browser",
-    "agents:search",
-    "agents:image",
-    "webhooks",
-    "capabilities",
-    "usage",
-];
 
 fn valid_email(email: &str) -> bool {
     if email.is_empty() || email.len() > 255 || email.chars().any(char::is_whitespace) {
@@ -1178,22 +1163,6 @@ fn relay_bool_field(map: &Map<String, Value>, key: &str, default: bool) -> bool 
     }
 }
 
-fn session_scopes(routes: &NativeRoutes) -> Vec<String> {
-    let mut scopes: Vec<String> = BASE_SESSION_SCOPES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    if !model_relay_enabled(routes) {
-        scopes.retain(|s| s != "chat");
-        for extra in ["providers", "agents:run"] {
-            if !scopes.iter().any(|s| s == extra) {
-                scopes.push(extra.to_owned());
-            }
-        }
-    }
-    scopes
-}
-
 fn append_session_cookie(response: &mut Response<BoxBody>, headers: &HeaderMap, token: &str) {
     let is_secure = headers
         .get("x-forwarded-proto")
@@ -1216,6 +1185,7 @@ fn append_session_cookie(response: &mut Response<BoxBody>, headers: &HeaderMap, 
 async fn mint_session_key_for_user(
     routes: &NativeRoutes,
     user_row: &Value,
+    password_record_digest: Option<String>,
 ) -> Result<(Value, String), RouteStorageError> {
     let user_obj = user_row.as_object().ok_or_else(|| {
         RouteStorageError::new(
@@ -1260,12 +1230,27 @@ async fn mint_session_key_for_user(
     let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
     let key_id = format!("k_{key_rand}");
     let secret_hash = sha256_hex(plaintext.as_bytes());
-    let scopes: Vec<Value> = if is_admin {
-        vec![Value::String(ADMIN_SCOPE.to_owned())]
-    } else {
-        let set: BTreeSet<String> = session_scopes(routes).into_iter().collect();
-        set.into_iter().map(Value::String).collect()
-    };
+    let model_relay = model_relay_enabled(routes);
+    let created_at = now_seconds();
+    if let Some(password_record_digest) = password_record_digest {
+        use tofu_contracts::password_session::PasswordSessionMint;
+        let request = PasswordSessionMint {
+            owner_user_id: owner_user_id as u64,
+            account_user_id: user_id.to_owned(),
+            password_record_digest,
+            role: role.to_owned(),
+            model_relay,
+            credential_id: key_id.clone(),
+            prefix,
+            secret_hash,
+            created_at,
+        };
+        let Value::Object(payload) = json!(request) else {
+            unreachable!("session key requests serialize as objects");
+        };
+        let row = routes.command("credential.create", payload, Some(format!("credential.create:{key_id}"))).await?;
+        return Ok((row, plaintext));
+    }
 
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
@@ -1278,10 +1263,10 @@ async fn mint_session_key_for_user(
     payload.insert("name".to_owned(), Value::String(format!("session:{email}")));
     payload.insert("prefix".to_owned(), Value::String(prefix));
     payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), Value::Array(scopes));
+    payload.insert("scopes".to_owned(), json!(tofu_contracts::password_session::scopes(role, model_relay)));
     payload.insert("rate_limit_rpm".to_owned(), Value::from(60));
     payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
-    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("created_at".to_owned(), Value::from(created_at));
     payload.insert("expires_at".to_owned(), Value::Null);
     payload.insert(
         "metadata".to_owned(),
@@ -1529,7 +1514,7 @@ async fn handle_signup(
                 .await;
         }
     }
-    let (key_row, token) = match mint_session_key_for_user(routes, &row).await {
+    let (key_row, token) = match mint_session_key_for_user(routes, &row, None).await {
         Ok(pair) => pair,
         Err(err) => return v4_storage_problem(method, &err, instance, request_id, false),
     };
@@ -1568,10 +1553,15 @@ async fn handle_login(
         Ok(val) => val,
         Err(detail) => return Some(v4_bad_request(method, &detail, instance, request_id)),
     };
+    use tofu_contracts::password_session::AUTHENTICATION;
+    let sqlite_owner = routes.store.bound_sqlite_owner();
     let mut auth_payload = Map::new();
     auth_payload.insert("email".to_owned(), Value::String(email));
+    if let Some(owner) = sqlite_owner {
+        auth_payload.insert("user_id".to_owned(), json!(owner));
+    }
     let material = match routes
-        .query("tenant.user.authentication", auth_payload)
+        .query(AUTHENTICATION, auth_payload)
         .await
     {
         Ok(Value::Null) => {
@@ -1627,7 +1617,8 @@ async fn handle_login(
             request_id,
         ));
     }
-    let pw_owned = password.clone();
+    let password_record_digest = sqlite_owner.map(|_| sha256_hex(stored_hash.as_bytes()));
+    let pw_owned = password;
     let hash_owned = stored_hash.to_owned();
     let verified = tokio::task::spawn_blocking(move || {
         if let Some(hash) = hash_owned.strip_prefix("bcrypt$") {
@@ -1648,29 +1639,26 @@ async fn handle_login(
             request_id,
         ));
     }
-    let user_id = user_row
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let login_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
-    let mut rec_payload = Map::new();
-    rec_payload.insert("user_id".to_owned(), Value::String(user_id));
-    rec_payload.insert(
-        "last_login_at".to_owned(),
-        Value::from(now_seconds() as i64),
-    );
-    if let Err(err) = routes
-        .command(
+    if sqlite_owner.is_none() {
+        let user_id = user_row
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let login_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+        let mut rec_payload = Map::new();
+        rec_payload.insert("user_id".to_owned(), Value::String(user_id));
+        rec_payload.insert(
+            "last_login_at".to_owned(),
+            Value::from(now_seconds() as i64),
+        );
+        if let Err(err) = routes.command(
             "tenant.user.record_login",
             rec_payload,
             Some(format!("tenant.user.record_login:{login_suffix}")),
-        )
-        .await
-    {
-        return Some(v4_storage_problem(
-            method, &err, instance, request_id, false,
-        ));
+        ).await {
+            return Some(v4_storage_problem(method, &err, instance, request_id, false));
+        }
     }
     let projected = match user_payload(user_row) {
         Ok(p) => p,
@@ -1680,7 +1668,12 @@ async fn handle_login(
             ))
         }
     };
-    let (key_row, token) = match mint_session_key_for_user(routes, user_row).await {
+    let (key_row, token) = match mint_session_key_for_user(routes, user_row, password_record_digest).await {
+        Ok((Value::Null, _)) if sqlite_owner.is_some() => {
+            return Some(v4_problem_with_code(
+                method, StatusCode::UNAUTHORIZED, "unauthorized", "Invalid email or password", instance, request_id,
+            ));
+        }
         Ok(pair) => pair,
         Err(err) => {
             return Some(v4_storage_problem(

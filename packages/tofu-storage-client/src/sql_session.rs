@@ -119,6 +119,7 @@ impl SessionConnector for SqlConnector {
             admin_user_directory: false,
             admin_user_patch: false,
             admin_user_key_mint: false,
+            password_session: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -210,6 +211,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.admin_user_key_mint = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
+        session.password_session = self.backend == "sqlite"
+            && health[tofu_db::password_session::HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -285,6 +288,7 @@ struct SqlSession {
     admin_user_directory: bool,
     admin_user_patch: bool,
     admin_user_key_mint: bool,
+    password_session: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -1132,7 +1136,35 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let admin_account_command = account_patch.is_some() || admin_user_key_mint.is_some();
+        use tofu_db::password_session::{self, PasswordSessionMint};
+        let password_authentication = operation == password_session::AUTHENTICATION;
+        let password_session_mint = if operation == "credential.create" && payload.contains_key("password_record_digest") {
+            if !self.password_session {
+                return Ok(refusal("database_unsupported", "SQL Sidecar password sessions are unavailable"));
+            }
+            let mint: PasswordSessionMint = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(value) => value,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid password session request")),
+            };
+            if !mint.valid() || mint.owner_user_id != self.owner || command_id.is_none() {
+                return Ok(refusal("database_forbidden", "Password session escaped the configured owner"));
+            }
+            Some(mint)
+        } else {
+            None
+        };
+        if password_authentication {
+            if !self.password_session {
+                return Ok(refusal("database_unsupported", "SQL Sidecar password sessions are unavailable"));
+            }
+            if command_id.is_some() || payload.len() != 2
+                || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || !payload.get("email").and_then(Value::as_str).is_some_and(|email| !email.trim().is_empty())
+            {
+                return Ok(refusal("database_forbidden", "Password lookup escaped the configured owner"));
+            }
+        }
+        let account_command = account_patch.is_some() || admin_user_key_mint.is_some() || password_session_mint.is_some();
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
@@ -1387,14 +1419,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         };
         if owned_credential_operation.is_some()
-            && admin_user_key_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none()
             && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
         }
         if operation == "credential.create"
-            && admin_user_key_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none()
             && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
                 || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
         {
@@ -1834,9 +1866,9 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || admin_account_command || report_read_update || report_link_create || live_guidance.is_some() {
+            || account_command || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
-        } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
+        } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
             || resume_plan_read {
             Some("query")
@@ -2014,7 +2046,7 @@ impl SessionTransport for SqlSession {
         }
         // This command already bound the credential owner to this connection.
         // Its separately signed account selectors belong to the target.
-        let unscoped_owner = !admin_account_command
+        let unscoped_owner = !account_command
             && (payload
                 .get("owner_user_id")
                 .is_some_and(|id| id.as_u64() != Some(self.owner))
@@ -2158,8 +2190,11 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
+        if password_authentication {
+            body.insert(password_session::LOOKUP_SCOPE_FIELD.into(), Value::Bool(true));
+        }
         if !timer_watch && !conversation_watch && !swarm_watch && !wallet && !scoped_read
-            && !admin_account_command && !coordinator_report_publication
+            && !account_command && !coordinator_report_publication
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -2176,16 +2211,18 @@ impl SessionTransport for SqlSession {
                 Sha256::digest(id.as_bytes())
             )
         });
-        let admin_proof = receipt.as_deref().and_then(|receipt| {
+        let account_proof = receipt.as_deref().and_then(|receipt| {
             if let Some(patch) = account_patch {
                 Some((ADMIN_USER_PATCH_PROOF_FIELD, patch.sqlite_proof_message(receipt)))
+            } else if let Some(mint) = admin_user_key_mint {
+                Some((ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt)))
             } else {
-                admin_user_key_mint.map(|mint| {
-                    (ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt))
+                password_session_mint.map(|mint| {
+                    (password_session::PROOF_FIELD, mint.sqlite_proof_message(receipt))
                 })
             }
         });
-        if let Some((field, message)) = admin_proof {
+        if let Some((field, message)) = account_proof {
             use hmac::{Hmac, Mac};
 
             let message = message.map_err(|error| TransportError::Protocol(error.to_string()))?;
@@ -2262,8 +2299,9 @@ impl SessionTransport for SqlSession {
                             }
                         }
                     }
-                    if operation == "credential.validate"
-                        && value["owner_user_id"].as_u64() != Some(self.owner)
+                    if (operation == "credential.validate"
+                        && value["owner_user_id"].as_u64() != Some(self.owner))
+                        || (password_authentication && value["user"]["owner_user_id"].as_u64() != Some(self.owner))
                     {
                         Value::Null
                     } else {

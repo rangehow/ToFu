@@ -52,6 +52,11 @@ resident from `52761366`. The six Chromium opt-in PDF, PPTX and slide-edit
 cases passed. The research MCP catalog case passed with a locally built host
 from `2945ebae1`.
 
+The dispatch inventory on `400436909` matched 764 indexed v4 operations
+(318 reads and 446 writes). The six audit cases passed. The inventory fixture
+returned 13 HTTP 500, three HTTP 502 and four HTTP 503 responses and counted
+both separately mounted streams.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

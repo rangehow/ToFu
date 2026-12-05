@@ -937,8 +937,9 @@ pub(crate) fn execute(
             let (_, settings) = crate::conversation_header::sync_header(
                 database, tx, &creation.conversation_id,
             )?.ok_or_else(refused)?;
+            let settings = Value::Object(settings);
             if !permits_literal_creation(&config)
-                || !permits_literal_conversation(&creation.conversation_id, &Value::Object(settings.clone()))
+                || !permits_literal_conversation(&creation.conversation_id, &settings)
             {
                 return Err(refused());
             }
@@ -947,7 +948,7 @@ pub(crate) fn execute(
                 updated_at_ms: *updated_at_ms,
             })?;
             let tenant = tx.tenant_id().to_string();
-            if permits_timer_creator_evidence(&creation.conversation_id, &Value::Object(settings)) {
+            if permits_timer_creator_evidence(&creation.conversation_id, &settings) {
                 if let Some(evidence) = creation.creator_evidence(tx.owner_user_id(), Some(&tenant), &config) {
                     let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, creation.timer_id.as_bytes())?;
                     database.entity_put(tx, key, serde_json::to_vec(&evidence)?)?;

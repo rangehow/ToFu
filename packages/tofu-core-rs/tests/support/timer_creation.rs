@@ -15,8 +15,8 @@ fn sqlite_literal_timer_create_and_check() {
 fn create_and_check(sqlite: bool) {
     let root = unique_test_dir("timer-create-check");
     let storage = root.join("storage.json");
-    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
-    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let mut db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
     let token = "tofu_live_native_literal_timer_create_owner";
     let credential = json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"timer-create-owner",
@@ -177,6 +177,17 @@ fn create_and_check(sqlite: bool) {
     assert_eq!(timer["source_task_id"], source["taskId"]);
     child.terminate_and_expect_clean_exit();
     drop(app);
+    drop(client);
+    drop(db.take());
+    drop(sidecar.take());
+    db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
     let app = ComposedHttp::start(&root, &storage);
     let read_creator = |id: &str| {
         client

@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use crate::auth::AuthContext;
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 pub use tofu_contracts::direct_model_pricing;
@@ -134,9 +135,29 @@ impl DurableOrchestrationRole {
     }
 }
 
+#[derive(Default, Deserialize)]
+pub struct McpToolInventory {
+    pub servers_connected: usize,
+    pub tools: Vec<McpManagementTool>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct McpManagementTool {
+    pub server: String,
+    pub name: String,
+    pub namespaced_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, Value>,
+    pub enabled: bool,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn mcp_catalog_snapshot(&self, _principal: &AuthContext) -> Option<Vec<Value>> {
+        None
+    }
+
+    fn mcp_tool_inventory(&self, _principal: &AuthContext) -> Option<McpToolInventory> {
         None
     }
 

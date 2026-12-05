@@ -12804,6 +12804,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/nav_history",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read archived trading market history",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/replays/<run_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",

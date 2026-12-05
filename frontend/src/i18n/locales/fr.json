@@ -7484,5 +7484,11 @@
   "trading.sell": "Vente",
   "trading.transactionsEmpty": "Aucune transaction",
   "trading.addHolding": "Ajouter une position",
-  "trading.assetName": "Nom de l’actif"
+  "trading.assetName": "Nom de l’actif",
+  "trading.marketHistory": "Archives de marché",
+  "trading.startDate": "Date de début",
+  "trading.endDate": "Date de fin",
+  "trading.navOrClose": "Clôture ou valeur liquidative",
+  "trading.openPrice": "Cours d’ouverture",
+  "trading.historyEmpty": "Aucune donnée de marché archivée sur cette période"
 }

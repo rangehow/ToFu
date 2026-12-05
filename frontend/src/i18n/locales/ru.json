@@ -7484,5 +7484,11 @@
   "trading.sell": "Продажа",
   "trading.transactionsEmpty": "Нет операций",
   "trading.addHolding": "Добавить позицию",
-  "trading.assetName": "Название актива"
+  "trading.assetName": "Название актива",
+  "trading.marketHistory": "Архив котировок",
+  "trading.startDate": "Дата начала",
+  "trading.endDate": "Дата окончания",
+  "trading.navOrClose": "Цена закрытия или СЧА",
+  "trading.openPrice": "Цена открытия",
+  "trading.historyEmpty": "За этот период архивных котировок нет"
 }

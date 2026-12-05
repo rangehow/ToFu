@@ -67,6 +67,28 @@
         </table>
       </div>
     </details>
+    <details id="tradingMarketHistory" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.marketHistory">归档行情</summary>
+      <form id="tradingMarketHistoryQuery" class="trading-replay-query">
+        <label><span data-i18n="trading.asset">标的</span><input name="code" type="text" required></label>
+        <label><span data-i18n="trading.startDate">开始日期</span><input name="start_date" type="date"></label>
+        <label><span data-i18n="trading.endDate">结束日期</span><input name="end_date" type="date"></label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingMarketHistoryStatus" role="status"></p>
+      <div class="trading-table" id="tradingMarketHistoryContent" hidden>
+        <table aria-label="归档行情" data-i18n-aria-label="trading.marketHistory">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.navOrClose">收盘价或净值</th>
+              <th scope="col" data-i18n="trading.openPrice">开盘价</th>
+            </tr>
+          </thead>
+          <tbody id="tradingMarketHistoryRows"></tbody>
+        </table>
+      </div>
+    </details>
     <form id="tradingReplayQuery" class="trading-replay-query">
       <label>
         <span data-i18n="swarm.messagesRunId">运行 ID</span>

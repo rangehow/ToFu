@@ -7484,5 +7484,11 @@
   "trading.sell": "Verkauf",
   "trading.transactionsEmpty": "Keine Transaktionen",
   "trading.addHolding": "Bestand hinzufügen",
-  "trading.assetName": "Name der Anlage"
+  "trading.assetName": "Name der Anlage",
+  "trading.marketHistory": "Kursarchiv",
+  "trading.startDate": "Startdatum",
+  "trading.endDate": "Enddatum",
+  "trading.navOrClose": "Schlusskurs oder Nettoinventarwert",
+  "trading.openPrice": "Eröffnungskurs",
+  "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum"
 }

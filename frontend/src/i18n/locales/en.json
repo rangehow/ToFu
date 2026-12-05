@@ -7484,5 +7484,11 @@
   "trading.sell": "Sell",
   "trading.transactionsEmpty": "No transactions",
   "trading.addHolding": "Add holding",
-  "trading.assetName": "Asset name"
+  "trading.assetName": "Asset name",
+  "trading.marketHistory": "Market archive",
+  "trading.startDate": "Start date",
+  "trading.endDate": "End date",
+  "trading.navOrClose": "Close or NAV",
+  "trading.openPrice": "Open price",
+  "trading.historyEmpty": "No archived market data for this period"
 }

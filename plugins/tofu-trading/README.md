@@ -28,6 +28,12 @@ reader requires bars for each symbol within the configured dates. It uses the
 retained NAV for the close and preserves unavailable opens. Archived inputs
 come from the same configured storage authority and enter the run fingerprint.
 
+Open **归档行情** on the trading page to read the same historical observations
+used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
+a pair of inclusive dates, or the legacy `days` range ending on the server’s
+local calendar date. It returns the observed close or NAV in date order.
+An unavailable opening price appears as an empty cell.
+
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
 tofu-trading status STORAGE.json RUN_ID

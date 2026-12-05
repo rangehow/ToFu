@@ -7484,5 +7484,11 @@
   "trading.sell": "売り",
   "trading.transactionsEmpty": "取引履歴はありません",
   "trading.addHolding": "保有銘柄を追加",
-  "trading.assetName": "銘柄名"
+  "trading.assetName": "銘柄名",
+  "trading.marketHistory": "相場アーカイブ",
+  "trading.startDate": "開始日",
+  "trading.endDate": "終了日",
+  "trading.navOrClose": "終値または基準価額",
+  "trading.openPrice": "始値",
+  "trading.historyEmpty": "この期間の相場データはありません"
 }

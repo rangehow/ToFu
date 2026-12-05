@@ -98,7 +98,7 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         json!({
             "user_id":owner,"task_id":request.task_id,"worker_id":request.worker_claim.worker_id,
             "fencing_token":request.worker_claim.fencing_token, "now_ms":super::core::now_ms(),
-            "terminal_status":"completed","result_ref":result["turnId"].as_str().unwrap_or(""),
+            "terminal_status":"succeeded","result_ref":result["turnId"].as_str().unwrap_or(""),
         })
         .as_object()
         .expect("Router notice completion payload"),

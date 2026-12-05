@@ -151,7 +151,7 @@ pub(crate) fn deliver(
             worker_id: &request.worker_claim.worker_id,
             fence: request.worker_claim.fencing_token,
             now_ms,
-            terminal_status: "completed",
+            terminal_status: "succeeded",
             result_ref: result["turnId"].as_str().unwrap_or(""),
             replay_cursor: 0,
             error: json!({}),

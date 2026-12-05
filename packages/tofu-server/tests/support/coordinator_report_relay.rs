@@ -267,7 +267,7 @@ fn verify(sqlite: bool) {
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
     loop {
         let job = read_job(&active_task);
-        if job["status"] == "completed" {
+        if job["status"] == "succeeded" {
             assert_eq!(job["resultRef"], active_task);
             break;
         }

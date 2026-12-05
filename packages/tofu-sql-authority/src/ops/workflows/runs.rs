@@ -89,6 +89,27 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let run_id = required_text(payload, "run_id", 200)?;
     let (user_id, tenant_id) = run_owner(payload)?;
     let completion = payload.get("completed_control_flow");
+    use tofu_contracts::automation_flow::{self, ADMISSION};
+    let owned_flow = if let Some(raw) = payload.get(ADMISSION) {
+        let Ok(admission) = serde_json::from_value::<automation_flow::Admission>(raw.clone()) else {
+            return protocol("Invalid automation flow admission");
+        };
+        let identity = crate::ops::automations::control_flow::authorize(session, &admission, user_id, &tenant_id, payload)?;
+        session.lock_key("orchestration.definition", &identity.definition_id);
+        let selector = json!({"user_id":user_id,"tenant_id":tenant_id,"orchestration_id":identity.definition_id});
+        let source = super::definitions::get(session, selector.as_object().expect("definition lookup"))?;
+        if !source["definition"].is_object()
+            || automation_flow::definition_digest(&source["definition"], |bytes| format!("{:x}", Sha256::digest(bytes)))
+                != admission.definition_digest
+        {
+            return fail("database_conflict", "Automation orchestration definition changed during admission");
+        }
+        Some(identity)
+    } else if automation_flow::targets_reserved_identity(payload) {
+        return fail("database_conflict", "An automation flow requires its owning run admission");
+    } else {
+        None
+    };
     let prepared = payload.get("native_text_role");
     let human = if let Some(gate) = payload.get(human_gate::OPEN_FIELD) {
         if !tenant_id.is_empty()
@@ -233,6 +254,15 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
                 "database_conflict",
                 "completed control flow run did not settle",
             );
+        }
+        if let Some(flow) = owned_flow {
+            let request = json!({
+                "user_id":user_id,"conv_id":flow.conversation_id,"title":text_or_empty(payload, "name"),
+                "created_at":now,"updated_at":now,
+            });
+            crate::ops::conversations::conversation_create(
+                session, request.as_object().expect("flow conversation creation"),
+            )?;
         }
         return Ok(json!({"created": true, "completed_control_flow": true}));
     }

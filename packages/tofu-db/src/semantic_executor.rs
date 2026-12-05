@@ -7893,6 +7893,10 @@ fn compile_timer(
             crate::timer::Request::PollCommit {
                 timer_id: timer_id(&payload)?,
                 poll,
+                evaluation: payload.get("evaluation").map(|value| {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| SemanticExecutionError::InvalidPayload)
+                }).transpose()?,
                 updated_at_ms: now_unix_ms.max(1),
             }
         }

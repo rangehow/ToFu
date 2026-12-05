@@ -663,9 +663,9 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     let expected_protocol = if budgeted && publication.is_some() {
         tofu_contracts::research_discovery::publication_protocol()
     } else if publication.is_some() {
-        "research-published-resume/v2"
+        tofu_contracts::research_discovery::LEGACY_PUBLICATION_PROTOCOL
     } else {
-        "research-published-resume/v1"
+        tofu_contracts::research_discovery::ACKNOWLEDGED_PUBLICATION_PROTOCOL
     };
     let key = required_text_512(payload, "key")?;
     let index_version = crate::payload::integer(

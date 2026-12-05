@@ -327,9 +327,9 @@ pub(super) async fn resume(
     let protocol = if budgeted {
         tofu_contracts::research_discovery::publication_protocol()
     } else if publishes_artifacts {
-        "research-published-resume/v2"
+        tofu_contracts::research_discovery::LEGACY_PUBLICATION_PROTOCOL
     } else {
-        "research-published-resume/v1"
+        tofu_contracts::research_discovery::ACKNOWLEDGED_PUBLICATION_PROTOCOL
     };
     let payload = publication_write(
         record,

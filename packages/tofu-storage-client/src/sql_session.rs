@@ -1399,10 +1399,22 @@ impl SessionTransport for SqlSession {
         if research_index && !research_index_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
         }
+        let publication_pair = payload.get("publication_pair");
         let discovery_publication = operation == "record.put"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
-            && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
-            && payload.get("publication_pair").is_some_and(Value::is_array)
+            && match payload.get("expected_version").and_then(Value::as_str) {
+                Some(tofu_contracts::research_discovery::ACKNOWLEDGED_PUBLICATION_PROTOCOL) => {
+                    publication_pair.is_none()
+                }
+                Some(protocol)
+                    if protocol == tofu_contracts::research_discovery::LEGACY_PUBLICATION_PROTOCOL
+                        || protocol == tofu_contracts::research_discovery::publication_protocol() =>
+                {
+                    publication_pair.is_some_and(Value::is_array)
+                }
+                _ => false,
+            }
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
             && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
             && research_keyed_record(self.owner, payload);

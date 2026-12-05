@@ -10,6 +10,8 @@ pub const RUNS: &str = "research.runs.v1";
 pub const BUDGETS: &str = "research.model_budget_bindings.v1";
 pub const OWNERS: &str = "research.discovery_execution_owners.v1";
 pub const JOURNAL: &str = "research.physical_model_attempts.v1";
+pub const ACKNOWLEDGED_PUBLICATION_PROTOCOL: &str = "research-published-resume/v1";
+pub const LEGACY_PUBLICATION_PROTOCOL: &str = "research-published-resume/v2";
 pub fn publication_protocol() -> &'static str {
     static PROTOCOL: OnceLock<String> = OnceLock::new();
     PROTOCOL.get_or_init(|| {

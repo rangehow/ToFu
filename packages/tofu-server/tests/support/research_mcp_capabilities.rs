@@ -3,6 +3,7 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 
 const CAPABILITIES: &str = "/api/v4/research/capabilities";
+const CONNECT: &str = "/api/v4/mcp/connect";
 
 fn owner_mcp_config(root: &Path, config: Value) {
     let directory = root.join("data/config/mcp_servers");
@@ -23,6 +24,8 @@ fn research_capabilities_explicitly_reports_unavailable_enabled_mcp_inventory() 
     );
     let response = json_response(&get(server.address, CAPABILITIES), 503);
     assert_eq!(response["code"], "mcp_runtime_unavailable");
+    let bulk = request_with_body(server.address, "POST", CONNECT, None, "{}");
+    assert_eq!(json_response(&bulk, 503)["code"], "mcp_runtime_unavailable");
 }
 
 #[cfg(target_os = "linux")]
@@ -98,10 +101,13 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         .canonicalize()
         .unwrap();
     let wire = root.join("tool-wire.log");
+    let peer_state = root.join("peer-state");
     let settings = json!({
-        "enabled":true,"command":"node","args":[replay,case,wire],"disabled_tools":["disabled"],
+        "enabled":true,"command":"node","args":[replay,case,wire,peer_state],"disabled_tools":["disabled"],
     });
-    owner_mcp_config(&root, json!({"fixture":settings}));
+    let mut disabled = settings.clone();
+    disabled["enabled"] = json!(false);
+    owner_mcp_config(&root, json!({"fixture":settings,"offline":disabled}));
     std::fs::write(
         root.join("data/config/mcp_servers/2.json"),
         r#"{"other":{"enabled":true}}"#,
@@ -121,6 +127,16 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
             Some("tofu_live_research_mcp_owner-scope"),
         )
     };
+    let connect = |key: &str, name: &str| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "POST",
+            CONNECT,
+            Some(&token),
+            &json!({"server":name}).to_string(),
+        )
+    };
 
     // A GET may never start a child to obtain a catalog.
     assert_eq!(
@@ -129,24 +145,61 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     );
     assert!(!wire.exists());
 
-    mcp.request("tool_safety", json!({"owner_user_id": 1}), None)
-        .unwrap();
+    assert_eq!(
+        json_response(&connect("owner-scope", "offline"), 409)["code"],
+        "mcp_server_disabled"
+    );
+    assert_eq!(
+        json_response(&connect("owner-scope", "other"), 404)["code"],
+        "mcp_server_not_found"
+    );
+    json_response(&connect("different-owner", "fixture"), 401);
+    for key in ["different-tenant", "noncanonical-tenant"] {
+        assert_eq!(
+            json_response(&connect(key, "fixture"), 503)["code"],
+            "mcp_runtime_unavailable"
+        );
+    }
     assert_eq!(
         json_response(&read(), 503)["code"],
         "mcp_runtime_unavailable"
     );
     assert!(!wire.exists());
 
-    // The normal MCP lifecycle populates the owner's bridge over real stdio.
-    mcp.request(
-        "connect_server",
-        json!({"owner_user_id":1,"name":"fixture","config":settings}),
-        None,
+    // Concurrent first connections converge on one real stdio session.
+    let (first, other) = thread::scope(|scope| {
+        let other = scope.spawn(|| connect("owner-scope", "fixture"));
+        (connect("owner-scope", "fixture"), other.join().unwrap())
+    });
+    let first = json_response(&first, 200);
+    let other = json_response(&other, 200);
+    for body in [&first, &other] {
+        assert_eq!(body["data"]["server"], "fixture");
+        assert_eq!(body["data"]["tool_names"], json!(["search", "disabled"]));
+    }
+    assert_ne!(
+        first["data"]["execution"]["reused"].as_bool().unwrap(),
+        other["data"]["execution"]["reused"].as_bool().unwrap()
+    );
+    let baseline = std::fs::read_to_string(&wire).unwrap();
+    assert_eq!(baseline.matches("\"method\":\"initialize\"").count(), 1);
+    assert_eq!(baseline.matches("\"method\":\"tools/list\"").count(), 1);
+    assert!(!baseline.contains("\"method\":\"tools/call\""));
+    let repeat = json_response(&connect("owner-scope", "fixture"), 200);
+    assert_eq!(repeat["data"]["execution"]["reused"], true);
+    let expected = json!({"fixture":settings,"offline":disabled});
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(root.join("data/config/mcp_servers/1.json")).unwrap(),
     )
     .unwrap();
-    let baseline = std::fs::read_to_string(&wire).unwrap();
-    assert!(baseline.contains("\"method\":\"tools/list\""));
-    assert!(!baseline.contains("\"method\":\"tools/call\""));
+    assert_eq!(saved, expected);
+    let mut changed = settings.clone();
+    changed["description"] = json!("Updated saved configuration");
+    owner_mcp_config(&root, json!({"fixture":changed,"offline":disabled}));
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 409)["code"],
+        "mcp_connect_config_changed",
+    );
     let body = json_response(&read(), 200);
     let catalog = &body["data"]["catalog"];
     assert_eq!(catalog["contract_version"], "tofu.research-capabilities/v1");
@@ -179,20 +232,63 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     }
     json_response(&get(server.address, CAPABILITIES), 401);
     for (owner, tenant) in [(2, json!(null)), (1, json!(1)), (1, json!(2))] {
-        assert_eq!(
-            CommandControlClient::call(
-                endpoint,
-                "mcp_catalog_snapshot",
-                "",
-                owner,
-                json!({"tenantId":tenant}),
-                None,
-            )
-            .unwrap_err()
-            .code,
-            "control_unavailable",
-        );
+        for (method, params) in [
+            ("mcp_catalog_snapshot", json!({"tenantId":tenant})),
+            (
+                "mcp_connect_configured",
+                json!({"tenantId":tenant,"server":"fixture"}),
+            ),
+        ] {
+            assert_eq!(
+                CommandControlClient::call(endpoint, method, "", owner, params, None)
+                    .unwrap_err()
+                    .code,
+                "control_unavailable",
+            );
+        }
     }
+
+    let owner_config = root.join("data/config/mcp_servers/1.json");
+    std::fs::remove_file(&owner_config).unwrap();
+    std::os::unix::fs::symlink("2.json", &owner_config).unwrap();
+    assert_eq!(
+        json_response(&connect("owner-scope", "other"), 503)["code"],
+        "mcp_config_unavailable",
+    );
+    std::fs::remove_file(owner_config).unwrap();
+    owner_mcp_config(&root, json!({"fixture":settings,"offline":disabled}));
+
+    // An exited peer must not satisfy a repeated connection from its old receipt.
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), baseline);
+    let pid_text = std::fs::read_to_string(peer_state.with_extension("pids")).unwrap();
+    let pid = pid_text.trim().parse::<u32>().unwrap();
+    assert!(pid > 1);
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while proc_dir.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture MCP process did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = json_response(&connect("owner-scope", "fixture"), 200);
+    assert_eq!(recovered["data"]["execution"]["reused"], false);
+    let recovered_wire = std::fs::read_to_string(&wire).unwrap();
+    assert_eq!(
+        recovered_wire.matches("\"method\":\"initialize\"").count(),
+        2
+    );
+    assert_eq!(
+        recovered_wire.matches("\"method\":\"tools/list\"").count(),
+        2
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
 
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);
@@ -201,6 +297,6 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&read(), 503)["code"],
         "mcp_runtime_unavailable"
     );
-    assert_eq!(std::fs::read_to_string(&wire).unwrap(), baseline);
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
     mcp.close();
 }

@@ -54,6 +54,10 @@ pub trait Session: Send + Sync {
         timeout: Option<Duration>,
     ) -> Result<Value, CallError>;
     async fn close(&self);
+    /// Passive evidence from the local transport, without a peer request.
+    fn is_transport_closed(&self) -> bool {
+        false
+    }
     /// The client generation whose probe rules apply (`handle.sdk_generation`):
     /// 2 never pings, like the oracle's SDK-v2 `Client`.
     fn sdk_generation(&self) -> u8 {

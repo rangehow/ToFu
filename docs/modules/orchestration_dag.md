@@ -43,7 +43,7 @@ the run APIs. Gating, fencing, and translation policy:
 `packages/tofu-orchestration/src/engine_runtime.rs` executes validated linear
 control graphs with an explicit start, optional barriers, and an explicit stop.
 Embedded inline subflows use the shared expansion and graph walk when the
-resulting graph is linear and contains only those controls. The parent input
+selected path contains only supported controls. The parent input
 or seed flows through the inline child. The journal retains the canonical
 parent definition, including the original subflow. Stored subflow references,
 isolated execution, and effectful nodes require the resident graph executor.
@@ -62,13 +62,15 @@ The ephemeral `POST /api/v4/orchestrations/run` runs the same control subset
 and returns an ephemeral start identity. Its owner-scoped cursor replay and
 terminal outcome stay in the API process for the original one-hour replay
 window. The existing orchestration push channel carries completion events.
-Both starts also follow the first authored edge at a top-level control branch
+Both starts also follow the first authored edge at a control branch
 without a classifier, or its sole edge when only one is declared. A replay records
 each actual `branch_pick` between flow start and completion. An effect on
 the unselected path is left untouched. Effects, loops, parallel controls and
 multi-exit classifiers on the selected path still require dedicated execution.
-Durable completion verifies the first-edge path before committing its journal.
-Embedded subflows use the linear control path described above.
+Durable completion expands the saved inline definition and verifies its
+first-edge path before committing the journal. Branches inside an inline
+child keep the authored exit order, including edges that splice through the
+child's stop. Their replay uses the scoped node IDs from expansion.
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an
 empty tool list. The ordinary headless execution owner uses the authenticated

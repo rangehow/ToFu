@@ -176,11 +176,22 @@ pub fn completed_control_events<'a>(
     let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
         return middle.is_empty().then_some(events);
     };
-    if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
-        return Some(events);
-    }
+    let expanded;
+    let definition = if nodes.iter().any(|node| node["type"] == "subflow") {
+        expanded = crate::orchestration_subflow::expand_subflows(
+            &Value::Object(definition.clone()),
+            &Map::new(), 0, &|_| {},
+        ).ok()?;
+        expanded.as_object()?
+    } else {
+        definition
+    };
+    let nodes = definition.get("nodes")?.as_array()?;
     if nodes.iter().any(|node| node["type"] == "subflow") {
         return None;
+    }
+    if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
+        return Some(events);
     }
     let cursor = selected_roles(definition, true, false)?;
     if !cursor.node_ids.is_empty()

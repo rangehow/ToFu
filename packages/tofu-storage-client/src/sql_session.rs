@@ -1,6 +1,8 @@
 //! Authenticated SQL Sidecar transport for the shared typed storage client.
 //! Only operations with verified owner scope and replay semantics are sent.
 
+mod automation;
+
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, OnceLock};
@@ -86,6 +88,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
@@ -142,6 +145,8 @@ impl SessionConnector for SqlConnector {
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
+            && health[automation::CAPABILITY] == 1;
         session.conversation_attempt_bounds = self.backend == "sqlite"
             && health["ownerScopedConversationAttemptBounds"] == 1;
         session.conversation_attempt_events = self.backend == "sqlite"
@@ -195,6 +200,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
     conversation_attempt_events: bool,
@@ -1003,7 +1009,20 @@ impl SessionTransport for SqlSession {
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
         }
-        let kind = if mailbox_transport.is_some() {
+        let automation_kind = if automation::owns_operation(operation, payload) {
+            if !self.automation_execution {
+                return Ok(refusal("database_unsupported", "SQL Sidecar automation authority is unavailable"));
+            }
+            let Some(kind) = automation::operation_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Automation operation escaped its owner or tenant"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
+        let kind = if automation_kind.is_some() {
+            automation_kind
+        } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if scoped_read || timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
@@ -1134,6 +1153,7 @@ impl SessionTransport for SqlSession {
             || ((paper_library_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && automation_kind.is_none()
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
@@ -1171,6 +1191,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if automation_kind.is_some() {
+            body.remove(automation::TENANT_PROOF);
+        }
         if mailbox_transport.is_some() {
             body.remove("project_mailbox_binding");
         }

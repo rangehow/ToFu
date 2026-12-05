@@ -2744,6 +2744,11 @@ pub fn turn_attempt_bind(session: &Session<'_>, payload: &Payload) -> OpResult<V
 /// `_turn_attempt_start`.
 pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let context = get(payload, "automation_context");
+    let native_automation_event = match payload.get("native_automation_event") {
+        None => false,
+        Some(Value::Bool(true)) if context.is_null() => true,
+        _ => return fail("database_protocol_error", "Invalid native task-start marker"),
+    };
     if !context.is_null() && !start_context_is_valid(context) {
         return fail("database_protocol_error", "Invalid automation start context");
     }
@@ -2852,6 +2857,14 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         "UPDATE storage_conversations SET rev=rev+1, updated_at_ms=? WHERE id=? AND user_id=?",
         &params![now, turn.get("conversation_id"), turn.get("user_id")],
     )?;
+    let derived = if native_automation_event && !get(payload, "worker_claim").is_null()
+        && attempt.text("operation") == "generate" && reservation.is_none()
+    {
+        owned_human_task_start(session, user_id, &task_id, &turn)?
+    } else {
+        Value::Null
+    };
+    let context = if context.is_null() { &derived } else { context };
     if !context.is_null() {
         let start = TaskStart {
             attempt_id: &attempt_id,
@@ -2867,6 +2880,35 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     result["_conversationSyncAttemptEvents"] = json!([appended["event"].clone()]);
     Ok(result)
+}
+
+/// Obtain the event origin from the owned parent Turn and durable job grant.
+fn owned_human_task_start(
+    session: &Session<'_>,
+    owner: i64,
+    task: &str,
+    turn: &crate::session::Row,
+) -> OpResult<Value> {
+    let Some(parent) = fetch_turn(session, turn.get("parent_turn_id"))? else {
+        return Ok(Value::Null);
+    };
+    if parent.text("actor") != "human" || parent.int("user_id")? != owner
+        || parent.text("conversation_id") != turn.text("conversation_id")
+    {
+        return Ok(Value::Null);
+    }
+    let request = json!({"task_id":task,"user_id":owner});
+    let job = crate::ops::worker_jobs::worker_job_get(session, request.as_object().unwrap())?;
+    let principal = &job["payload"]["principal"];
+    let Some(tenant) = job["tenantId"].as_str() else {
+        return Ok(Value::Null);
+    };
+    if principal["kind"] != "user" || principal["owner_user_id"] != owner
+        || principal["tenant_id"].as_str().unwrap_or_default() != tenant
+    {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"tenantId":tenant,"origin":"human","automationChain":[]}))
 }
 
 fn pending_stop_matches(

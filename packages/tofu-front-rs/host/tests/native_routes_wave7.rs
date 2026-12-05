@@ -1527,6 +1527,15 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     assert_eq!(gpu["compute"]["cpu_cores"], 32);
 }
 
+#[test]
+fn restart_supervisor_attaches_after_the_router_is_shared() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let shared = Arc::clone(&routes);
+    let routes = routes.with_restart_supervisor(15001);
+    assert_eq!(routes.restart_supervisor_port(), Some(15001));
+    assert!(Arc::ptr_eq(&routes, &shared));
+}
+
 #[tokio::test]
 async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result() {
     use bytes::Bytes;

@@ -116,7 +116,7 @@ pub(super) async fn submit(port: u16, project: &Path, requested_at: f64) -> Subm
 
 pub(super) async fn project_outcome(routes: &NativeRoutes, record: &mut Value) {
     let (Some(port), Some(requested_at)) = (
-        routes.restart_supervisor_port,
+        routes.restart_supervisor_port(),
         record["restart_requested_at"].as_f64(),
     ) else {
         return;

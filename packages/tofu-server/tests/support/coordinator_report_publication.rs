@@ -564,6 +564,12 @@ impl OfficeProbe {
             office_send(socket, json!({"action":"subscribe","channel":"office"}));
             office_barrier(socket, 1);
         }
+        if foreign != server.address {
+            let other_baseline = json_response(
+                &request_with_token(foreign, "GET", "/api/v4/router/office", Some(token)), 200,
+            );
+            assert_eq!(other_baseline["data"]["facts"], json!([]));
+        }
         let baseline = json_response(&get(server.address, "/api/v4/router/office"), 200)["data"]
             .clone();
         assert_eq!(baseline["facts"], json!([]), "{baseline}");
@@ -611,6 +617,11 @@ impl OfficeProbe {
             assert!(!frame.to_string().contains(TITLE));
             assert!(!frame.to_string().contains(MESSAGE));
         }
+        let current = json_response(&get(server.address, "/api/v4/router/office"), 200);
+        assert_eq!(current["data"]["streamId"], self.baseline["streamId"]);
+        assert_eq!(current["data"]["seq"], self.baseline["seq"].as_u64().unwrap() + 2);
+        assert_eq!(current["data"]["facts"][0]["unread"], false);
+        office_barrier(&mut self.owner, 4);
     }
 }
 

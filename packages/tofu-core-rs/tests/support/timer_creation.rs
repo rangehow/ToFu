@@ -76,15 +76,22 @@ fn create_and_check(sqlite: bool) {
     });
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
-    let child = ResidentChild::spawn(
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    } else {
+        seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    }
+    let state = root.join("resident.json");
+    let child = ResidentChild::spawn_with_state(
         &storage,
         &data,
         &root.join("control.json"),
-        &provider.base_url(),
+        "",
         "worker-create-literal-timer",
         root.join("engine.stderr"),
+        Some(&state),
     );
-    let app = ComposedHttp::start(&root, &storage);
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let conv = "owned-literal-creation";
     let read_timers = || {
         client
@@ -107,25 +114,45 @@ fn create_and_check(sqlite: bool) {
     {
         phase.store(index, Ordering::Release);
         let command = format!("create-literal-{label}");
+        let target = if label == "valid" {
+            conv
+        } else {
+            "other-timer-creation"
+        };
         let payload = json!({
-            "conversation_id":conv,"user_id":OWNER_ID,"command_id":command,
+            "conversation_id":target,"user_id":OWNER_ID,"command_id":command,
             "input_projection":{"content":format!("Create a {label} literal timer")},
             "config":{"model":"gpt-4.1","schedulerEnabled":enabled},
             "dispatch_mode":"conversation_executor","dispatch_worker":true,"now":now_unix_ms(),
             "conversation_defaults":{"allowCreate":true,"title":"Timer fixture","settings":{}},
         });
-        let pair = client
-            .command(
-                "turn.create_pair",
-                payload.as_object(),
-                Some(&command),
-                None,
-            )
-            .unwrap();
+        let pair = if label == "valid" {
+            app.request(
+                "POST",
+                &format!("/api/v4/conversations/{target}/turns"),
+                token,
+                Some(json!({
+                    "commandId":command,"message":{"text":"Create a valid literal timer"},
+                    "config":{"model":"gpt-4.1","schedulerEnabled":true},
+                    "conversation":{"allowCreate":true},
+                })),
+                200,
+            )["data"]
+                .clone()
+        } else {
+            client
+                .command(
+                    "turn.create_pair",
+                    payload.as_object(),
+                    Some(&command),
+                    None,
+                )
+                .unwrap()
+        };
         let attempt = &pair["attempt"];
         let turn_id = attempt["turnId"].as_str().unwrap();
         wait_until("literal timer tool Turn settlement", || {
-            let row = read_turn_record(&client, OWNER_ID, conv, turn_id).ok()?;
+            let row = read_turn_record(&client, OWNER_ID, target, turn_id).ok()?;
             (row["status"] == "completed").then_some(row)
         });
         assert_eq!(read_timers().as_array().unwrap().len(), count, "{label}");
@@ -148,6 +175,58 @@ fn create_and_check(sqlite: bool) {
     assert_eq!(timer["poll_count"], 0);
     let source = source.unwrap();
     assert_eq!(timer["source_task_id"], source["taskId"]);
+    child.terminate_and_expect_clean_exit();
+    drop(app);
+    let app = ComposedHttp::start(&root, &storage);
+    let read_creator = || {
+        client
+            .query(
+                "timer.get",
+                json!({
+                    "timer_id":timer_id,"user_id":OWNER_ID,"creator_evidence":true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()["creator_evidence"]
+            .clone()
+    };
+    let evidence = read_creator();
+    assert_eq!(
+        evidence,
+        json!({
+            "version":1,"owner_user_id":OWNER_ID,"conversation_id":conv,
+            "turn_id":source["turnId"],"attempt_id":source["attemptId"],
+        })
+    );
+    let replay_scope = client.query("turn.attempt.get", json!({
+        "attempt_id":evidence["attempt_id"],"user_id":OWNER_ID,"include_execution_config":true,
+    }).as_object(), None, None).unwrap();
+    assert_eq!(replay_scope["taskId"], source["taskId"]);
+    let cfg = replay_scope["config"].as_object().unwrap();
+    let tenant = if sqlite {
+        String::new()
+    } else {
+        client.tenant_id().unwrap().to_string()
+    };
+    let runtime_root = data
+        .canonicalize()
+        .unwrap()
+        .join("conversation-tenants")
+        .join(format!("{:x}", sha2::Sha256::digest(tenant.as_bytes())));
+    let accepted = tofu_conversation_sync::workspace::verify_workspace_binding(
+        cfg,
+        runtime_root.to_str().unwrap(),
+        conv,
+        OWNER_ID as i64,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        Path::new(&accepted).canonicalize().unwrap(),
+        Path::new(&accepted)
+    );
     let worker = client
         .query(
             "worker_job.get",
@@ -202,7 +281,7 @@ fn create_and_check(sqlite: bool) {
     );
     assert_eq!(status["data"]["timer"]["status"], "triggered");
     assert_eq!(status["data"]["poll_log"].as_array().unwrap().len(), 1);
-    child.terminate_and_expect_clean_exit();
+    assert!(read_creator().is_null());
     drop(app);
     drop(provider);
     drop(db);

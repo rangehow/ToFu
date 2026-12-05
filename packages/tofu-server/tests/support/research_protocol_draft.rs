@@ -1108,7 +1108,7 @@ fn verify_paid_headless_text(
         &format!("{event_route}?cursor={}", sequence + 1), Some(token)), 200);
     assert_eq!(after_terminal["data"]["events"], json!([]));
     assert_eq!(after_terminal["data"]["done"], true);
-    let foreign = client.query(tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
+    let foreign = client.query(tofu_db::headless_client_sqlite::REPLAY_PAGE_OPERATION,
         json!({"key":task,"user_id":owner+1,"cursor":0,"limit":100}).as_object(), None, None);
     assert!(matches!(foreign, Ok(Value::Null) | Err(_)), "Foreign owner could read a task replay page: {foreign:?}");
     let replay = send(reopened.address);

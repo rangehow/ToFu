@@ -2013,7 +2013,11 @@ async fn handle_task_events(
 enum TaskEventSnapshot {
     Native(DurableSnapshot),
     Legacy(DurableSnapshot),
-    Headless(DurableSnapshot, Vec<(i64, Value)>),
+    Headless {
+        snapshot: DurableSnapshot,
+        rows: Vec<(i64, Value)>,
+        record_version: u64,
+    },
 }
 
 async fn read_headless_event_snapshot(
@@ -2032,6 +2036,7 @@ async fn read_headless_event_snapshot(
         "database_protocol_error", "Invalid headless task replay page.", false, None, None,
     );
     let record = raw["record"].as_object().ok_or_else(invalid)?;
+    let record_version = raw["record"]["version"].as_u64().ok_or_else(invalid)?;
     let bounds = raw.get("bounds").filter(|bounds| bounds.is_object()).ok_or_else(invalid)?;
     let snapshot = DurableSnapshot::from_record(task_id, owner, record,
         nonneg_i64(record.get("updated_at_ms")), event_bounds(bounds)).map_err(|_| invalid())?;
@@ -2040,7 +2045,7 @@ async fn read_headless_event_snapshot(
         let event = row.get("event").filter(|event| event.is_object()).ok_or_else(invalid)?;
         Ok((sequence, event.clone()))
     }).collect::<Result<Vec<_>, RouteStorageError>>()?;
-    Ok(Some(TaskEventSnapshot::Headless(snapshot, rows)))
+    Ok(Some(TaskEventSnapshot::Headless { snapshot, rows, record_version }))
 }
 
 async fn read_task_event_page(
@@ -2052,10 +2057,12 @@ async fn read_task_event_page(
     requested_cursor: i64,
     snapshot: TaskEventSnapshot,
 ) -> Option<Response<BoxBody>> {
-    let (snapshot, needs_terminal_payload, snapshot_rows) = match snapshot {
-        TaskEventSnapshot::Native(snapshot) => (snapshot, false, None),
-        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true, None),
-        TaskEventSnapshot::Headless(snapshot, rows) => (snapshot, false, Some(rows)),
+    let (snapshot, needs_terminal_payload, snapshot_rows, record_version) = match snapshot {
+        TaskEventSnapshot::Native(snapshot) => (snapshot, false, None, None),
+        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true, None, None),
+        TaskEventSnapshot::Headless { snapshot, rows, record_version } => {
+            (snapshot, true, Some(rows), Some(record_version))
+        }
     };
     let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
@@ -2187,6 +2194,14 @@ async fn read_task_event_page(
                     ));
                 }
             };
+        if record_version.is_some_and(|version| {
+            full_owned.0.get("version").and_then(Value::as_u64) != Some(version)
+        }) {
+            return Some(v4_problem_with_code(
+                method, StatusCode::CONFLICT, "task_replay_changed",
+                "The terminal task changed during replay.", path, request_id,
+            ));
+        }
         let Ok(full_snap) =
             DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
         else {

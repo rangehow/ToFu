@@ -934,6 +934,7 @@ same request returns the existing task and sets `Idempotency-Replay: true`.
 A changed request with the same key returns 409. Terminal results and ordered events
 remain available after restart. Each replay page for a scoped standalone Headless
 task reads the task status, event bounds and events in one storage snapshot.
+Any full terminal payload is read from the task version recorded in that snapshot.
 Pending client interactions require their live execution process on both authorities.
 
 | `trajectory` value | `trajectory` field shape                     |

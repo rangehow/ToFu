@@ -882,8 +882,6 @@ fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) 
     if headless && !tofu_contracts::headless_client_sqlite::owns_standalone_task(&value, &key, user_id as u64) {
         return Ok(Value::Null);
     }
-    let include_terminal_payload = include_terminal_payload && (!headless
-        || matches!(map_get(stored, "status").as_str(), Some("done" | "aborted" | "error")));
     let fields: &[&str] =
         if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
     let Value::Object(value) = hydrated_task_result_value(value, Some(fields))? else {
@@ -950,7 +948,7 @@ pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payloa
         return protocol("Invalid headless task replay page");
     }
     let key = &request.key;
-    let selection = json!({"key":key,"user_id":request.user_id,"include_terminal_payload":true});
+    let selection = json!({"key":key,"user_id":request.user_id});
     let record = replay_task_result(session, selection.as_object().unwrap(), true)?;
     if record.is_null() {
         return Ok(record);

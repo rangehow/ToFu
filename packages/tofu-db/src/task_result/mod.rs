@@ -1412,14 +1412,9 @@ pub(crate) fn headless_replay_page(
     let Some(record) = replay_get(database, transaction, &request.key, request.user_id, false, false)? else {
         return Ok(None);
     };
-    let mut record: Value = serde_json::from_slice(&record).map_err(|_| invalid_data("task replay record is malformed"))?;
+    let record: Value = serde_json::from_slice(&record).map_err(|_| invalid_data("task replay record is malformed"))?;
     if !owns_standalone_task(&record, &request.key, request.user_id) {
         return Ok(None);
-    }
-    if matches!(record["status"].as_str(), Some("done" | "error" | "aborted")) {
-        let terminal = replay_get(database, transaction, &request.key, request.user_id, true, false)?
-            .ok_or_else(|| invalid_data("task replay terminal record is missing"))?;
-        record = serde_json::from_slice(&terminal).map_err(|_| invalid_data("task replay terminal record is malformed"))?;
     }
     let bounds = crate::indexed_stream::bounds(database, transaction, &request.key, false, None)?;
     let bounds: Value = serde_json::from_slice(&bounds).map_err(|_| invalid_data("task replay bounds are malformed"))?;

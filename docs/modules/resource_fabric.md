@@ -592,19 +592,23 @@ resource supplies its own grants after a migration.
 
 A command can declare toolchains in `runtimes`, such as `["git", "cargo"]`.
 Home verifies the selected node's reported toolchains while holding the
-workspace lease and before reserving a command. A command sent by workspace
-name can also require named TCP services in the same call.
+workspace lease and before reserving a command.
 
-`run_command.services` accepts approved public HTTP(S) URLs on a Linux Home
-and on paired Linux workspaces. For example, map `DOWNLOAD_URL` to
-`https://example.com/archive.tar.gz` and run `curl --fail "$DOWNLOAD_URL"`.
-ToFu provides a temporary local GET URL for the approved origin. One
-listener serves all bindings to that origin for the life of the command.
-TCP service addresses continue to provide a local `host:port`.
+`run_command.services` accepts `tofu://service/<id>` and approved public
+HTTP(S) URLs on a Linux Home and on paired Linux workspaces. Home selects the
+protocol from the approvals that cover the command's node. For example, map
+`DOWNLOAD_URL` to `tofu://service/builds` and run
+`curl --fail "$DOWNLOAD_URL"`. Named HTTP maps to one exact approved GET
+endpoint through a temporary URL with a random path, TCP maps to a local
+`host:port`, and a public URL maps to a local
+GET URL for its approved origin. Multiple variables for the same endpoint
+or public origin share a listener. If both HTTP and TCP are approved for the
+same ID and command audience, distinct service IDs are required.
 
 Home checks that the command's consumer has an eligible authorized web
 route before starting the command. A workspace uses the paired-node
-audience and requires version 2 of `workspace_exec_services`. If it runs
+audience. Named HTTP requires version 3 of `workspace_exec_services`,
+public URLs require version 2, and TCP requires version 1. If it runs
 on the serving node, an explicit binding can use that node under the same
 paired-node grant. Every actual read resolves the current export and checks
 authorization again. The listener and local sockets close on command exit
@@ -613,8 +617,11 @@ same command arguments, including their logical addresses and toolchains.
 
 **Alternatives considered.** Starting a separate forward process for each
 command would leave scripts responsible for picking a pairing and managing
-its lifetime. Per-origin listeners reuse the same approved web reader as the
-CLI. The binding applies to the declaring command and its local clients.
+its lifetime. Asking the model to choose the transport would duplicate facts
+already present in the owner grants. Home resolves the transport once for
+each admitted command. The stable service ID follows endpoint moves and
+each new read checks the current grant. The binding applies to the
+declaring command and its local clients.
 
 The node opens the registered directory without following symlinks and runs
 the command under its existing project command guard and process supervisor.

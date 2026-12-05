@@ -155,7 +155,9 @@ mod tests {
         use std::{io::Write, net::TcpStream, os::unix::net::UnixListener, thread};
         use tofu_resource_fabric::network::{
             public_page::PublicPageHead,
-            relay_socket::{socket_address, COMMAND_WEB_CHECK_FRAME, PUBLIC_STREAM_FRAME},
+            relay_socket::{
+                socket_address, CommandNetworkPorts, COMMAND_NETWORK_FRAME, PUBLIC_STREAM_FRAME,
+            },
         };
         let directory = super::super::tests::temp_workspace("home-command-web");
         let home = HomeResourceEndpoint {
@@ -179,37 +181,43 @@ mod tests {
         let relay = thread::spawn(move || {
             for accept in [false, true] {
                 let (mut stream, frame) = read_frame();
-                assert_eq!(frame[0], COMMAND_WEB_CHECK_FRAME);
+                assert_eq!(frame[0], COMMAND_NETWORK_FRAME);
                 assert_eq!(
                     serde_json::from_slice::<Value>(&frame[1..]).unwrap(),
-                    json!(["https://docs.example/data", "https://docs.example/index"])
+                    json!({"ids":["builds"],"pages":["https://docs.example/data", "https://docs.example/index"]})
                 );
                 if accept {
-                    stream.write_all(&[0]).unwrap();
+                    let reply = CommandNetworkPorts {
+                        http: [tofu_resource_fabric::ServiceId::parse("builds").unwrap()].into(),
+                        tcp: Default::default(),
+                    };
+                    stream.write_all(&reply.encode().unwrap()).unwrap();
                 } else {
                     stream.write_all(b"\x01No approved route.").unwrap();
                 }
             }
-            let (mut stream, frame) = read_frame();
-            assert_eq!(frame[0], PUBLIC_STREAM_FRAME);
-            assert_eq!(&frame[1..], b"https://docs.example/data");
-            let mut response = PublicPageHead {
-                status: 200,
-                content_type: "text/plain".into(),
-                location: None,
-                content_length: Some(4),
-            }
-            .encode()
-            .unwrap();
-            response.extend_from_slice(b"data");
-            stream.write_all(&[1]).unwrap();
-            stream
-                .write_all(&(response.len() as u32).to_be_bytes())
+            for target in ["https://docs.example/data", "tofu://service/builds"] {
+                let (mut stream, frame) = read_frame();
+                assert_eq!(frame[0], PUBLIC_STREAM_FRAME);
+                assert_eq!(&frame[1..], target.as_bytes());
+                let mut response = PublicPageHead {
+                    status: 200,
+                    content_type: "text/plain".into(),
+                    location: None,
+                    content_length: Some(4),
+                }
+                .encode()
                 .unwrap();
-            stream.write_all(&response).unwrap();
-            stream.write_all(&0u32.to_be_bytes()).unwrap();
+                response.extend_from_slice(b"data");
+                stream.write_all(&[1]).unwrap();
+                stream
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&response).unwrap();
+                stream.write_all(&0u32.to_be_bytes()).unwrap();
+            }
         });
-        let services = json!({"DOWNLOAD_URL":"https://docs.example/data", "INDEX":"https://docs.example/index"});
+        let services = json!({"DOWNLOAD_URL":"https://docs.example/data", "INDEX":"https://docs.example/index", "BUILDS_URL":"tofu://service/builds"});
         let mut env = BTreeMap::new();
         let cancel = CancelToken::new();
         let timeout = Duration::from_secs(5);
@@ -223,16 +231,27 @@ mod tests {
             .strip_suffix("/data")
             .unwrap();
         assert_eq!(env["INDEX"], format!("http://{endpoint}/index"));
-        let mut client = TcpStream::connect(endpoint).unwrap();
-        client.set_read_timeout(Some(timeout)).unwrap();
-        write!(client, "GET /data HTTP/1.1\r\nHost: {endpoint}\r\n\r\n").unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).unwrap();
-        assert!(response.ends_with("4\r\ndata\r\n0\r\n\r\n"));
+        let (builds, token) = env["BUILDS_URL"]
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert_eq!(token.len(), 32);
+        let build_path = format!("/{token}");
+        assert_ne!(endpoint, builds);
+        for (authority, path) in [(endpoint, "/data"), (builds, build_path.as_str())] {
+            let mut client = TcpStream::connect(authority).unwrap();
+            client.set_read_timeout(Some(timeout)).unwrap();
+            write!(client, "GET {path} HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.ends_with("4\r\ndata\r\n0\r\n\r\n"));
+        }
         let pending = TcpStream::connect(endpoint).unwrap();
         pending.set_read_timeout(Some(timeout)).unwrap();
         drop(lease);
         assert!(TcpStream::connect(endpoint).is_err());
+        assert!(TcpStream::connect(builds).is_err());
         match (&pending).read(&mut [0]) {
             Ok(0) => {}
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}

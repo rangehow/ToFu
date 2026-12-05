@@ -297,4 +297,41 @@ mod tests {
             assert!(serde_json::from_value::<CommandServices>(json!({"URL":url})).is_err());
         }
     }
+
+    #[test]
+    fn named_protocol_is_decided_by_approval_for_the_consumer() {
+        use crate::changes::{share_http_service, share_tcp_service};
+        use crate::network::tcp_service::Audience;
+
+        let id = ServiceId::parse("builds").unwrap();
+        let home = NodeId::parse("home").unwrap();
+        let peer = NodeId::parse("peer").unwrap();
+        let provider = NodeId::parse("provider").unwrap();
+        let http = HttpService::parse(&id, "http://localhost:3000/exports").unwrap();
+        let tcp = TcpService::parse(&id, "tcp://localhost:5432").unwrap();
+        let config =
+            share_http_service(Default::default(), &http, &home, [provider.clone()], true).unwrap();
+        let config =
+            share_tcp_service(config, &tcp, &home, [provider], Audience::HomeCommands).unwrap();
+        let exports = crate::registered::config_list(&config, "network_exports").unwrap();
+        let input = json!({"EXPORT_URL":"tofu://service/builds", "ALIAS":"tofu://service/builds"});
+        let mut services = CommandServices::from_tool(Some(&input)).unwrap();
+        let ids = services.service_ids();
+        assert!(
+            CommandServices::approved_http(&ids, &exports, &home, &home, 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("both HTTP and TCP approval")
+        );
+        let resolved = CommandServices::approved_http(&ids, &exports, &home, &peer, 1.0).unwrap();
+        assert_eq!(resolved, ids);
+        services.resolve_http(&resolved).unwrap();
+        assert!(services.service_ids().is_empty());
+        assert_eq!(serde_json::to_value(&services).unwrap(), input);
+        assert_eq!(serde_json::to_value(services.addresses()).unwrap(), input);
+        assert!(services.validate_request().is_err());
+        let decoded: CommandServices = serde_json::from_value(input).unwrap();
+        assert_eq!(decoded.named_http().count(), 2);
+        assert!(decoded.validate().is_ok());
+    }
 }

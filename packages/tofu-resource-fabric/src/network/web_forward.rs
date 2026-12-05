@@ -39,21 +39,6 @@ impl WebTarget {
         }
     }
 
-    fn path(&self) -> &str {
-        match self {
-            Self::Public(page) => page.path(),
-            Self::Named(_) => "/",
-        }
-    }
-
-    fn request(&self, path: &str) -> Result<Self, u16> {
-        match self {
-            Self::Public(page) => page.on_same_origin(path).map(Self::Public).ok_or(400),
-            Self::Named(id) if path == "/" => Ok(Self::Named(id.clone())),
-            Self::Named(_) => Err(404),
-        }
-    }
-
     fn public_page(&self) -> Option<&PublicPage> {
         match self {
             Self::Public(page) => Some(page),
@@ -62,11 +47,40 @@ impl WebTarget {
     }
 }
 
+struct PinnedWeb {
+    target: WebTarget,
+    named_path: String,
+}
+
+impl PinnedWeb {
+    fn request(&self, path: &str) -> Result<WebTarget, u16> {
+        match &self.target {
+            WebTarget::Public(page) => page.on_same_origin(path).map(WebTarget::Public).ok_or(400),
+            WebTarget::Named(id) if path == self.named_path => Ok(WebTarget::Named(id.clone())),
+            WebTarget::Named(_) => Err(404),
+        }
+    }
+}
+
+fn named_path() -> io::Result<String> {
+    use std::fmt::Write as _;
+    // A 128-bit URL capability keeps private named endpoints from being
+    // available to local clients that only discover the loopback port.
+    let mut token = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let mut path = String::from("/");
+    for byte in token {
+        write!(path, "{byte:02x}").expect("write to a String");
+    }
+    Ok(path)
+}
+
 type Connections = Arc<Mutex<Option<HashMap<usize, Arc<TcpStream>>>>>;
 
 /// A listener and its client sockets, scoped to the running command.
 pub struct WebForward {
     authority: String,
+    scope: Arc<PinnedWeb>,
     listener: TcpListener,
     accept: Option<JoinHandle<io::Result<()>>>,
     connections: Connections,
@@ -74,6 +88,12 @@ pub struct WebForward {
 
 impl WebForward {
     pub fn bind(target: WebTarget, port: u16, reader: PageReader) -> io::Result<Self> {
+        let named_path = if matches!(target, WebTarget::Named(_)) {
+            named_path()?
+        } else {
+            String::new()
+        };
+        let scope = Arc::new(PinnedWeb { target, named_path });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let authority = listener.local_addr()?.to_string();
         let connections = Arc::new(Mutex::new(Some(HashMap::new())));
@@ -81,14 +101,16 @@ impl WebForward {
             let listener = listener.try_clone()?;
             let authority = authority.clone();
             let connections = connections.clone();
+            let scope = scope.clone();
             thread::Builder::new()
                 .name("tofu-web-accept".into())
                 .spawn(move || {
-                    accept_connections(listener, target, &authority, reader, connections)
+                    accept_connections(listener, scope, &authority, reader, connections)
                 })?
         };
         Ok(Self {
             authority,
+            scope,
             listener,
             accept: Some(accept),
             connections,
@@ -96,7 +118,11 @@ impl WebForward {
     }
 
     pub fn url(&self, target: &WebTarget) -> String {
-        format!("http://{}{}", self.authority, target.path())
+        let path = match target {
+            WebTarget::Named(_) => self.scope.named_path.as_str(),
+            WebTarget::Public(page) => page.path(),
+        };
+        format!("http://{}{path}", self.authority)
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -161,12 +187,11 @@ pub fn bind_command_web(
 
 fn accept_connections(
     listener: TcpListener,
-    pinned: WebTarget,
+    pinned: Arc<PinnedWeb>,
     authority: &str,
     reader: PageReader,
     connections: Connections,
 ) -> io::Result<()> {
-    let pinned = Arc::new(pinned);
     let authority: Arc<str> = Arc::from(authority);
     for socket in listener.incoming() {
         let socket = Arc::new(socket?);
@@ -209,7 +234,7 @@ impl Drop for Connection {
 
 fn serve(
     mut socket: &TcpStream,
-    pinned: &WebTarget,
+    pinned: &PinnedWeb,
     authority: &str,
     reader: &PageReader,
     registration: &Connection,
@@ -252,7 +277,7 @@ impl Read for RequestHead<'_> {
     }
 }
 
-fn request_page(input: impl Read, pinned: &WebTarget, authority: &str) -> Result<WebTarget, u16> {
+fn request_page(input: impl Read, pinned: &PinnedWeb, authority: &str) -> Result<WebTarget, u16> {
     const BAD_REQUEST: u16 = 400;
     let mut input = BufReader::new(input.take(MAX_HEADER_LINE as u64));
     let mut scratch = String::new();
@@ -378,9 +403,12 @@ mod tests {
     #[test]
     fn the_listener_only_accepts_an_origin_form_get_on_its_loopback_address() {
         let authority = "127.0.0.1:4444";
-        let page = WebTarget::Public(
-            PublicPage::parse("https://docs.example:8443/chapter/intro").unwrap(),
-        );
+        let page = PinnedWeb {
+            target: WebTarget::Public(
+                PublicPage::parse("https://docs.example:8443/chapter/intro").unwrap(),
+            ),
+            named_path: String::new(),
+        };
         let parse = |line: &str, headers: &str| {
             let request = format!("{line} HTTP/1.1\r\n{headers}\r\n\r\n");
             request_page(request.as_bytes(), &page, authority)
@@ -434,13 +462,24 @@ mod tests {
 
     #[test]
     fn a_named_binding_only_reads_the_exact_registered_endpoint() {
-        let service = WebTarget::Named(ServiceId::parse("builds").unwrap());
+        let service = PinnedWeb {
+            target: WebTarget::Named(ServiceId::parse("builds").unwrap()),
+            named_path: "/authorized".into(),
+        };
         let parse = |path| {
             let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n");
             request_page(request.as_bytes(), &service, "127.0.0.1:4000")
         };
-        assert_eq!(parse("/").unwrap().address(), "tofu://service/builds");
-        for path in ["/other", "/?x=1", "https://elsewhere.example/"] {
+        assert_eq!(
+            parse("/authorized").unwrap().address(),
+            "tofu://service/builds"
+        );
+        for path in [
+            "/",
+            "/authorized/other",
+            "/authorized?x=1",
+            "https://elsewhere.example/",
+        ] {
             assert_eq!(parse(path).unwrap_err(), 404);
         }
     }

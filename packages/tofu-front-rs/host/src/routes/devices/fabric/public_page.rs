@@ -354,7 +354,7 @@ impl NativeRoutes {
     ) -> std::io::Result<()> {
         let failed = BTreeSet::new();
         for id in ids {
-            if self.select_http_service(owner, "", source, &id, true, &failed).await
+            if self.select_http_service(owner, "", source, &id, source.is_some(), &failed).await
                 .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
                 .is_none()
             {

@@ -620,6 +620,18 @@ fn tofudb_coordinator_late_human_guidance() {
 enum GuidanceFixture {
     Ordinary,
     Coordinator { sqlite: bool },
+    ReboundCoordinator { sqlite: bool },
+}
+
+#[test]
+fn sqlite_coordinator_rebound_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::ReboundCoordinator { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_rebound_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::ReboundCoordinator { sqlite: false });
 }
 
 fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
@@ -630,8 +642,10 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive};
 
     let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
-    let coordinator = matches!(fixture, GuidanceFixture::Coordinator { .. });
-    let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true });
+    let coordinator = !matches!(fixture, GuidanceFixture::Ordinary);
+    let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
+        | GuidanceFixture::ReboundCoordinator { sqlite: true });
+    let rebound = matches!(fixture, GuidanceFixture::ReboundCoordinator { .. });
     let sql = sqlite.then(|| Sidecar::start(&root));
     let standalone = (coordinator && !sqlite).then(|| start_native_authority(&root, false));
     let native = (!coordinator).then(|| {
@@ -670,20 +684,23 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         .unwrap();
     let mock = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = mock.local_addr().unwrap();
-    if coordinator {
+    let bind_coordinator = |version, command: &str| {
         let project = project.to_str().unwrap();
         let binding = json!({
             "namespace":"project.coordination.binding.v1",
             "key":format!("1:{}", tofu_project::dispatch_repo_ext::seg_key(project)),
-            "user_id":1,"expected_version":0,"value":{
+            "user_id":1,"expected_version":version,"value":{
                 "user_id":1,"projectPath":project,"conversationId":conversation,
             },
         });
         if let Some(sql) = &sql {
-            sql.seed("record.put", binding, "coordinator-guidance-binding");
+            sql.seed("record.put", binding, command);
         } else {
-            client.command("record.put", binding.as_object(), Some("coordinator-guidance-binding"), None).unwrap();
+            client.command("record.put", binding.as_object(), Some(command), None).unwrap();
         }
+    };
+    if coordinator {
+        bind_coordinator(0, "coordinator-guidance-binding");
         let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
         catalog["document"]["models"][0]["context_window"] = json!(32768);
         catalog["document"]["offerings"][0]["context_window"] = json!(32768);
@@ -855,6 +872,20 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         mismatched["resumeAnchor"] = json!({"guidanceId":"different-question"});
         let mismatched_response = request_with_body(server.address, "POST", &route, None, &mismatched.to_string());
         request["resumeAnchor"] = offer["anchor"].clone();
+        if coordinator {
+            let mut forged = request.clone();
+            let source = read_attempt(&client, 1, attempt_id, true).unwrap();
+            forged["config"]["_coordinatorReportScope"] = source["config"]["_coordinatorReportScope"].clone();
+            post(&server, &route, &forged, 403);
+        }
+        if rebound {
+            bind_coordinator(1, "replace-coordinator-guidance-binding");
+            let refusal = post(&server, &route, &request, 409);
+            assert_eq!(refusal["code"], "database_conflict");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
+            assert!(received.try_recv().is_err());
+            return;
+        }
         let accepted = post(&server, &route, &request, 200);
         assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");
         assert!(mismatched_response.starts_with("HTTP/1.1 409 "), "{mismatched_response}");

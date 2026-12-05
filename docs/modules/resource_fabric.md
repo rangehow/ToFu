@@ -318,6 +318,47 @@ chosen scope describes public reads and keeps the destination explicit.
 Selecting a node in chat for every read would also duplicate the existing
 routing authority.
 
+### Named TCP services
+
+**Problem.** Databases, SSH endpoints, and other application protocols need
+both directions of a connection, including cases where the service sends
+the first bytes. Locally addressed services can live on different nodes.
+
+**Decision.** Declare the exact destination on its serving node with
+`tofu node config share-tcp <id> tcp://host:port`. In ordinary chat, ask ToFu
+to share the service by ID. `resource_query` with `service_offers` discovers
+registered HTTP and TCP offers. Review shows the exact endpoint and
+bidirectional access for this personal Home's current and future paired
+nodes. Confirmation uses this Home's live provider connection, egress
+ceiling, and fresh evidence from TCP connection probes of the declared port.
+If the selected provider cannot open the connection, Home can choose
+another authorized provider before it releases any consumer stream IDs.
+
+On a paired POSIX node, run `tofu node forward tofu://service/<id>` and
+point the application's normal client at the printed loopback address.
+`--port` selects a specific local port. `--home` selects a pairing when
+the node connects to several Homes. The foreground process opens an
+independent authorized connection per local socket. The provider dials its
+declared host and port through its native TCP route. Application bytes use
+the existing paired transport in both directions. Each of the four
+single-use stream IDs is bound to its node's current Home credential. This
+preserves the stream protocol, including a peer writing after the other
+direction has closed.
+
+Reapproving a destination under the same service ID preserves the caller's
+address and closes connections on superseded grants. Home revocation,
+pairing detachment, grant expiry, and removal of the provider's egress
+ceiling close active tunnels. A local
+`unshare-tcp <id> tcp://host:port` blocks new connections to that offer.
+The provider checks the offer on every dial. A new local connection resolves
+the current placement again. The listener binds to loopback and accepts
+local programs that connect to the chosen port.
+
+**Alternatives considered.** A destination supplied by the application
+would require a proxy authorization policy broader than the reviewed
+service. A new transport would duplicate the existing credential-bound
+paired byte plane.
+
 ## Unified Resource Graph & 5D joint scheduling
 
 Contract: `contracts/resource_graph_v1.schema.json` (`tofu.resource-graph/v1`).

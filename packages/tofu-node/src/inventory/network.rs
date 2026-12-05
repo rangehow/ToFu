@@ -8,7 +8,7 @@
 use crate::http::{self, HttpError};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
-use tofu_resource_fabric::{network::{http_service::HttpService, public_page::PublicWebShare}, ServiceId};
+use tofu_resource_fabric::{network::{http_service::HttpService, public_page::PublicWebShare, tcp_service::{self, TcpService}}, ServiceId};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_OBSERVATION_TTL_S: f64 = 300.0;
@@ -102,6 +102,22 @@ pub fn collect_observations(
         }
         out.push(Value::Object(obs));
     }
+    #[cfg(unix)]
+    for service in tcp_services(cfg) {
+        let started = Instant::now();
+        let (host, port) = service.connect_address();
+        let result = crate::commands::egress::wire::dial(host, port, PROBE_TIMEOUT);
+        let mut observation = json!({
+            "source_node_id": agent_id, "target": service.target(), "access_kind": "native",
+            "protocol": tcp_service::PROTOCOL, "state": if result.is_ok() { "reachable" } else { "unavailable" },
+            "evidence_source": "probe", "observed_at": now, "ttl_seconds": DEFAULT_OBSERVATION_TTL_S,
+            "revision": revision,
+        });
+        if result.is_ok() {
+            observation["latency_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        out.push(observation);
+    }
     out
 }
 
@@ -132,6 +148,17 @@ pub(crate) fn http_services(cfg: &crate::config::Config) -> Vec<HttpService> {
         })
         .filter(|service| targets.insert(service.target().to_owned()))
         .collect()
+}
+
+#[cfg(unix)]
+pub(crate) fn tcp_services(cfg: &crate::config::Config) -> Vec<TcpService> {
+    let mut targets = std::collections::BTreeSet::new();
+    exported_service_items(cfg).filter_map(|item| {
+        let service = TcpService::from_target(item["target"].as_str()?)?;
+        (item["service_id"] == service.id().as_str()
+            && item["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+            && item["protocol"] == tcp_service::PROTOCOL).then_some(service)
+    }).filter(|service| targets.insert(service.target().to_owned())).collect()
 }
 
 fn exported_service_items(cfg: &crate::config::Config) -> impl Iterator<Item = &Value> {

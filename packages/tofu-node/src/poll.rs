@@ -355,7 +355,16 @@ impl Executor {
         if commands::is_streamed(&cmd_type) {
             return self.start_streamed(cmd_id, cmd_type, params);
         }
-        let mut result = if cmd_type == tofu_resource_fabric::network::public_page::STREAM_COMMAND {
+        let mut result = if cmd_type == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
+            #[cfg(unix)]
+            let result = crate::tcp_forward::open_provider(workspace_link.1, workspace_link.2, &params);
+            #[cfg(not(unix))]
+            let result: Result<(), String> = Err("TCP forwarding requires a POSIX node.".into());
+            match result {
+                Ok(()) => json!({"connected": true}),
+                Err(error) => json!({"error": error}),
+            }
+        } else if cmd_type == tofu_resource_fabric::network::public_page::STREAM_COMMAND {
             let (_, base, credential) = workspace_link;
             match commands::egress::stream_public_page(&cmd_id, base, credential, &params) {
                 Ok(()) => json!({"complete": true}),

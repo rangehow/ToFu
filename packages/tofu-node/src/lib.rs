@@ -11,6 +11,8 @@ pub mod contract;
 pub mod host_identity;
 pub mod http;
 mod peer_page;
+#[cfg(unix)]
+mod tcp_forward;
 pub mod inventory;
 pub mod journal;
 pub mod links;

@@ -718,6 +718,21 @@ impl Host {
                 .await
                 .map(|()| Value::Null)
                 .map_err(CallError::Error),
+            "disconnect_saved_server" => {
+                let owner = owner_param(params)?;
+                if owner.is_none() || owner != self.bound_owner {
+                    return Err(CallError::Invalid(
+                        "Saved MCP disconnection requires the host's bound owner".into(),
+                    ));
+                }
+                let name = str_param(params, "name")?;
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
+                let confirmed = match bridge {
+                    Some(bridge) => bridge.disconnect_saved_server(name).await,
+                    None => true,
+                };
+                Ok(json!({"disconnected":confirmed}))
+            }
             "disconnect_server" => self
                 .bridge(self.owner(params)?)
                 .disconnect_one(

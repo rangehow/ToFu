@@ -39664,6 +39664,22 @@ paths:
                 required: [operation, service_id]
                 additionalProperties: false
                 properties:
+                  operation: {const: share_named_service}
+                  service_id:
+                    type: string
+                    description: Advertised service ID or its tofu://service address.
+                  endpoint:
+                    type: string
+                    format: uri
+                    description: Exact advertised endpoint if several destinations use the same ID.
+                  paired_nodes:
+                    type: boolean
+                    default: false
+                    description: Include paired nodes in addition to Home.
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
                   operation: {const: revoke_http_service}
                   service_id: {type: string}
               - type: object

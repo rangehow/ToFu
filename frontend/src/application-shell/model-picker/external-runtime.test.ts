@@ -40,6 +40,14 @@ describe('external runtime model picker projection', () => {
     expect(rows[0].routing_v2).toBeFalsy();
   });
 
+  it('keeps the server execution refusal on bound external models', () => {
+    const rows = projectExternalRuntimeCatalog([
+      { ...antigravityEntry, availability: 'no_route' },
+    ]);
+    expect(rows).toHaveLength(2);
+    expect(rows.every(row => row.availability === 'no_route')).toBe(true);
+  });
+
   it('distinguishes external runtime models from API models sharing an ID', () => {
     const cliRow = projectExternalRuntimeCatalog([antigravityEntry])[0];
     const apiRow: PickerModel = {

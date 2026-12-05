@@ -30,4 +30,4 @@ script_root="$(cd -- "$(dirname -- "$script_path")" && pwd -P)"
 project="${TOFU_PROJECT_ROOT:-$script_root}"
 project="$(cd -- "$project" && pwd -P)"
 source "$script_root/scripts/native-lifecycle-cli.sh"
-exec_native_lifecycle "$project" restart --source legacy-restart_15000.sh --wait 40
+exec_native_lifecycle "$project" restart --ensure --require-approval --source legacy-restart_15000.sh --wait 40

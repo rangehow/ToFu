@@ -49,11 +49,13 @@ fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
     let temp = TempDir::new("native lifecycle");
     let project = temp.path().canonicalize().unwrap();
     fs::create_dir(project.join("scripts")).unwrap();
+    fs::create_dir(project.join("deploy")).unwrap();
     fs::create_dir(project.join("bin")).unwrap();
     fs::create_dir(project.join("data")).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for file in [
         "scripts/native-lifecycle-cli.sh",
+        "deploy/tofu_guard.sh",
         "restart_15000.sh",
         "stop.sh",
     ] {
@@ -82,7 +84,7 @@ fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
         std::os::unix::fs::symlink(binary, project.join("bin").join(utility)).unwrap();
     }
 
-    for file in ["restart_15000.sh", "stop.sh"] {
+    for file in ["restart_15000.sh", "stop.sh", "deploy/tofu_guard.sh"] {
         assert!(run(file, &["--help"]).status.success());
         assert_eq!(run(file, &["--unrecognized"]).status.code(), Some(2));
         let missing = run(file, &[]);
@@ -100,20 +102,136 @@ fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
             "restart_15000.sh",
             "restart",
             &[][..],
-            "legacy-restart_15000.sh\n--wait\n40\n",
+            "--ensure\n--require-approval\n--source\nlegacy-restart_15000.sh\n--wait\n40\n",
         ),
-        ("stop.sh", "stop", &["-y"][..], "legacy-stop.sh\n-y\n"),
+        (
+            "stop.sh",
+            "stop",
+            &["-y"][..],
+            "--ensure\n--require-approval\n--source\nlegacy-stop.sh\n-y\n",
+        ),
+        (
+            "deploy/tofu_guard.sh",
+            "ensure",
+            &["--once"][..],
+            "--source\nlegacy-tofu_guard.sh\n",
+        ),
+        (
+            "deploy/tofu_guard.sh",
+            "install-recovery",
+            &["--uninstall"][..],
+            "--source\nlegacy-tofu_guard.sh\n--remove-legacy\n",
+        ),
     ] {
         let result = run(file, args);
         assert_eq!(result.status.code(), Some(19), "{result:?}");
         assert_eq!(
             String::from_utf8(result.stdout).unwrap(),
             format!(
-                "ctl\n{action}\n--project\n{}\n--ensure\n--require-approval\n--check-inherited-env\n--source\n{tail}",
+                "ctl\n{action}\n--project\n{}\n--check-inherited-env\n{tail}",
                 project.display()
             )
         );
     }
+}
+
+#[test]
+fn legacy_recovery_removal_preserves_other_cron_entries_and_read_failures() {
+    let temp = TempDir::new("legacy recovery");
+    let project = temp.path();
+    let crontab = project.join("crontab");
+    fs::write(
+        &crontab,
+        r#"#!/bin/bash
+case "$1:$FIXTURE_MODE" in
+  -l:ok) /bin/cat "$FIXTURE_CURRENT" ;;
+  -l:empty) echo 'no crontab for fixture' >&2; exit 1 ;;
+  -l:error) echo 'cannot read the crontab' >&2; exit 1 ;;
+  -:*) /bin/cat > "$FIXTURE_WRITTEN" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&crontab, fs::Permissions::from_mode(0o755)).unwrap();
+    let current = project.join("current");
+    let written = project.join("written");
+    let other = "@reboot /usr/local/bin/backup\n\n@reboot tofu ctl ensure # tofu_manager\n";
+    fs::write(
+        &current,
+        format!("{other}* * * * * tofu_guard.sh --ensure # tofu_guard\n"),
+    )
+    .unwrap();
+    let run = |mode: &str| {
+        Command::new(tofu_bin())
+            .args([
+                "ctl",
+                "install-recovery",
+                "--remove-legacy",
+                "--json",
+                "--project",
+            ])
+            .arg(project)
+            .env_clear()
+            .env("PATH", project)
+            .env("FIXTURE_MODE", mode)
+            .env("FIXTURE_CURRENT", &current)
+            .env("FIXTURE_WRITTEN", &written)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("error").status.code(), Some(1));
+    let empty = run("empty");
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(!written.exists());
+
+    let removed = run("ok");
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(fs::read_to_string(&written).unwrap(), other);
+    fs::rename(&written, &current).unwrap();
+    let retried = run("ok");
+    assert!(retried.status.success(), "{retried:?}");
+    assert!(!written.exists());
+}
+
+#[test]
+fn retired_cutover_only_reads_existing_status() {
+    let temp = TempDir::new("retired cutover");
+    let project = temp.path();
+    let script = project.join("cutover_tofudb.sh");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cutover_tofudb.sh");
+    fs::copy(source, &script).unwrap();
+    let data = project.join("data");
+    let logs = project.join("logs");
+    let run = |flag: &str| {
+        Command::new("bash")
+            .arg(&script)
+            .arg(flag)
+            .current_dir(project)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run("--help").status.success());
+    assert!(!data.exists());
+    assert!(!logs.exists());
+    let missing = run("--status");
+    assert!(missing.status.success());
+    assert_eq!(missing.stdout, b"no cutover status yet\n");
+    assert!(!data.exists());
+
+    fs::create_dir(&data).unwrap();
+    let receipt = data.join(".cutover_tofudb_status");
+    let session = b"phase=verify\nstate=completed\n";
+    fs::write(&receipt, session).unwrap();
+    for flag in ["--launch", "--run"] {
+        let result = run(flag);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("native importer"));
+    }
+    assert_eq!(run("--status").stdout, session);
+    assert_eq!(fs::read(receipt).unwrap(), session);
+    assert!(!logs.exists());
 }
 
 #[test]

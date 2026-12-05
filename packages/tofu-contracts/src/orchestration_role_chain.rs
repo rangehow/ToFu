@@ -156,14 +156,19 @@ impl Cursor {
     }
 }
 
-/// Validate the ordered terminal journal before either authority writes it.
-/// A branch pick must be the first authored edge of the effect-free path.
+pub struct CompletedControl<'a> {
+    pub events: &'a [Value],
+    pub status: &'static str,
+    pub error: Option<&'static str>,
+}
+
+/// Verify a terminal control journal and derive the stored outcome.
 pub fn completed_control_events<'a>(
     definition: &Map<String, Value>,
     input: &str,
     final_text: &str,
     events: &'a Value,
-) -> Option<&'a [Value]> {
+) -> Option<CompletedControl<'a>> {
     let events = events.as_array()?.as_slice();
     let [journal_start, journal_ready, start, middle @ .., finish] = events else {
         return None;
@@ -175,8 +180,10 @@ pub fn completed_control_events<'a>(
     {
         return None;
     }
+    let success = (finish["lifecycle_status"] == "done" && finish["ok"] == true)
+        .then_some(CompletedControl { events, status: "done", error: None });
     let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
-        return middle.is_empty().then_some(events);
+        return middle.is_empty().then_some(()).and(success);
     };
     let has_subflow = nodes.iter().any(|node| node["type"] == "subflow");
     let expanded;
@@ -193,6 +200,17 @@ pub fn completed_control_events<'a>(
     if nodes.iter().any(|node| node["type"] == "subflow") {
         return None;
     }
+    if middle.first().is_some_and(|event| event["type"] == "loop_start") {
+        use crate::orchestration_passive_loop::{plan, MAX_ITERATIONS_REASON};
+        if has_subflow || start.get("name") != definition.get("name") {
+            return None;
+        }
+        let proof = plan(definition)?;
+        return proof.verify_completion(input, final_text, start, middle, finish)
+            .then_some(CompletedControl {
+                events, status: "error", error: Some(MAX_ITERATIONS_REASON),
+            });
+    }
     if nodes.iter().any(|node| node["kind"] == "parallel") {
         if has_subflow {
             return None;
@@ -206,10 +224,11 @@ pub fn completed_control_events<'a>(
             && start.get("name") == definition.get("name")
             && finish["agents_run"] == 0
             && plan.matches_final(input, final_text))
-            .then_some(events);
+            .then_some(())
+            .and(success);
     }
-    if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
-        return Some(events);
+    if middle.is_empty() && !nodes.iter().any(|node| matches!(node["kind"].as_str(), Some("branch" | "loop"))) {
+        return success;
     }
     let cursor = selected_roles(definition, true, false)?;
     if !cursor.node_ids.is_empty()
@@ -219,7 +238,7 @@ pub fn completed_control_events<'a>(
     {
         return None;
     }
-    Some(events)
+    success
 }
 
 /// Verify the role order from the saved edges at the storage boundary.

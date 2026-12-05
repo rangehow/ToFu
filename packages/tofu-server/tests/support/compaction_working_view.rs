@@ -12,6 +12,7 @@ enum ModelQuote {
     TrustedAutomatic,
     Free,
     Paid,
+    PaidBeyondWindow { scheduled: bool },
     ToolSchemasFillWindow { scheduled: bool },
 }
 
@@ -43,6 +44,20 @@ fn native_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
 #[test]
 fn sqlite_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
     exercise_compaction_view(true, ModelQuote::Paid, false);
+}
+
+#[test]
+fn native_scheduled_compaction_preserves_paid_automatic_rounds_and_usage() {
+    for scheduled in [false, true] {
+        exercise_compaction_view(false, ModelQuote::PaidBeyondWindow { scheduled }, false);
+    }
+}
+
+#[test]
+fn sqlite_scheduled_compaction_preserves_paid_automatic_rounds_and_usage() {
+    for scheduled in [false, true] {
+        exercise_compaction_view(true, ModelQuote::PaidBeyondWindow { scheduled }, false);
+    }
 }
 
 #[test]
@@ -79,16 +94,24 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let ordinary_reply = "Reply after the compaction opportunity";
     let scheduled_price = match model_quote {
         ModelQuote::TrustedAutomatic => None,
-        ModelQuote::Paid => Some(1),
+        ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
         ModelQuote::Free | ModelQuote::ToolSchemasFillWindow { .. } => Some(0),
     };
     let scheduled_unavailable = matches!(model_quote, ModelQuote::Paid);
+    let ordinary_automatic = matches!(model_quote, ModelQuote::PaidBeyondWindow { .. });
     let tool_schema_floor = matches!(model_quote, ModelQuote::ToolSchemasFillWindow { .. });
     let marker_requested = !matches!(
         model_quote,
         ModelQuote::ToolSchemasFillWindow { scheduled: false }
+            | ModelQuote::PaidBeyondWindow { scheduled: false }
     );
-    let registered_capacity = if tool_schema_floor { 8000 } else { 24000 };
+    let registered_capacity = if tool_schema_floor {
+        8000
+    } else if ordinary_automatic {
+        16000
+    } else {
+        24000
+    };
     let model = if scheduled_price.is_some() {
         "registered-reply"
     } else {
@@ -325,7 +348,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",sse.len()).unwrap();
             if !summary_request {
                 replies += 1;
-                if replies == if scheduled_unavailable { 1 } else { 2 } {
+                if replies == if scheduled_unavailable || ordinary_automatic { 1 } else { 2 } {
                     break;
                 }
             }
@@ -417,6 +440,45 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             None,
         )
         .unwrap();
+    if ordinary_automatic {
+        serving.join().unwrap();
+        let observed: Vec<_> = requests.try_iter().collect();
+        assert_eq!(observed.len(), 2);
+        assert!(observed
+            .iter()
+            .all(|request| request["model"] == "exact-registered-wire"));
+        assert!(request_contains(
+            &observed[0],
+            "Summarize the following conversation segment:"
+        ));
+        assert!(request_contains(&observed[1], "Condensed owner history"));
+        assert!(request_contains(&checkpoint, "Condensed owner history"));
+        assert!(checkpoint["scheduledRequestId"].is_null());
+        let creates: Vec<_> = authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(operation, _)| operation == "compaction_archive.create")
+            .map(|(_, payload)| payload["trigger"].clone())
+            .collect();
+        assert_eq!(creates, vec![json!("window")]);
+        let turn = client.query(
+            "turn.get",
+            json!({"user_id":owner,"conversation_id":CONVERSATION,"turn_id":pair["turn"]["turnId"]}).as_object(),
+            None, None,
+        ).unwrap();
+        assert_eq!(turn["settlement"]["usage"]["rounds"], 2);
+        assert_eq!(turn["settlement"]["usage"]["inputTokens"], 30);
+        let marker = read_marker();
+        if let Some(id) = scheduled_request {
+            assert_eq!(marker["version"], 1);
+            assert_eq!(marker["value"]["requestId"], id);
+        } else {
+            assert!(marker.is_null());
+        }
+        return;
+    }
     if scheduled_unavailable {
         serving.join().unwrap();
         let observed: Vec<_> = requests.try_iter().collect();

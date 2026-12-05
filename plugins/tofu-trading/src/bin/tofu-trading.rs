@@ -26,7 +26,8 @@ const USAGE: &str =
 struct Scenario {
     run_id: String,
     config: ReplayConfig,
-    bars: Vec<Bar>,
+    bars: Option<Vec<Bar>>,
+    archive_symbols: Option<Vec<String>>,
     #[serde(default)]
     decisions: BTreeMap<NaiveDate, Vec<Decision>>,
     #[serde(default)]
@@ -92,12 +93,24 @@ fn run_scenario(storage: &Path, spec: &Path, output: &mut dyn Write) -> Result<(
         run_id,
         config,
         bars,
+        archive_symbols,
         decisions,
         zero_cost,
         fee_schedules,
     } = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid scenario JSON: {error}"))?;
     let run_id = parse_id(OsStr::new(&run_id))?;
+    let (bars, repository) = match (bars, archive_symbols) {
+        (Some(bars), None) => (bars, None),
+        (None, Some(symbols)) => {
+            let repository = open_repository(storage)?;
+            let bars = repository
+                .archived_bars(&symbols, config.start_date, config.end_date)
+                .map_err(|error| error.to_string())?;
+            (bars, Some(repository))
+        }
+        _ => return Err("Scenario must provide exactly one of bars or archive_symbols".into()),
+    };
     let history = MarketHistory::new(bars).map_err(|error| error.to_string())?;
     Replay::new(&history, config.clone()).map_err(|error| error.to_string())?;
     let days: BTreeSet<_> = history
@@ -134,7 +147,7 @@ fn run_scenario(storage: &Path, spec: &Path, output: &mut dyn Write) -> Result<(
         serde_json::to_vec(&(zero_cost, &schedules, &decisions))
             .map_err(|error| error.to_string())?,
     );
-    let repository = open_repository(storage)?;
+    let repository = repository.map_or_else(|| open_repository(storage), Ok)?;
     let mut replay = ReplaySession::open_scenario(
         &repository,
         run_id,

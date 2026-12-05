@@ -158,6 +158,9 @@ mod cost_experiment_report;
 mod admin_user_read;
 #[path = "support/password_session.rs"]
 mod password_session;
+#[cfg(unix)]
+#[path = "support/antigravity_status.rs"]
+mod antigravity_status;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
 #[path = "support/automation_action_approval.rs"]

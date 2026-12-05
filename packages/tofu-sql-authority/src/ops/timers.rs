@@ -86,6 +86,20 @@ fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
 }
 
+pub(crate) fn cancelled_evaluation_frontier(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    count: i64,
+) -> OpResult<bool> {
+    session.lock_key("timer", timer);
+    let row = session.fetch_one_for_update(
+        "SELECT id FROM storage_timers WHERE id=? AND user_id=? AND status='cancelled' AND poll_count=?",
+        &params![timer, owner, count],
+    )?;
+    Ok(row.is_some())
+}
+
 fn timer_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
     let user_id = timer_owner(payload)?;
@@ -265,6 +279,14 @@ fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         &params![&now, &now, &timer_id, user_id],
     )?;
     if changed != 0 {
+        if let Some(row) = session.fetch_one(
+            "SELECT poll_count FROM storage_timers WHERE id=? AND user_id=?",
+            &params![&timer_id, user_id],
+        )? {
+            super::worker_jobs::request_timer_evaluation_cancel(
+                session, user_id, &timer_id, row.int("poll_count")?,
+            )?;
+        }
         session.hint_queue_changed();
     }
     Ok(json!({"changed": changed != 0}))

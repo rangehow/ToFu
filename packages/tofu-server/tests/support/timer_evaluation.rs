@@ -302,6 +302,220 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
     let polls = query("timer.poll.log", json!({"timer_id":timer,"user_id":1}));
     assert_eq!(polls.as_array().unwrap().len(), 1);
     assert_eq!(polls[0]["id"], transcript["id"]);
+    assert_eq!(
+        call(
+            "timer.cancel",
+            json!({"timer_id":timer,"user_id":1}),
+            "cancel-settled"
+        )
+        .unwrap()["changed"],
+        true
+    );
+    let retired = call(
+        "worker_job.complete",
+        json!({
+            "task_id":job_id,"user_id":1,"worker_id":"result-worker","fencing_token":fence,
+            "now_ms":now_ms,"terminal_status":"cancelled",
+        }),
+        "rewrite-retired",
+    );
+    assert!(!retired.is_ok_and(|body| body["ok"] == true));
+    assert_eq!(
+        query("worker_job.get", json!({"task_id":job_id,"user_id":1})),
+        job
+    );
+    assert_eq!(
+        query("timer.poll.log", json!({"timer_id":timer,"user_id":1})),
+        polls
+    );
+}
+
+fn exercise_cancellation(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str)) {
+    let storage = open_fixture(&root, connection.clone());
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let now = "2026-12-04T09:00:00";
+    let command = |operation: &str, body: Value, id: &str| {
+        storage.command(operation, body.as_object(), Some(id), None)
+    };
+    let query = |operation, body: Value| {
+        storage
+            .query(operation, body.as_object(), None, None)
+            .unwrap()
+    };
+    let create = |timer_id: &str| {
+        seed(
+            "timer.create",
+            json!({
+                "timer_id":timer_id,"user_id":1,"conv_id":"timer-cancel-conversation",
+                "check_instruction":"Fixture evaluator","continuation_message":"Continue",
+                "created_at":now,
+            }),
+            timer_id,
+        );
+    };
+    let enqueue = |task: &str, timer: &str, count| {
+        command(
+            "worker_job.enqueue",
+            json!({
+                "task_id":task,"task_kind":"timer-poll","user_id":1,"now_ms":now_ms,
+                "idempotency_key":task,"payload":{"timerId":timer,"pollCount":count},
+            }),
+            task,
+        )
+        .unwrap()
+    };
+    let job = |task: &str| query("worker_job.get", json!({"user_id":1,"task_id":task}));
+    let cancel = |timer: &str, status| {
+        super::knowledge_batch_upload::json_response(
+            &request_with_body(
+                server.address,
+                "POST",
+                &format!("/api/v4/timer/{timer}/cancel"),
+                None,
+                "{}",
+            ),
+            status,
+        )
+    };
+    for timer in ["live", "queued", "neighbor"] {
+        create(timer);
+    }
+    let live = "timer-poll:1:0:live";
+    enqueue(live, "live", 0);
+    let lease = command(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"worker_id":"live-worker","now_ms":now_ms,"task_kinds":["timer-poll"],
+        }),
+        "claim-live",
+    )
+    .unwrap();
+    assert_eq!(lease["taskId"], live);
+    let fence = lease["fencingToken"].as_u64().unwrap();
+    let claim = json!({"worker_id":"live-worker","fencing_token":fence});
+    let evaluation = json!({"poll_count":0,"worker_claim":claim});
+    let admitted = command(
+        "timer.update",
+        json!({
+            "timer_id":"live","user_id":1,"evaluation":evaluation,
+        }),
+        "admit-live",
+    )
+    .unwrap();
+    assert_eq!(admitted["outcome"], "admitted");
+    let finish = json!({
+        "task_id":live,"user_id":1,"worker_id":"live-worker","fencing_token":fence,
+        "now_ms":now_ms,"terminal_status":"cancelled",
+    });
+    assert!(
+        !command("worker_job.complete", finish.clone(), "before-cancel")
+            .is_ok_and(|body| body["ok"] == true)
+    );
+    let queued = "timer-poll:1:0:queued";
+    enqueue(queued, "queued", 0);
+    let next = "timer-poll:1:1:live";
+    enqueue(next, "live", 1);
+    // A job at the expected key with a different payload is not this evaluator.
+    let neighbor = "timer-poll:1:0:neighbor";
+    enqueue(neighbor, "unrelated-timer", 0);
+    cancel("live", 200);
+    cancel("queued", 200);
+    cancel("neighbor", 200);
+    cancel("live", 404);
+    assert_eq!(job(queued)["status"], "cancelled");
+    assert_eq!(job(queued)["cancelSequence"], 1);
+    assert_eq!(job(next)["status"], "queued");
+    assert_eq!(job(neighbor)["status"], "queued");
+    let observed = query(
+        "worker_job.claim_state",
+        json!({
+            "task_id":live,"user_id":1,"worker_id":"live-worker","fencing_token":fence,"now_ms":now_ms,
+        }),
+    );
+    assert_eq!(observed["ok"], true);
+    assert_eq!(observed["cancelSequence"], 1);
+    assert!(observed["cancelRequestedAtMs"].as_u64().unwrap() > 0);
+    assert!(command(
+        "timer.poll.commit",
+        json!({
+            "timer_id":"live","user_id":1,"poll_id":"live.p1","poll_time":now,
+            "decision":"ready","evaluation":evaluation,
+        }),
+        "late-poll"
+    )
+    .is_err());
+    for (field, value) in [
+        ("fencing_token", json!(fence + 1)),
+        ("worker_id", json!("neighbor-worker")),
+        ("result_ref", json!("invented")),
+        ("replay_cursor", json!(fence + 1)),
+        ("terminal_status", json!("succeeded")),
+    ] {
+        let mut invalid = finish.clone();
+        invalid[field] = value;
+        let attempt = command("worker_job.complete", invalid, &format!("forged-{field}"));
+        assert!(!attempt.is_ok_and(|body| body["ok"] == true), "{field}");
+    }
+    let accepted = command("worker_job.complete", finish.clone(), "cancel-ack").unwrap();
+    assert_eq!(accepted["ok"], true);
+    assert_eq!(
+        command("worker_job.complete", finish.clone(), "cancel-ack").unwrap(),
+        accepted
+    );
+    let repeated = command("worker_job.complete", finish, "cancel-repeat");
+    assert!(!repeated.is_ok_and(|body| body["ok"] == true));
+    let cancelled = job(live);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["cancelSequence"], 1);
+    assert_eq!(cancelled["replayCursor"], fence);
+    assert_eq!(cancelled["resultRef"], "");
+    let timer = query("timer.get", json!({"timer_id":"live","user_id":1}));
+    assert_eq!(timer["status"], "cancelled");
+    assert_eq!(timer["poll_count"], 0);
+    assert_eq!(
+        query("timer.poll.log", json!({"timer_id":"live","user_id":1})),
+        json!([])
+    );
+}
+
+#[test]
+fn sqlite_timer_evaluation_cancels_the_exact_queued_and_live_worker() {
+    let root = scratch("sqlite-timer-evaluation-cancel");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    exercise_cancellation(
+        root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+        |operation, body, id| {
+            sidecar.seed(operation, body, id);
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_timer_evaluation_cancels_the_exact_queued_and_live_worker() {
+    let root = scratch("tofudb-timer-evaluation-cancel");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({
+        "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+        "ownerId":1,"tenantId":1,
+    });
+    let storage = open_fixture(&root, connection.clone());
+    exercise_cancellation(root, connection, |operation, body, id| {
+        storage
+            .command(operation, body.as_object(), Some(id), None)
+            .unwrap();
+    });
 }
 
 #[test]

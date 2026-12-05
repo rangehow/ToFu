@@ -7469,5 +7469,13 @@
   "trading.buyPrice": "Kaufpreis",
   "trading.buyDate": "Kaufdatum",
   "trading.note": "Notiz",
-  "trading.empty": "Keine Bestände"
+  "trading.empty": "Keine Bestände",
+  "trading.transactions": "Transaktionen",
+  "trading.side": "Richtung",
+  "trading.price": "Stückpreis",
+  "trading.amount": "Betrag",
+  "trading.transactionDate": "Handelsdatum",
+  "trading.buy": "Kauf",
+  "trading.sell": "Verkauf",
+  "trading.transactionsEmpty": "Keine Transaktionen"
 }

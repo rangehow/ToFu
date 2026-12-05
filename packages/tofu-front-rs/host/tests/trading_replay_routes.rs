@@ -188,21 +188,25 @@ impl ApiStoragePort for PortfolioStore {
         }
         assert_eq!(operation, TRADING_LIST);
         let limit = trading_list_limit();
-        let prefix = trading_owner_prefix(7, "trading_holdings").unwrap();
+        let table = payload["filters"]["logical_table"].as_str().unwrap();
+        assert!(matches!(table, "trading_holdings" | "trading_transactions"));
+        let prefix = trading_owner_prefix(7, table).unwrap();
         assert_eq!(payload["key_prefix"], prefix);
-        assert_eq!(
-            payload["filters"],
-            json!({"logical_table":"trading_holdings","owner_user_id":7})
-        );
+        assert_eq!(payload["filters"]["owner_user_id"], 7);
         assert_eq!(payload["limit"], limit);
         let mut rows: Vec<(String, Value)> = (1..=limit + 1).map(|id| {
-            let key = trading_row_key(7, "trading_holdings", &[json!(id)]).unwrap();
+            let key = trading_row_key(7, table, &[json!(id)]).unwrap();
             let date = if id == limit + 1 { "2024-12-31" } else { "2024-01-08" };
             let owner = if self.forged { 8 } else { 7 };
+            let row = if table == "trading_holdings" {
+                json!({"id":id,"user_id":owner,"symbol":"600519","buy_price":15.0,"shares":2.5,"buy_date":date,
+                    "note":"owner note","asset_name":"name","storage_metadata":"private"})
+            } else {
+                json!({"id":id,"user_id":owner,"symbol":"600519","price":15.0,"shares":2.5,"tx_date":date,
+                    "amount":37.5,"type":"buy","created_at": id * 2,"note":"recorded","asset_name":"name"})
+            };
             let stored = json!({"version":1,"document":{
-                "key":key,"logical_table":"trading_holdings","owner_user_id":owner,"schema_version":1,
-                "row":{"id":id,"user_id":owner,"symbol":"600519","buy_price":15.0,"shares":2.5,"buy_date":date,
-                    "note":"owner note","asset_name":"name","storage_metadata":"private"},
+                "key":key,"logical_table":table,"owner_user_id":owner,"schema_version":1,"row":row,
             }});
             (key, stored)
         }).collect();
@@ -504,4 +508,32 @@ async fn trading_cash_updates_are_scoped_and_accepted_retries_keep_the_newer_bal
         updated["data"]
     );
     assert_eq!(store.0.lock().unwrap().receipts.len(), 2);
+}
+
+#[tokio::test]
+async fn trading_transactions_preserve_the_latest_window_and_owner_scope() {
+    let routes = NativeRoutes::with_store(Arc::new(PortfolioStore { forged: false }));
+    let path = "/api/v4/trading/transactions";
+    let actor = principal(7, true);
+    let (status, body) = read(&routes, Method::GET, path, Some(&actor)).await;
+    assert_eq!(status, StatusCode::OK);
+    let data: Value = serde_json::from_slice(&body).unwrap();
+    let transactions = data["data"]["transactions"].as_array().unwrap();
+    assert_eq!(transactions.len(), 200);
+    let newest = trading_list_limit() + 1;
+    assert_eq!(
+        transactions[0],
+        json!({
+            "id":newest.to_string(), "symbol":"600519","asset_name":"name","type":"buy","price":15.0,
+            "shares":2.5,"amount":37.5,"note":"recorded","tx_date":"2024-12-31","created_at":newest*2,
+        })
+    );
+    assert_eq!(transactions[199]["created_at"], (newest - 199) * 2);
+    let (status, _) = read(&routes, Method::GET, path, Some(&principal(8, true))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let forged = NativeRoutes::with_store(Arc::new(PortfolioStore { forged: true }));
+    let (status, response) = read(&forged, Method::GET, path, Some(&actor)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!String::from_utf8_lossy(&response).contains("recorded"));
 }

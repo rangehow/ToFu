@@ -98,3 +98,31 @@ it('submits a cash edit with the last accepted version under the proxy mount', a
   expect(document.getElementById('tradingPortfolioStatus')?.textContent).toBe('');
   expect(cash.value).toBe('125.5');
 });
+
+it('reads the owned transaction history when its disclosure opens', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL) => {
+    expect(String(path)).toBe('/proxy/15000/api/v4/trading/transactions');
+    return new Response(JSON.stringify({ data: { transactions: [{
+      id: '7', symbol: '600519', asset_name: 'Archive asset', type: 'buy',
+      shares: 2.5, price: 15, amount: 37.5, tx_date: '2024-01-08',
+      created_at: 1704720000000, note: '<img src=x onerror=alert(1)>',
+    }] }, meta: { requestId: 'transaction-test' } }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  expect(fetch).not.toHaveBeenCalled();
+  document.querySelector<HTMLDetailsElement>('#tradingTransactions')!.open = true;
+
+  await vi.waitFor(() => expect(document.getElementById('tradingTransactionsContent')?.hidden).toBe(false));
+  const rows = document.getElementById('tradingTransactionRows');
+  const cells = Array.from(rows?.querySelectorAll('td') || [], (cell) => cell.textContent);
+  expect(cells.filter((_, index) => index !== 1)).toEqual([
+    '600519 Archive asset', '2.5', '15', '37.5', '2024-01-08', '<img src=x onerror=alert(1)>',
+  ]);
+  expect(rows?.querySelector('img')).toBeNull();
+});

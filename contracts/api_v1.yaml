@@ -76938,6 +76938,84 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_holdings.rs
         handler: handle
+  /api/v4/trading/transactions:
+    get:
+      operationId: getTradingTransactions
+      tags: [trading]
+      summary: Read retained portfolio transactions
+      description: Returns the latest transactions recorded for the authenticated owner in descending creation order.
+      responses:
+        '200':
+          description: Retained trading transaction journal entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [transactions]
+                    properties:
+                      transactions:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/TradingTransaction'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/transactions
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained portfolio transactions
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_transactions.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}:
     get:
       operationId: getTradingReplay
@@ -95802,6 +95880,21 @@ components:
           - type: string
             description: Finite decimal amount.
         expected_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+    TradingTransaction:
+      type: object
+      additionalProperties: false
+      required: [id, symbol, asset_name, type, shares, price, amount, note, tx_date, created_at]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        symbol: { type: string }
+        asset_name: { type: string }
+        type: { type: string }
+        shares: { type: number }
+        price: { type: number }
+        amount: { type: number }
+        note: { type: string }
+        tx_date: { type: string }
+        created_at: { type: integer, format: int64 }
     TradingPortfolio:
       type: object
       additionalProperties: false

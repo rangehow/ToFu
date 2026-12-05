@@ -52,6 +52,10 @@ Use **保存** beside available cash to update its retained book amount.
 accepted update returns its receipt while the current balance stays at the
 latest committed version.
 
+Open **交易记录** to view recent book transactions. The
+`GET /api/v4/trading/transactions` route reads verified rows in the current
+owner’s partition and preserves the retained journal’s 200-entry window.
+
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day
 must still pass the checkpoint version fence before publication. A completed

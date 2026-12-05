@@ -10,7 +10,7 @@
   <main class="trading-replay-shell" id="tradingReplay">
     <a class="trading-replay-back" href="./" data-i18n="topbar.backToChat">返回对话</a>
     <h1 data-i18n="topbar.trading">交易</h1>
-    <details id="tradingPortfolio" class="trading-portfolio">
+    <details id="tradingPortfolio" class="trading-panel">
       <summary class="ui-disclosure" data-i18n="trading.portfolio">持仓</summary>
       <p id="tradingPortfolioStatus" role="status"></p>
       <div id="tradingPortfolioContent" hidden>
@@ -19,7 +19,7 @@
           <input id="tradingPortfolioCash" type="number" step="any" required>
           <button type="submit" data-i18n="editMsg.save" disabled>保存</button>
         </form>
-        <div class="trading-portfolio-table">
+        <div class="trading-table">
           <table aria-label="持仓" data-i18n-aria-label="trading.portfolio">
             <thead>
               <tr>
@@ -33,6 +33,26 @@
             <tbody id="tradingPortfolioRows"></tbody>
           </table>
         </div>
+      </div>
+    </details>
+    <details id="tradingTransactions" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.transactions">交易记录</summary>
+      <p id="tradingTransactionsStatus" role="status"></p>
+      <div class="trading-table" id="tradingTransactionsContent" hidden>
+        <table aria-label="交易记录" data-i18n-aria-label="trading.transactions">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="trading.asset">标的</th>
+              <th scope="col" data-i18n="trading.side">方向</th>
+              <th scope="col" data-i18n="trading.shares">份额</th>
+              <th scope="col" data-i18n="trading.price">单价</th>
+              <th scope="col" data-i18n="trading.amount">金额</th>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.note">备注</th>
+            </tr>
+          </thead>
+          <tbody id="tradingTransactionRows"></tbody>
+        </table>
       </div>
     </details>
     <form id="tradingReplayQuery" class="trading-replay-query">

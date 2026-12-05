@@ -16,6 +16,7 @@ use tofu_db::router_report_notice;
 use tofu_db::live_guidance::{
     SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE, SQLITE_MANAGED_CAPABILITY, SQLITE_MANAGED_SCOPE,
 };
+use tofu_db::pending_guidance::{SQLITE_MANAGED_LATE_CAPABILITY, SQLITE_MANAGED_LATE_SCOPE};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -102,6 +103,7 @@ impl SessionConnector for SqlConnector {
             coordinator_report_publication: false,
             coordinator_live_guidance: false,
             managed_live_guidance: false,
+            managed_late_guidance: false,
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
@@ -178,6 +180,8 @@ impl SessionConnector for SqlConnector {
             && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
         session.managed_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
             && health[SQLITE_MANAGED_CAPABILITY] == 1;
+        session.managed_late_guidance = self.backend == "sqlite" && session.worker_owner_scope
+            && health[SQLITE_MANAGED_LATE_CAPABILITY] == 1;
         session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
@@ -262,6 +266,7 @@ struct SqlSession {
     coordinator_report_publication: bool,
     coordinator_live_guidance: bool,
     managed_live_guidance: bool,
+    managed_late_guidance: bool,
     router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
@@ -1729,6 +1734,13 @@ impl SessionTransport for SqlSession {
                 (false, true) => Some(SQLITE_COORDINATOR_SCOPE),
                 _ => None,
             }).flatten();
+        let managed_late_guidance = self.managed_late_guidance && operation == "turn.attempt.create"
+            && payload.get("operation").and_then(Value::as_str) == Some("answer_guidance")
+            && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|conversation| {
+                payload.get("config").and_then(Value::as_object).is_some_and(|config| {
+                    tofu_db::live_guidance::managed_source(config, self.owner, conversation)
+                })
+            });
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1821,7 +1833,7 @@ impl SessionTransport for SqlSession {
                 Some("regenerate") => true,
                 Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
                     || coordinator_checkpoint_attempt(self.owner, payload),
-                Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
+                Some("answer_guidance") => (managed_late_guidance || coordinator_checkpoint_attempt(self.owner, payload))
                     && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
                     && payload.get("config")
                         .and_then(|config| config.get("_humanGuidanceAnswer"))
@@ -2045,6 +2057,9 @@ impl SessionTransport for SqlSession {
         let mut body = payload.clone();
         if let Some(scope) = live_guidance {
             body.insert(scope.into(), Value::Bool(true));
+        }
+        if managed_late_guidance {
+            body.insert(SQLITE_MANAGED_LATE_SCOPE.into(), Value::Bool(true));
         }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);

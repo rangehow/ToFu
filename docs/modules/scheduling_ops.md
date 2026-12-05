@@ -36,6 +36,10 @@ storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
 
+The SQLite owner session also reads scheduled-task lists, details and
+proactive poll history under the configured owner. The proactive summary
+uses the same owned task query.
+
 The SQLite owner session exposes list, summary, status with poll history,
 cancellation, and explicit trigger through the timer authority. The session
 requires the configured owner and exposes only the delivery form of

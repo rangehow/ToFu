@@ -247,3 +247,76 @@ fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
     assert_eq!(still_waiting["poll_count"], 1);
     assert_eq!(still_waiting["last_poll_decision"], "wait");
 }
+
+#[test]
+fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
+    let root = scratch("sqlite-scheduler-reads");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = root.join("storage-connection.json");
+    let server = start_server_at_connection(
+        root,
+        json!({
+            "host":"127.0.0.1", "port":sidecar.authority.port, "token":TOKEN,
+            "backend":"sqlite", "protocol":"storage.v1", "ownerId":1,
+        }),
+        |_, _| {},
+    );
+    for (id, owner, enabled) in [
+        ("owned-active", 1, true),
+        ("owned-paused", 1, false),
+        ("foreign-active", 2, true),
+    ] {
+        sidecar.seed(
+            "scheduler.task.create",
+            json!({
+                "task_id":id, "user_id":owner, "name":id, "enabled":enabled,
+                "task_type":"agent", "command":"Check the configured fixture",
+                "schedule":"0 9 * * *", "created_at":"2026-12-04T09:00:00Z",
+                "updated_at":"2026-12-04T09:00:00Z",
+            }),
+            id,
+        );
+    }
+    for (id, owner, reason) in [
+        ("owned-active", 1, "Owned readiness evidence"),
+        ("foreign-active", 2, "Foreign readiness evidence"),
+    ] {
+        sidecar.seed(
+            "scheduler.poll.append",
+            json!({
+                "task_id":id, "user_id":owner, "poll_time":"2026-12-04T09:00:00Z",
+                "decision":"wait", "reason":reason,
+            }),
+            &format!("poll-{id}"),
+        );
+    }
+    let list = |suffix: &str| {
+        let response = json_response(&get(server.address, &format!("/api/v4/scheduler/tasks{suffix}")), 200);
+        response["data"]["tasks"].as_array().unwrap().iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(list(""), ["owned-active".to_owned()].into_iter().collect());
+    assert_eq!(list("?include_disabled=true"), ["owned-active".to_owned(), "owned-paused".to_owned()].into_iter().collect());
+    let owned = json_response(&get(server.address, "/api/v4/scheduler/tasks/owned-active"), 200);
+    assert_eq!(owned["data"]["task"]["id"], "owned-active");
+    json_response(&get(server.address, "/api/v4/scheduler/tasks/foreign-active"), 404);
+
+    let poll = json_response(&get(server.address, "/api/v4/scheduler/tasks/owned-active/poll-log"), 200);
+    assert_eq!(poll["data"]["poll_log"][0]["reason"], "Owned readiness evidence");
+    let foreign_poll = json_response(&get(server.address, "/api/v4/scheduler/tasks/foreign-active/poll-log"), 200);
+    assert_eq!(foreign_poll["data"]["poll_log"], json!([]));
+
+    let summary = json_response(&get(server.address, "/api/v4/scheduler/proactive/status"), 200);
+    assert_eq!(summary["data"]["proactive"]["active"], 1);
+    assert_eq!(summary["data"]["proactive"]["total"], 2);
+
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    for payload in [
+        json!({"user_id":2, "task_id":"foreign-active"}),
+        json!({"user_id":1, "tenant_id":"other-tenant", "task_id":"owned-active"}),
+    ] {
+        let error = storage.query("scheduler.task.get", payload.as_object(), None, None).unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+}

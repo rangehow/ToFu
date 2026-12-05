@@ -381,6 +381,19 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let home_advice = workspace_placement(&directory.0, json!({"network":"tofu://service/home-only"})).await.unwrap();
     assert_eq!(home_advice["network"], json!({"mode":"service_relay", "consumer":"home",
         "provider":"tcp-provider", "target":"tofu://service/home-only", "protocol":"tcp"}));
+    let home_root = new_temp_dir("home-tcp-preflight");
+    fixture_change(address, &owner, json!({
+        "operation":"register_workspace", "name":"Home project", "workspace_root":home_root.0,
+        "workspace_write":true,
+    })).await;
+    let home_placement = json!({"workspace":"Home project", "execute":true, "services":home_only});
+    let plan = workspace_placement(&directory.0, home_placement.clone()).await.unwrap();
+    assert_eq!(plan["execution"]["state"], "approval_required");
+    let device_policy = ("desktop.device_policy.v1".into(), "1".into());
+    store.records.lock().unwrap().get_mut(&device_policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = false.into();
+    let blocked = workspace_placement(&directory.0, home_placement).await;
+    store.records.lock().unwrap().get_mut(&device_policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = true.into();
+    assert_eq!(blocked.unwrap_err().code, "network_unavailable");
     let denied = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "network":"tofu://service/home-only",
     })).await.unwrap_err();

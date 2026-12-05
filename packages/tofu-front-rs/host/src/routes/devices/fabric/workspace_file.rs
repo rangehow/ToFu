@@ -111,7 +111,7 @@ impl NativeRoutes {
     pub(super) async fn workspace_command_target(
         &self, owner: i64, inventory: &Inventory, config: &serde_json::Map<String, serde_json::Value>,
         uri: &str, services: &CommandServices, now: f64, home_only: bool,
-    ) -> io::Result<WorkspaceCommandTarget> {
+    ) -> io::Result<(WorkspaceCommandTarget, Option<WorkspaceExecutionApproval>)> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let (path, approval) = match resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now) {
             Ok(path) => {
@@ -134,11 +134,7 @@ impl NativeRoutes {
         if path.node_id == inventory.home.node_id
             && path.access.iter().any(|access| access.kind == AccessKind::Local)
         {
-            if let Some(approval) = approval {
-                self.open_home_workspace(inventory, &path).await?;
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
-            }
-            return Ok(WorkspaceCommandTarget::Local(path));
+            return Ok((WorkspaceCommandTarget::Local(path), approval));
         }
         if home_only {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
@@ -183,10 +179,7 @@ impl NativeRoutes {
             }
             self.check_command_http(owner, consumer, http.clone()).await?;
         }
-        if let Some(approval) = approval {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
-        }
-        Ok(WorkspaceCommandTarget::Paired { path, link, http })
+        Ok((WorkspaceCommandTarget::Paired { path, link, http }, approval))
     }
 
     pub(crate) async fn execute_workspace(
@@ -203,13 +196,16 @@ impl NativeRoutes {
         let inventory = build_inventory(self, owner, &config).await
             .map_err(|_| unavailable())?.map_err(io::Error::other)?;
         let now = now_millis() as f64 / 1000.0;
-        let target = self.workspace_command_target(
+        let (target, approval) = self.workspace_command_target(
             owner, &inventory, &config, &request.uri, &request.services, now,
             request.home_only,
         ).await?;
         let (path, link, http) = match target {
             WorkspaceCommandTarget::Local(path) => {
                 let directory = self.open_home_workspace(&inventory, &path).await?;
+                if let Some(approval) = approval {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
+                }
                 if *stop.borrow() {
                     return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
                 }
@@ -222,8 +218,11 @@ impl NativeRoutes {
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
         let tcp = request.services.service_ids();
         if selection.is_some() && !tcp.is_empty() {
-            self.check_tcp_service_placement(owner, &link, &node, &config, &tcp)
+            self.check_tcp_service_placement(owner, Some(&link), &node, &config, &tcp)
                 .await.map_err(io::Error::other)?;
+        }
+        if let Some(approval) = approval {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
         }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();

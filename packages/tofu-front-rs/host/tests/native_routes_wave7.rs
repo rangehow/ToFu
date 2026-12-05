@@ -1845,13 +1845,30 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
+        assert!(tcp_forward::workspace_placement(&data, json!({
+            "workspace":format!("{}link", preview["address"].as_str().unwrap()), "execute":true,
+        })).await.is_err());
+        let no_runtime = tcp_forward::workspace_placement(&data, json!({
+            "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
+        })).await.unwrap_err();
+        assert!(no_runtime.message.contains("absent-fixture-toolchain"));
+        let no_outlet = tcp_forward::workspace_placement(&data, json!({
+            "workspace":"Project", "execute":true, "services":{"FILE_URL":"https://example.com/file"},
+        })).await.unwrap_err();
+        assert!(no_outlet.message.contains("No authorized webpage route"));
+        let plan = tcp_forward::workspace_placement(&data, json!({
+            "workspace":format!("{}subdirectory", preview["address"].as_str().unwrap()), "execute":true,
+        })).await.unwrap();
+        assert_eq!(plan["execution"]["state"], "approval_required");
+        assert!(plan["execution"].get("run_command").is_none());
+        let request = &plan["execution"]["review_request"];
+        assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
         assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
             WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: None, .. })));
         let WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: Some(approval), .. }) =
             request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
         else { panic!("Expected an execution review for the writable binding."); };
-        let request = &approval.refusal()["review_request"];
-        assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
+        assert_eq!(&approval.refusal()["review_request"], request);
         assert_eq!(store.records.lock().unwrap().keys().filter(|(namespace, _)| namespace == "resource_fabric.change.v1").count(), 2);
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
         let (status, upgrade) = resource_change_request(&routes, Method::POST, collection, &author, request.clone()).await;

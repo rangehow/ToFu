@@ -33,7 +33,7 @@ impl NativeRoutes {
         let now = now_millis() as f64 / 1000.0;
         let mut advice = placement_advice::advise(&inventory, request, now)?;
         if let Some(command) = advice.command {
-            let target = self
+            let (target, approval) = self
                 .workspace_command_target(
                     owner,
                     &inventory,
@@ -50,18 +50,29 @@ impl NativeRoutes {
                     self.open_home_workspace(&inventory, &path).await.map_err(command_refusal)?;
                     if !command.services.is_empty() {
                         let network = tofu_resource_fabric::network::relay_socket::CommandNetworkRequest::from_services(&command.services);
-                        self.admit_home_command_network(owner, &network).await.map_err(command_refusal)?;
+                        let http = self.admit_home_command_network(owner, &network).await.map_err(command_refusal)?;
+                        let mut tcp = network.ids;
+                        tcp.retain(|id| !http.contains(id));
+                        if !tcp.is_empty() {
+                            self.check_tcp_service_placement(owner, None, &path.node_id, &config, &tcp).await?;
+                        }
                     }
                 }
                 WorkspaceCommandTarget::Paired { path, link, http } => {
                     let mut tcp = command.services.service_ids();
                     tcp.retain(|id| !http.contains(id));
                     if !tcp.is_empty() {
-                        self.check_tcp_service_placement(owner, &link, &path.node_id, &config, &tcp).await?;
+                        self.check_tcp_service_placement(owner, Some(&link), &path.node_id, &config, &tcp).await?;
                     }
                 }
             }
-            advice.summary["execution"]["run_command"] = command.arguments();
+            if let Some(approval) = approval {
+                let mut requirement = approval.refusal();
+                requirement["state"] = json!("approval_required");
+                advice.summary["execution"] = requirement;
+            } else {
+                advice.summary["execution"]["run_command"] = command.arguments();
+            }
         }
         if let Some(route) = advice.shared_route {
             advice.summary["network"] = self

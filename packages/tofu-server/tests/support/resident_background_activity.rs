@@ -39,7 +39,8 @@ fn split_activity_reads_only_the_current_owners_live_resident_snapshot() {
         CommandControlClient::call(endpoint, "background_activity", "", 1, json!({}), None)
             .unwrap();
     assert_eq!(expected["swarms"].as_array().unwrap().len(), 1);
-    assert_eq!(expected["swarms"][0]["swarm_id"], "owned-swarm");
+    assert_eq!(expected["swarms"][0]["swarm_id"], "owned-swarm-run");
+    assert_eq!(expected["swarms"][0]["swarm_key"], "owned-swarm");
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
     let ticks = stat
         .rsplit_once(')')

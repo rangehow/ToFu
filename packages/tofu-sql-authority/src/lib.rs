@@ -16,6 +16,7 @@ pub mod logical_outbox;
 pub mod maintenance;
 mod maintenance_cutover;
 mod maintenance_deep_clean;
+mod maintenance_import_source;
 mod maintenance_inspect;
 pub mod maintenance_sqlite_cutover;
 pub mod mount;

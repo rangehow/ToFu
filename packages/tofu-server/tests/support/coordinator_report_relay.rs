@@ -309,4 +309,70 @@ fn verify(sqlite: bool) {
         destination["attempts"].as_array().unwrap().is_empty(),
         "{destination}"
     );
+
+    drop(resident);
+    let mut stale_report = report.clone();
+    stale_report.request.idempotency_key = "stale-router-binding".into();
+    let stale_receipt = publish(&stale_report);
+    let stale_task = reservation(&stale_receipt["turnId"]).task_id(digest);
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","user_id":1,
+            "key":format!("1:{}", digest(&router_scope.project_path)), "expected_version":1,
+            "value":{"user_id":1,"projectPath":router_scope.project_path,"conversationId":ROUTER},
+        }),
+        "replace-router-binding-epoch",
+    );
+    let stale_job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"task_kinds":[JOB_KIND],"worker_id":"stale-relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
+        }),
+        "stale-router-report-claim",
+    );
+    assert_eq!(stale_job["taskId"], stale_task);
+    let mut stale_delivery = Delivery {
+        user_id: 2,
+        task_id: stale_task.clone(),
+        worker_claim: WorkerClaim {
+            worker_id: "stale-relay-fixture-worker".into(),
+            fencing_token: stale_job["fencingToken"].as_u64().unwrap(),
+        },
+        quiet_until_ms: None,
+    };
+    let deliver = |request: &Delivery, command| {
+        client.command(
+            DELIVER_OPERATION,
+            serde_json::to_value(request).unwrap().as_object(),
+            Some(command),
+            None,
+        )
+    };
+    assert_eq!(
+        deliver(&stale_delivery, "foreign-router-report-delivery")
+            .unwrap_err()
+            .code,
+        "database_forbidden"
+    );
+    stale_delivery.user_id = 1;
+    assert_eq!(
+        deliver(&stale_delivery, "stale-router-report-delivery").unwrap(),
+        json!({"outcome":"destination_changed"})
+    );
+    assert_eq!(read_job(&stale_task)["status"], "succeeded");
+    assert_eq!(
+        client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id":1,"conversation_id":ROUTER,"turn_id":stale_task,
+                })
+                .as_object(),
+                None,
+                None
+            )
+            .unwrap(),
+        Value::Null
+    );
 }

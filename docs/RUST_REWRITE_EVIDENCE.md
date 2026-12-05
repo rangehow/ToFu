@@ -14,6 +14,15 @@ responses and four HTTP 503 responses. A valid error response satisfies the
 routing assertion. Operation-specific tests verify persistence, authorization,
 execution and recovery. The v4 index entries were identical on `7e19ce6b9`.
 
+The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
+cases and both execution audits. It included paid SQLite Agent rounds, speech
+price admission and deterministic parallel orchestration. The internal resident
+child fixture was filtered from top-level execution. The server, standalone
+TofuDB, MCP host and both test runners had matching hashes before and after
+verification. Chromium was available to the HTTP fixtures. The later paid
+TofuDB change `c093720ca` passed six real HTTP cases across both authorities,
+including the funded Agent and neighboring direct and Research charges.
+
 On source revision `5ce89c16f`, the local `tofu-server` release suite passed
 184 storage-backed HTTP cases, with the internal resident child fixture
 filtered from top-level execution. The companion execution gate audit passed
@@ -61,6 +70,8 @@ second ensure kept the process ID, then stopped the authority cleanly.
 The Rust contract check passed on `bbb658712`. All 64 supported Cargo
 manifests passed locked offline Linux dependency resolution on `bd0ddb579`,
 including the updated server, execution-host and orchestration lockfiles.
+The contract check, 113 conversation-sync frontend tests, and 16 frontend API
+contract checks passed on `9b3313356`.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

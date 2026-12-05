@@ -1190,7 +1190,10 @@ export function createToolResultPresentation(
       ? `<span class="ptool-artifact-failure ptool-error-reason"${effectOutcome ? ` data-tool-effect-outcome="${effectOutcome}"` : ''}>${escapeHtmlText(failure)}</span>` : '';
     const reviewButton = (request: ToolResourceReviewRequest, accessibleLabel?: string) =>
       `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(request))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
-    const reviewHtml = review && !grouped ? reviewButton(review.request) : '';
+    const reviewHtml = grouped
+      ? reviewButton({ operation: 'approve_command_access', changes: reviews.map(({ request }) => request) },
+        translate('tool.resourcesRequireApproval'))
+      : review ? reviewButton(review.request) : '';
     const reviewListHtml = grouped ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight">${reviews.map(({ request, label }) => {
       let address: string;
       switch (request.operation) {
@@ -1200,7 +1203,7 @@ export function createToolResultPresentation(
         case 'share_public_page': address = request.endpoint; break;
       }
       const reason = translate(label);
-      return `<div class="ui-row ui-row--between ui-row--wrap"><span>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></span>${reviewButton(request, `${translate('devicesPage.change.review')} · ${address}`)}</div>`;
+      return `<div>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></div>`;
     }).join('')}</div>` : '';
     const closingHtml = `</details>${reviewListHtml}`;
     const openingHtml = `<details class="ptool-result-block"${failed ? ' data-tool-failure-evidence="collapsed"' : ''}${isDeferred ? ' data-lazy-tool-result=""' : ''} data-tool-result-authority="${

@@ -539,7 +539,7 @@ export interface ColabSpec {
   shape: string;
 }
 
-export type ResourceChangeIntent =
+type SingleResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
@@ -579,7 +579,39 @@ export type DiscoveredResourceReview =
 
 export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
 
-export type ResourceChangeRequest = ResourceChangeIntent | DiscoveredResourceReview;
+export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
+
+export type CommandAccessReviewRequest = {
+  operation: 'approve_command_access';
+  changes: CommandAccessPrerequisiteRequest[];
+};
+
+interface WorkspaceExecutionReview {
+  node_id: string;
+  path: string;
+  addresses: string[];
+}
+
+interface CommandAccessPreviewItem {
+  preview: {
+    address?: string;
+    node_name?: string;
+    intent: Extract<SingleResourceChangeIntent, {
+      operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
+        | 'share_tcp_service' | 'extend_named_service_access';
+    }>;
+  };
+  workspace_execution_review?: WorkspaceExecutionReview;
+}
+
+export type ResourceChangeIntent = SingleResourceChangeIntent | {
+  operation: 'approve_command_access';
+  changes: CommandAccessPreviewItem[];
+  follow_delegated_providers: boolean;
+};
+
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
 
 export interface ResourceChange {
   id: string;
@@ -595,7 +627,7 @@ export interface ResourceChange {
     after: { id: string; target: { endpoint: string; readiness: string } };
   };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
-  workspace_execution_review?: { node_id: string; path: string; addresses: string[] };
+  workspace_execution_review?: WorkspaceExecutionReview;
   workspace_move_review?: {
     workspace_name: string;
     address: string;

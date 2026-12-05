@@ -10878,6 +10878,19 @@ fn compile_task_result(
                 },
             )
         }
+        tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION => {
+            let owner = owner(true)?;
+            let request: tofu_contracts::headless_client_sqlite::ReplayPage =
+                serde_json::from_value(Value::Object(payload.clone()))
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !request.valid_for(owner) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            (
+                vec![TransactionIrStep::HeadlessTaskReplayPage { request, slot: 0 }],
+                TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            )
+        }
         "task_results.replay_get" => {
             let requested_user_id = owner(true)?;
             (

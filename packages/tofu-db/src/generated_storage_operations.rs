@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 393;
+pub const STORAGE_OPERATION_COUNT: usize = 394;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "8cacc0a66f7d274be961c3d93062b023bc58fd940f5e31e9b7addf714031b080";
+    "c67da73b6228e30086d6a407902743bfb754a70816451d2ec05f49ff66319de6";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -2832,6 +2832,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
     },
     StorageOperationMetadata {
         name: "task_results.cost_experiment_scan",
+        domain: "core",
+        kind: StorageOperationKind::Query,
+        receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "task_results.headless_replay_page",
         domain: "core",
         kind: StorageOperationKind::Query,
         receipt_required: false,

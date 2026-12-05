@@ -907,6 +907,17 @@ impl SessionTransport for SqlSession {
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
         use tofu_db::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+        let client_tool_replay_page = operation == client_tools::REPLAY_PAGE_OPERATION;
+        if client_tool_replay_page {
+            if !self.headless_client_tools {
+                return Ok(refusal("database_unsupported", "SQL Sidecar headless client-tool scope is unavailable"));
+            }
+            let valid = serde_json::from_value::<client_tools::ReplayPage>(Value::Object(payload.clone()))
+                .is_ok_and(|request| request.valid_for(self.owner));
+            if !valid {
+                return Ok(refusal("database_forbidden", "Invalid owner-scoped headless replay page"));
+            }
+        }
         let client_tool_checkpoint = operation == "task_results.checkpoint"
             && payload.contains_key(client_tools::CHECKPOINT_SCOPE);
         let client_tool_events = operation == "event.append_batch"
@@ -1340,7 +1351,7 @@ impl SessionTransport for SqlSession {
             && self.blocking_chat_completion
         {
             Some("command")
-        } else if blocking_chat_replay || blocking_chat_event_read {
+        } else if blocking_chat_replay || blocking_chat_event_read || client_tool_replay_page {
             Some("query")
         } else if role_operation.is_some() {
             role_operation

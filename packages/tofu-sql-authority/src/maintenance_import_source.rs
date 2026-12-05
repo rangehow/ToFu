@@ -204,6 +204,7 @@ fn generic_record_witness(db: &Connection, namespace: &str, key: &str) -> Result
     let prefixes = operator["excludedRecordPrefixes"].as_array().expect("record prefix list");
     if namespace.is_empty()
         || namespace.chars().count() > 128
+        || namespace == crate::ops::archives::CONTINUATION_RECORD_NAMESPACE
         || excluded.iter().any(|candidate| candidate.as_str() == Some(namespace))
         || prefixes.iter().any(|candidate| namespace.starts_with(candidate.as_str().expect("record prefix")))
     {

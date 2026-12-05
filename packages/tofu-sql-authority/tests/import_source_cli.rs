@@ -81,6 +81,7 @@ fn record_witness_refuses_missing_excluded_and_invalid_rows() {
         .execute_batch(
             "INSERT INTO storage_records VALUES
             ('task_results', 'present', '{}', 1, 1),
+            ('model.continuation.v1', 'present', '{}', 1, 1),
             ('prefs', 'bad-json', 'oops', 1, 1),
             ('prefs', 'bad-version', '{}', 0, 1),
             ('prefs', 'wide', zeroblob(8388609), 1, 1);",
@@ -90,6 +91,7 @@ fn record_witness_refuses_missing_excluded_and_invalid_rows() {
     for (namespace, key, error_name, message) in [
         ("prefs", "absent", "FileNotFoundError", "was not found"),
         ("task_results", "present", "ValueError", "requires its domain migration adapter"),
+        ("model.continuation.v1", "present", "ValueError", "requires its domain migration adapter"),
         ("prefs", "bad-json", "RuntimeError", "invalid JSON or metadata"),
         ("prefs", "bad-version", "RuntimeError", "invalid JSON or metadata"),
         ("prefs", "wide", "RuntimeError", "invalid storage, encoding or size"),

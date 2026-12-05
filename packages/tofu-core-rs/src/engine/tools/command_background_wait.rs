@@ -109,3 +109,39 @@ impl BackgroundPollSubscription {
         std::mem::take(&mut *self.listener.changed.lock().unwrap_or_else(|error| error.into_inner()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tofu_storage_client::{ClientConfig, StorageV2Client};
+
+    fn scope(tenant: u64) -> BackgroundCommandScope {
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1", 1, &[0x42; 32], 1, Some(tenant),
+        )).unwrap();
+        BackgroundCommandScope::from_storage(&client).unwrap()
+    }
+
+    #[test]
+    fn swarm_event_requires_exact_run_and_is_buffered_before_the_waiter_sleeps() {
+        let events = BackgroundPollEvents::default();
+        let owned = scope(12);
+        let waiter = events.subscribe(1, "conversation", owned, "task");
+        events.swarm_changed(1, "conversation", owned, "swarm", "run");
+        assert_eq!(waiter.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        waiter.bind_swarm("swarm", "run");
+        events.swarm_changed(2, "conversation", owned, "swarm", "run");
+        events.swarm_changed(1, "another-conversation", owned, "swarm", "run");
+        events.swarm_changed(1, "conversation", scope(13), "swarm", "run");
+        events.swarm_changed(1, "conversation", owned, "another-swarm", "run");
+        events.swarm_changed(1, "conversation", owned, "swarm", "old-run");
+        assert_eq!(waiter.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // Terminal publication can precede the receiver's first blocking call.
+        events.swarm_changed(1, "conversation", owned, "swarm", "run");
+        events.swarm_changed(1, "conversation", owned, "swarm", "run");
+        assert_eq!(waiter.receiver.try_recv(), Ok(()));
+        assert_eq!(waiter.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+}

@@ -17,7 +17,7 @@ use crate::engine::provider_wire::GEMINI_INLINE_VIDEO_REQUEST_BYTES;
 use crate::engine::types::{MessageImage, MessageVideo, ProviderOutcome};
 
 pub(super) struct OwnedAttachmentProvider<'a> {
-    pub(super) provider: &'a dyn ProviderPort,
+    pub(super) provider: &'a super::ResidentStreamingProvider,
     pub(super) client: &'a StorageV2Client,
     pub(super) owner: u64,
     pub(super) data_root: &'a Path,
@@ -45,6 +45,19 @@ impl ProviderPort for OwnedAttachmentProvider<'_> {
     ) -> ProviderOutcome {
         match self.resolve_request(request, cancel) {
             Ok(request) => self.provider.stream_with_working_fact_input(&request, input, on_item, cancel),
+            Err(outcome) => outcome,
+        }
+    }
+
+    fn stream_reply(
+        &self,
+        request: &ProviderRequest,
+        facts: Option<&mut crate::engine::ports::WorkingFactWireInput<'_>>,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        match self.resolve_request(request, cancel) {
+            Ok(request) => self.provider.stream_resident_reply(&request, facts, on_item, cancel),
             Err(outcome) => outcome,
         }
     }

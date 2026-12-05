@@ -251,9 +251,12 @@ declarations. The existing manual preservation budget keeps recent Turns and
 the historical user carrier preserves the opening request as evidence.
 
 The same resident also checks a pending marker before a whole-round retry
-when an incomplete text stream was discarded. This path keeps the current
-Attempt and excludes injected steering, accepted Tool calls and thinking or
-working-fact input from the abandoned stream. The Worker rechecks the exact
+when an incomplete text stream was discarded, or before a same-round retry
+for an OpenAI Chat empty stop with an explicit completion frame. A complete
+empty stop uses the existing bounded retry policy. A stream without its
+completion stays on the discarded-stream path. The compaction check keeps
+the current Attempt and excludes injected steering, Tool calls, thinking
+and working-fact input from the discarded exchange. The Worker rechecks the exact
 catalog revision before claiming the marker so an earlier zero quote cannot
 authorize a summary after a pricing update. The scheduling acknowledgment
 still reports `next_reply` because the running stream may finish without a

@@ -51,7 +51,19 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     };
     assert_eq!(read(ACCOUNT).unwrap()["owner_user_id"], OWNER);
     assert_eq!(read(NEIGHBOR).unwrap_err().code, "database_forbidden");
-    use tofu_db::account_read::ADMIN_USER_SCOPE_FIELD;
+    use tofu_db::account_read::{ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD};
+    for (scope_owner, access, requester) in [
+        (OWNER, "own_account", OWNER),
+        (OWNER + 1, "admin", OWNER),
+        (OWNER, "admin", OWNER + 1),
+    ] {
+        let payload = json!({
+            "user_id":requester,"limit":1,"offset":0,"status":"active",
+            (ADMIN_USER_SCOPE_FIELD):{"owner_user_id":scope_owner,"access":access},
+        });
+        let denied = client.query(ADMIN_USER_LIST, payload.as_object(), None, None).unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
     for (owner, access) in [(OWNER, "own_account"), (OWNER + 1, "admin")] {
         let payload = json!({
             "user_id":NEIGHBOR,

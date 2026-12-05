@@ -15,6 +15,11 @@ the authenticated owner and resolve wallet ownership inside the Sidecar's
 read transaction. Personal wallet reads continue through the existing exact
 owner check. These queries use the existing wallet and ledger authorities.
 
+The SQLite administrator directory uses the existing tenant-user reader through
+a dedicated read capability. It accepts the same status, limit, and offset as
+TofuDB and carries the authenticated requester's owner scope to the Sidecar.
+The public route projects profile fields and omits credential material.
+
 ## Ownership
 
 | Concern | Owner |

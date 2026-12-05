@@ -1458,10 +1458,10 @@ prerequisite evidence. An unconfirmed outcome, stopped caller, or whole-run
 cancellation observed during the prerequisite cancels all dependents before
 invocation. An archive or queue conflict rolls back the entire settlement.
 Dependencies with multiple prerequisites or multiple levels, paid routes and
-child tool timelines remain pending. The SQLite two-member fixture
-stored 549 bytes for the frozen dependent plan and 103 bytes for its
-prerequisite digest proof. The result body remains in the prerequisite's
-archive rather than being copied into the dependent Worker.
+child tool timelines remain pending. The SQLite fixtures stored 549 bytes for
+one frozen dependent and 1,118 bytes for two, plus a 103-byte prerequisite
+digest proof per dependent Worker. The result body stays in the prerequisite
+archive.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.

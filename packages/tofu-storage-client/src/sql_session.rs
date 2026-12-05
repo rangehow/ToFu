@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_db::coordinator_report;
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -93,6 +94,7 @@ impl SessionConnector for SqlConnector {
             swarm_status_reads: false,
             project_integration: false,
             assignment_publication: false,
+            coordinator_report_publication: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -160,6 +162,8 @@ impl SessionConnector for SqlConnector {
         session.swarm_status_reads = self.backend == "sqlite" && health["ownerScopedSwarmStatus"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
+        session.coordinator_report_publication = self.backend == "sqlite" && session.worker_owner_scope
+            && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -235,6 +239,7 @@ struct SqlSession {
     swarm_status_reads: bool,
     project_integration: bool,
     assignment_publication: bool,
+    coordinator_report_publication: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -1569,6 +1574,16 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
+        let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
+        if coordinator_report_publication {
+            if !self.coordinator_report_publication {
+                return Ok(refusal("database_unsupported", "Coordinator report publication requires the scoped Worker authority"));
+            }
+            let report = serde_json::from_value::<coordinator_report::Publication>(Value::Object(payload.clone()));
+            if !report.is_ok_and(|report| report.scope.owner == self.owner && report.valid()) {
+                return Ok(refusal("database_forbidden", "Coordinator report request escaped the configured owner"));
+            }
+        }
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
@@ -1606,7 +1621,8 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication || account_patch.is_some() || report_read_update || report_link_create {
+        } else if integration_command || assignment_publication || coordinator_report_publication
+            || account_patch.is_some() || report_read_update || report_link_create {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
@@ -1904,7 +1920,8 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !conversation_watch && !swarm_watch && !wallet && !scoped_read && account_patch.is_none()
+        if !timer_watch && !conversation_watch && !swarm_watch && !wallet && !scoped_read
+            && account_patch.is_none() && !coordinator_report_publication
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"

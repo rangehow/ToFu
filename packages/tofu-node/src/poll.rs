@@ -33,7 +33,8 @@ const TERMINAL_REFUSALS: &[&str] = &[
     "desktop_node_unregistered",
 ];
 /// Results larger than this are replaced by a typed error (the Python node's bound).
-const RESULT_TRANSPORT_BYTES: usize = 500_000;
+pub(crate) const RESULT_TRANSPORT_BYTES: usize =
+    tofu_resource_fabric::network::public_page::MAX_REPLY_BYTES;
 /// Consecutive dead-route polls before the candidate walk, and its pacing
 /// (the Python node's route self-repair constants).
 const ROUTE_REPAIR_THRESHOLD: u32 = 6;

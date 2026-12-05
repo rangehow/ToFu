@@ -235,6 +235,7 @@ impl ControlEndpoint {
     /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
         Self::read_service_state(path, false)?
+            .map(|(endpoint, _)| endpoint)
             .ok_or_else(|| "execution incarnation is no longer current".into())
     }
 
@@ -246,10 +247,21 @@ impl ControlEndpoint {
 
     /// Return an absent endpoint only when the published incarnation is proven gone.
     pub fn probe_current_service_state(path: &Path) -> Result<Option<Self>, String> {
-        Self::read_service_state(path, true)
+        Self::read_service_state(path, true).map(|state| state.map(|(endpoint, _)| endpoint))
     }
 
-    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<Option<Self>, String> {
+    /// Return the verified PID of the manager's current ready execution process.
+    #[cfg(target_os = "linux")]
+    pub fn current_service_pid(path: &Path) -> Result<u32, String> {
+        Self::read_service_state(path, true)?
+            .and_then(|(_, pid)| pid)
+            .ok_or_else(|| "execution incarnation is no longer current".into())
+    }
+
+    fn read_service_state(
+        path: &Path,
+        verify_incarnation: bool,
+    ) -> Result<Option<(Self, Option<u32>)>, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -275,12 +287,12 @@ impl ControlEndpoint {
         if endpoint.service_id != service_id {
             return Err("commandControl.serviceId does not match state file serviceId".into());
         }
+        let pid = obj.get("pid").and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
         #[cfg(target_os = "linux")]
         if verify_incarnation {
-            let pid = obj.get("pid").and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|&pid| pid > 0)
-                .ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
+            let pid = pid.ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
             let expected = obj.get("processStartTime").and_then(Value::as_u64)
                 .filter(|ticks| *ticks > 0)
                 .ok_or_else(|| "state file requires an execution start time".to_owned())?;
@@ -297,7 +309,7 @@ impl ControlEndpoint {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = verify_incarnation;
-        Ok(Some(endpoint))
+        Ok(Some((endpoint, pid)))
     }
 }
 

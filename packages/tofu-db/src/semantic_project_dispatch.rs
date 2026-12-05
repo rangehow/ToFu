@@ -182,6 +182,16 @@ pub(super) fn compile(
                 )?);
                 missing = b"[]".to_vec();
             }
+            "project.dispatch.commit" if payload.contains_key("legacy_cutover") => {
+                if payload.len() != 3 || payload["legacy_cutover"] != true {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                steps.push(TransactionIrStep::ProjectDispatchCutover {
+                    project: project.to_owned(),
+                    committed_at_ms: now,
+                    slot: 0,
+                });
+            }
             "project.dispatch.commit" => {
                 let changes = payload
                     .get("changes")

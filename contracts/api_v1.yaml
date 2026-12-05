@@ -39526,6 +39526,12 @@ paths:
                   name: {type: string}
                   endpoint: {type: string}
               - type: object
+                required: [operation, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {enum: [share_public_page, revoke_public_page]}
+                  endpoint: {type: string, format: uri}
+              - type: object
                 required: [operation]
                 additionalProperties: false
                 properties:

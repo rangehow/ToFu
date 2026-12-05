@@ -28,6 +28,8 @@ use std::time::Duration;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
+use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
+pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
 use tofu_search_native::passages::select_relevant_passages;
 use tofu_search_native::readability::{
     decode_html_bytes, extract_readable_document, parse_charset_from_ct,
@@ -141,6 +143,13 @@ impl SearchProviderKind {
     }
 }
 
+/// The paired-node queue for the authenticated Home of this Turn.
+#[derive(Clone)]
+pub struct PublicPageEgress {
+    pub data_dir: PathBuf,
+    pub owner: u64,
+}
+
 /// Explicit configuration for native Rust `web_search` and `web_fetch` tools.
 #[derive(Clone)]
 pub struct WebToolConfig {
@@ -159,6 +168,7 @@ pub struct WebToolConfig {
     pub max_redirects: usize,
     pub max_body_bytes: usize,
     pub max_output_chars: usize,
+    pub public_page_egress: Option<PublicPageEgress>,
 }
 
 impl Default for WebToolConfig {
@@ -176,6 +186,7 @@ impl Default for WebToolConfig {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
+            public_page_egress: None,
         }
     }
 }
@@ -201,49 +212,6 @@ impl fmt::Debug for WebToolConfig {
 }
 
 // ── SSRF / Network validation ────────────────────────────────────────────────
-
-/// Returns `true` if `ip` is a loopback, private, link-local, metadata,
-/// CGNAT, multicast, broadcast, documentation, or unspecified address.
-pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
-            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || octets[0] == 0
-                || is_cgnat
-                || is_benchmark
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local
-                || is_link_local
-        }
-    }
-}
-
-fn is_forbidden_hostname(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower == "metadata.google.internal"
-        || lower == "metadata"
-}
 
 fn resolve_checked_addrs(
     parsed: &ParsedHttpUrl,
@@ -654,6 +622,69 @@ fn single_http_roundtrip<S: Read + Write>(
     Ok((headers, decoded, body_trunc || dec_trunc))
 }
 
+fn read_shared_public_page(
+    config: &WebToolConfig,
+    url: &str,
+    cancel: &CancelToken,
+) -> Result<Option<(ResponseHeaders, Vec<u8>, bool)>, HttpFetchError> {
+    #[cfg(target_os = "linux")]
+    {
+        use base64::Engine;
+        use tofu_resource_fabric::network::public_page::PublicPage;
+        use tofu_resource_fabric::network::relay_socket;
+
+        let Some(egress) = &config.public_page_egress else {
+            return Ok(None);
+        };
+        let Some(page) = PublicPage::parse(url) else {
+            return Ok(None);
+        };
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+        let Ok(stream) = relay_socket::connect(&egress.data_dir, config.timeout) else {
+            return Ok(None);
+        };
+        let Ok(cancel_stream) = stream.try_clone() else {
+            return Ok(None);
+        };
+        let _guard = cancel.on_cancel(move || {
+            let _ = cancel_stream.shutdown(Shutdown::Both);
+        });
+        let reply = relay_socket::request(stream, egress.owner, &page);
+        if cancel.is_cancelled() {
+            return Err(HttpFetchError::Cancelled);
+        }
+        let Some(reply) = reply
+            .ok()
+            .flatten()
+            .filter(|reply| (200..600).contains(&reply.status))
+        else {
+            return Ok(None);
+        };
+        let mut body = match base64::engine::general_purpose::STANDARD.decode(reply.body_b64) {
+            Ok(body) => body,
+            Err(_) => return Ok(None),
+        };
+        let truncated = reply.truncated || body.len() > config.max_body_bytes;
+        body.truncate(config.max_body_bytes);
+        let headers = ResponseHeaders {
+            status: reply.status,
+            location: reply.location,
+            content_type: reply.content_type,
+            content_encoding: String::new(),
+            chunked: false,
+            content_length: Some(body.len() as u64),
+        };
+        Ok(Some((headers, body, truncated)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, url, cancel);
+        Ok(None)
+    }
+}
+
 /// Execute a pure-Rust HTTP/HTTPS GET or POST request with SSRF protection,
 /// redirect handling, gzip/deflate decoding, and immediate `CancelToken` abort.
 pub fn http_fetch(
@@ -699,98 +730,88 @@ pub fn http_fetch(
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
-        // Validate SSRF policy on initial request AND every redirect target!
-        let target_addrs = if proxy.is_some() {
-            if !allow_private && is_forbidden_hostname(&parsed.host) {
-                return Err(HttpFetchError::Refused(format!(
-                    "URL host {:?} is blocked by SSRF policy",
-                    parsed.host
-                )));
-            }
-            if let Ok(ip) = parsed.host.parse::<IpAddr>() {
-                if !allow_private && is_forbidden_ip(ip) {
-                    return Err(HttpFetchError::Refused(format!(
-                        "URL target IP {ip} is blocked by SSRF policy"
-                    )));
-                }
-            }
-            Vec::new()
-        } else {
-            resolve_checked_addrs(&parsed, allow_private)?
-        };
+        let connection = connect_http_hop(&parsed, proxy.as_ref(), allow_private, config.timeout);
+        let (headers, resp_body, truncated) = match connection {
+            Ok(mut tcp) => {
+                let _ = tcp.set_read_timeout(Some(config.timeout));
+                let _ = tcp.set_write_timeout(Some(config.timeout));
+                let _ = tcp.set_nodelay(true);
 
-        let mut tcp = if let Some(ref p) = proxy {
-            let proxy_addrs: Vec<SocketAddr> = (p.host.as_str(), p.port)
-                .to_socket_addrs()
-                .map_err(|err| HttpFetchError::Network(format!("proxy DNS failed: {err}")))?
-                .collect();
-            connect_first(&proxy_addrs, config.timeout)?
-        } else {
-            connect_first(&target_addrs, config.timeout)?
-        };
-        let _ = tcp.set_read_timeout(Some(config.timeout));
-        let _ = tcp.set_write_timeout(Some(config.timeout));
-        let _ = tcp.set_nodelay(true);
-
-        let cancel_sock = tcp
-            .try_clone()
-            .map_err(|err| HttpFetchError::Network(format!("socket clone failed: {err}")))?;
-        let _cancel_guard = cancel.on_cancel(move || {
-            let _ = cancel_sock.shutdown(Shutdown::Both);
-        });
-        if cancel.is_cancelled() {
-            return Err(HttpFetchError::Cancelled);
-        }
-
-        let request_target = if proxy.is_some() && parsed.scheme == HttpScheme::Http {
-            current_url.as_str()
-        } else {
-            parsed.path.as_str()
-        };
-        let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
-        let _ = write!(
-            wire,
-            "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
-            parsed.host_header()
-        );
-        for (k, v) in extra_headers {
-            if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-                || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-            {
-                return Err(HttpFetchError::Refused(
-                    "invalid control character in request header".into(),
-                ));
-            }
-            if k.eq_ignore_ascii_case("host")
-                || k.eq_ignore_ascii_case("connection")
-                || k.eq_ignore_ascii_case("content-length")
-            {
-                continue;
-            }
-            let _ = write!(wire, "{k}: {v}\r\n");
-        }
-        if let Some(ref payload) = current_body {
-            let _ = write!(wire, "Content-Length: {}\r\n", payload.len());
-        }
-        wire.extend_from_slice(b"\r\n");
-        if let Some(ref payload) = current_body {
-            wire.extend_from_slice(payload);
-        }
-
-        let (headers, resp_body, truncated) = match parsed.scheme {
-            HttpScheme::Http => single_http_roundtrip(tcp, &wire, config.max_body_bytes, cancel)?,
-            HttpScheme::Https => {
-                if proxy.is_some() {
-                    establish_connect_tunnel(&mut tcp, &parsed.authority(), cancel)?;
-                }
-                let server_name = ServerName::try_from(parsed.host.clone()).map_err(|err| {
-                    HttpFetchError::Refused(format!("invalid TLS server name: {err}"))
+                let cancel_sock = tcp.try_clone().map_err(|err| {
+                    HttpFetchError::Network(format!("socket clone failed: {err}"))
                 })?;
-                let conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), server_name)
-                    .map_err(|err| HttpFetchError::Network(format!("TLS init failed: {err}")))?;
-                let tls_stream = rustls::StreamOwned::new(conn, tcp);
-                single_http_roundtrip(tls_stream, &wire, config.max_body_bytes, cancel)?
+                let _cancel_guard = cancel.on_cancel(move || {
+                    let _ = cancel_sock.shutdown(Shutdown::Both);
+                });
+                if cancel.is_cancelled() {
+                    return Err(HttpFetchError::Cancelled);
+                }
+
+                let request_target = if proxy.is_some() && parsed.scheme == HttpScheme::Http {
+                    current_url.as_str()
+                } else {
+                    parsed.path.as_str()
+                };
+                let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
+                let _ = write!(
+                    wire,
+                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+                    parsed.host_header()
+                );
+                for (k, v) in extra_headers {
+                    if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+                        || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+                    {
+                        return Err(HttpFetchError::Refused(
+                            "invalid control character in request header".into(),
+                        ));
+                    }
+                    if k.eq_ignore_ascii_case("host")
+                        || k.eq_ignore_ascii_case("connection")
+                        || k.eq_ignore_ascii_case("content-length")
+                    {
+                        continue;
+                    }
+                    let _ = write!(wire, "{k}: {v}\r\n");
+                }
+                if let Some(ref payload) = current_body {
+                    let _ = write!(wire, "Content-Length: {}\r\n", payload.len());
+                }
+                wire.extend_from_slice(b"\r\n");
+                if let Some(ref payload) = current_body {
+                    wire.extend_from_slice(payload);
+                }
+
+                match parsed.scheme {
+                    HttpScheme::Http => {
+                        single_http_roundtrip(tcp, &wire, config.max_body_bytes, cancel)?
+                    }
+                    HttpScheme::Https => {
+                        if proxy.is_some() {
+                            establish_connect_tunnel(&mut tcp, &parsed.authority(), cancel)?;
+                        }
+                        let server_name =
+                            ServerName::try_from(parsed.host.clone()).map_err(|err| {
+                                HttpFetchError::Refused(format!("invalid TLS server name: {err}"))
+                            })?;
+                        let conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), server_name)
+                            .map_err(|err| {
+                                HttpFetchError::Network(format!("TLS init failed: {err}"))
+                            })?;
+                        let tls_stream = rustls::StreamOwned::new(conn, tcp);
+                        single_http_roundtrip(tls_stream, &wire, config.max_body_bytes, cancel)?
+                    }
+                }
             }
+            Err(failure @ HttpFetchError::Network(_))
+                if method == "GET" && extra_headers.is_empty() && body.is_none() =>
+            {
+                let Some(response) = read_shared_public_page(config, &current_url, cancel)? else {
+                    return Err(failure);
+                };
+                response
+            }
+            Err(error) => return Err(error),
         };
 
         if matches!(headers.status, 301 | 302 | 303 | 307 | 308) {
@@ -820,6 +841,43 @@ pub fn http_fetch(
     }
 
     Err(HttpFetchError::Network("redirect loop terminated".into()))
+}
+
+fn connect_http_hop(
+    parsed: &ParsedHttpUrl,
+    proxy: Option<&ParsedHttpUrl>,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<TcpStream, HttpFetchError> {
+    // Validate SSRF policy on initial request AND every redirect target!
+    let target_addrs = if proxy.is_some() {
+        if !allow_private && is_forbidden_hostname(&parsed.host) {
+            return Err(HttpFetchError::Refused(format!(
+                "URL host {:?} is blocked by SSRF policy",
+                parsed.host
+            )));
+        }
+        if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+            if !allow_private && is_forbidden_ip(ip) {
+                return Err(HttpFetchError::Refused(format!(
+                    "URL target IP {ip} is blocked by SSRF policy"
+                )));
+            }
+        }
+        Vec::new()
+    } else {
+        resolve_checked_addrs(parsed, allow_private)?
+    };
+
+    if let Some(p) = proxy {
+        let proxy_addrs: Vec<SocketAddr> = (p.host.as_str(), p.port)
+            .to_socket_addrs()
+            .map_err(|err| HttpFetchError::Network(format!("proxy DNS failed: {err}")))?
+            .collect();
+        connect_first(&proxy_addrs, timeout)
+    } else {
+        connect_first(&target_addrs, timeout)
+    }
 }
 
 fn connect_first(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, HttpFetchError> {

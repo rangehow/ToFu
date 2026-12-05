@@ -118,8 +118,7 @@ pub fn storage_facts(agent_id: &str, share_roots: &[Value], writable: bool) -> V
 
 /// Explicitly declared local model services from node config.
 /// Always forces `authorization: "required"` and omits any secret fields.
-pub fn declared_models(agent_id: &str) -> Vec<Value> {
-    let cfg = crate::config::load();
+pub(super) fn declared_models(cfg: &crate::config::Config, agent_id: &str) -> Vec<Value> {
     let Some(items) = cfg
         .get("resource_fabric")
         .and_then(|rf| rf.get("model_services"))
@@ -200,8 +199,7 @@ pub fn allowed_declared_model_endpoints() -> Vec<String> {
 }
 
 /// Explicitly declared project/API services from node config.
-pub fn declared_services() -> Vec<Value> {
-    let cfg = crate::config::load();
+pub(super) fn declared_services(cfg: &crate::config::Config) -> Vec<Value> {
     let Some(items) = cfg
         .get("resource_fabric")
         .and_then(|rf| rf.get("services"))

@@ -867,6 +867,7 @@ mod tests {
 
         let mut tool_loop = refused_history.clone();
         tool_loop.push(Message {
+            images: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: vec![ToolCall {
@@ -1177,6 +1178,7 @@ mod refusal_skip_tests {
     fn tool_round(id: &str) -> [Message; 2] {
         [
             Message {
+                images: Vec::new(),
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: vec![ToolCall {

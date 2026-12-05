@@ -2577,3 +2577,59 @@ done
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
+    use std::os::unix::net::UnixListener;
+    use tofu_resource_fabric::network::relay_socket::socket_address;
+    use tofu_core_rs::engine::tools::web::PublicPageEgress;
+
+    let root = unique_test_dir("web-fetch-shared-page");
+    let socket = socket_address(&root).unwrap();
+    let relay = UnixListener::bind_addr(&socket).unwrap();
+    let relay_request = relay.try_clone().unwrap();
+
+    let page = "http://pages.example/article";
+    let worker = thread::spawn(move || {
+        let (mut connection, _) = relay_request.accept().unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut header = [0; 10];
+        connection.read_exact(&mut header).unwrap();
+        assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 9);
+        let mut url = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+        connection.read_exact(&mut url).unwrap();
+        assert_eq!(url, page.as_bytes());
+        connection.write_all(br#"{"status":200,"content_type":"text/plain","location":null,"body_b64":"ZnJvbSBub2Rl","truncated":false}"#).unwrap();
+    });
+
+    let offline_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline = offline_proxy.local_addr().unwrap();
+    drop(offline_proxy);
+    let owner = PublicPageEgress { data_dir: root.clone(), owner: 9 };
+    let mut config = WebToolConfig {
+        proxy_url: Some(format!("http://{offline}")),
+        public_page_egress: Some(owner),
+        ..WebToolConfig::default()
+    };
+    let cancel = CancelToken::new();
+    let response = http_fetch(&config, "GET", page, &[], None, false, &cancel).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"from node");
+    worker.join().unwrap();
+
+    let policy_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = policy_proxy.local_addr().unwrap();
+    let denying_route = thread::spawn(move || {
+        let (mut stream, _) = policy_proxy.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    config.proxy_url = Some(format!("http://{proxy}"));
+    let response = http_fetch(&config, "GET", page, &[], None, false, &cancel).unwrap();
+    assert_eq!(response.status, 403);
+    denying_route.join().unwrap();
+    relay.set_nonblocking(true).unwrap();
+    assert_eq!(relay.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let _ = fs::remove_dir_all(root);
+}

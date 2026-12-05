@@ -8,6 +8,7 @@
 use crate::http::{self, HttpError};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use tofu_resource_fabric::{network::public_page::PublicPage, ServiceId};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_OBSERVATION_TTL_S: f64 = 300.0;
@@ -24,35 +25,46 @@ fn classify_http(status: u16) -> &'static str {
 }
 
 /// Probe explicitly registered target endpoints from node-local config.
-pub fn collect_observations(agent_id: &str, now: f64, revision: u64) -> Vec<Value> {
-    let cfg = crate::config::load();
-    let Some(targets) = cfg
+pub fn collect_observations(
+    cfg: &crate::config::Config,
+    agent_id: &str,
+    now: f64,
+    revision: u64,
+) -> Vec<Value> {
+    let pages = public_page_exports(cfg);
+    let shared_targets: std::collections::HashSet<_> =
+        pages.iter().map(PublicPage::target).collect();
+    let targets = cfg
         .get("resource_fabric")
         .and_then(|rf| rf.get("probe_targets"))
         .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let target = entry["target"].as_str()?;
+            let url = entry["url"].as_str()?;
+            let protocol = entry["protocol"].as_str().unwrap_or("https");
+            (!target.is_empty() && !url.is_empty() && !shared_targets.contains(target))
+                .then_some((target, url, protocol, None))
+        })
+        .chain(
+            pages
+                .iter()
+                .map(|page| (page.target(), page.target(), page.protocol(), Some(page))),
+        );
     let mut out = Vec::new();
     let mut observations = std::collections::HashMap::new();
-    for entry in targets {
-        let Some(target) = entry.get("target").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(url) = entry.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        let protocol = entry
-            .get("protocol")
-            .and_then(Value::as_str)
-            .unwrap_or("https");
-        if target.is_empty() || url.is_empty() {
-            continue;
-        }
-        let (state, http_status, latency_ms, detail) =
-            *observations.entry(url).or_insert_with(|| {
+    for (target, url, protocol, public_page) in targets {
+        let (state, http_status, latency_ms, detail) = *observations
+            .entry((url, public_page.is_some()))
+            .or_insert_with(|| {
                 let started = Instant::now();
-                match http::probe_status(url, PROBE_TIMEOUT) {
+                let status = match public_page {
+                    Some(page) => http::request_public_page(page, "HEAD", PROBE_TIMEOUT)
+                        .map(|response| response.status()),
+                    None => http::probe_status(url, PROBE_TIMEOUT),
+                };
+                match status {
                     Ok(status) => (
                         classify_http(status),
                         Some(status),
@@ -92,18 +104,35 @@ pub fn collect_observations(agent_id: &str, now: f64, revision: u64) -> Vec<Valu
     out
 }
 
-/// Declared exported services from node-local config (never auto-authorized).
-pub fn exported_services() -> Vec<Value> {
-    let cfg = crate::config::load();
-    let Some(items) = cfg
-        .get("resource_fabric")
+/// A webpage export has an exact canonical URL as its target. Symbolic
+/// service targets continue to be reported but cannot grant web-page reads.
+pub(crate) fn public_page_exports(cfg: &crate::config::Config) -> Vec<PublicPage> {
+    let mut targets = std::collections::BTreeSet::new();
+    exported_service_items(cfg)
+        .filter_map(|item| {
+            ServiceId::parse(item["service_id"].as_str()?).ok()?;
+            let page = PublicPage::parse(item["target"].as_str()?)?;
+            (page.target() == item["target"].as_str()?
+                && item["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+                && item["protocol"].as_str().unwrap_or("https") == page.protocol())
+            .then_some(page)
+        })
+        .filter(|page| targets.insert(page.target().to_owned()))
+        .collect()
+}
+
+fn exported_service_items(cfg: &crate::config::Config) -> impl Iterator<Item = &Value> {
+    cfg.get("resource_fabric")
         .and_then(|rf| rf.get("exported_services"))
         .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+        .into_iter()
+        .flatten()
+}
+
+/// Declared exported services from node-local config (never auto-authorized).
+pub fn exported_services(cfg: &crate::config::Config) -> Vec<Value> {
     let mut out = Vec::new();
-    for item in items {
+    for item in exported_service_items(cfg) {
         let Some(service_id) = item.get("service_id").and_then(Value::as_str) else {
             continue;
         };
@@ -127,15 +156,4 @@ pub fn exported_services() -> Vec<Value> {
         }));
     }
     out
-}
-
-pub fn network_facts(agent_id: &str, route: &str, now: f64, revision: u64) -> Value {
-    let reachability = collect_observations(agent_id, now, revision);
-    let exported = exported_services();
-    json!({
-        "connection_kind": route,
-        "reachability": reachability,
-        "exported_services": exported,
-        "gateway_refs": [],
-    })
 }

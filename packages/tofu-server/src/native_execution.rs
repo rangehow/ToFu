@@ -2242,4 +2242,171 @@ mod tests {
             "http://127.0.0.1:9/v1"
         );
     }
+    #[tokio::test]
+    async fn paper_build_route_retains_receipt_through_resident_control_and_tofudb() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+        use http::header::{HeaderValue, CONTENT_TYPE};
+        use http::{HeaderMap, Method, StatusCode};
+        use http_body_util::BodyExt;
+        use sha2::{Digest, Sha256};
+        use tofu_core_rs::engine::resident::{CommandControlServer, ResidentControlHandler};
+        use tofu_core_rs::engine::tools::McpHostClient;
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_front_host::auth::AuthContext;
+        use tofu_front_host::routes::NativeRoutes;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let db_dir = root.path().join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, 7, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                SECRET,
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let lease_token = "e".repeat(64);
+        let sha = format!("{:x}", Sha256::digest(b"pdf"));
+        let script = root.path().join("mock-mcp-host.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+PATH=/bin:/usr/bin
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  project=$(printf '%s' "$line" | sed -n 's/.*"project_id":"\([0-9a-f]*\)".*/\1/p')
+  request=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([0-9a-f]*\)".*/\1/p')
+  case "$line" in
+    *paper_build_bundle*) result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"lease_token\":\"{lease}\",\"remote_build_id\":\"$request\",\"compile_status\":\"success\",\"version_verified\":false,\"source_digest\":null,\"expires_in_seconds\":120,\"main_file\":\"main.tex\",\"artifacts\":[{{\"name\":\"document.pdf\",\"sha256\":\"{sha}\",\"size_bytes\":3}}]}}" ;;
+    *paper_read_artifact*) result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"artifact\":\"document.pdf\",\"offset\":0,\"data\":\"cGRm\",\"eof\":true}}" ;;
+    *paper_release_build*) result='{{"released":true}}' ;;
+    *) result='null' ;;
+  esac
+  printf '{{"id":%s,"result":%s}}\n' "$id" "$result"
+done
+"#,
+                lease = lease_token,
+                sha = sha
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
+        handler.bind_storage_client(Arc::clone(&client));
+        let mcp = McpHostClient::new(script);
+        handler.bind_mcp_catalog(Arc::clone(&mcp));
+        let control = CommandControlServer::start("paper-route-svc", handler, None).unwrap();
+        let endpoint = control.endpoint().clone();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let start = stat.rfind(')').unwrap();
+        let ticks: u64 = stat[start + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let state = root.path().join("execution-service.json");
+        std::fs::write(
+            &state,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "state": "ready",
+                "serviceId": endpoint.service_id,
+                "pid": std::process::id(),
+                "processStartTime": ticks,
+                "commandControl": endpoint.to_json(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
+        let execution = Arc::new(
+            NativeExecution::new(host)
+                .with_compaction_storage(Some(Arc::clone(&client)), root.path().join("config"))
+                .with_resident_control(state),
+        );
+        let routes = NativeRoutes::with_storage_client(Arc::clone(&client))
+            .with_task_execution(Arc::clone(&execution) as Arc<dyn TaskExecutionPort>);
+        let principal = AuthContext {
+            key_id: "fixture".into(),
+            name: "fixture".into(),
+            scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "7".into(),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/paper/builds",
+                None,
+                &headers,
+                bytes::Bytes::from(
+                    json!({
+                        "source": "overleaf",
+                        "conv_id": "conv-paper",
+                        "request_id": "req-paper",
+                        "subscriber_id": "sub-paper",
+                        "project_id": "a".repeat(24),
+                        "mcp_server": "overleaf",
+                        "main_file": "main.tex",
+                    })
+                    .to_string(),
+                ),
+                Some(&principal),
+                "paper-e2e",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["published"], true, "{body}");
+        assert_eq!(body["data"]["receipt"]["status"], "success", "{body}");
+        let document_id = body["data"]["document_id"].as_str().unwrap();
+        let payload = json!({"user_id": 7, "document_id": document_id})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let document = client
+            .query("paper.document.get", Some(&payload), None, None)
+            .unwrap();
+        assert_eq!(document["receipt"]["build_id"], body["data"]["build_id"]);
+        assert_eq!(document["receipt"]["status"], "success");
+
+        control.close();
+        drop(client);
+        drop(mcp);
+        drop(lease);
+        worker.join().unwrap();
+    }
+
 }

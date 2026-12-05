@@ -1240,6 +1240,10 @@ pub enum TransactionIrStep {
         project: String,
         assignment: Value,
     },
+    VerifyCoordinatorDueWitness {
+        proposal: tofu_contracts::coordinator_deadline::ProposedWake,
+        observed_at_ms: u64,
+    },
     ProjectDispatchCutover {
         project: String,
         committed_at_ms: u64,
@@ -2566,6 +2570,17 @@ impl TransactionIr {
                     let encoded = serde_json::to_vec(assignment)
                         .map_err(|_| invalid_input("Invalid project rework witness"))?;
                     literal_bytes = literal_bytes.checked_add(encoded.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+                    if !proposal.witness.valid()
+                        || proposal.witness.scope.owner != self.owner_user_id
+                        || *observed_at_ms == 0
+                        || !self.operation_kind.mutates_state()
+                    {
+                        return Err(invalid_input("Invalid Coordinator continuation due witness"));
+                    }
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(proposal)?.len())
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
@@ -9169,6 +9184,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
                 crate::turn::project_birth::verify_linked_rework(database, &mut transaction, project, assignment)?;
+            }
+            TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+                crate::coordinator_deadline::require_due_witness(
+                    database, &mut transaction, proposal, *observed_at_ms,
+                )?;
             }
             TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::project_dispatch_cutover::advance(

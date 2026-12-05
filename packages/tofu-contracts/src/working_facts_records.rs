@@ -1,12 +1,78 @@
 //! Working-fact record keys and the owner-only SQLite request boundary.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const FACTS: &str = "working_facts_v1";
 pub const CONSUMERS: &str = "working_fact_consumers_v1";
 pub const CONVERSATION: &str = "working_facts_conversation_id";
+pub const WORKER_ADMISSION: &str = "working_facts_worker_admission";
+
+pub const ATTEMPT_SCOPE: &str = "_workingFactsScope";
 
 const COMMIT_DIGEST: &str = "_commitDigest";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAdmission {
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub worker_claim: Value,
+}
+
+impl WorkerAdmission {
+    pub fn valid(&self) -> bool {
+        [&self.turn_id, &self.attempt_id]
+            .into_iter()
+            .all(|id| !id.is_empty() && id.chars().count() <= 128)
+            && self
+                .worker_claim
+                .as_object()
+                .is_some_and(|claim| claim.len() == 2)
+            && self.worker_claim["worker_id"]
+                .as_str()
+                .is_some_and(|worker| !worker.is_empty() && worker.chars().count() <= 256)
+            && self.worker_claim["fencing_token"]
+                .as_i64()
+                .is_some_and(|token| token > 0)
+    }
+
+    pub fn task_id(&self) -> String {
+        format!("conversation-attempt:{}", self.attempt_id)
+    }
+}
+
+pub fn worker_admission(
+    payload: &Map<String, Value>,
+) -> Result<Option<WorkerAdmission>, &'static str> {
+    let Some(value) = payload.get(WORKER_ADMISSION) else {
+        return Ok(None);
+    };
+    let admission: WorkerAdmission = serde_json::from_value(value.clone())
+        .map_err(|_| "Invalid working-fact Worker admission")?;
+    if payload.get("namespace").and_then(Value::as_str) != Some(FACTS) || !admission.valid() {
+        return Err("Invalid working-fact Worker admission");
+    }
+    Ok(Some(admission))
+}
+
+/// Carry the authenticated API tenant independently of the selected
+/// authority's internal tenant partition.
+pub fn capture_attempt_scope(owner: u64, tenant: Option<&str>, conversation: &str) -> Value {
+    json!({"owner":owner,"tenant":tenant,"conversationId":conversation})
+}
+
+pub fn attempt_tenant<'a>(
+    config: &'a Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Option<Option<&'a str>> {
+    let scope = config.get(ATTEMPT_SCOPE)?.as_object()?;
+    if scope.len() != 3 || !scope.contains_key("tenant") {
+        return None;
+    }
+    document_tenant(scope, owner, conversation).ok()
+}
 
 pub struct ScopedRecord<'a> {
     owner: u64,
@@ -64,15 +130,7 @@ impl<'a> ScopedRecord<'a> {
             return Ok(None);
         }
         let document = row["value"].as_object().ok_or(RecordError::InvalidRecord)?;
-        let tenant = match document.get("tenant") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(tenant)) => Some(tenant.as_str()),
-            _ => return Err(RecordError::ScopeMismatch),
-        };
-        if document.get("owner").and_then(Value::as_u64) != Some(self.owner)
-            || tenant != self.tenant
-            || document.get("conversationId").and_then(Value::as_str) != Some(self.conversation)
-        {
+        if document_tenant(document, self.owner, self.conversation)? != self.tenant {
             return Err(RecordError::ScopeMismatch);
         }
         let revision = row["version"]
@@ -132,6 +190,23 @@ impl<'a> ScopedRecord<'a> {
     }
 }
 
+fn document_tenant<'a>(
+    document: &'a Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Result<Option<&'a str>, RecordError> {
+    if document.get("owner").and_then(Value::as_u64) != Some(owner)
+        || document.get("conversationId").and_then(Value::as_str) != Some(conversation)
+    {
+        return Err(RecordError::ScopeMismatch);
+    }
+    match document.get("tenant") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(tenant)) => Ok(Some(tenant.as_str())),
+        _ => Err(RecordError::ScopeMismatch),
+    }
+}
+
 impl PreparedWrite {
     pub fn matches_receipt(&self, receipt: &Value) -> bool {
         receipt["version"] == self.version
@@ -165,6 +240,27 @@ mod tests {
     }
 
     #[test]
+    fn attempt_scope_distinguishes_the_api_tenant_from_an_absent_scope() {
+        let mut config = Map::new();
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, None, "conversation"),
+        );
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), Some(None));
+        assert_eq!(attempt_tenant(&config, 8, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, Some("tenant"), "conversation"),
+        );
+        assert_eq!(
+            attempt_tenant(&config, 7, "conversation"),
+            Some(Some("tenant"))
+        );
+        assert_eq!(attempt_tenant(&config, 7, "foreign"), None);
+    }
+
+    #[test]
     fn scopes_preserve_the_existing_key_and_require_both_receipt_fields() {
         let scope = ScopedRecord::new(7, None, "conversation", encoded);
         assert_eq!(scope.request()["key"], r#"[7,null,"conversation"]"#);
@@ -195,6 +291,7 @@ pub fn owns(payload: &Map<String, Value>) -> bool {
         payload.get("namespace").and_then(Value::as_str),
         Some(FACTS | CONSUMERS)
     ) || payload.contains_key(CONVERSATION)
+        || payload.contains_key(WORKER_ADMISSION)
 }
 
 pub fn key(
@@ -220,6 +317,7 @@ pub fn sqlite_scope<'a>(
         || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         || conversation.is_empty()
         || conversation.chars().count() > 128
+        || (operation != "record.put" && payload.contains_key(WORKER_ADMISSION))
     {
         return None;
     }

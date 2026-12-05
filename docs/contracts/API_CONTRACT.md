@@ -1435,11 +1435,15 @@ socket. A scoped live response includes the registered run and its roster.
 A conversation Worker or a pending saved spawn assignment alone gives no
 live Swarm evidence. With TofuDB, the Rust resident admits one local text
 Swarm agent when the parent's model has an exact zero-price route.
-Its accepted session, pending agent and
-Worker job commit together under the parent Attempt's live claim. The
-child uses the shared Session, confirms its exact Worker lease before
-the first model call, and settles its agent, session and Worker together.
-A replacement Worker does not repeat an already-entered model call.
+The accepted session, pending agent and Worker job commit under the parent
+Attempt's live claim. The child uses the shared Session and confirms its exact
+Worker lease before the first model call. Its agent, session, Worker and owned
+`swarm.run_results.v1` archive settle in the same transaction. A new accepted
+launch can replace the exact terminal run after verifying its Worker and
+sealing its archive through the existing teardown. Exact `run` and `agent`
+queries can still find the earlier result after replacement and restart.
+A replacement Worker does not repeat an already-entered model call. Terminal
+runs created before this archive write retain their current-session result.
 Multi-agent graphs, paid routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same

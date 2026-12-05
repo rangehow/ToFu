@@ -94,6 +94,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         // Storage read-only
         | "search_memories"
         | "recall_memory"
+        | "read_working_facts"
         | "schedule_list"
         | "get_agent_result"
         | "list_agents"
@@ -151,7 +152,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 
         // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
-        | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
+        | "delete_memory" | "merge_memories" | "read_working_facts" | "record_working_fact"
+        | "schedule_create" | "schedule_list"
         | "schedule_manage" | "timer_manage" | tofu_contracts::timer_management::CREATE_NAME
         | super::device_wait::NAME | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
@@ -405,6 +407,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
+    #[cfg(unix)]
+    map.extend(super::working_facts::tool_schemas());
     map.insert(
         "integration_checkpoint".into(),
         json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),

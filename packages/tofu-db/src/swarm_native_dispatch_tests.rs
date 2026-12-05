@@ -245,6 +245,24 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
         start["save_mode"] = json!("native_worker_complete");
         start["status"] = json!("completed");
         start["result"] = json!({"final_answer":"Exact child result","rounds_used":1});
+        let digest = |input: &[u8]| -> String {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(input).iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let run = accepted["identity"]["run_id"].as_str().unwrap();
+        let key = format!("11:{}:{}", digest(run.as_bytes()), digest(b"one-agent"));
+        let archive = json!({"namespace":"swarm.run_results.v1","key":key,"user_id":11});
+        let mut occupied = archive.clone();
+        occupied["value"] = json!({"fixture":"existing key with no terminal witness"});
+        call("record.put", 11, occupied, Some("occupied-native-archive")).unwrap();
+        assert!(call("swarm.session.save", 11, start.clone(), Some("settle-with-occupied-archive")).is_err());
+        let rolled_back = call("swarm.session.get", 11,
+            json!({"swarm_key":swarm,"include_agents":true}), None).unwrap();
+        assert_eq!(rolled_back["status"], "running");
+        assert_eq!(rolled_back["agents"][0]["status"], "running");
+        assert_eq!(call("worker_job.get", 11,
+            json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+        call("record.delete", 11, archive.clone(), Some("clear-occupied-native-archive")).unwrap();
         assert_eq!(
             call("swarm.session.save", 11, start, Some("settle-native-child")).unwrap()["settled"],
             true
@@ -270,5 +288,7 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
         .unwrap();
         assert_eq!(job["status"], "succeeded");
         assert_eq!(job["resultRef"], actual["task_id"]);
+        assert_eq!(call("record.get", 11, archive, None).unwrap()["value"]["result"]["final_answer"],
+            "Exact child result");
     }
 }

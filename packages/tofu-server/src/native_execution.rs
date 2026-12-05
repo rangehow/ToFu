@@ -672,6 +672,16 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn admit_direct_chat(
+        &self,
+        request: tofu_front_host::routes::execution::DirectChatAdmission,
+    ) -> Result<Box<dyn tofu_front_host::routes::execution::DirectChatSettlement>, TaskExecutionFailure> {
+        crate::direct_chat_billing::admit(
+            self.compaction_storage.as_ref().map(|(storage, _)| Arc::clone(storage)),
+            request,
+        )
+    }
+
     fn check_paid_timer(
         &self,
         request: tofu_front_host::routes::execution::PaidTimerCheckRequest,

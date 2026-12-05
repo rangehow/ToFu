@@ -499,7 +499,7 @@ fn verify_paid_direct_chat(
             .env("TOFUDB_OWNER_ID", owner.to_string())
             .env("TOFU_RELAY_BILLING", "true");
     });
-    let send = || {
+    let send = |idempotency| {
         let body = json!({
             "model":{"creator_id":"local","model_id":"protocol"},
             "messages":[{"role":"user","content":"Describe the verified result."}],
@@ -507,12 +507,12 @@ fn verify_paid_direct_chat(
         }).to_string();
         let mut socket = TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
         socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
-        write!(socket, "POST /api/v4/chat/stream-direct HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: paid-direct\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(socket, "POST /api/v4/chat/stream-direct HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {idempotency}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
     };
-    assert_eq!(json_response(&send(), 402)["code"], "insufficient_funds");
+    assert_eq!(json_response(&send("paid-direct"), 402)["code"], "insufficient_funds");
     provider.set_nonblocking(true).unwrap();
     assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     provider.set_nonblocking(false).unwrap();
@@ -521,7 +521,7 @@ fn verify_paid_direct_chat(
         "ref_id":"paid-direct-funds","ledger_id":"paid-direct-funds",
     }), "paid-direct-funds");
 
-    let upstream = thread::spawn(move || {
+    let upstream = |provider: TcpListener, include_usage| thread::spawn(move || {
         let (socket, _) = provider.accept().unwrap();
         socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
         let mut socket = BufReader::new(socket);
@@ -547,21 +547,43 @@ fn verify_paid_direct_chat(
         assert_eq!(body["model"], "protocol-wire");
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
-        let response = concat!(
+        let output = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Verified provider output\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":49,\"total_tokens\":849}}\n\n",
-            "data: [DONE]\n\n",
         );
+        let usage = if include_usage {
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":49,\"total_tokens\":849}}\n\n"
+        } else {
+            ""
+        };
+        let response = format!("{output}{usage}data: [DONE]\n\n");
         write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        provider
     });
-    let response = send();
+    let balance = || client.query(
+        "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
+    ).unwrap()["balance_micro"].as_i64().unwrap();
+    let completed = upstream(provider, true);
+    let response = send("paid-direct");
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("Verified provider output"), "{response}");
     assert!(response.contains("data: [DONE]"), "{response}");
-    upstream.join().unwrap();
-    let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
-    assert_eq!(balance["balance_micro"], 49200);
+    let provider = completed.join().unwrap();
+    assert_eq!(balance(), 49200);
+    let duplicate = json_response(&send("paid-direct"), 409);
+    assert_eq!(duplicate["code"], "direct_chat_already_admitted");
+    assert_eq!(balance(), 49200);
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    provider.set_nonblocking(false).unwrap();
+
+    let incomplete = upstream(provider, false);
+    let response = send("paid-direct-missing-usage");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("billing_pending_usage"), "{response}");
+    assert!(!response.contains("\"finish_reason\":\"stop\""), "{response}");
+    incomplete.join().unwrap();
+    assert_eq!(balance(), 49200 - 16384);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

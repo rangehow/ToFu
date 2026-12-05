@@ -964,6 +964,14 @@ pub(crate) struct ResolvedProviderTarget {
     pub(crate) protocol: String,
     pub(crate) api_key: String,
     pub(crate) extra_headers: Vec<(String, String)>,
+    pub(crate) paid_chat: Option<PaidChatRoute>,
+}
+
+pub(crate) struct PaidChatRoute {
+    pub(crate) revision: u64,
+    pub(crate) offering: String,
+    pub(crate) deployment: String,
+    pub(crate) output_limit: u64,
 }
 
 fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -1048,6 +1056,18 @@ pub(super) async fn resolve_owner_free_local_chat_selection(
     resolve_provider_target(
         routes, owner_user_id, tenant_id, None, None, "chat",
         OwnedRouteCatalog::Chat { structured: Some(structured), policy: canonical_chat::RoutePolicy::ExplicitZeroLocal },
+    ).await
+}
+
+pub(super) async fn resolve_owner_paid_local_chat_selection(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    structured: &tofu_model_routing::domain::NativeModelSelection,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, None, None, "chat",
+        OwnedRouteCatalog::Chat { structured: Some(structured), policy: canonical_chat::RoutePolicy::PaidLocal },
     ).await
 }
 
@@ -1294,5 +1314,6 @@ async fn resolve_provider_target(
         protocol,
         api_key,
         extra_headers,
+        paid_chat: None,
     })
 }

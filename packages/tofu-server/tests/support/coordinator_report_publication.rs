@@ -516,6 +516,8 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         let accepted = commit(&command, commit_id).expect("real fenced board mutation");
         assert_eq!(accepted["version"], 4, "{accepted}");
         assert_eq!(commit(&command, commit_id).unwrap(), accepted);
+        let stale_version = commit(&command, "board-fixture-stale-version").unwrap_err();
+        assert_eq!(stale_version.code, "database_conflict", "{stale_version:?}");
         let mut next_command = command.clone();
         next_command["expected_version"] = json!(4);
         next_command["coordinator_board_write"]["expected_version"] = json!(4);

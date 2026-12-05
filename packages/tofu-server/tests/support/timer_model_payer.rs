@@ -257,12 +257,23 @@ fn exercise(sqlite: bool) {
         "timer-wallet-credit",
     );
     assert_eq!(credit["applied"], true);
-    let ready = command("timer.update", bound.clone(), "exact-paid-admission").unwrap();
+    let attempts = ["exact-paid-admission", "concurrent-paid-admission"];
+    let outcomes = thread::scope(|scope| {
+        let first = scope.spawn(|| command("timer.update", bound.clone(), attempts[0]).unwrap());
+        let second = scope.spawn(|| command("timer.update", bound.clone(), attempts[1]).unwrap());
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let winner = outcomes
+        .iter()
+        .position(|row| row["outcome"] == "admitted")
+        .unwrap();
+    let ready = &outcomes[winner];
+    assert_eq!(outcomes[1 - winner]["outcome"], "already_admitted");
     assert_eq!(ready["outcome"], "admitted");
     assert_eq!(ready["held_micro"], held);
     assert_eq!(
-        command("timer.update", bound.clone(), "exact-paid-admission").unwrap(),
-        ready
+        command("timer.update", bound.clone(), attempts[winner]).unwrap(),
+        *ready
     );
     assert_eq!(
         command("timer.update", bound.clone(), "duplicate-paid-admission").unwrap()["outcome"],
@@ -294,6 +305,10 @@ fn exercise(sqlite: bool) {
         "unproved-timer-release",
     );
     assert!(arbitrary_settlement.is_err());
+    assert!(command("billing.wallet.apply", json!({
+        "user_id":wallet,"kind":"request_invoice","amount_micro":0,"ref_type":"reserve",
+        "ref_id":request,"note":"Fixture has no provider usage","ledger_id":"fake-timer-invoice",
+    }), "unproved-timer-invoice").is_err());
     assert_eq!(balance(), held);
     let result = command(
         "timer.poll.commit",

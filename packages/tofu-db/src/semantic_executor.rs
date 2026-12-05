@@ -7859,7 +7859,9 @@ fn compile_timer(
             if !admission.valid() {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            crate::timer::Request::AdmitEvaluation { timer_id: timer_id(&payload)?, admission }
+            crate::timer::Request::AdmitEvaluation {
+                timer_id: timer_id(&payload)?, admission, updated_at_ms: now_unix_ms.max(1),
+            }
         }
         "timer.update" if payload.contains_key("delivery") => {
             if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery")) {

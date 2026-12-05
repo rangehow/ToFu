@@ -86,6 +86,8 @@ mod scheduler_owner_control;
 mod scheduler_creator_view;
 #[path = "support/research_workspace_history.rs"]
 mod research_workspace_history;
+#[path = "support/research_workspace_save.rs"]
+mod research_workspace_save;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

@@ -302,6 +302,7 @@ fn supported_kind(
         | "model_routing.secret.delete"
         | "turn.append_settled"
         | "turn.create_pair"
+        | "research.workspace.put"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,
@@ -720,13 +721,29 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Scheduled task request escaped the configured owner"));
         }
-        if operation == "research.workspace.get"
+        if matches!(operation, "research.workspace.get" | "research.workspace.put")
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
                 || !exact_lower_hex(payload.get("paper_hash").and_then(Value::as_str), 32)
                 || !matches!(payload.get("lang").and_then(Value::as_str), Some("en" | "zh")))
         {
-            return Ok(refusal("database_forbidden", "Research workspace read escaped the configured scope"));
+            return Ok(refusal("database_forbidden", "Research workspace request escaped the configured scope"));
+        }
+        if operation == "research.workspace.put" {
+            let revision = payload.get("expected_revision").and_then(Value::as_u64);
+            let updated_at = payload.get("updated_at").and_then(Value::as_u64);
+            let ordinary_workspace = payload.get("workspace").is_some_and(|workspace| {
+                workspace.is_object()
+                    && workspace["revision"].as_u64() == revision.and_then(|value| value.checked_add(1))
+                    && workspace["updated_at"].as_u64() == updated_at
+                    && workspace.get("lang") == payload.get("lang")
+            });
+            if payload.len() != 6 || revision.is_none() || updated_at.is_none() || !ordinary_workspace {
+                return Ok(refusal(
+                    "database_forbidden",
+                    "Research workspace commit is outside the ordinary owner CAS transport",
+                ));
+            }
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);

@@ -438,6 +438,39 @@ pub(crate) fn read(
         .transpose()
 }
 
+pub(crate) fn authorize_control_flow(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    admission: &tofu_contracts::automation_flow::Admission,
+    tenant: &str,
+    payload: &serde_json::Map<String, Value>,
+) -> io::Result<tofu_contracts::automation_flow::Identity> {
+    let row = read(db, tx, RUNS, &admission.run_key)?
+        .ok_or_else(|| conflict("Automation flow parent run is missing"))?;
+    let run = &row["value"];
+    let job_id = format!("automation-run:{}", digest(admission.run_key.as_bytes()));
+    let user = tx.owner_user_id();
+    let parent = worker_job::get(db, tx, &job_id, user)?
+        .ok_or_else(|| conflict("Automation flow parent job is missing"))?;
+    let parent: Value = serde_json::from_slice(&parent)
+        .map_err(|_| integrity("Malformed automation flow parent job"))?;
+    let now = db.worker_lease_now_ms()?;
+    let proof: Value = serde_json::from_slice(&worker_job::claim_state(
+        db, tx, &job_id, &admission.claim.worker_id, admission.claim.fencing_token, now,
+    )?).map_err(|_| integrity("Malformed automation flow claim proof"))?;
+    if run["jobId"] != job_id
+        || parent["taskKind"] != "automation-run"
+        || parent["tenantId"] != tenant
+        || parent["payload"]["runId"] != run["id"]
+        || proof["ok"] != true
+        || proof["cancelSequence"] != 0
+    {
+        return Err(conflict("Automation flow claim changed"));
+    }
+    admission.authorize(run, user, tenant, now, payload, digest)
+        .ok_or_else(|| conflict("Automation flow authorization changed"))
+}
+
 pub(crate) fn authorize_agent_queue(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

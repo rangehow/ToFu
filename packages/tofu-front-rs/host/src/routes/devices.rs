@@ -1696,69 +1696,14 @@ async fn handle_desktop_token_mint(
         raw_name.trim().to_owned()
     };
 
-    let token_rand = match random_hex(16) {
-        Ok(h) => h,
-        Err(msg) => {
-            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
-            return v4_storage_problem(method, &err, path, request_id, false);
-        }
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
     };
-    let key_rand = match random_hex(8) {
-        Ok(h) => h,
-        Err(msg) => {
-            let err = RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
-            return v4_storage_problem(method, &err, path, request_id, false);
-        }
-    };
-    let plaintext = format!("tofu_live_{token_rand}");
-    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
-    let key_id = format!("k_{key_rand}");
-    let secret_hash = sha256_hex(plaintext.as_bytes());
-    let tenant_id = tenant_id_str(principal);
-    let account_user_id = principal
-        .map(|ctx| ctx.account_user_id.trim().to_owned())
-        .unwrap_or_default();
-
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
-    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
-    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
-    payload.insert("name".to_owned(), Value::String(name.clone()));
-    payload.insert("prefix".to_owned(), Value::String(prefix));
-    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), json!([BRIDGE_SCOPE]));
-    payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
-    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
-    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
-    payload.insert("expires_at".to_owned(), Value::Null);
-    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
-
-    let row = match routes
-        .command(
-            "credential.create",
-            payload,
-            Some(format!("credential.create:{key_id}")),
-        )
-        .await
-    {
-        Ok(val) if !val.is_null() => val,
-        Ok(_) => {
-            return v4_storage_problem(
-                method,
-                &integrity_err("credential.create returned null"),
-                path,
-                request_id,
-                false,
-            );
-        }
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-    };
-    let returned_id = row
-        .get("id")
-        .cloned()
-        .unwrap_or_else(|| Value::String(key_id));
-
+    let (returned_id, plaintext) =
+        match mint_bridge_credential(routes, ctx, owner, &name).await {
+            Ok(minted) => minted,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
     v4_json_response(
         method,
         StatusCode::CREATED,
@@ -1770,6 +1715,56 @@ async fn handle_desktop_token_mint(
         }),
         request_id,
     )
+}
+
+pub(super) async fn mint_bridge_credential(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    name: &str,
+) -> Result<(Value, String), RouteStorageError> {
+    let unavailable = |message| {
+        RouteStorageError::new("database_unavailable", message, true, Some(100), None)
+    };
+    let token_rand = random_hex(16).map_err(unavailable)?;
+    let key_rand = random_hex(8).map_err(unavailable)?;
+    let plaintext = format!("tofu_live_{token_rand}");
+    let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let tenant_id = tenant_id_str(Some(principal));
+    let account_user_id = principal.account_user_id.trim().to_owned();
+
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("name".to_owned(), Value::String(name.to_owned()));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert("scopes".to_owned(), json!([BRIDGE_SCOPE]));
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
+    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
+    payload.insert("expires_at".to_owned(), Value::Null);
+    payload.insert("metadata".to_owned(), Value::Object(Map::new()));
+
+    let row = routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
+        .await?;
+    if !row.is_object() {
+        return Err(integrity_err("credential.create returned no credential"));
+    }
+    let returned_id = row
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| Value::String(key_id));
+    Ok((returned_id, plaintext))
 }
 
 fn encode_urlsafe_b64_no_pad(bytes: &[u8]) -> String {

@@ -2220,9 +2220,16 @@ paths:
       operationId: browser_browser_download_get
       tags:
       - legacy
-      summary: browser.browser_download
-      description: ''
-      parameters: []
+      summary: Download the paired browser extension
+      description: Packages the extension with a fresh bridge credential owned by the authenticated
+        caller. The pairing address must use the request host and may include a proxy prefix.
+      parameters:
+      - name: base
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uri
       responses:
         '200':
           description: OK
@@ -2274,6 +2281,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: The extension package or bridge credential is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
       security:
       - bearerAuth: []
       x-tofu-route:
@@ -2281,13 +2294,14 @@ paths:
         transport: http
         responseContract: null
         rawSuccess: true
-        summary: ''
+        summary: Download the paired browser extension
         tags: []
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes:
+        - chat
         documented: true
-        owner: routes/browser.py
+        owner: packages/tofu-front-rs/host/src/routes/browser/extension_package.rs
         handler: browser_download
   /api/desktop/poll:
     post:

@@ -598,7 +598,8 @@ address after a move even though the current workspace kept its original ID.
 configuration revision. Confirmation rechecks the reviewed storage identity and
 adds execution to the active write grants without changing their scope or expiry.
 Replaying the same tool call returns the saved review. A changed configuration
-revision requires a fresh review.
+revision requires a fresh review. A paired-root fixture with two writable
+bindings adds a 247-byte compact snapshot to the existing change record.
 
 **Alternatives considered.** Deriving the address from the new directory
 would lose the workspace's identity. Resolving the address again every time

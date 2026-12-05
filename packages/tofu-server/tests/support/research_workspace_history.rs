@@ -3,7 +3,10 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 use tofu_research::json_util::canonical_digest;
 use tofu_research::research::{
-    program::{empty_history, normalize_run_evidence, normalize_tool_receipts},
+    program::{
+        empty_history, normalize_run_evidence, normalize_tool_receipts, receipt_source_digest,
+        receipt_source_key,
+    },
     records_action::{direction_read_candidates, empty_workspace},
 };
 
@@ -78,9 +81,46 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         "run_id":"working","hypothesis_digest":hypothesis_digest,"protocol_digest":protocol_digest,
     }));
     let receipts = normalize_tool_receipts(&json!([
-        {"tool":"fixture-tool","call_id":"fixture-call","status":"done"},
+        {"tool":"fixture-tool","call_id":"fixture-call","status":"done","source_task_id":"fixture-task",
+            "execution_observation":{"state":"running","job_id":"fixture-job","provider_scope":"fixture-provider"}},
     ]))
     .unwrap();
+    let seed_index = |namespace, scope: &str, value: Value| {
+        let hash = canonical_digest(&value);
+        seed(
+            "record.put",
+            json!({
+                "namespace":namespace,"key":format!("1:{paper_hash}:en:{scope}:{hash}"),
+                "user_id":1,"expected_version":0,"value":value,
+            }),
+            &hash,
+        );
+        hash
+    };
+    let source_root = seed_index(
+        "research.pending_source_nodes.v1",
+        &receipt_scope,
+        json!({
+            "kind":"leaf","key":receipt_source_key(&receipts[0]).unwrap(),
+            "facts":receipt_source_digest(&receipts[0]).unwrap(),
+        }),
+    );
+    let job_root = seed_index(
+        "research.pending_job_nodes.v1",
+        &receipt_scope,
+        json!({
+            "kind":"leaf","key":canonical_digest(&json!({"scope":"fixture-provider","job_id":"fixture-job"})),
+            "facts":canonical_digest(&json!({"state":"running"})),
+        }),
+    );
+    let unrelated_root = seed_index(
+        "research.pending_job_nodes.v1",
+        &"e".repeat(64),
+        json!({
+            "kind":"leaf","key":canonical_digest(&json!({"scope":"fixture-provider","job_id":"other-job"})),
+            "facts":canonical_digest(&json!({"state":"running"})),
+        }),
+    );
     let receipt_page = json!({"previous":{"head":"","count":0},"count":1,"receipts":receipts});
     let receipt_head = canonical_digest(&receipt_page);
     seed(
@@ -149,19 +189,59 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert_eq!(empty["data"]["workspace"]["revision"], 0);
     assert_eq!(empty["data"]["history_page"]["total"], 0);
 
+    let checkpoint = json!({
+        "version":1,"receipt_history":workspace["runs"][0]["receipt_history"],
+        "index":{
+            "sources":{"version":1,"root":source_root,"count":1},
+            "jobs":{"version":1,"root":job_root,"count":1},
+            "job_counts":{"planned":0,"queued":0,"running":1,"completed":0,"failed":0},
+            "last_state":"running","receipts":1,
+        },
+    });
+    let pointer = seed_index(
+        "research.receipt_progress.v1",
+        &receipt_scope,
+        checkpoint.clone(),
+    );
     let mut progress = workspace.clone();
-    progress["runs"][0]["receipt_progress"] = json!("f".repeat(64));
-    put(1, progress, "workspace-progress-unavailable");
-    let unavailable = get("", 503);
-    assert_eq!(unavailable["code"], "research_receipt_progress_unavailable");
+    progress["runs"][0]["receipt_progress"] = json!(pointer);
+    put(1, progress.clone(), "workspace-with-verified-progress");
+    let stored_progress = get("", 200);
+    assert_eq!(stored_progress["data"]["workspace"]["revision"], 2);
+    assert_eq!(
+        stored_progress["data"]["workspace"]["runs"][0]["receipt_progress"],
+        pointer
+    );
+    assert_eq!(
+        get("&history_cursor=0", 200)["data"]["history_page"]["revision"],
+        2
+    );
+
+    let mut wrong_counts = checkpoint.clone();
+    wrong_counts["index"]["job_counts"]["running"] = json!(2);
+    let wrong_counts = seed_index("research.receipt_progress.v1", &receipt_scope, wrong_counts);
+    progress["runs"][0]["receipt_progress"] = json!(wrong_counts);
+    put(
+        2,
+        progress.clone(),
+        "workspace-with-invalid-progress-counts",
+    );
+    get("", 500);
+
+    let mut wrong_scope = checkpoint;
+    wrong_scope["index"]["jobs"]["root"] = json!(unrelated_root);
+    let wrong_scope = seed_index("research.receipt_progress.v1", &receipt_scope, wrong_scope);
+    progress["runs"][0]["receipt_progress"] = json!(wrong_scope);
+    put(3, progress, "workspace-with-unowned-progress-root");
+    get("", 500);
 
     let mut unbound = workspace.clone();
     unbound["runs"][0]["receipt_history"]["head"] = json!("f".repeat(64));
-    put(2, unbound, "workspace-invalid-receipt");
+    put(4, unbound, "workspace-invalid-receipt");
     get("", 500);
 
     workspace["history"]["head"] = json!("0".repeat(64));
-    put(3, workspace, "workspace-invalid-head");
+    put(5, workspace, "workspace-invalid-head");
     get("", 500);
     get("&history_cursor=0", 500);
 }

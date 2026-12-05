@@ -12,7 +12,7 @@ use crate::research::decisions::{
     authoritative, effective_outcome, has_unresolved_evidence, manuscript_audit,
     normalize_portfolio, receipt_outcome_consistent, research_decision, value_to_str_or_empty,
 };
-use crate::research::execution_observation::normalize_execution_observation;
+use crate::research::execution_observation::{is_canonical_state, normalize_execution_observation};
 use crate::research::observation_audit::{
     normalize_decision_rule, normalize_measurement_scope, normalize_observation_format,
     AUDIT_VERSION as OBSERVATION_AUDIT_VERSION, CHECKS as AUDIT_CHECKS,
@@ -312,6 +312,105 @@ pub fn validate_receipt_page(row: &Value, reference: &Value) -> ResearchResult<(
         || reference["head"] != crate::json_util::sha256_hex(encoded.as_bytes())
         || normalize_tool_receipts(&page["receipts"])? != *receipts
     {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Read proof for the stored receipt-progress checkpoint and its index roots.
+/// The receipt boundary must agree with the run selected by the workspace.
+pub fn validate_receipt_progress<'a>(
+    row: &'a Value,
+    pointer: &str,
+    expected_receipt_history: &Value,
+) -> ResearchResult<(&'a str, &'a str)> {
+    let invalid =
+        || ResearchError::value_error("Research receipt progress checkpoint is missing or invalid");
+    let checkpoint = &row["value"];
+    let index = checkpoint["index"].as_object().ok_or_else(invalid)?;
+    let history = normalize_receipt_page_reference(&checkpoint["receipt_history"])?;
+    let receipts = index
+        .get("receipts")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || checkpoint.as_object().is_none_or(|value| value.len() != 3)
+        || checkpoint["version"].as_i64() != Some(1)
+        || index.len() != 5
+        || history != *expected_receipt_history
+        || history["count"].as_u64() != Some(receipts)
+        || canonical_digest(checkpoint) != pointer
+        || !index
+            .get("last_state")
+            .and_then(Value::as_str)
+            .is_some_and(is_canonical_state)
+    {
+        return Err(invalid());
+    }
+
+    let sources = index.get("sources").ok_or_else(invalid)?;
+    let jobs = index.get("jobs").ok_or_else(invalid)?;
+    normalize_source_index_reference(sources)?;
+    normalize_source_index_reference(jobs)?;
+    let counts = index
+        .get("job_counts")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?;
+    let total = counts
+        .iter()
+        .try_fold(0u64, |sum, (state, count)| {
+            if !is_canonical_state(state) {
+                return None;
+            }
+            sum.checked_add(count.as_u64()?)
+        })
+        .ok_or_else(invalid)?;
+    if sources["version"].as_i64() != Some(1)
+        || jobs["version"].as_i64() != Some(1)
+        || sources["count"]
+            .as_u64()
+            .is_none_or(|count| count > receipts)
+        || jobs["count"].as_u64() != Some(total)
+        || counts.len() != 5
+        || total > receipts
+    {
+        return Err(invalid());
+    }
+    Ok((
+        sources["root"].as_str().ok_or_else(invalid)?,
+        jobs["root"].as_str().ok_or_else(invalid)?,
+    ))
+}
+
+/// Verify a root using the same leaf/branch format as receipt source indexes.
+pub fn validate_receipt_index_root(row: &Value, root: &str) -> ResearchResult<()> {
+    let invalid =
+        || ResearchError::value_error("Research receipt source node is missing or invalid");
+    let node = &row["value"];
+    let fields = node.as_object().ok_or_else(invalid)?;
+    let valid_shape = match node["kind"].as_str() {
+        Some("leaf") => {
+            fields.len() == 3
+                && ["key", "facts"]
+                    .into_iter()
+                    .all(|field| node[field].as_str().is_some_and(is_hex64))
+        }
+        Some("branch") => {
+            fields.len() == 2
+                && node["children"].as_object().is_some_and(|children| {
+                    !children.is_empty()
+                        && children.iter().all(|(digit, digest)| {
+                            digit.len() == 1
+                                && digit.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                                && digest.as_str().is_some_and(is_hex64)
+                        })
+                })
+        }
+        _ => false,
+    };
+    if row["version"].as_i64() != Some(1) || !valid_shape || canonical_digest(node) != root {
         return Err(invalid());
     }
     Ok(())

@@ -178,9 +178,9 @@ match reachable page boundaries, so orphan or foreign-owner pages are excluded.
 
 The Rust workspace read returns the acknowledged revision and normalized
 readiness on SQLite and TofuDB. It verifies the observation head and scoped
-receipt-page heads before returning them. A workspace with a live receipt
-progress pointer requires its index verifier and returns a typed unavailable
-response until that verifier is connected.
+receipt-page heads before returning them. A live receipt-progress pointer
+resolves through the same run scope. The read verifies its checkpoint digest,
+its published receipt boundary, and both source and job index roots.
 
 Alternatives: raising the document ceiling was rejected because it couples
 history to model context and resident memory; scanning all history on each save

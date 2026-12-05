@@ -25,8 +25,8 @@ use crate::formatting::{
     VerificationVerdict,
 };
 use crate::free_references::{
-    positive_site_hosts, wikipedia_reference_language, wikipedia_reference_page,
-    wikipedia_reference_rows, JournalIssue,
+    positive_site_hosts, publisher_navigation_rows, publisher_reference_seed,
+    wikipedia_reference_language, wikipedia_reference_page, wikipedia_reference_rows, JournalIssue,
 };
 use crate::fusion::{
     attach_similar_snippets, dedup_candidates_by_full_content, group_candidates_by_content,
@@ -417,11 +417,40 @@ impl SearchRuntime {
         enforce_fetch_skip: bool,
         body_end: Option<&[u8]>,
     ) -> Result<RawHttpResponse, (String, String)> {
+        let timeout = timeout_override
+            .unwrap_or_else(|| Duration::from_secs(self.config.timeout_secs.max(1)));
+        tokio::time::timeout(
+            timeout,
+            self.fetch_http_response(
+                method,
+                url,
+                extra_headers,
+                query_params,
+                body_json,
+                timeout,
+                enforce_fetch_skip,
+                body_end,
+            ),
+        )
+        .await
+        .map_err(|_| ("timeout".into(), "HTTP request deadline expired".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_http_response(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(String, String)],
+        query_params: &[(String, String)],
+        body_json: Option<&str>,
+        timeout: Duration,
+        enforce_fetch_skip: bool,
+        body_end: Option<&[u8]>,
+    ) -> Result<RawHttpResponse, (String, String)> {
         let mut current_url = url.to_string();
         let mut current_method = method;
         let mut current_body = body_json.map(String::from);
-        let timeout = timeout_override
-            .unwrap_or_else(|| Duration::from_secs(self.config.timeout_secs.max(1)));
         let max_bytes = self.config.max_bytes.max(64 * 1024);
 
         let mut policy = self.config.safety.clone();
@@ -1276,6 +1305,10 @@ impl SearchRuntime {
             if !rows.is_empty() {
                 return Ok(rows);
             }
+        }
+        // Instant Answers use a topic lookup and do not enforce web constraints.
+        if !freshness.is_empty() || !site_scopes(query).is_empty() {
+            return Ok(Vec::new());
         }
         // Fallback to DDG Instant Answer JSON API
         let api_url = self
@@ -2260,22 +2293,42 @@ impl SearchRuntime {
             return Err(format!("Wikimedia article HTTP {}", response.status));
         }
         let (html, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
-        let rows =
+        let mut rows =
             wikipedia_reference_rows(&html, page.id, &plan.site_scopes, language, query, limit);
-        let warnings = if freshness.is_empty() {
+        let mut warnings = if freshness.is_empty() {
             Vec::new()
         } else {
             vec!["freshness_unsupported".into()]
         };
+        if !rows
+            .iter()
+            .any(|row| self.established_engine_row(row, query, &plan.site_scopes))
+        {
+            if let Some(seed) = publisher_reference_seed(&rows, query) {
+                match self
+                    .fetch_raw(Method::GET, seed, &[], &[], None, None, true)
+                    .await
+                {
+                    Ok(source) if source.status == 200 && source.content_type.contains("html") => {
+                        let (source_html, _) =
+                            decode_html_bytes(&source.body, source.charset_hint.as_deref());
+                        let related = publisher_navigation_rows(
+                            &source_html,
+                            &source.final_url,
+                            &plan.site_scopes,
+                            query,
+                            limit,
+                        );
+                        rows.splice(..0, related);
+                    }
+                    _ => warnings.push("publisher_reference_unavailable".into()),
+                }
+            }
+        }
         Ok((rows, warnings))
     }
 
-    fn journal_covers_search(
-        &self,
-        row: &EngineRow,
-        req: &SearchRequest,
-        scopes: &[SiteScope],
-    ) -> bool {
+    fn established_engine_row(&self, row: &EngineRow, query: &str, scopes: &[SiteScope]) -> bool {
         if !matches_site_constraints(&row.url, scopes)
             || crate::safety::url_is_blocked(&row.url, &self.config.safety.skip_domains)
         {
@@ -2288,11 +2341,11 @@ impl SearchRuntime {
             full_content: &row.full_content,
             source: &row.source,
         };
-        let evidence = classify_relevance(&fields, &req.query);
-        unrelated_serp_evidence(&req.query, &[fields]).is_none()
+        let evidence = classify_relevance(&fields, query);
+        unrelated_serp_evidence(query, &[fields]).is_none()
             && is_established_evidence(
                 &evidence.status,
-                &req.query,
+                query,
                 &row.full_content,
                 evidence.cross_language,
             )
@@ -2400,7 +2453,7 @@ impl SearchRuntime {
                 biased;
                 result = &mut exact => {
                     if matches!(&result.1, Ok(Ok((rows, _))) if rows.iter().any(|row| {
-                        self.journal_covers_search(row, req, &plan.site_scopes)
+                        self.established_engine_row(row, &req.query, &plan.site_scopes)
                     }))
                     {
                         vec![result]
@@ -2928,6 +2981,68 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn raw_fetch_deadline_covers_a_stalled_managed_route() {
+        struct PendingRoute;
+        impl SearchHttpTransport for PendingRoute {
+            fn send(
+                &self,
+                _request: reqwest::Request,
+            ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        let runtime = SearchRuntime::with_transport(config, Arc::new(PendingRoute)).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.fetch_raw(
+                Method::GET,
+                "https://publisher.example/article",
+                &[],
+                &[],
+                None,
+                Some(Duration::from_millis(30)),
+                true,
+            ),
+        )
+        .await
+        .expect("a pending route must honor the existing HTTP budget");
+        assert!(matches!(result, Err((reason, _)) if reason == "timeout"));
+    }
+
+    #[tokio::test]
+    async fn scoped_ddg_query_does_not_fall_back_to_topic_answers() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let server = spawn_mock_http(move |req| {
+            if req.starts_with("GET /instant?") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let body = "Empty";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        config.endpoints.ddg_html_url = Some(format!("{server}/search"));
+        config.endpoints.ddg_api_url = Some(format!("{server}/instant"));
+        let runtime = SearchRuntime::new(config).unwrap();
+        assert!(runtime
+            .search_ddg("observatory opening site:publisher.example", 6, "")
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let _ = runtime.search_ddg("observatory opening", 6, "").await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

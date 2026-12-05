@@ -159,6 +159,104 @@ pub(crate) fn wikipedia_reference_rows(
     rows.into_iter().take(limit).map(|(_, row)| row).collect()
 }
 
+/// A partially matching reference can seed one publisher read. The label
+/// supplies the evidence for that choice. Prefer HTTPS for equally useful links.
+pub(crate) fn publisher_reference_seed<'a>(rows: &'a [EngineRow], query: &str) -> Option<&'a str> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let (relevance, matched) = reference_relevance(row, query);
+            (matched > 0).then_some((
+                (
+                    relevance,
+                    matched,
+                    row.url.starts_with("https://"),
+                    std::cmp::Reverse(index),
+                ),
+                row.url.as_str(),
+            ))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, url)| url)
+}
+
+/// Harvest related same-origin links from ordinary publisher content. Keep
+/// the surrounding statement so a link can connect two parts of a query.
+pub(crate) fn publisher_navigation_rows(
+    html: &str,
+    source_url: &str,
+    scopes: &[SiteScope],
+    query: &str,
+    limit: usize,
+) -> Vec<EngineRow> {
+    let Some(source) = scoped_reference(source_url, scopes) else {
+        return Vec::new();
+    };
+    let dom = parse(html);
+    let root = dom.find_named(ROOT, "main").unwrap_or(ROOT);
+    let terms = crate::lexical::subject_terms(query);
+    let mut has_complete_passage = false;
+    let mut rows = Vec::new();
+    for link in dom.find_all_named(root, "a") {
+        if dom.has_ancestor_named(link, &["nav", "header", "footer", "aside"]) {
+            continue;
+        }
+        let Some(url) = dom.attr_str(link, "href").and_then(|href| {
+            let mut target = source.join(&href).ok()?;
+            target.set_fragment(None);
+            if target == source || target.origin() != source.origin() {
+                return None;
+            }
+            scoped_reference(target.as_str(), scopes)
+        }) else {
+            continue;
+        };
+        let title = dom.get_text(link, " ", true);
+        if title.is_empty() {
+            continue;
+        }
+        let score = crate::quality::score_deepen_candidate(&terms, &title, url.as_str());
+        if score <= 0.0 {
+            continue;
+        }
+        let mut parent = dom.nodes[link].parent;
+        while let Some(node) = parent {
+            if matches!(
+                dom.name(node),
+                Some("p" | "li" | "dd" | "td" | "figcaption")
+            ) {
+                let passage = dom.get_text(node, " ", true);
+                if !passage.is_empty() {
+                    let passage_terms = crate::lexical::tokenize(&passage).into_iter().collect();
+                    let complete = terms.is_subset(&passage_terms);
+                    has_complete_passage |= complete;
+                    rows.push((
+                        complete,
+                        score,
+                        EngineRow {
+                            title,
+                            url: url.into(),
+                            snippet: format!("{passage} Linked from {source_url}"),
+                            source: "Publisher links".into(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                break;
+            }
+            parent = dom.nodes[node].parent;
+        }
+    }
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter()
+        .filter(|(complete, _, _)| *complete || !has_complete_passage)
+        .map(|(_, _, row)| row)
+        .filter(|row| seen.insert(row.url.clone()))
+        .take(limit)
+        .collect()
+}
+
 fn reference_relevance(row: &EngineRow, query: &str) -> (u8, usize) {
     use crate::quality::{classify_relevance, serp_status_rank, RowFields};
     let evidence = classify_relevance(
@@ -335,6 +433,30 @@ mod tests {
                 &issue.url()
             )
             .is_none());
+    }
+
+    #[test]
+    fn discovers_a_related_original_page_through_a_scoped_publisher_paragraph() {
+        let query = "Aurora II Riley Nestor site:observatory.example";
+        let plan = plan_query(query, "en");
+        let html = r##"<main>
+            <nav><p><a href="/missions/spam">Aurora II Riley Nestor</a></p></nav>
+            <p>Astronaut Riley Nestor flew on the <a href="/missions/aurora-ii/#crew">Aurora II mission</a>.</p>
+            <p><a href="/missions/aurora-ii/riley-nestor-patch">Aurora II mission patch</a></p>
+            <p>Riley Nestor flew on <a href="https://observatory.example.evil.invalid/mission">Aurora II</a>.</p>
+            <p>Riley Nestor flew on <a href="https://observatory.example@other.invalid/mission">Aurora II</a>.</p>
+            </main>"##;
+        let page = "https://observatory.example/people/riley-nestor";
+        let rows = publisher_navigation_rows(html, page, &plan.site_scopes, query, 6);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].url,
+            "https://observatory.example/missions/aurora-ii/"
+        );
+        assert!(rows[0]
+            .snippet
+            .contains("Riley Nestor flew on the Aurora II mission"));
+        assert!(rows[0].snippet.ends_with(page));
     }
 
     #[test]

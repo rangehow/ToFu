@@ -1232,7 +1232,7 @@ fn driver_attributes_copy_reads_to_the_online_backup_component() {
 }
 
 #[test]
-fn concurrent_doorbells_each_receive_the_finished_epoch_receipt() {
+fn doorbells_issued_during_a_copy_get_an_epoch_covering_their_durable_prefix() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
     let backup_dir = root.path().join("backup");
@@ -1261,24 +1261,40 @@ fn concurrent_doorbells_each_receive_the_finished_epoch_receipt() {
         gate.release();
     }
     assert!(reached_result.is_ok());
+    // The first anchor is frozen while destination I/O is blocked. The
+    // later doorbells arrive after a new durable write has been acknowledged.
+    commit_value(&database, b"after-anchor", b"newly-durable-value");
+    let required_sequence = database
+        .lock()
+        .unwrap()
+        .writer_engine()
+        .unwrap()
+        .state()
+        .durable_sequence;
     let later: Vec<_> = (0..2)
         .map(|_| {
             let observer = observer.clone();
             std::thread::spawn(move || observer.run_and_wait(now_unix_ms() + 30_000))
         })
         .collect();
-    while observer.shared.doorbell.load(Ordering::Acquire) < 3 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while observer.shared.doorbell.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Both later requests wait on the in-flight epoch before it finishes.
-    std::thread::sleep(Duration::from_millis(100));
+    let queued = observer.shared.doorbell.load(Ordering::Acquire);
     gate.release();
-    let mut receipts = vec![first.join().unwrap()];
-    receipts.extend(later.into_iter().map(|waiter| waiter.join().unwrap()));
+    let first = first.join().unwrap().unwrap();
+    let receipts: Vec<_> = later
+        .into_iter()
+        .map(|waiter| waiter.join().unwrap().unwrap())
+        .collect();
     driver.stop_and_join().unwrap();
-    for receipt in receipts {
-        let receipt = receipt.expect("every concurrent doorbell receives a receipt");
+    assert_eq!(queued, 3);
+    assert!(first.ok);
+    assert_eq!(receipts[0].manifest, receipts[1].manifest);
+    for receipt in &receipts {
         assert!(receipt.ok);
+        assert!(receipt.durable_sequence >= required_sequence, "{receipt:?}");
         assert!(Path::new(&receipt.manifest).is_file());
     }
 }

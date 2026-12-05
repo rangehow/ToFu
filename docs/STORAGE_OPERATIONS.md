@@ -2104,7 +2104,11 @@ restore, prune) and `backup_copy.rs` (graph copy).
   trigger. The recovery point is `recoveryPointSeconds` (20 h): a fallback
   epoch is due when the newest complete generation (an older engine's counts
   until the closed store has one) is that old, measured from its manifest,
-  never earlier than the daemon's boot grace. An epoch has no deadline of its
+  never earlier than the daemon's boot grace. Each `system.backup` doorbell
+  receives an epoch that captured its request before anchoring. One epoch may
+  serve several pending requests. A request made during a copy waits for
+  another anchor, so a receipt covers writes acknowledged before that request.
+  An epoch has no deadline of its
   own; the scheduled `system.backup` waits for its outcome within the same
   recovery point (`_storage_backup_timeout_seconds` reads the generated
   constant), and an expired wait reports the running epoch's progress while

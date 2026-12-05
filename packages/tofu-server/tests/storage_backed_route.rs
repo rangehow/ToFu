@@ -56,6 +56,8 @@ impl Drop for FakeAuthority {
 mod manual_compaction_sql;
 #[path = "support/scheduled_compaction.rs"]
 mod scheduled_compaction;
+#[path = "support/compaction_working_view.rs"]
+mod compaction_working_view;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
 #[path = "support/automation_reads.rs"]

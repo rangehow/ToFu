@@ -162,6 +162,17 @@ pub trait DurableStore: Send + Sync {
     }
     /// Commit non-terminal events of a round.
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError>;
+    /// Offer the resident's completed plain-text model history for the same
+    /// terminal commit. Stores without continuation publication ignore it.
+    fn stage_completed_model_view(
+        &self,
+        _turn_id: &str,
+        _model: &str,
+        _content: &str,
+        _messages: &[Message],
+        _compacted: bool,
+    ) {
+    }
     /// Commit the terminal event and the Turn's terminal projection together.
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError>;
     /// Steers committed for this attempt and not yet consumed, in order.

@@ -84,7 +84,7 @@ impl PairedWorkspaceRequest {
         }
         let reference = self.directory.as_deref();
         let folded = reference.map(str::to_lowercase);
-        let exact_path = reference.is_some_and(|path| roots.iter().any(|root| root.path == path));
+        let exact_path = reference.is_some_and(|path| path.starts_with('/'));
         let matches: Vec<_> = roots
             .iter()
             .filter(|root| {
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn derives_the_exact_share_from_current_pairing_evidence_and_preserves_read_only_default() {
-        let observation = observation();
+        let observed = observation();
         let mut request = PairedWorkspaceRequest {
             node: "build server".into(),
             directory: None,
@@ -203,11 +203,23 @@ mod tests {
                 "paired",
                 "Build Server",
                 "current-pair",
-                Some(&observation),
+                Some(&observed),
                 2.0,
             )
             .unwrap_err();
         assert_eq!(ambiguity.reasons, ["/srv/reports", "/srv/scratch"]);
+        let mut aliases = observation();
+        aliases.manifest.storage.as_mut().unwrap().roots[0].name = Some("/unadvertised".into());
+        request.directory = Some("/unadvertised".into());
+        assert!(request
+            .resolve(
+                "paired",
+                "Build Server",
+                "current-pair",
+                Some(&aliases),
+                2.0
+            )
+            .is_err());
         request.directory = Some("reports".into());
         for (id, credential, now) in [
             ("different-node", "current-pair", 2.0),
@@ -217,7 +229,7 @@ mod tests {
         ] {
             assert_eq!(
                 request
-                    .resolve(id, "Build Server", credential, Some(&observation), now)
+                    .resolve(id, "Build Server", credential, Some(&observed), now)
                     .unwrap_err()
                     .code,
                 codes::NO_CANDIDATE
@@ -228,7 +240,7 @@ mod tests {
                 "paired",
                 "Build Server",
                 "current-pair",
-                Some(&observation),
+                Some(&observed),
                 2.0,
             )
             .unwrap();
@@ -262,7 +274,7 @@ mod tests {
                     "paired",
                     "Build Server",
                     "current-pair",
-                    Some(&observation),
+                    Some(&observed),
                     2.0
                 )
                 .unwrap_err()

@@ -4118,8 +4118,8 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
     );
     let start_path = "/api/v4/orchestrations/tasks";
     let model_request = |input: &str| json!({"definition":definition,"input":input});
-    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
-    let refusal = app.request(
+    let without_resident = ComposedHttp::start(&root, &storage);
+    let refusal = without_resident.request(
         "POST",
         start_path,
         token,
@@ -4127,6 +4127,17 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
         501,
     );
     assert_eq!(refusal["code"], "execution_operation_unsupported");
+    drop(without_resident);
+
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let unavailable = app.request(
+        "POST",
+        start_path,
+        token,
+        Some(model_request("Configured resident has not started")),
+        503,
+    );
+    assert_eq!(unavailable["code"], "execution_host_unavailable");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let launch = |worker, stderr| {
         ResidentChild::spawn_with_state(

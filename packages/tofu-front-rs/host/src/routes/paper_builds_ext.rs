@@ -11,8 +11,6 @@
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/detach`
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
 
-use std::sync::Arc;
-
 use crate::auth::AuthContext;
 use crate::routes::execution::PaperBuildExecutionRequest;
 use crate::routes::{
@@ -211,6 +209,7 @@ async fn schedule_build(
         .await
         .map_err(|_| paper_task_storage_problem(method, path, request_id))?;
     let store = routes.store_arc();
+    let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
     std::thread::spawn(move || {
         let result = match execution {
@@ -238,6 +237,7 @@ async fn schedule_build(
         }) {
             eprintln!("Paper build task {task} could not settle: {}", error.code);
         }
+        settlements.notify_one();
     });
     Ok(json!({
         "task_id": task_id,

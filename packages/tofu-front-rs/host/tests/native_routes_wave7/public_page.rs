@@ -853,8 +853,46 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let wrong_offer = json!({"operation":"share_named_service","service_id":url,
             "offer":{"node_id":"file-provider","protocol":"tcp"}});
         assert_eq!(send_raw(address, "POST", reviews, &admin, wrong_offer.to_string().as_bytes()).await.0, 400);
-        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true,
-            "offer":{"node_id":"file-provider","protocol":"http"}})
+
+        use tofu_resource_fabric::{
+            command_services::CommandServices,
+            workspace_execution::CommandServiceReviews,
+        };
+        let plan = workspace_placement(&directory.0, json!({"network": url})).await.unwrap();
+        let network = &plan["network"];
+        assert_eq!(network["state"], "approval_required");
+        assert_eq!(network["review_request"], json!({"operation":"share_named_service","service_id":url}));
+        assert!(!network.to_string().contains(service.endpoint()));
+        let home_data = directory.0.clone();
+        let service_address = url.clone();
+        let admission = tokio::task::spawn_blocking(move || {
+            let mut control = relay_socket::connect(&home_data, Duration::from_secs(5)).unwrap();
+            let services = CommandServices::from_tool(Some(&json!({"DOWNLOAD_URL":service_address}))).unwrap();
+            let Err(error) = relay_socket::request_command_network(&mut control, 1, &services) else {
+                panic!("The Home returned listener ports for an unapproved named service.");
+            };
+            error.get_ref().unwrap().downcast_ref::<CommandServiceReviews>().unwrap().refusal()
+        }).await.unwrap();
+        assert_eq!(admission["service_reviews"], json!([network]));
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+        assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.change.v1"));
+
+        std::fs::create_dir_all(directory.0.join("data")).unwrap();
+        let root = directory.0.join("download-plan");
+        std::fs::create_dir(&root).unwrap();
+        fixture_change(address, &admin, json!({
+            "operation":"register_workspace", "name":"Download plan", "workspace_root":root,
+            "workspace_write":true, "workspace_exec":true
+        })).await;
+        let plan = workspace_placement(&directory.0, json!({
+            "workspace":"Download plan", "execute":true, "services":{"DOWNLOAD_URL":url}
+        })).await.unwrap();
+        assert_eq!(plan["execution"]["state"], "approval_required");
+        assert_eq!(plan["execution"]["service_reviews"], json!([network]));
+        assert!(plan["execution"].get("run_command").is_none());
+        let mut request = network["review_request"].clone();
+        request["paired_nodes"] = json!(true);
+        request
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };

@@ -70,20 +70,11 @@ impl NativeRoutes {
         let home = NodeId::parse("home").expect("stable Home identity");
         let (config, _) = load_config(self, owner).await
             .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-        let named_http = resolve_command_http(&config, &home, &services.ids)?;
-        let pages = services.pages.iter().map(|url| PublicPage::parse(url).ok_or(std::io::ErrorKind::InvalidInput))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.check_command_http(owner, None, named_http.clone()).await?;
-        let reviews = self.command_web_reviews(owner, None, pages, &config, None).await?;
-        if !reviews.is_empty() {
-            let tcp = services.ids.difference(&named_http).cloned().collect::<BTreeSet<_>>();
-            if !tcp.is_empty() {
-                self.check_tcp_service_placement(owner, None, &home, &config, &tcp)
-                    .await.map_err(std::io::Error::other)?;
-            }
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, CommandServiceReviews(reviews)));
+        let admission = self.command_network_admission(owner, &config, &home, None, services, None, false).await?;
+        if !admission.reviews.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, CommandServiceReviews(admission.reviews)));
         }
-        Ok(named_http)
+        Ok(admission.http)
     }
 
     #[cfg(target_os = "linux")]
@@ -579,22 +570,6 @@ pub(super) fn public_route_requirement(
     Ok(PublicWebReview::new(page, home, consumer, reason))
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn resolve_command_http(
-    config: &Map<String, Value>, consumer: &NodeId,
-    ids: &BTreeSet<ServiceId>,
-) -> std::io::Result<BTreeSet<ServiceId>> {
-    if ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let exports = registered::config_list(config, "network_exports")
-        .map_err(|_| std::io::Error::other("Command service permissions are unavailable."))?;
-    let home = NodeId::parse("home").expect("stable Home identity");
-    tofu_resource_fabric::command_services::CommandServices::approved_http(
-        ids, &exports, &home, consumer, now_millis() as f64 / 1000.0,
-    )
-}
-
 fn project_live_node(id: &NodeId, tiers: BTreeSet<String>) -> inventory::NativeNodeProjection {
     inventory::NativeNodeProjection {
         node_id: id.clone(),
@@ -932,7 +907,7 @@ pub(super) async fn available_web_providers(
     Ok(providers)
 }
 
-fn observed_route_is_usable(manifest: &NodeManifest, target: &str, protocol: &str, now: f64) -> bool {
+pub(super) fn observed_route_is_usable(manifest: &NodeManifest, target: &str, protocol: &str, now: f64) -> bool {
     manifest.network.as_ref().is_some_and(|network| {
         network.reachability.iter().any(|observation| {
             observation.target == target

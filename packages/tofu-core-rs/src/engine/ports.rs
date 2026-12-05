@@ -17,6 +17,8 @@ pub struct ProviderRequest {
     pub messages: Vec<Message>,
     /// 1-based model round inside the attempt.
     pub round: u32,
+    /// Whether this exchange offers the session tool catalog.
+    pub allow_tools: bool,
 }
 
 /// The exact managed section and its admission callback for one provider request.

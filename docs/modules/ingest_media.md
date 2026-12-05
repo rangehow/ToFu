@@ -150,6 +150,9 @@ The removed branch tested only JavaScript method absence, not HTTP status or
 server capability, so it supplied no server-version fallback for this compiled
 client. Deepen refreshes its saved metadata through `reportCache`, which
 sends the exact paper hash and report language to the standalone Rust server.
+Cached hits on `POST /api/v4/paper/report/lookup` share the same Rust projection.
+Only plain English and Chinese reports can fall back to each other, with
+companions from the selected language.
 Alternative rejected: retaining a second browser resolver solely for incomplete
 test facades creates an unexercised production policy. The real endpoint-registry
 spec checks single-lookup payloads and the separate Deepen cache request; review

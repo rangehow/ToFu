@@ -24,24 +24,30 @@ fn merges_flat_memories_without_discarding_authored_policy() {
         std::fs::write(global.join("merge-a.md"), SHARED).unwrap();
         std::fs::write(global.join("merge-b.md"), SHARED).unwrap();
         std::fs::write(global.join("merge-conflict.md"), &conflicting).unwrap();
+        std::fs::write(
+            global.join("plain-sensitive.md"),
+            "---\nname: Sensitive fixture\nsensitive: true\n---\nSensitive body.\n",
+        )
+        .unwrap();
+        std::fs::write(global.join("plain-second.md"), "Second fixture.\n").unwrap();
     });
-    let merge = |second| {
+    let merge = |first, second, name| {
         request_with_body(
             server.address,
             "POST",
             "/api/v4/memory/merge",
             None,
             &json!({
-                "memory_ids": ["merge-a", second],
+                "memory_ids": [first, second],
                 "scope": "global",
-                "name": "Merged fixture",
+                "name": name,
                 "body": "Merged fixture body."
             })
             .to_string(),
         )
     };
     let global = server.data_dir.join("memories/global");
-    let denied = json_response(&merge("merge-conflict"), 409);
+    let denied = json_response(&merge("merge-a", "merge-conflict", "Merged fixture"), 409);
     assert_eq!(denied["code"], "memory_merge_policy_conflict");
     assert_eq!(
         std::fs::read_to_string(global.join("merge-a.md")).unwrap(),
@@ -51,9 +57,9 @@ fn merges_flat_memories_without_discarding_authored_policy() {
         std::fs::read_to_string(global.join("merge-conflict.md")).unwrap(),
         conflicting
     );
-    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 5);
 
-    let merged = json_response(&merge("merge-b"), 201);
+    let merged = json_response(&merge("merge-a", "merge-b", "Merged fixture"), 201);
     assert_eq!(merged["data"]["deleted_ids"], json!(["merge-a", "merge-b"]));
     assert_eq!(merged["data"]["failed_ids"], json!([]));
     let memory = &merged["data"]["merged_memory"];
@@ -65,7 +71,21 @@ fn merges_flat_memories_without_discarding_authored_policy() {
         assert_eq!(record["requires_tools"], json!(["fixture_tool"]));
     }
     assert!(global.join("merge-conflict.md").is_file());
-    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 4);
+
+    let plain = json_response(
+        &merge(
+            "plain-sensitive",
+            "plain-second",
+            "Merged sensitive fixture",
+        ),
+        201,
+    );
+    assert_eq!(plain["data"]["merged_memory"]["sensitive"], true);
+    let id = plain["data"]["merged_memory"]["id"].as_str().unwrap();
+    let detail = json_response(&get(server.address, &format!("/api/v4/memory/{id}")), 200);
+    assert_eq!(detail["data"]["sensitive"], true);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 3);
 }
 
 #[test]

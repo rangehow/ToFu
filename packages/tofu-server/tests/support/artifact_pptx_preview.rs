@@ -1,5 +1,6 @@
 //! Presentation geometry from a real owned response-file artifact on both stores.
 
+use super::artifact_owner_reads::managed_browser_fixture;
 use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -139,7 +140,16 @@ fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
     }).as_object(), Some("preview-artifact"), None).unwrap();
     assert_eq!(artifact["artifact"]["id"], "reformatted-preview");
 
-    let server = start_server_at_connection(root, owner, |_, _| {});
+    let browser_cache = selected_page.then(|| {
+        let browser = tofu_browser::pdf_print::managed_chromium(Path::new("."))
+            .expect("install managed Chromium before running presentation certification");
+        managed_browser_fixture(&root, Some(&browser))
+    });
+    let server = start_server_at_connection(root, owner, |_, command| {
+        if let Some(cache) = browser_cache {
+            command.env("PLAYWRIGHT_BROWSERS_PATH", cache);
+        }
+    });
     let uri = "/api/v4/artifacts/reformatted-preview/pages";
     let response = json_response(&get(server.address, uri), 200);
     assert_eq!(response["data"]["artifactId"], "reformatted-preview");

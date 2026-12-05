@@ -4,7 +4,8 @@ import { createButton, createDisclosureSummary, createField } from '../../ui';
 import { el } from './dom';
 import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import type {
-  FabricNetworkResource, FabricNetworkResourceAccess, FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
+  DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
+  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
 } from './model';
 
 export interface ResourceCatalogSelection {
@@ -38,7 +39,8 @@ interface ResourceRow extends ResourceCatalogSelection {
   capabilities: readonly string[];
   details: readonly string[];
   bindings?: readonly string[];
-  providers?: readonly (FabricNetworkResourceProvider & { name: string })[];
+  providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
+  review?: DiscoveredResourceReview;
 }
 
 const networkKindLabels = {
@@ -122,6 +124,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       name: root.name, kind: t(kindLabels.workspace), location: nodeNames.get(root.node_id) ?? root.node_id,
       status: t('devicesPage.fabric.discovered'), capabilities: [], details: [],
       registration: { kind: 'workspace', node: root.node_id },
+      review: { operation: 'register_workspace', paired_workspace: { node: root.node_id, directory_id: root.directory_id } },
     });
   }
   const namedOffers = new Map((center.discovered?.services ?? []).map(offer => [offer.id, offer]));
@@ -135,7 +138,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
     })),
   ];
   for (const asset of assets) {
-    const providers = (asset.providers ?? []).map(provider => ({
+    const providers: NonNullable<ResourceRow['providers']>[number][] = (asset.providers ?? []).map(provider => ({
       ...provider, name: nodeNames.get(provider.node_id) ?? provider.node_id,
     }));
     const approvedRoutes = new Set(providers.map(provider => provider.node_id + '/' + provider.protocol));
@@ -162,6 +165,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       kind: t(networkKindLabels[asset.kind]), location: '', status,
       capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
       ...(needsReview && { registration: { kind: 'service' } }),
+      ...(needsReview && offered?.reviewable && { review: { operation: 'share_named_service', service_id: asset.address } }),
     });
   }
   return result.sort((left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key));
@@ -170,12 +174,14 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
 export interface ResourceCatalogState {
   query: string;
   expanded: Set<string>;
+  reviewing?: string;
 }
 
 export function renderResourceCatalog(
   center: FabricResourceCenter,
   state: ResourceCatalogState,
   ask: (resource: ResourceCatalogSelection) => void,
+  review?: (request: DiscoveredResourceReview, focusKey: string) => void,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
@@ -185,6 +191,17 @@ export function renderResourceCatalog(
   input.dataset.focusKey = 'resource-search';
   const list = el('div', 'resource-catalog__list');
   const all = rows(center);
+  const reviewButton = (request: DiscoveredResourceReview, key: string, subject: string) => {
+    const button = createButton({
+      label: t('devicesPage.change.review'), variant: 'secondary', size: 'sm',
+      onClick: () => { if (!state.reviewing) review?.(request, key); },
+    });
+    button.dataset.focusKey = key;
+    button.setAttribute('aria-label', `${t('devicesPage.change.review')} · ${subject}`);
+    if (state.reviewing) button.setAttribute('aria-disabled', 'true');
+    if (state.reviewing === key) button.setAttribute('aria-busy', 'true');
+    return button;
+  };
 
   function update(): void {
     const entered = state.query.trim();
@@ -209,6 +226,7 @@ export function renderResourceCatalog(
       const meta = el('span', 'resource-catalog__meta', [row.kind, row.location, row.status].filter(Boolean).join(' · '));
       summary.append(el('span', 'resource-catalog__name', row.name), meta);
       const detail = el('div', 'resource-catalog__detail');
+      const reviewProviders = review && !row.review && row.registration?.kind === 'service';
       if (address && address !== row.name) detail.append(el('code', 'resource-catalog__address', address));
       if (row.capabilities.length) detail.append(el('p', '', row.capabilities.join(', ')));
       if (facts.length) {
@@ -233,20 +251,31 @@ export function renderResourceCatalog(
           if (provider.access.length && provider.access.length !== row.capabilities.length) {
             route.append(el('span', '', provider.access.map(access => t(accessLabels[access])).join(', ')));
           }
+          if (reviewProviders && provider.reviewable) {
+            route.append(reviewButton({
+              operation: 'share_named_service', service_id: address ?? row.id,
+              offer: { node_id: provider.node_id, protocol: provider.protocol },
+            }, `review-resource:${row.key}:${provider.node_id}:${provider.protocol}`,
+              `${row.name} · ${provider.name} · ${provider.protocol.toUpperCase()}`));
+          }
           routes.append(route);
         }
         detail.append(routes);
       }
-      const action = createButton({
-        label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
-        onClick: () => ask({
-          id: row.id, name: row.name,
-          ...(address && { address }),
-          ...(row.registration && { registration: row.registration }),
-        }),
-      });
-      action.dataset.focusKey = 'ask-resource:' + row.key;
-      detail.append(action);
+      if (review && row.review) {
+        detail.append(reviewButton(row.review, 'review-resource:' + row.key, row.name));
+      } else if (!reviewProviders || !row.providers?.length || row.providers.some(provider => !provider.reviewable)) {
+        const action = createButton({
+          label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
+          onClick: () => ask({
+            id: row.id, name: row.name,
+            ...(address && { address }),
+            ...(row.registration && { registration: row.registration }),
+          }),
+        });
+        action.dataset.focusKey = 'ask-resource:' + row.key;
+        detail.append(action);
+      }
       item.append(summary, detail);
       return item;
     });

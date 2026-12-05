@@ -229,7 +229,8 @@ export interface FabricResourceCenter {
     workspaces?: { node_id: string; directory_id: string; name: string }[];
     services?: {
       id: string; address: string;
-      providers: { node_id: string; protocol: FabricNetworkResourceProvider['protocol'] }[];
+      reviewable?: boolean;
+      providers: (NamedServiceOfferSelector & { reviewable?: boolean })[];
     }[];
   };
 }
@@ -535,6 +536,17 @@ export type ResourceChangeIntent =
   | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
   | { operation: 'rollback_model_endpoint'; change_id: string }
   | { operation: 'deploy_oci_service'; spec: { name: string; image: string; container_port: number; readiness_path?: string } };
+
+export interface NamedServiceOfferSelector {
+  node_id: string;
+  protocol: FabricNetworkResourceProvider['protocol'];
+}
+
+export type DiscoveredResourceReview =
+  | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
+  | { operation: 'share_named_service'; service_id: string; offer?: NamedServiceOfferSelector };
+
+export type ResourceChangeRequest = ResourceChangeIntent | DiscoveredResourceReview;
 
 export interface ResourceChange {
   id: string;

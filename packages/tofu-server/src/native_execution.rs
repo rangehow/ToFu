@@ -1360,6 +1360,20 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
+    fn hint_scheduled_compaction(&self, owner: i64, tenant: &str, conversation: &str, request: &str) -> bool {
+        let Ok(owner) = u64::try_from(owner) else { return false };
+        let Some(state) = self.resident_control.as_ref() else { return false };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(state) else { return false };
+        CommandControlClient::call(
+            &endpoint, "scheduled_compaction_hint", "", owner,
+            json!({"tenantId": tenant, "conversationId": conversation, "requestId": request}),
+            None,
+        ).is_ok_and(|receipt| {
+            receipt["requestId"] == request
+                && receipt["attemptId"].as_str().is_some_and(|id| !id.is_empty())
+        })
+    }
+
     fn swarm_status(
         &self,
         principal: &AuthContext,

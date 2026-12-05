@@ -5,6 +5,7 @@ import '../styles/application/38-devices.css';
  * Dependencies: page-host mount lifetime, the devices feature modules.
  */
 import { t } from '../i18n';
+import { toast } from '../ui';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { featureRegistry } from '../feature-registry';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
@@ -13,13 +14,14 @@ import {
 } from '../application-shell/page-host';
 import { mountDevicesPage } from './devices/page';
 import { openColab } from './devices/colab';
-import { openResourceChange } from './devices/resource_change';
+import { openResourceChange, prepareResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
 import { resourceChatPrompt } from './devices/resource_catalog';
 import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings } from './devices/navigation';
 import { ensureRelay } from './devices/relay';
 import { getDevicesStore } from './devices/shell';
+import type { ResourceChange } from './devices/model';
 
 function pageBase(): string {
   const origin = window.location.origin;
@@ -46,13 +48,20 @@ export function _mountDevicesPage(): void {
   if (!root) throw new Error('Devices page container is missing');
   const store = getDevicesStore();
   let current: { path: string; close: () => void; restoreFocus: boolean } | null = null;
-  let opener: { path: string; focusKey: string } | undefined;
-  const openChild = (path: string, focusKey: string) => {
-    opener = { path, focusKey };
+  let opener: { path: string; focusKey: string; review?: ResourceChange } | undefined;
+  let disposed = false;
+  let routedPath = workspacePath();
+  let routeRevision = 0;
+  const openChild = (path: string, focusKey: string, review?: ResourceChange) => {
+    opener = { path, focusKey, review };
     openDevicesOverlay(path);
   };
   // Only owner dismissal returns the address to the list; route-driven teardown never writes history.
   const route = (path: string) => {
+    if (routedPath !== path) {
+      routedPath = path;
+      routeRevision++;
+    }
     if (current?.path === path) return;
     const previous = current;
     current = null;
@@ -75,10 +84,12 @@ export function _mountDevicesPage(): void {
         route(`devices/changes/${id}`);
       });
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
+      const initial = opener?.path === path ? opener.review : undefined;
+      if (opener) delete opener.review;
       entry.close = openResourceChange(store, rest[0]!, closed, allocationId => {
         goToWorkspace('chat');
         prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
-      });
+      }, initial);
     } else {
       entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
         {
@@ -99,11 +110,25 @@ export function _mountDevicesPage(): void {
     },
     openColab: () => openChild('devices/colab', 'colab'),
     openResourceChange: id => openChild(`devices/changes/${id}`, 'add'),
+    prepareResourceReview: async (request, focusKey) => {
+      const path = workspacePath();
+      const revision = routeRevision;
+      const isCurrent = () => !disposed && !current && revision === routeRevision && workspacePath() === path;
+      if (!isCurrent()) return;
+      try {
+        const review = await prepareResourceChange(store, request);
+        if (isCurrent()) openChild(`devices/changes/${review.id}`, focusKey, review);
+      } catch (error) {
+        if (isCurrent()) toast(error instanceof Error ? error.message : t('devicesPage.resources.unavailable'),
+          { variant: 'error' });
+      }
+    },
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
     ensureRelay: () => ensureRelay(),
   });
   mountWorkspacePage(() => {
+    disposed = true;
     const previous = current;
     current = null;
     previous?.close();

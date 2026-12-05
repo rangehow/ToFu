@@ -286,6 +286,7 @@ fn supported_kind(
         | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
+        | "research.workspace.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
@@ -489,6 +490,22 @@ fn research_index_list(owner: u64, payload: &Map<String, Value>) -> bool {
         })
 }
 
+fn exact_lower_hex(value: Option<&str>, length: usize) -> bool {
+    value.is_some_and(|value| {
+        value.len() == length
+            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn research_archive_key(suffix: &str, receipt_page: bool) -> bool {
+    let mut parts = suffix.split(':');
+    exact_lower_hex(parts.next(), 32)
+        && matches!(parts.next(), Some("en" | "zh"))
+        && (!receipt_page || exact_lower_hex(parts.next(), 64))
+        && exact_lower_hex(parts.next(), 64)
+        && parts.next().is_none()
+}
+
 fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
     let Some(suffix) = key.strip_prefix(&format!("{owner}:")) else { return false };
@@ -498,6 +515,10 @@ fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         Some(namespace) if namespace == &publication["index"] => research_index_suffix(suffix),
         Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
             && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        Some(namespace) if namespace == "research.observations.v1" || namespace == "research.receipt_pages.v1" => {
+            payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+                && research_archive_key(suffix, namespace == "research.receipt_pages.v1")
+        }
         _ => false,
     }
 }
@@ -690,6 +711,14 @@ impl SessionTransport for SqlSession {
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Scheduled task request escaped the configured owner"));
+        }
+        if operation == "research.workspace.get"
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+                || !exact_lower_hex(payload.get("paper_hash").and_then(Value::as_str), 32)
+                || !matches!(payload.get("lang").and_then(Value::as_str), Some("en" | "zh")))
+        {
+            return Ok(refusal("database_forbidden", "Research workspace read escaped the configured scope"));
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);

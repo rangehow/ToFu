@@ -256,8 +256,13 @@ pub fn evaluate_export_permission(
     let same_home = export.belongs_to_home(home_id);
     let home_allowed = export.home_allowed && active && same_home;
     let node_exported = export.node_exported && active;
+    let consumer_allowed = if export.service_scope == super::tcp_service::FEATURE {
+        super::tcp_service::allows_consumer(export, consumer_node_id, home_id)
+    } else {
+        export.allows_consumer(consumer_node_id)
+    };
     let resource_allowed = export.resource_allowed
-        && export.allows_consumer(consumer_node_id)
+        && consumer_allowed
         && export.allows_task_scope(task_scope);
 
     // Task-scoped egress REQUIRES an explicit active TaskNetworkGrant for the task.

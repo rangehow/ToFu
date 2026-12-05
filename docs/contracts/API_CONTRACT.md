@@ -1268,6 +1268,8 @@ task-to-Attempt identity before returning the current Turn projection. The
 default `GET /api/v4/tasks/{id}/events` and `view=current` page through the
 same committed event window while the Attempt is pending or running. Use
 the response's `next_cursor` to continue reading as new events commit.
+`GET /api/v4/tasks/{id}/stream` tails the same task while it runs. Reconnect
+with `cursor` set to the next sequence after the last received SSE event ID.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident

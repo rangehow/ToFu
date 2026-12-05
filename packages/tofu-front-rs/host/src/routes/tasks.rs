@@ -4059,21 +4059,39 @@ pub(super) async fn handle_task_stream(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let requested_cursor = safe_replay_cursor(query);
-    let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
-        Ok(res) => res,
-        Err(_) => {
-            return Some(v4_problem(
-                method,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Internal server error",
-                "Internal server error",
-                path,
-                request_id,
-            ));
+    let mut current_owned_attempt = false;
+    if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+        match current_attempt::read(routes, owner, task_id, attempt).await {
+            Ok(current_attempt::Read::Current(_)) => current_owned_attempt = true,
+            Ok(current_attempt::Read::Missing) => {
+                return Some(v4_not_found(method, "Task not found", path, request_id));
+            }
+            Ok(current_attempt::Read::Fallback) => {}
+            Err(error) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
+            }
         }
+    }
+    let (owned, is_active) = if current_owned_attempt {
+        (None, true)
+    } else {
+        let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
+            Ok(res) => res,
+            Err(_) => {
+                return Some(v4_problem(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error",
+                    "Internal server error",
+                    path,
+                    request_id,
+                ));
+            }
+        };
+        let is_active = has_active_worker_for_task(routes, owner, task_id).await;
+        (owned, is_active)
     };
-    let is_active = has_active_worker_for_task(routes, owner, task_id).await;
     if owned.is_none() && !is_active {
         return Some(v4_not_found(method, "Task not found", path, request_id));
     }

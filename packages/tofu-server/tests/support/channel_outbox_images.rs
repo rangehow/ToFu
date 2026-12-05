@@ -105,6 +105,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert_eq!(&response[split + 4..], STANDARD.decode(PNG_BASE64).unwrap());
 
     let head = request(server.address, "HEAD", &attachment(OUTBOX, 0));
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert!(head.to_ascii_lowercase().contains("content-length: 69"));
     assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
     let changed = json_response(&get(server.address, &attachment(OUTBOX, 1)), 409);

@@ -6,6 +6,7 @@ use tofu_core_lib::cost_engine::{
     billable_usage_evidence, normalize_usage, validate_reported_usage_counters,
 };
 use tofu_core_rs::engine::provider_routing::ProviderDialect;
+use tofu_front_host::routes::execution::direct_model_pricing::{hold_micro, usd_rates};
 
 pub(crate) struct DirectModelPrice {
     rates: [f64; 4],
@@ -13,21 +14,8 @@ pub(crate) struct DirectModelPrice {
 
 impl DirectModelPrice {
     pub(crate) fn from_offering(pricing: &Value) -> Option<Self> {
-        if pricing["currency"] != "USD" || pricing["unit"] != "per_million_tokens" {
-            return None;
-        }
-        let rate = |key: &str| {
-            pricing[key]
-                .as_f64()
-                .filter(|rate| rate.is_finite() && *rate >= 0.0)
-        };
         Some(Self {
-            rates: [
-                rate("input")?,
-                rate("output")?,
-                rate("cache_read")?,
-                rate("cache_write")?,
-            ],
+            rates: usd_rates(pricing)?,
         })
     }
 
@@ -36,18 +24,7 @@ impl DirectModelPrice {
     }
 
     pub(crate) fn reserve(&self, context_window: u64, output: u64, margin: f64) -> Option<i64> {
-        let [input, output_rate, read, write] = self.rates;
-        // Every input token is covered at the most expensive applicable rate.
-        // Reserve for the route window, since local prompt estimates can differ.
-        let input_ceiling = (context_window as f64 * input.max(read).max(write)).ceil();
-        let output_ceiling = (output as f64 * output_rate).ceil();
-        let base = input_ceiling + output_ceiling;
-        // Independently rounded input/cache buckets can add at most one microcredit
-        // relative to the rounded combined amount.
-        let rounding = f64::from(input_ceiling > 0.0 && (read > 0.0 || write > 0.0));
-        let funded = base + rounding;
-        let held = funded + (funded * margin).ceil();
-        (held.is_finite() && held > 0.0 && held < i64::MAX as f64).then(|| held as i64)
+        hold_micro(self.rates, context_window, output, margin)
     }
 
     pub(crate) fn quote(

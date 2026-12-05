@@ -1268,13 +1268,25 @@ execution limits remain disabled pending complete pipeline accounting and the
 automatic discovery-to-experiment budget handoff; these tests prove lifecycle
 behavior, not scientific quality or superior system performance.
 
-Protocol drafting validates the explicit owner before material access and sends
-the same owner to model dispatch. Problem: owned research material previously
-entered a call that omitted provider-route ownership. Decision: bind both
-accesses to the request principal. Alternative rejected: default-user routing
-for background or auxiliary research work. Verify
-`test_research_draft_protocol.py`; protocol drafts remain proposals, not measured
-results or authority to launch experiments.
+The native protocol draft route reads one completed or degraded exact
+Research record for the authenticated owner. It checks direction and language
+and requires a unique accepted idea before loading the configured model. The
+caller supplies the original `source_task_id` and may select a model. When
+omitted, the configured conversation default is resolved through the same
+owner and wallet admission. The proposal response retains the original source identity, and the versioned workspace
+route remains the authority for saving it.
+
+Paid proposals reuse the direct request wallet hold and invoice. A stable
+attempt identity binds the owner, tenant, wallet, source revision, exact
+messages and model. An explicit `Idempotency-Key` identifies one attempt
+and cannot be reused with different inputs. The owner-scoped receipt retains the response
+before settlement so replay can return it without rerunning the provider.
+Missing usage leaves the original hold unresolved. This avoids unmetered
+fallback and rebilling an ambiguous call. Tests use a local metered Chat
+fixture on SQLite and TofuDB. In that fixture one observed proposal receipt
+is 1,244 JSON bytes and the incomplete receipt is 673 bytes, excluding existing
+wallet ledger entries. Replaying the attempt reuses the same receipt. The
+legacy directional-source lookup is still pending.
 
 Research creation accepts optional model-only `execution_limits`: validate before claiming a task, then confirm its immutable policy after source persistence and before spawn. Deduplication requires an identical existing policy; it cannot retrofit or replace a running account. Problem: external policy binding raced dispatch. Decision: bind inside creation; rejected: post-spawn attachment. Policy failure finishes the unstarted carrier. This adds no resident worker/cache. Terminal snapshots and their compact index retain server-derived `execution_limit_reason` (1–80 characters) so archive reads preserve why authorization stopped after registry loss. Problem: the typed reason was memory-only; rejected: inferring it by parsing error text. Verify record-ACK, worker-budget and binding tests.
 

@@ -90,6 +90,8 @@ mod research_workspace_history;
 mod research_workspace_save;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
+#[path = "support/research_protocol_draft.rs"]
+mod research_protocol_draft;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

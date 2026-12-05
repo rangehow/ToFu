@@ -539,6 +539,13 @@ impl Server {
         if device_wait && self.backend.backend_name() != "sqlite" {
             return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
         }
+        let draft_scope = payload.get("namespace").and_then(Value::as_str)
+            == Some(tofu_contracts::research_protocol_draft::NAMESPACE)
+            || (operation.starts_with("billing.") && payload.get("ref_id").and_then(Value::as_str)
+                .and_then(tofu_contracts::research_protocol_draft::request_digest).is_some());
+        if draft_scope && !compaction {
+            return Err(StorageError::new("database_forbidden", "Research protocol draft requires its scoped authority"));
+        }
         let spec = self.resolve(&operation, &kind)?;
         let receipt_required = spec.requires_receipt(payload) ||
             (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")

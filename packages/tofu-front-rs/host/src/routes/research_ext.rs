@@ -17,6 +17,7 @@ use serde_json::Value;
 
 mod manuscript_resume;
 mod published_resume;
+mod protocol_draft;
 mod workspace_save;
 
 pub(super) use published_resume::survey_resume_ready;
@@ -134,35 +135,7 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let direction = parsed
-                .get("direction")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let idea_id = parsed
-                .get("idea_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if direction.is_empty() || idea_id.is_empty() {
-                return Some(v4_bad_request(
-                    method,
-                    "direction and idea_id are required",
-                    path,
-                    request_id,
-                ));
-            }
-            if let Some(stid) = parsed.get("source_task_id") {
-                if !stid.as_str().is_some_and(|s| !s.is_empty()) {
-                    return Some(v4_bad_request(
-                        method,
-                        "source_task_id must identify a saved research task",
-                        path,
-                        request_id,
-                    ));
-                }
-            }
-            None
+            Some(protocol_draft::draft(routes, method, path, headers, request_id, owner, principal, &parsed).await)
         }
         ResearchExtRoute::RecordResume(task_id) => {
             if !valid_task_id(&task_id) {

@@ -4,7 +4,7 @@
 //!
 //! Pure-Rust owner replacing pure logic in `lib/memory/working_facts/`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -31,12 +31,17 @@ pub fn record_payload(owner: &Value, tenant: &Value, conversation_id: &str) -> V
 }
 
 pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut visiting: HashSet<&str> = HashSet::new();
+    validate_links(facts, true)
+}
+
+fn validate_links(facts: &Map<String, Value>, require_present: bool) -> Result<(), String> {
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
 
     fn visit<'a>(
         id: &'a str,
         facts: &'a Map<String, Value>,
+        require_present: bool,
         visited: &mut HashSet<&'a str>,
         visiting: &mut HashSet<&'a str>,
     ) -> Result<(), String> {
@@ -47,16 +52,19 @@ pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
             return Ok(());
         }
         let Some(fact) = facts.get(id).and_then(Value::as_object) else {
+            if !require_present && !facts.contains_key(id) {
+                return Ok(());
+            }
             return Err("Working fact dependency is unavailable".into());
         };
         visiting.insert(id);
         if let Some(sources) = fact.get("sources").and_then(Value::as_array) {
-            for src in sources {
-                if let Some(obj) = src.as_object() {
-                    if obj.get("kind").and_then(Value::as_str) == Some("fact") {
-                        let dep_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-                        visit(dep_id, facts, visited, visiting)?;
-                    }
+            for source in sources {
+                if source["kind"] == "fact" {
+                    let dep = source["id"]
+                        .as_str()
+                        .ok_or("Working fact dependency is unavailable")?;
+                    visit(dep, facts, require_present, visited, visiting)?;
                 }
             }
         }
@@ -66,9 +74,76 @@ pub fn assert_acyclic(facts: &Map<String, Value>) -> Result<(), String> {
     }
 
     for id in facts.keys() {
-        visit(id.as_str(), facts, &mut visited, &mut visiting)?;
+        visit(id, facts, require_present, &mut visited, &mut visiting)?;
     }
     Ok(())
+}
+
+/// Project retained fact revisions from one owned snapshot and its acquired sources.
+/// Missing dependencies stay visible so owners can repair older evidence.
+pub fn project_graph(
+    facts: &Map<String, Value>,
+    external_state: impl Fn(&Value) -> (&'static str, &'static str),
+) -> Option<Vec<Value>> {
+    validate_links(facts, false).ok()?;
+    let mut projected = HashMap::with_capacity(facts.len());
+    for id in facts.keys() {
+        project_one(id, facts, &external_state, &mut projected)?;
+    }
+    facts
+        .keys()
+        .map(|id| projected.remove(id.as_str()).map(|(_, value)| value))
+        .collect()
+}
+
+fn project_one<'a>(
+    id: &'a str,
+    facts: &'a Map<String, Value>,
+    external_state: &impl Fn(&Value) -> (&'static str, &'static str),
+    projected: &mut HashMap<&'a str, (&'static str, Value)>,
+) -> Option<&'static str> {
+    if let Some((status, _)) = projected.get(id) {
+        return Some(*status);
+    }
+    let fact = facts.get(id)?.as_object()?;
+    let active = fact.get("active")?.as_bool()?;
+    let mut states = Vec::new();
+    let mut reasons = BTreeSet::new();
+    if active {
+        for source in fact.get("sources")?.as_array()? {
+            let (state, reason) = if source.get("kind")?.as_str()? == "fact" {
+                let dep_id = source["id"].as_str()?;
+                match facts.get(dep_id).and_then(Value::as_object) {
+                    None => ("unavailable", "dependency_unavailable"),
+                    Some(dep) if dep.get("revision") != source.get("version") => {
+                        ("stale", "dependency_version_changed")
+                    }
+                    Some(_) => {
+                        let state = project_one(dep_id, facts, external_state, projected)?;
+                        let reason = if matches!(state, "observed" | "owner_asserted") {
+                            ""
+                        } else {
+                            "dependency_not_current"
+                        };
+                        (state, reason)
+                    }
+                }
+            } else {
+                external_state(source)
+            };
+            states.push(state.to_owned());
+            if !reason.is_empty() {
+                reasons.insert(reason);
+            }
+        }
+    }
+    let status = derive_fact_status(active, fact.get("kind")?.as_str()?, &states);
+    let mut value = fact.clone();
+    value.insert("status".into(), json!(status));
+    value.insert("sourceStates".into(), json!(states));
+    value.insert("reasons".into(), json!(reasons));
+    projected.insert(id, (status, Value::Object(value)));
+    Some(status)
 }
 
 pub fn derive_fact_status(active: bool, kind: &str, source_states: &[String]) -> &'static str {
@@ -405,5 +480,33 @@ mod tests {
         let d2 = canonical_digest(&json!({"a": 2, "b": 1}));
         assert_eq!(d1, d2);
         assert_eq!(d1.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    #[test]
+    fn graph_reads_report_missing_sources_and_propagate_their_state() {
+        let facts = json!({
+            "dependent":{"id":"dependent","revision":1,"active":true,"kind":"derived",
+                "sources":[{"kind":"fact","id":"intermediate","version":1}]},
+            "intermediate":{"id":"intermediate","revision":1,"active":true,"kind":"observation",
+                "sources":[{"kind":"fact","id":"missing","version":1}]},
+            "independent":{"id":"independent","revision":1,"active":true,"kind":"owner_assertion",
+                "sources":[]},
+        });
+        let facts = facts.as_object().unwrap();
+        assert!(assert_acyclic(facts).is_err());
+        let rows = project_graph(facts, |_| panic!("No external source expected")).unwrap();
+        let row = |id| rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row("intermediate")["status"], "unavailable");
+        assert_eq!(
+            row("intermediate")["reasons"],
+            json!(["dependency_unavailable"])
+        );
+        assert_eq!(row("dependent")["status"], "unavailable");
+        assert_eq!(row("independent")["status"], "owner_asserted");
     }
 }

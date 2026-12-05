@@ -11,6 +11,7 @@
 //! subset in `schema` (`contract.py::storage_input_validator`).
 
 pub(crate) mod agent;
+pub(crate) mod control_flow;
 mod approval;
 mod definitions;
 mod events;

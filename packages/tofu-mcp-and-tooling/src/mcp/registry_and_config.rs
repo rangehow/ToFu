@@ -33,7 +33,20 @@ pub fn op_builtin_catalog(payload: &Value) -> RpcResult<Value> {
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut entries: Vec<Value> = serde_json::from_str(CATALOG_JSON).unwrap_or_default();
-    if !github_batch_path.is_empty() {
+    if github_batch_path.is_empty() {
+        // The external batch tool is not bundled or published; without an
+        // owner-supplied path its launch argument is unresolvable, so do not
+        // offer a catalog card that can only fail.
+        entries.retain(|entry| {
+            !entry
+                .get("args")
+                .and_then(Value::as_array)
+                .is_some_and(|args| {
+                    args.iter()
+                        .any(|arg| arg.as_str() == Some("__GITHUB_BATCH_PATH__"))
+                })
+        });
+    } else {
         for entry in &mut entries {
             if let Some(args) = entry.get_mut("args").and_then(Value::as_array_mut) {
                 for arg in args.iter_mut() {

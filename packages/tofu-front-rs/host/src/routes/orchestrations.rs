@@ -836,7 +836,7 @@ async fn handle_layout(
         let tenant = tenant_id_str(principal);
         let mut get_payload = boundary_payload(owner_id, &tenant);
         get_payload.insert(
-            "orch_id".to_owned(),
+            "orchestration_id".to_owned(),
             Value::String(stored_id.trim().to_owned()),
         );
         match routes

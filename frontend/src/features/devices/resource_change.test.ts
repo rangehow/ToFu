@@ -272,17 +272,18 @@ it('prepares the exact model connection review before confirming the switch', as
 });
 
 it.each([
-  ['share_public_page', 'devicesPage.change.sharePublicPageReview'],
-  ['revoke_public_page', 'devicesPage.change.revokePublicPageReview'],
-  ['share_public_site', 'devicesPage.change.sharePublicSiteReview'],
-  ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview'],
-] as const)('shows the public web scope for %s before approval', async (operation, description) => {
+  ['share_public_page', 'devicesPage.change.sharePublicPageReview', false],
+  ['revoke_public_page', 'devicesPage.change.revokePublicPageReview', false],
+  ['share_public_site', 'devicesPage.change.sharePublicSiteReview', false],
+  ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview', false],
+  ['share_public_site', 'devicesPage.change.followDelegatedSiteReview', true],
+] as const)('shows the public web scope for %s before approval', async (operation, description, followsDelegation) => {
   const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: operation === 'share_public_site'
-      ? { operation, endpoint, paired_nodes: true }
+      ? { operation, endpoint, paired_nodes: true, follow_delegated_providers: followsDelegation }
       : { operation, endpoint } },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
@@ -299,7 +300,8 @@ it.each([
     const button = [...dialog!.querySelectorAll('button')]
       .find(node => node.textContent === t('devicesPage.wizard.confirm'));
     button?.click();
-    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+    const expectedArguments = followsDelegation ? [draft.id, true] : [draft.id];
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(...expectedArguments));
   } finally {
     close();
   }

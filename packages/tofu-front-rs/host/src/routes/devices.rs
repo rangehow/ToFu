@@ -304,7 +304,7 @@ pub(crate) async fn handle(
             fabric::changes_api::view(routes, method, path, &id, principal, request_id).await
         ),
         DevicesRoute::FabricChangeConfirm(id) if method == Method::POST => Some(
-            fabric::changes_api::confirm(routes, method, path, &id, principal, request_id).await
+            fabric::changes_api::confirm(routes, method, path, &id, body, principal, request_id).await
         ),
         DevicesRoute::FabricChangePrepare(id) if method == Method::POST => Some(
             fabric::changes_api::prepare(routes, method, path, &id, principal, request_id).await

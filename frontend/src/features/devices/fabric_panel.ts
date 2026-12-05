@@ -332,16 +332,37 @@ function renderNetworkAndServicesTab(center: FabricResourceCenter): HTMLElement 
   }
 
   const exports = center.network_exports || [];
-  if (exports.length) {
+  const delegated = center.delegated_public_web || [];
+  if (exports.length || delegated.length) {
     const box = el('div', 'ui-card ui-stack');
     box.append(el('h3', 'devices-fabric__detail-title', t('devicesPage.fabric.exports')));
     const list = el('ul', 'devices-fabric__kv-list');
+    const names = new Map(center.nodes.map(node => [node.id, node.name]));
+    const providersByTarget = new Map(delegated.map(grant => [grant.target, new Set<string>()]));
     for (const exp of exports) {
+      const providerIds = providersByTarget.get(exp.target);
+      if (providerIds) {
+        if (exp.authorized) providerIds.add(exp.provider_node_id);
+        continue;
+      }
       const li = el('li', 'devices-fabric__kv');
       li.append(
         el('span', '', `${networkTargetLabel(exp.target)} ← ${exp.provider_node_id} (${exp.bridge_kind})`),
         el('span', exp.authorized ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
           exp.authorized ? t('devicesPage.fabric.authorized') : t('devicesPage.fabric.authPending')),
+      );
+      list.append(li);
+    }
+    for (const grant of delegated) {
+      const providers = Array.from(providersByTarget.get(grant.target) || [], id => names.get(id) || id);
+      const label = providers.length > 0
+        ? `${networkTargetLabel(grant.target)} ← ${providers.join(', ')}`
+        : networkTargetLabel(grant.target);
+      const li = el('li', 'devices-fabric__kv');
+      li.append(
+        el('span', '', label),
+        el('span', providers.length ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
+          t(providers.length ? 'devicesPage.fabric.authorized' : 'devicesPage.fabric.waitingForDelegatedProvider')),
       );
       list.append(li);
     }

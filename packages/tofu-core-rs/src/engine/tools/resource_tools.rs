@@ -316,7 +316,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review can check that address on paired nodes that delegated public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -561,6 +561,27 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             rows.push(json!({"id": id, "name": id, "kind": kind, "uri": uri, "access": capabilities}));
         }
     }
+    use tofu_resource_fabric::network::public_page::{PublicWebScope, PublicWebShare};
+    let Ok(web_grants) = tofu_resource_fabric::changes::delegated_public_web(config) else {
+        return invalid_registration();
+    };
+    for grant in web_grants {
+        let Some(share) = PublicWebShare::from_target(&grant.target) else {
+            return invalid_registration();
+        };
+        let uri = share.page().target();
+        let kind = match share.scope() {
+            PublicWebScope::Page => "public_page",
+            PublicWebScope::Site => "public_site",
+        };
+        if [uri, kind].iter().any(|value| value.to_lowercase().contains(&needle)) {
+            rows.push(json!({
+                "id":grant.target, "name":uri, "kind":kind, "uri":uri,
+                "access":["public_read"], "follow_delegated_providers":true,
+                "paired_nodes":grant.paired_nodes,
+            }));
+        }
+    }
     ToolRun::Finished {
         output: json!({"evidence": "registered_resources", "resources": rows}).to_string(),
         is_error: false,
@@ -748,9 +769,10 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
     }
-    let Ok(intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
+    let Ok(mut intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
         return draft_error("Use the resource_change fields for the selected operation.");
     };
+    intent.follow_public_web_delegation();
     if let Err(message) = intent.preview() {
         return draft_error(&message);
     }
@@ -769,7 +791,9 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         let Ok(record) = serde_json::from_value::<ChangeRecord>(existing["value"].clone()) else {
             return invalid_registration();
         };
-        if record.owner != ctx.owner_user_id || record.intent != intent || record.id != id {
+        let mut recorded_intent = record.intent.clone();
+        recorded_intent.follow_public_web_delegation();
+        if record.owner != ctx.owner_user_id || recorded_intent != intent || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
         }
         return draft_result(&record);

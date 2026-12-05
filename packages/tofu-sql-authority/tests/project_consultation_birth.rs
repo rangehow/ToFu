@@ -77,13 +77,10 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     })).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
     let storage_id = hex::encode(Sha256::digest(b"assignment"));
-    run("project.dispatch.commit", "project-grant", json!({
-        "user_id":11,"project_path":project,"expected_revision":0,
-        "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":1,
-            "counts":{"assignments":1,"batches":0,"coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}},
-        "changes":[{"collection":"assignments","id":storage_id,"expected_version":0,
-        "value":{"sequence":1,"originalMetadata":"retained","record":{
-            "id":"assignment","execution":null,
+    let legacy = json!({
+        "binding":{"owner":11,"projectPath":project},
+        "assignments":[{
+            "id":"assignment","execution":null,"originalMetadata":"retained",
             "grant":{"owner":11,"tenant":null,"createdAt":now - 1.0,"revoked":false,"revision":2,"bindingRevision":8},
             "request":{
                 "projectPath":project,"coordinatorId":"lead","recipientId":"worker",
@@ -91,8 +88,34 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
                 "brief":"Compare both choices","model":"frozen-model",
                 "budget":{"deadline":now + 60.0,"maxTokens":800,"maxModelRequests":1}
             }
-        }}}]
+        }]
+    });
+    run("record.put", "legacy-project-grant", json!({
+        "namespace":"project.dispatch.v1","key":key,"expected_version":0,"value":legacy,
     })).unwrap();
+    let cutover = |command| run("project.dispatch.commit", command, json!({
+        "user_id":11,"project_path":project,"legacy_cutover":true,
+    }));
+    let read_source = || {
+        let operation = &registry()["record.get"];
+        let request = json!({"namespace":"project.dispatch.v1","key":key});
+        backend.query(|session| (operation.handler)(session, request.as_object().unwrap()), deadline())
+            .unwrap()
+    };
+    assert_eq!(cutover("legacy-freeze").unwrap(), json!({"ready":false}));
+    assert_eq!(cutover("legacy-copy").unwrap(), json!({"ready":false}));
+    sql("CREATE TRIGGER fail_legacy_publish BEFORE UPDATE ON storage_records
+         WHEN new.namespace = 'project.dispatch.heads.v2'
+         BEGIN SELECT RAISE(ABORT, 'injected publish failure'); END");
+    let failed_publish = cutover("legacy-publish").unwrap_err();
+    assert!(format!("{failed_publish:?}").contains("injected publish failure"));
+    assert_eq!(read_source()["version"], 2);
+    assert_eq!(read_source()["value"]["original"], legacy);
+    sql("DROP TRIGGER fail_legacy_publish");
+    assert_eq!(cutover("legacy-publish").unwrap(), json!({"ready":true}));
+    assert_eq!(cutover("legacy-publish").unwrap(), json!({"ready":true}));
+    assert_eq!(read_source()["version"], 3);
+    assert_eq!(read_source()["value"]["original"], Value::Null);
     let read_grant = || {
         let operation = &registry()["project.dispatch.get"];
         backend
@@ -260,7 +283,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
     let result = run("project.dispatch.commit", "settle-usage", patch.clone()).unwrap();
     assert_eq!(run("project.dispatch.commit", "settle-usage", patch).unwrap(), result);
     assert_eq!(read_grant()["value"]["modelAttempts"], settled["modelAttempts"]);
-    assert_eq!(read_grant()["document"]["originalMetadata"], "retained");
+    assert_eq!(read_grant()["value"]["originalMetadata"], "retained");
     assert_eq!(count_turns(), 2);
     backend.close();
 }

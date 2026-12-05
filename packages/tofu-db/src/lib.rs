@@ -188,6 +188,7 @@ mod turn_projection_segments;
 pub mod turn_search_projection;
 mod turn_search_runtime;
 pub mod turn_search_worker;
+mod project_dispatch_cutover;
 mod versioned_document;
 pub mod vfs;
 pub mod wal;

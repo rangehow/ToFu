@@ -181,6 +181,14 @@ and idea artifacts on SQLite and TofuDB. Empty lookup means the selected
 authority found no artifacts for that owner, direction and language. Storage
 errors surface through the route instead of appearing as an empty workspace.
 
+Survey resume distinguishes a published resident incarnation that has exited
+from an unavailable control probe. Once the old PID is absent or its start
+time differs, resume can return the settled or unresolved durable phase
+without launching or replaying paid work. A missing, malformed or unreadable
+state file and an unreachable current resident still return a retryable
+runtime error. Real resident-exit and temporarily unreachable probe fixtures
+cover the two outcomes.
+
 Owner-scoped Research record reads include historical completed runs and
 interrupted runs from before the Rust executor. The detail route recovers
 papers and valid citation edges from retained harvest evidence and keeps

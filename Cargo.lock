@@ -1355,6 +1355,7 @@ name = "tofu-cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "serde_json",
  "sha2",
  "tofu-manager",

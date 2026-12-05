@@ -259,9 +259,9 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
 
     let reopened = ComposedHttp::start(&root, &storage);
     assert_eq!(reopened.request("GET", &events, TOKEN, None, 200)["data"]["events"], live);
-    let cursor = call["seq"].as_u64().unwrap();
+    let cursor = call["seq"].as_u64().unwrap() + 1;
     let expected: Vec<_> = live.as_array().unwrap().iter()
-        .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > cursor)).cloned().collect();
+        .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq >= cursor)).cloned().collect();
     let resumed = reopened.request(
         "GET", &format!("{events}?cursor={cursor}"), TOKEN, None, 200,
     );

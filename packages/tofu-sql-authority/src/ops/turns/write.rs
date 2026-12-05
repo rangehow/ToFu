@@ -1402,7 +1402,7 @@ pub(super) fn attempt_source(
     let current_id = public["currentAttemptId"].clone();
     let current = if truthy(&current_id) {
         session.fetch_one(
-            "SELECT status, task_id, operation FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
+            "SELECT status, task_id, operation, config_json FROM storage_generation_attempts WHERE attempt_id=? AND conversation_id=? AND turn_id=?",
             &params![json_param(&current_id)?, turn.get("conversation_id"), turn.get("turn_id")],
         )?
     } else {
@@ -1878,6 +1878,19 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     let public_revision = public["projectionRevision"].as_i64().unwrap_or(0);
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
+    let source_config = current.as_ref()
+        .map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    let scope = tofu_contracts::coordinator_report::successor_scope(
+        source_config.as_ref(),
+        raw_config,
+        user_id as u64,
+        &conv_id,
+        public["laneId"].as_str().unwrap_or(""),
+        dispatch_principal.is_some(),
+    ).map_err(|error| crate::error::StorageError::new("database_conflict", error))?;
+    if let Some(scope) = scope {
+        super::coordinator_report::require_scope(session, &scope)?;
+    }
     let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
     let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {
         Some(attended_recovery_checkpoint(session, &turn, &public, &mut anchor, &current_id,

@@ -65,6 +65,124 @@ struct WireBinding {
     reports: Mutex<Vec<Value>>,
 }
 
+#[test]
+fn native_automation_mcp_reads_verify_owner_and_saved_declaration_before_transport() {
+    use std::process::{Command, Stdio};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let storage = root.join("mcp_servers");
+    std::fs::create_dir(&storage).unwrap();
+    let settings = storage.join("7.json");
+    let fixture = root.join("stdio.json");
+    let calls = root.join("calls.jsonl");
+    let trace = root.join("trace");
+    std::fs::write(&fixture, json!({
+        "tools":[
+            {"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
+            {"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},
+        ],
+        "calls":{"read":{"result":{"content":[{"type":"text","text":"owned data"}]}}},
+    }).to_string()).unwrap();
+    let replay = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mcp_sessions/replay_server.mjs");
+    let config = json!({"command":"node","args":[replay,fixture,calls,trace],"enabled":true});
+    std::fs::write(&settings, json!({"owned":config}).to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
+        .args(["--native-network-owner", "7", "--native-network-config"])
+        .arg(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let (sender, replies) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in output.lines() {
+            let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if sender.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let mut request = |id, method, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = replies
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            if let Some(callback) = reply.get("call") {
+                let kind = if reply["method"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("network."))
+                {
+                    "error"
+                } else {
+                    "unavailable"
+                };
+                writeln!(
+                    input,
+                    "{}",
+                    json!({"reply":callback,"error":{"kind":kind,"message":"No fixture callback"}})
+                )
+                .unwrap();
+                input.flush().unwrap();
+                continue;
+            }
+            if reply.get("id").is_some() {
+                assert_eq!(reply["id"], id);
+                return reply;
+            }
+        }
+    };
+    let catalog = "native_automation_mcp_catalog";
+    let read = "native_automation_mcp_read";
+    assert_eq!(
+        request(1, catalog, json!({"owner_user_id":8,"servers":["owned"]}))["error"]["kind"],
+        "invalid"
+    );
+    let admitted = request(2, catalog, json!({"owner_user_id":7,"servers":["owned"]}));
+    let entries = admitted["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("Missing scoped catalog: {admitted}"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0]["definition"]["function"]["name"],
+        "mcp__owned__read"
+    );
+    let payload = json!({"owner_user_id":7,"name":"mcp__owned__read","proof":entries[0]["proof"],"arguments":{}});
+    let mut forged = payload.clone();
+    forged["name"] = json!("mcp__owned__write");
+    assert_eq!(request(3, read, forged)["error"]["kind"], "invalid");
+    assert_eq!(
+        request(4, read, payload.clone())["result"]["text"],
+        "owned data"
+    );
+    std::fs::write(&settings, json!({"owned":{"enabled":false}}).to_string()).unwrap();
+    assert_eq!(request(5, read, payload)["error"]["kind"], "invalid");
+    let records = std::fs::read_to_string(calls).unwrap();
+    assert_eq!(
+        records
+            .lines()
+            .filter(|line| line.contains("\"method\":\"tools/call\""))
+            .count(),
+        1
+    );
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
 #[async_trait]
 impl BindingCalls for WireBinding {
     async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError> {

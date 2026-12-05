@@ -108,6 +108,15 @@ package seals before model entry. UTF-8 package members enter the metered model
 context alongside the objective. Binary members are identified by size and digest,
 and the package grants no tool or script execution capability.
 
+An Agent can also select enabled MCP servers in its owner's Settings with
+`targetMcpIds`. The resident exposes the selected servers' enabled read-only
+declarations. The MCP host checks the same Settings row and exact tool schema
+again at transport entry. Model rounds and reads share the run deadline, and
+every model round draws from the same admitted token allowance.
+`result.verify` accepts a namespaced MCP tool identity for an `mcp_contract`
+check. Its evidence is the completed read event from the exact producer
+Attempt. Later Settings changes do not alter the historical witness.
+
 `make test-skill-runtime` exercises the private Node subprocess and both selected
 storage authorities using local provider fixtures. The native MCP tests cover
 route admission, private staging and exact archive publication.

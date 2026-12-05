@@ -1,5 +1,6 @@
 //! Verify evidence from an exact settled output of the same automation run.
 use super::*;
+use crate::engine::storage_v2::read_all_task_events;
 use serde::Deserialize;
 
 pub(super) const ACTION: &str = "result.verify";
@@ -29,15 +30,27 @@ enum CheckKind {
 pub(super) struct ResultScope {
     pub(super) conversation: String,
     pub(super) task: String,
+    pub(super) attempt: String,
+    pub(super) mcp_servers: Vec<String>,
 }
 
 pub(super) fn execute(controller: &Run<'_>, run: &Value, step: &str) -> Result<Value, String> {
     let request: Request = serde_json::from_value(run["steps"][step]["arguments"].clone())
         .map_err(|_| "Invalid result verification arguments")?;
     let scope = result_scope(controller, run, &request.result_ref)?;
+    let mcp_events = if !scope.mcp_servers.is_empty()
+        && request
+            .checks
+            .iter()
+            .any(|check| matches!(check.kind, CheckKind::McpContract))
+    {
+        read_all_task_events(&controller.ctx.client, &scope.task).map_err(|error| error.message)?
+    } else {
+        Vec::new()
+    };
     let mut checks = Vec::with_capacity(request.checks.len());
     for check in request.checks {
-        let evidence = match check.kind {
+        let (evidence, observation) = match check.kind {
             CheckKind::Artifact => {
                 let row = controller.query(
                     "artifact.get",
@@ -47,22 +60,56 @@ pub(super) fn execute(controller: &Run<'_>, run: &Value, step: &str) -> Result<V
                         "include_content":true,
                     }),
                 )?;
-                artifact_evidence(&row, &scope, &check.id)
+                (artifact_evidence(&row, &scope, &check.id), "artifact-check")
             }
-            CheckKind::ProjectCheck | CheckKind::McpContract => {
+            CheckKind::McpContract => (mcp_evidence(&mcp_events, &scope, &check.id), "mcp-check"),
+            CheckKind::ProjectCheck => {
                 return Err("This result check has no native evidence reader".into());
             }
         };
         let passed = evidence.is_some();
         let reference = evidence.unwrap_or_else(|| {
             let identity = json!([controller.key, step, request.result_ref, check.id]);
-            format!("artifact-check:{:x}", Sha256::digest(identity.to_string()))
+            format!("{observation}:{:x}", Sha256::digest(identity.to_string()))
         });
         checks.push(json!({"id":check.id,"passed":passed,"evidenceRef":reference}));
     }
     Ok(
         json!({"passed":!checks.is_empty() && checks.iter().all(|check| check["passed"] == true),"checks":checks}),
     )
+}
+
+fn mcp_evidence(rows: &[Value], scope: &ResultScope, tool: &str) -> Option<String> {
+    let (server, tool_name) = tool.strip_prefix("mcp__")?.split_once("__")?;
+    if tool_name.is_empty() || !scope.mcp_servers.iter().any(|selected| selected == server) {
+        return None;
+    }
+    let row = rows.iter().find(|row| {
+        let event = &row["event"];
+        event["type"] == "tool_complete"
+            && event["taskId"] == scope.task
+            && event["attemptId"] == scope.attempt
+            && event["toolName"] == tool
+            && event["isError"] == false
+            && event["toolCallId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && row["sequence"]
+                .as_u64()
+                .is_some_and(|sequence| sequence > 0)
+    })?;
+    let mut witness = json!([
+        scope.conversation,
+        scope.task,
+        scope.attempt,
+        row["sequence"],
+        row["event"]
+    ]);
+    witness.sort_all_objects();
+    Some(format!(
+        "mcp-read:{:x}",
+        Sha256::digest(witness.to_string())
+    ))
 }
 
 fn result_scope(controller: &Run<'_>, run: &Value, reference: &str) -> Result<ResultScope, String> {
@@ -107,6 +154,8 @@ mod tests {
         let scope = ResultScope {
             conversation: "conversation".into(),
             task: "task".into(),
+            attempt: "attempt".into(),
+            mcp_servers: vec![],
         };
         let mut artifact = json!({
             "id":"report","conv_id":"conversation","task_id":"task","content":"Exact artifact",
@@ -118,5 +167,28 @@ mod tests {
         artifact["task_id"] = "task".into();
         artifact["content"] = "Changed bytes".into();
         assert!(artifact_evidence(&artifact, &scope, "report").is_none());
+    }
+
+    #[test]
+    fn a_verified_read_must_belong_to_the_settled_producer_and_its_selected_server() {
+        let scope = ResultScope {
+            conversation: "conversation".into(),
+            task: "task".into(),
+            attempt: "attempt".into(),
+            mcp_servers: vec!["owned".into()],
+        };
+        let mut rows = [json!({"sequence":4,"event":{
+            "type":"tool_complete","taskId":"task","attemptId":"attempt","toolName":"mcp__owned__read",
+            "toolCallId":"one","toolContent":"read body","isError":false,
+        }})];
+        assert!(mcp_evidence(&rows, &scope, "mcp__owned__read").is_some());
+        rows[0]["event"]["isError"] = json!(true);
+        assert!(mcp_evidence(&rows, &scope, "mcp__owned__read").is_none());
+        rows[0]["event"]["isError"] = json!(false);
+        rows[0]["event"]["attemptId"] = json!("different-attempt");
+        assert!(mcp_evidence(&rows, &scope, "mcp__owned__read").is_none());
+        rows[0]["event"]["attemptId"] = json!("attempt");
+        rows[0]["event"]["toolName"] = json!("mcp__unselected__read");
+        assert!(mcp_evidence(&rows, &scope, "mcp__unselected__read").is_none());
     }
 }

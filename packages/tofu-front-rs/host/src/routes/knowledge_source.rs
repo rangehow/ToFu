@@ -1,92 +1,13 @@
-//! Read and write an owner's immutable originals below opened directories.
+//! Write and remove Knowledge sources through the shared owner directories.
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{fsync, mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
-use rustix::io::Errno;
+use rustix::fs::{fsync, openat, unlinkat, AtFlags, Mode, OFlags};
+use tofu_knowledge_studio::knowledge::source_files::{knowledge_directory, validate_stored_name, FileArea};
 
-fn knowledge_directory(
-    data_dir: &Path,
-    owner: i64,
-    child: &str,
-    create: bool,
-) -> io::Result<OwnedFd> {
-    if owner <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid knowledge source owner",
-        ));
-    }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let data = open(data_dir, flags, Mode::empty())?;
-    let subdirectory = |parent: &OwnedFd, name: &str| -> io::Result<OwnedFd> {
-        if create {
-            match mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
-            }
-            // Reconcile a preceding writer that created the name but had not
-            // reached its directory barrier when this one observed it.
-            fsync(parent)?;
-        }
-        Ok(openat(
-            parent,
-            name,
-            flags | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?)
-    };
-    let owned = subdirectory(&data, "knowledge-files")?;
-    let owner_dir = subdirectory(&owned, &owner.to_string())?;
-    subdirectory(&owner_dir, child)
-}
-
-fn validate_stored_name(stored_name: &str) -> io::Result<()> {
-    if !super::media::is_safe_basename(stored_name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid knowledge source identity",
-        ));
-    }
-    Ok(())
-}
-
-fn open_knowledge_file(
-    data_dir: &Path,
-    owner: i64,
-    child: &str,
-    stored_name: &str,
-) -> io::Result<File> {
-    validate_stored_name(stored_name)?;
-    let directory = knowledge_directory(data_dir, owner, child, false)?;
-    let source = File::from(openat(
-        &directory,
-        stored_name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    if !source.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid knowledge source type",
-        ));
-    }
-    Ok(source)
-}
-
-pub(super) fn open_document_source(
-    data_dir: &Path,
-    owner: i64,
-    stored_name: &str,
-) -> io::Result<File> {
-    open_knowledge_file(data_dir, owner, "sources", stored_name)
-}
-
-pub(super) fn open_asset(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<File> {
-    open_knowledge_file(data_dir, owner, "assets", stored_name)
-}
+pub(super) use tofu_knowledge_studio::knowledge::source_files::{open_asset, open_document_source};
 
 /// Keep the source directory handle for cleanup even if a path is replaced.
 pub(super) struct SourceCandidate {
@@ -112,7 +33,7 @@ pub(super) fn write_candidate(
     bytes: &[u8],
 ) -> io::Result<SourceCandidate> {
     validate_stored_name(&stored_name)?;
-    let directory = knowledge_directory(data_dir, owner, "sources", true)?;
+    let directory = knowledge_directory(data_dir, owner, FileArea::Original, true)?;
     let mut file = File::from(openat(
         &directory,
         &stored_name,
@@ -138,20 +59,20 @@ pub(super) fn write_candidate(
 fn unlink_knowledge_file(
     data_dir: &Path,
     owner: i64,
-    child: &str,
+    area: FileArea,
     stored_name: &str,
 ) -> io::Result<()> {
     validate_stored_name(stored_name)?;
-    let directory = knowledge_directory(data_dir, owner, child, false)?;
+    let directory = knowledge_directory(data_dir, owner, area, false)?;
     unlinkat(&directory, stored_name, AtFlags::empty())?;
     fsync(&directory)?;
     Ok(())
 }
 
 pub(super) fn unlink_original(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<()> {
-    unlink_knowledge_file(data_dir, owner, "sources", stored_name)
+    unlink_knowledge_file(data_dir, owner, FileArea::Original, stored_name)
 }
 
 pub(super) fn unlink_asset(data_dir: &Path, owner: i64, stored_name: &str) -> io::Result<()> {
-    unlink_knowledge_file(data_dir, owner, "assets", stored_name)
+    unlink_knowledge_file(data_dir, owner, FileArea::Asset, stored_name)
 }

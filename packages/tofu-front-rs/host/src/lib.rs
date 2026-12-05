@@ -26,6 +26,8 @@ pub mod credential;
 pub mod project_dispatch_service;
 pub mod proxy_identity;
 pub mod routes;
+#[cfg(target_os = "linux")]
+pub mod resource_egress;
 pub mod static_http;
 pub mod storage_auth;
 

@@ -22,31 +22,6 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn canonical_json_str(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()),
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(canonical_json_str).collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
-                    format!("{ks}:{}", canonical_json_str(&map[k]))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-    }
-}
-
 fn is_strict_int(v: &Value) -> bool {
     matches!(v, Value::Number(n) if n.is_i64() || n.is_u64())
 }
@@ -1892,6 +1867,10 @@ pub fn pd_repo_check_bind_execution(
     Ok(json!({"existing": false}))
 }
 
+pub fn pd_seg_legacy_digest(value: &Value) -> String {
+    sha256_hex(tofu_contracts::legacy_json::canonical_json_str(value).as_bytes())
+}
+
 pub fn pd_seg_check_legacy(
     value: &Value,
     binding: &Value,
@@ -1903,7 +1882,7 @@ pub fn pd_seg_check_legacy(
         }
         let original = value.get("original").cloned().unwrap_or(Value::Null);
         if !original.is_null() {
-            let computed = sha256_hex(canonical_json_str(&original).as_bytes());
+            let computed = pd_seg_legacy_digest(&original);
             if value.get("digest").and_then(Value::as_str) != Some(computed.as_str()) {
                 return Err(ProjectError::value("Dispatch frozen evidence changed"));
             }
@@ -2020,6 +1999,20 @@ pub fn pd_seg_sort_sequences(items: &[(String, i64)]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_dispatch_digest_matches_legacy_scientific_notation() {
+        let record = json!({"amount":1e-7, "currency":"币", "a":1.0});
+        let marker = json!({
+            "format":"tofu.project-dispatch-cutover/v2",
+            "binding":{"owner":1,"projectPath":"/p"},
+            "digest":"fdaed5b2838ea877dfa9034cb26ceeb1261f9632ee1de635076dfae52de70341",
+            "original":record,
+        });
+        let checked = pd_seg_check_legacy(&marker, &marker["binding"], "tofu.project-dispatch-cutover/v2")
+            .unwrap();
+        assert_eq!(checked["original"], record);
+    }
 
     #[test]
     fn test_scan_plan_and_scope_label() {

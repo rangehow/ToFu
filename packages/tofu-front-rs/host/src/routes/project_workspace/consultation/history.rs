@@ -15,7 +15,7 @@ use tofu_project::dispatch_repo_ext::seg_validate_head;
 const ORDER_INDEX: &str = "assignments:order:";
 const CONTENT_PREVIEW_CHARS: usize = 2_000;
 
-fn integrity(detail: &str) -> Error {
+pub(super) fn integrity(detail: &str) -> Error {
     RouteStorageError::new("database_integrity", detail, false, None, None).into()
 }
 

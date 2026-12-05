@@ -2588,22 +2588,19 @@ fn document_replace(
     encode_response(&response).map(Some)
 }
 
-/// Resolve and retain attended document input in the owning Turn transaction.
-pub(crate) fn retain_turn_documents(
+/// Resolve and retain an attended Knowledge source in the owning Turn transaction.
+pub(crate) fn retain_turn_attachments(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
+    kind: tofu_contracts::turn_attachments::TurnAttachmentKind,
     attachments: &Value,
     now_unix_ms: u64,
 ) -> io::Result<Vec<Value>> {
-    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
-
-    let ids = submitted_document_ids(attachments).map_err(invalid_input)?;
-    let unavailable = || crate::semantic_executor::conflict_fence(
-        "A submitted document attachment is unavailable",
-    );
+    let ids = kind.submitted_ids(attachments).map_err(invalid_input)?;
+    let unavailable = || crate::semantic_executor::conflict_fence(kind.unavailable_message());
     ids.into_iter().map(|id| {
         let record = read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
-        let projection = document_projection(id, &metadata_json(&record, &AssetCounts::default()))
+        let projection = kind.projection(id, &metadata_json(&record, &AssetCounts::default()))
             .ok_or_else(unavailable)?;
                     let retained_scope = match record.scope.as_str() {
                 "draft" => Some("attachment"),

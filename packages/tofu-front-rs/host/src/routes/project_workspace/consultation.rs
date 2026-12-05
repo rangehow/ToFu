@@ -2,6 +2,7 @@
 
 mod admission;
 mod history;
+mod migration;
 pub(super) use admission::authorize;
 pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
 
@@ -740,7 +741,9 @@ pub(super) async fn review(
 ) -> Response<BoxBody> {
     let result = async {
         let id = identity(&input["assignmentId"])?;
-        context(routes, auth, input)?.review(id, input).await
+        let context = context(routes, auth, input)?;
+        context.ensure_legacy_cutover().await?;
+        context.review(id, input).await
     }.await;
     match result {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
@@ -759,7 +762,9 @@ pub(super) async fn revoke(
     let result = async {
         let id = identity(&input["assignmentId"])?;
         let expected = positive_revision(&input["expectedRevision"])?;
-        context(routes, auth, input)?.revoke(id, expected).await
+        let context = context(routes, auth, input)?;
+        context.ensure_legacy_cutover().await?;
+        context.revoke(id, expected).await
     }.await;
     match result {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
@@ -781,6 +786,7 @@ pub(super) async fn dispatch(
     let result = async {
         let id = identity(&input[id_field])?;
         let context = available_context(routes, auth, input).await?;
+        context.ensure_legacy_cutover().await?;
         if batch {
             context.batch(id).await
         } else {

@@ -1142,6 +1142,7 @@ impl SessionTransport for SqlSession {
                                 schema.remove("projectConsultationDispatch");
                                 schema.remove("projectConsultationTextDependencies");
                                 schema.remove("projectConsultationSegmentedGrants");
+                                schema.remove("projectDispatchLegacyCutover");
                             }
                         }
                     }

@@ -19,7 +19,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL>] [--json]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
@@ -458,6 +458,7 @@ enum ConfigAction {
     },
     ListServices,
     RemoveService(String),
+    SharePage { url: String, shared: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -469,7 +470,7 @@ struct ConfigArgs {
     platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL>] [--json]
   show                              print the node config snapshot
   identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
   attachments [--raw]               list this host's joined servers (--raw includes secrets)
@@ -483,7 +484,9 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
                   [--allow-gui|--deny-gui] [--allow-egress|--deny-egress]
                   [--allow-codex-login|--deny-codex-login] [--allow-all|--deny-all]
   list-services                     list this host's joined servers (secrets omitted)
-  remove-service <ATTACHMENT_ID>    forget one joined server of this host";
+  remove-service <ATTACHMENT_ID>    forget one joined server of this host
+  share-page <URL>                   offer a public page to authorized Homes
+  unshare-page <URL>                 withdraw the public page";
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
@@ -632,6 +635,12 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
                 return Err("`config remove-service` requires exactly one <ATTACHMENT_ID>".into());
             }
             ConfigAction::RemoveService(positional[1].trim().to_string())
+        }
+        action @ ("share-page" | "unshare-page") => {
+            if has_perm_flags || positional.len() != 2 {
+                return Err(format!("config {action} requires one public page URL"));
+            }
+            ConfigAction::SharePage { url: positional[1].clone(), shared: action == "share-page" }
         }
         other => return Err(format!("unknown config action: {other:?}")),
     };
@@ -1001,6 +1010,24 @@ fn config_main(argv: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        ConfigAction::SharePage { url, shared } => {
+            use tofu_resource_fabric::network::public_page::PublicPage;
+            let action = if shared { "share-page" } else { "unshare-page" };
+            let Some(page) = PublicPage::parse(&url) else {
+                return config_error(args.json, action, "invalid_url", "Use a public HTTP(S) page URL without credentials, a query, or a fragment.");
+            };
+            match config::set_public_page_shared(&page, shared) {
+                Ok(changed) => {
+                    if args.json {
+                        println!("{}", json!({"url":page.target(),"shared":shared,"changed":changed}));
+                    } else {
+                        println!("{} {}", if shared { "Shared" } else { "Withdrew" }, page.target());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
         ConfigAction::RemoveService(id) => match config::remove_attachment(&id) {
             Ok(removed) => {
                 if args.json {

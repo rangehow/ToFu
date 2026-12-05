@@ -764,3 +764,47 @@ mod tests {
         );
     }
 }
+
+/// Change one exact webpage export without changing the node's egress ceiling.
+pub(crate) fn set_public_page_shared(
+    page: &tofu_resource_fabric::network::public_page::PublicPage,
+    shared: bool,
+) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+
+    update(
+        |cfg| {
+            let fabric = cfg
+                .entry("resource_fabric".to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("Invalid local resource_fabric configuration")?;
+            let exports = fabric
+                .entry("exported_services".to_owned())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or("Invalid local exported_services configuration")?;
+            let matches_page = |row: &Value| {
+                row["target"] == page.target()
+                    && row["protocol"].as_str().unwrap_or("https") == page.protocol()
+                    && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+            };
+            if shared {
+                if exports.iter().any(matches_page) {
+                    return Ok(false);
+                }
+                let digest = Sha256::digest(page.target().as_bytes());
+                exports.push(json!({
+                    "service_id": format!("page-{digest:x}"),
+                    "target": page.target(), "protocol": page.protocol(), "bridge_kind": "service_relay",
+                }));
+                return Ok(true);
+            }
+            let before = exports.len();
+            exports.retain(|row| !matches_page(row));
+            Ok(before != exports.len())
+        },
+        |result| matches!(result, Ok(true)),
+    )?
+    .map_err(str::to_owned)
+}

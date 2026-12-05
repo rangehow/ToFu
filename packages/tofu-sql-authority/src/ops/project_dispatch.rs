@@ -377,6 +377,12 @@ fn require_turn_witnesses(session: &Session<'_>, owner: i64, witnesses: &Value) 
 /// `commit`.
 fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner, project, key) = scope(payload)?;
+    if let Some(value) = payload.get("legacy_cutover") {
+        if payload.len() != 3 || value != &Value::Bool(true) {
+            return Err(invalid_message("Invalid project dispatch cutover command").into());
+        }
+        return cutover(session, owner, &project, &key);
+    }
     let changes = match payload.get("changes") {
         Some(Value::Array(changes)) if changes.len() <= COMMIT_CHANGES => changes,
         _ => return Err(invalid().into()),
@@ -465,6 +471,41 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return Ok(receipts.remove(&first_key).expect("a document commit writes its first change"));
     }
     Ok(result)
+}
+
+fn cutover(session: &Session<'_>, owner: i64, project: &str, key: &str) -> OpResult<Value> {
+    use tofu_contracts::project_dispatch::{segmented_ready, LEGACY_NAMESPACE};
+    let head = record_get(session, HEADS, key)?;
+    let source = if segmented_ready(&head["value"]) {
+        Value::Null
+    } else {
+        record_get(session, LEGACY_NAMESPACE, key)?
+    };
+    let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let plan = tofu_contracts::project_dispatch_cutover::plan(
+        owner as u64, project, &head, &source, (COMMIT_CHANGES, COMMIT_BYTES - HEAD_BYTES), hash,
+    ).map_err(|detail| StorageError::new("database_integrity", detail))?;
+    if let Some(write) = plan.freeze_or_compact {
+        record_put(session, LEGACY_NAMESPACE, key, write.expected_version as i64, &write.value)?;
+    }
+    if let Some(write) = plan.head {
+        for change in &plan.changes {
+            if let Some(collection @ ("assignments" | "batches")) = change["collection"].as_str() {
+                let direct = change["value"]["record"]["id"].as_str()
+                    .ok_or_else(|| invalid_message("Missing project dispatch cutover identity"))?;
+                let document = record_get(session, DOCUMENTS, &format!("{key}:{collection}:{direct}"))?;
+                if !document.is_null() {
+                    return fail("database_integrity", "Ambiguous project dispatch identity during cutover");
+                }
+            }
+        }
+        let payload = json!({
+            "user_id":owner,"project_path":project,"expected_revision":write.expected_version,
+            "head":write.value,"changes":plan.changes,
+        });
+        commit(session, payload.as_object().unwrap())?;
+    }
+    Ok(json!({"ready":plan.ready}))
 }
 
 #[cfg(test)]

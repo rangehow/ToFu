@@ -1229,6 +1229,7 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             return Err(invalid("messages", "This engine does not support message reasoning metadata."));
         }
         messages.push(Message {
+            images: Vec::new(),
             role,
             content,
             tool_calls,

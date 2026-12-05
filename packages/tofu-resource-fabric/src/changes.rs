@@ -7,6 +7,10 @@ use crate::{
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
     migration::{TreeVersion, WorkspaceMove},
     model_cutover::ModelCutover,
+    network::{
+        public_page::{PublicPage, SERVICE_SCOPE},
+        service_exports::{BridgeKind, DataPolicy, NetworkServiceExport},
+    },
     oci_service::{OciService, OciServiceSpec},
     path::RootPath,
     service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
@@ -80,6 +84,12 @@ pub enum ChangeIntent {
     },
     DeployOciService {
         spec: OciServiceSpec,
+    },
+    SharePublicPage {
+        endpoint: String,
+    },
+    RevokePublicPage {
+        endpoint: String,
     },
     RegisterService {
         name: String,
@@ -421,6 +431,9 @@ impl ChangeIntent {
                     id,
                 })
             }
+            Self::SharePublicPage { .. } | Self::RevokePublicPage { .. } => {
+                Err("Web sharing uses the paired-node export authority.".into())
+            }
             Self::RegisterService { name, endpoint } => {
                 let name = validate_name(name)?;
                 let url = service_endpoint(endpoint)?;
@@ -448,6 +461,15 @@ impl ChangeIntent {
             return Ok(json!({"intent": self}));
         }
         match self {
+            Self::SharePublicPage { endpoint } | Self::RevokePublicPage { endpoint } => {
+                let page = parse_public_page(endpoint)?;
+                let operation = if matches!(self, Self::SharePublicPage { .. }) {
+                    "share_public_page"
+                } else {
+                    "revoke_public_page"
+                };
+                return Ok(json!({"intent":{"operation":operation,"endpoint":page.target()}}));
+            }
             Self::DeployOciService { spec } => {
                 return Ok(
                     json!({"intent":{"operation":"deploy_oci_service","spec":spec.normalize()?}}),
@@ -569,7 +591,9 @@ impl ChangeIntent {
             | Self::RollbackService { .. }
             | Self::MoveModelEndpoint { .. }
             | Self::RollbackModelEndpoint { .. }
-            | Self::DeployOciService { .. } => unreachable!("handled before registration"),
+            | Self::DeployOciService { .. }
+            | Self::SharePublicPage { .. }
+            | Self::RevokePublicPage { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -592,6 +616,14 @@ impl ChangeIntent {
         {
             return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
                 .apply(config, *workspace_write);
+        }
+        if let Self::RevokePublicPage { endpoint } = self {
+            let page = parse_public_page(endpoint)?;
+            let mut exports =
+                crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
+            exports.retain(|export| !is_public_page_export(export, &page));
+            config.insert("network_exports".into(), json!(exports));
+            return Ok(config);
         }
         let registration = self.registration(default_known_hosts)?;
         let entries = config
@@ -648,6 +680,55 @@ impl ChangeIntent {
             }
         )
     }
+}
+
+pub fn parse_public_page(endpoint: &str) -> Result<PublicPage, String> {
+    PublicPage::parse(endpoint.trim()).ok_or_else(|| {
+        "Use an exact public HTTP(S) page URL without a query, fragment, or credentials.".into()
+    })
+}
+
+fn is_public_page_export(export: &NetworkServiceExport, page: &PublicPage) -> bool {
+    export.service_scope == SERVICE_SCOPE
+        && export.bridge_kind == BridgeKind::ServiceRelay
+        && export.target == page.target()
+        && export.protocol == page.protocol()
+}
+
+/// Apply the exact webpage grant to the paired nodes checked by the Home.
+/// The normal approval transaction owns the configuration revision and receipt.
+pub fn share_public_page(
+    mut config: Map<String, Value>,
+    page: &PublicPage,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+) -> Result<Map<String, Value>, String> {
+    let mut exports =
+        crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
+    for provider in providers {
+        let id = id_for("page-share", &format!("{provider}\0{}", page.target()));
+        exports.retain(|export| export.id != id);
+        exports.push(NetworkServiceExport {
+            id,
+            provider_node_id: provider,
+            owner_home_id: Some(home.clone()),
+            bridge_kind: BridgeKind::ServiceRelay,
+            target: page.target().into(),
+            service_scope: SERVICE_SCOPE.into(),
+            protocol: page.protocol().into(),
+            home_allowed: true,
+            node_exported: true,
+            resource_allowed: true,
+            allowed_consumers: [home.clone()].into(),
+            allowed_task_scopes: Default::default(),
+            max_hops: 1,
+            data_policy: DataPolicy::default(),
+            expires_at: None,
+            revoked: false,
+        });
+    }
+    config.insert("network_exports".into(), json!(exports));
+    Ok(config)
 }
 
 struct WorkspaceRegistration<'a> {

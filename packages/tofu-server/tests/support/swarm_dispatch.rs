@@ -14,6 +14,20 @@ const CHILD_RESULT: &str = "Child verified ORIOLE_37.";
 const MODEL: &str = "fixture-voice";
 
 #[test]
+fn sqlite_native_swarm_dispatch_runs_the_advertised_worker() {
+    let root = scratch("sqlite-native-swarm-dispatch");
+    let sidecar = super::manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let client = connect_authority(&root, &connection);
+    let run = run_round(&root, &connection, &client, 1, OBJECTIVE, CHILD_RESULT);
+    let (_, archive) = read_archive(&client, &run);
+    assert_eq!(archive["value"]["result"]["final_answer"], CHILD_RESULT);
+}
+
+#[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_swarm_dispatch_archives_two_fenced_local_runs_after_restart() {
     let root = scratch("native-swarm-dispatch");
@@ -57,11 +71,16 @@ fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
     let connection = json!({
         "host":"127.0.0.1","port":db.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
+    let client = connect_authority(root, &connection);
+    (connection, client)
+}
+
+fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
     let config = root.join("resident-storage.json");
     std::fs::write(&config, connection.to_string()).unwrap();
     let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    (connection, client)
+    client
 }
 
 fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer {
@@ -177,11 +196,9 @@ fn run_round(
                     "stop",
                 );
             } else {
-                assert!(request["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["function"]["name"] == "spawn_agents"));
+                assert!(request["tools"].as_array().is_some_and(|tools| tools.iter()
+                    .any(|t| t["function"]["name"] == "spawn_agents")),
+                    "Ordinary parent request did not advertise its native Swarm tool");
                 publish.send(("parent", request)).unwrap();
                 let arguments = json!({"agents":[{"agent_id":"native-agent","role":"researcher","objective":objective}]}).to_string();
                 send(

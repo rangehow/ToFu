@@ -32,7 +32,7 @@
 
 mod consultation;
 mod integration;
-pub(super) use consultation::{read_assignment_history, read_batch_receipt};
+pub(super) use consultation::{read_assignment_history, read_batch_receipt, read_router_worker_summary};
 
 pub(super) async fn resume_responsibility_publication(
     routes: &NativeRoutes,

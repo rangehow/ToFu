@@ -41,6 +41,43 @@ impl ReportScope {
     }
 }
 
+/// A successor cannot remove or replace the authority of its current source Attempt.
+pub fn successor_scope(
+    source_config: Option<&Value>,
+    requested_config: &Value,
+    owner: u64,
+    conversation: &str,
+    lane: &str,
+    attended: bool,
+) -> Result<Option<ReportScope>, &'static str> {
+    const CHANGED: &str = "Coordinator Attempt source scope changed";
+    let requested = requested_config.get(ATTEMPT_SCOPE);
+    let Some(source) = source_config else {
+        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+    };
+    let Some(stored) = source.get(ATTEMPT_SCOPE) else {
+        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+    };
+    if !attended || lane != "main" || requested != Some(stored) {
+        return Err(CHANGED);
+    }
+    let scope: ReportScope = serde_json::from_value(stored.clone()).map_err(|_| CHANGED)?;
+    let source_identity = &source["_conversationExecutionIdentity"];
+    let source_principal = &source_identity["principal"];
+    let successor_principal = &requested_config["_conversationExecutionIdentity"]["principal"];
+    if scope.owner != owner
+        || scope.coordinator_id != conversation
+        || source_identity["version"] != 1
+        || source_identity["attended"] != true
+        || source_principal["kind"] != "user"
+        || source_principal["owner_user_id"] != owner
+        || source_principal["tenant_id"] != successor_principal["tenant_id"]
+    {
+        return Err(CHANGED);
+    }
+    Ok(Some(scope))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportRequest {

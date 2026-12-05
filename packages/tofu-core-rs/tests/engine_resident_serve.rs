@@ -2719,11 +2719,22 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     };
     let control = root.join("control.json");
     let (resumed_tx, resumed_rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
+        let wake = request["messages"].as_array().unwrap().iter()
+            .any(|message| message["content"].as_str().is_some_and(|content|
+                content.contains("The background commands for the previous task have finished")));
         let result = request["messages"].as_array().unwrap().iter()
             .find(|message| message["role"] == "tool");
-        let payload = if let Some(result) = result {
+        let human_first = request["messages"].as_array().unwrap().last().is_some_and(|message|
+            message["content"] == "Complete the newer request first.");
+        let payload = if wake {
+            let _ = wake_tx.send(request);
+            sse_text("Background result reviewed.") + &sse_finish("stop")
+        } else if human_first {
+            sse_text("Newer request completed.") + &sse_finish("stop")
+        } else if let Some(result) = result {
             let _ = resumed_tx.send(result["content"].clone());
             sse_text("Command accepted.") + &sse_finish("stop")
         } else {
@@ -2744,9 +2755,9 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     let gate = ReleaseGate(data.join("background-release"));
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "conv-explicit-background";
-    let (turn, _, _) = enqueue_turn(
+    let (turn, attempt, _) = enqueue_turn(
         &client, conversation, "Run the detached command.",
-        json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+        json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key","temperature":0.31}),
         "explicit-background",
     );
     CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
@@ -2775,12 +2786,13 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     };
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
-    if crash {
-        let record = data.join("background_commands").join(command_id).join("record.json");
-        let bytes = fs::read(record).unwrap();
+    let record_dir = data.join("background_commands").join(command_id);
+    let recovery_test = if crash {
+        let bytes = fs::read(record_dir.join("record.json")).unwrap();
         let source: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(source["owner_user_id"], OWNER_ID);
         assert_eq!(source["conversation"], conversation);
+        assert_eq!(source["wake_attempt"], attempt);
         assert_eq!(source["launcher"]["pid"], child.child.id());
         assert_eq!(source["child"]["pid"], launches[0]["pid"]);
         assert!(source["child"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0));
@@ -2793,7 +2805,16 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
             root.join("replacement.stderr"),
         );
         assert_eq!(list(&client)["items"], json!([]));
-    }
+        let blocker = create_turn_pair(
+            &client, conversation, "Complete the newer request first.",
+            json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+            "background-blocking-human",
+        );
+        let blocker = blocker["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        Some((bytes, blocker))
+    } else {
+        None
+    };
     fs::write(&gate.0, []).unwrap();
     wait_until("real child reached exit after gate opened", || {
         data.join("background-exit-reached").is_file().then_some(())
@@ -2817,7 +2838,38 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
-    if crash {
+    if let Some((source_bytes, blocker)) = recovery_test {
+        assert_eq!(read_attempt(&client, OWNER_ID, &blocker, false).unwrap()["status"], "pending");
+        assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        dispatch_attempt_worker(&client, OWNER_ID, &blocker, now_unix_ms(), "background-unblock-human")
+            .unwrap();
+        let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
+        CommandControlClient::call(&replacement_endpoint, "wake", "", OWNER_ID, json!({}), None)
+            .unwrap();
+        let resumed = wake_rx.recv_timeout(Duration::from_secs(15))
+            .expect("replacement resident resumed the owner conversation after completion");
+        let messages = resumed["messages"].to_string();
+        assert!(messages.contains("captured-stdoutcaptured-stderr"), "{messages}");
+        assert_eq!(resumed["temperature"], 0.31);
+        wait_until("collective Wake Turn settled", || {
+            let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+            let state = client.query("conversation.get", scope.as_object(), None, None).ok()?;
+            state.to_string().contains("Background result reviewed.").then_some(())
+        });
+        wait_until("committed wake retires the local journal", || (!record_dir.exists()).then_some(()));
+        child.terminate_and_expect_clean_exit();
+        // Recreate just the witnessed local journal to model a crash between
+        // durable Turn admission and journal cleanup. The real receipt stays in storage.
+        fs::create_dir(&record_dir).unwrap();
+        fs::write(record_dir.join("record.json"), source_bytes).unwrap();
+        fs::write(record_dir.join("wake_ready.json"), b"true").unwrap();
+        child = ResidentChild::spawn(
+            &storage, &data, &control, &provider.base_url(), "explicit-background-replay",
+            root.join("replay.stderr"),
+        );
+        wait_until("replayed admittance retires the local journal", || (!record_dir.exists()).then_some(()));
+        assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
         let other = "conv-background-unrelated";
         let create = json!({"user_id": OWNER_ID, "conv_id": other});
         client.command("conversation.create", create.as_object(), Some("background-unrelated"), None).unwrap();

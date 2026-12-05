@@ -24,6 +24,8 @@ fn research_capabilities_explicitly_reports_unavailable_enabled_mcp_inventory() 
     );
     let response = json_response(&get(server.address, CAPABILITIES), 503);
     assert_eq!(response["code"], "mcp_runtime_unavailable");
+    let bulk = request_with_body(server.address, "POST", CONNECT, None, "{}");
+    assert_eq!(json_response(&bulk, 503)["code"], "mcp_runtime_unavailable");
 }
 
 #[cfg(target_os = "linux")]

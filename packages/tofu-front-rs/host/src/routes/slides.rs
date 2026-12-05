@@ -15,15 +15,25 @@ use crate::auth::AuthContext;
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
     parse_json_body, percent_decode_segment, require_owner_id, serve_conditional_file,
-    v4_bad_request, v4_not_found, v4_unauthorized, NativeRoutes,
+    tenant_id_str, v4_bad_request, v4_forbidden, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::Value;
 use std::path::PathBuf;
 
 const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 const MAX_TEMPLATE_BYTES: usize = 32 * 1024 * 1024;
+
+pub struct TemplateUpload {
+    pub owner_user_id: i64,
+    pub tenant_id: String,
+    pub title: String,
+    pub pptx: Vec<u8>,
+}
+
+pub type TemplateImport = dyn Fn(TemplateUpload) -> std::io::Result<Value> + Send + Sync;
 
 enum SlidesRoute {
     ImportTemplate,
@@ -166,9 +176,10 @@ pub(crate) async fn handle(
                     return Some(v4_bad_request(method, "No file provided", path, request_id))
                 }
             };
-            let Some(file_part) = parts.iter().find(|p| p.name == "file") else {
+            let Some(file_index) = parts.iter().position(|p| p.name == "file") else {
                 return Some(v4_bad_request(method, "No file provided", path, request_id));
             };
+            let file_part = &parts[file_index];
             let filename = file_part.filename.as_deref().unwrap_or("");
             if !filename.to_ascii_lowercase().ends_with(".pptx") {
                 return Some(v4_bad_request(
@@ -197,8 +208,66 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            // Valid .pptx template upload falls through to Python's import_pptx + font normalizer.
-            None
+            let Some(import) = routes.slide_template_import.clone() else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "slides_import_unavailable",
+                    "PPTX template import needs the native slides runtime",
+                    path,
+                    request_id,
+                ));
+            };
+            let authenticated_tenant = tenant_id_str(principal);
+            let tenant_id = match routes
+                .store
+                .bound_tenant_id()
+                .map(|tenant| tenant.to_string())
+            {
+                Some(bound)
+                    if !authenticated_tenant.is_empty() && bound != authenticated_tenant =>
+                {
+                    return Some(v4_forbidden(
+                        method,
+                        "Template tenant differs from the storage scope",
+                        path,
+                        request_id,
+                    ));
+                }
+                Some(bound) => bound,
+                None => authenticated_tenant,
+            };
+            let title = parts
+                .iter()
+                .find(|part| part.name == "title" && part.filename.is_none())
+                .and_then(|part| std::str::from_utf8(&part.data).ok())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| filename.rsplit_once('.').map_or(filename, |(stem, _)| stem))
+                .chars()
+                .take(160)
+                .collect();
+            let mut parts = parts;
+            let input = TemplateUpload {
+                owner_user_id: owner_id,
+                tenant_id,
+                title,
+                pptx: parts.swap_remove(file_index).data,
+            };
+            let response = match tokio::task::spawn_blocking(move || import(input)).await {
+                Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    v4_bad_request(method, "Invalid .pptx presentation", path, request_id)
+                }
+                _ => v4_problem_with_code(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "slide_template_import_failed",
+                    "Slide template could not be saved",
+                    path,
+                    request_id,
+                ),
+            };
+            Some(response)
         }
         SlidesRoute::PageHtml { task_id, page } | SlidesRoute::PageElements { task_id, page } => {
             if !(1..=99).contains(&page) {

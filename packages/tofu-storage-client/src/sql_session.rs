@@ -1653,8 +1653,8 @@ impl SessionTransport for SqlSession {
             && match payload.get("operation").and_then(Value::as_str) {
                 Some("regenerate") => true,
                 Some("continue") => payload.get("config")
-                    .and_then(|config| config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE))
-                    .and_then(|scope| serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone()).ok())
+                    .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+                    .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
                     .is_some_and(|scope| {
                         scope.owner == self.owner
                             && scope.binding_revision > 0

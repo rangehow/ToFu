@@ -1,6 +1,6 @@
 //! Publish a Coordinator report from the live, bound conversation Attempt.
 
-use std::sync::OnceLock;
+use std::{collections::HashSet, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,6 +12,7 @@ use tofu_contracts::coordinator_report::{
 use super::super::cancel::CancelToken;
 use super::super::types::ToolRun;
 use super::coordinator_report_tasks;
+use super::response_documents::{prepare_report_file, PublicationRoot};
 use super::storage_tools::{storage_err_run, StorageToolContext};
 
 pub(in crate::engine) const NAME: &str = "report_to_user";
@@ -33,6 +34,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
                         "title": report["title"],
                         "message": report["message"],
                         "tasks": contract["$defs"]["reportTaskTitles"],
+                        "files": contract["$defs"]["reportFilePaths"],
                     },
                     "required": ["title", "message"],
                     "additionalProperties": false,
@@ -56,11 +58,14 @@ struct Arguments {
     title: String,
     message: String,
     tasks: Option<Value>,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 pub(super) fn execute(
     ctx: &StorageToolContext<'_>,
     binding: &Binding,
+    publication_root: Option<&PublicationRoot>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -76,10 +81,11 @@ pub(super) fn execute(
     }
     let Ok(args) = serde_json::from_value::<Arguments>(args.clone()) else {
         return ToolRun::RefusedBeforeEntry {
-            reason: "Expected a report title, message and optional kind or task titles".into(),
+            reason: "Expected a report title, message and optional kind, task titles or file paths"
+                .into(),
         };
     };
-    let publication = Publication {
+    let mut publication = Publication {
         scope: binding.scope.clone(),
         request: ReportRequest {
             kind: args.kind.unwrap_or_else(|| "progress".into()),
@@ -91,11 +97,33 @@ pub(super) fn execute(
         attempt_id: binding.attempt_id.clone(),
         task_id: ctx.task_id.to_owned(),
         worker_claim: binding.worker_claim.clone(),
+        files: Vec::new(),
     };
     if !publication.valid() {
         return ToolRun::RefusedBeforeEntry {
             reason: "The report does not satisfy the Coordinator report contract".into(),
         };
+    }
+    if !args.files.is_empty() {
+        let Some(root) = publication_root else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "No verified conversation workspace for report files".into(),
+            };
+        };
+        let mut seen = HashSet::new();
+        for path in args.files.iter().map(|path| path.trim()) {
+            if path.is_empty() || path.chars().count() > 4096 || path.contains('\0') {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Invalid report file path".into(),
+                };
+            }
+            if seen.insert(path) {
+                match prepare_report_file(root, path, cancel) {
+                    Ok(file) => publication.files.push(file),
+                    Err(error) => return error,
+                }
+            }
+        }
     }
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
@@ -123,12 +151,19 @@ pub(super) fn execute(
     if receipt["published"] != true
         || receipt["conversationId"] != binding.scope.coordinator_id
         || receipt["turnId"].as_str().is_none_or(str::is_empty)
+        || receipt["files"].as_array().map_or(0, Vec::len) != publication.files.len()
     {
         return ToolRun::LostAfterEntry {
             detail: "Coordinator report returned an invalid publication receipt".into(),
         };
     }
-    coordinator_report_tasks::enrich_receipt(ctx, &binding.scope, args.tasks.as_ref(), cancel, &mut receipt);
+    coordinator_report_tasks::enrich_receipt(
+        ctx,
+        &binding.scope,
+        args.tasks.as_ref(),
+        cancel,
+        &mut receipt,
+    );
     ToolRun::Finished {
         output: receipt.to_string(),
         is_error: false,

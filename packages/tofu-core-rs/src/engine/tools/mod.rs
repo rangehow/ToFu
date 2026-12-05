@@ -1045,7 +1045,9 @@ impl ProductionToolPort {
                             reason: "report_to_user requires the current bound Coordinator Attempt".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| coordinator_report::execute(ctx, binding, &args, cancel))
+                    self.run_storage_tool(call, |ctx| {
+                        coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), &args, cancel)
+                    })
                 }
                 device_wait::NAME => {
                     let Some(binding) = &self.device_wait else {

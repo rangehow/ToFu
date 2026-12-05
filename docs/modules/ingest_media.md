@@ -130,24 +130,34 @@ upload retention ownership.
 Library write receipts use fixed-width random suffixes so every accepted shelf
 ID fits the separate storage command-ID wire limit.
 
-**Native Podcast script admission.** A browser start reuses an exact saved
-variant or loads the caller's persisted report. Without an available speech
-route, the native handler can call a canonical loopback language model with
-explicit zero USD input and output prices. The existing task registry
-coalesces live requests for the same owner, tenant, paper, variant and model.
-A different model for the same active variant receives a conflict.
-Completed scripts pass the Rust structure, duration, source and figure
-checks. The selected authority must acknowledge the script-only row before
-polling reports completion. The same transcript is available after restarting
-the API process. With `force`, a model or validation failure leaves the
-existing saved script available. A restart of the API process
-can interrupt work before publication. Paid models and new audio production
-still require their execution and charging owners. The public abort route
-resolves the original task ID within the caller's owner and tenant. Before
-publication begins, it waits for the local provider transport to close and
-for the worker to record `aborted`. A repeated stop returns that confirmation.
-A stop during or after publication reports a conflict and preserves the saved
-script.
+**Native Podcast admission.** A browser start reuses an exact saved variant
+or loads the caller's persisted report. The script writer must be a canonical
+loopback language model with explicit zero USD input and output prices. A
+configured speech route must meet the same owner, route and price conditions.
+Without a speech route, validated scripts publish as script-only. The existing
+task registry coalesces live requests for the same owner, tenant, paper,
+variant and writer. A different writer for the same active variant receives a
+conflict.
+
+Script completion uses the Rust structure, duration, source and figure
+checks. The audio path requests the validated script's chunks through the
+shared WAV speech transport and joins consistent 16-bit PCM with the Podcast
+pauses. Chapter positions and duration come from measured frames. A new audio
+file is durable in the exact owner's paper directory before the selected
+authority publishes its path. Polling returns completion only after the
+authority acknowledges the row. An acknowledged audio row adds one PCM
+artifact bounded by the existing assembly limit. The five-part regression
+writes a 51,264-byte WAV in each storage configuration, including pauses. A
+later forced run writes a different artifact so a failed or unconfirmed replacement cannot remove a
+prior file. The exact transcript and byte-range audio remain available after
+API restart. In-flight work runs in the API process and can be interrupted by
+a restart. Paid model and speech routes require their charging owners.
+
+The public abort route resolves the original task ID within the caller's owner
+and tenant. Before publication begins, it waits for the local provider
+transport to close and for the worker to record `aborted`. A repeat returns the
+same confirmation. A stop during or after publication reports a conflict and
+preserves the saved result.
 
 **Podcast tab reads.** Status compiles the authenticated owner's available
 speech routes from the model-routing catalog. Saved podcasts use the exact

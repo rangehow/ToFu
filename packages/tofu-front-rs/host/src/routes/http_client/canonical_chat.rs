@@ -25,6 +25,7 @@ pub(super) async fn resolve(
     preferred_provider: Option<&str>,
     structured: Option<&NativeModelSelection>,
     policy: RoutePolicy,
+    capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
     let free_local_only = policy != RoutePolicy::Owned;
     let model = requested_model
@@ -37,11 +38,16 @@ pub(super) async fn resolve(
     let revision = row["revision"].as_i64().ok_or_else(unavailable)?;
     let authority =
         CompiledAuthority::from_normalized(row["document"].clone()).map_err(|_| unavailable())?;
+    let (capability, protocols): (&str, &[&str]) = if capability == "tts" {
+        ("tts", &["openai", "local"])
+    } else {
+        ("text", &["openai", "anthropic", "local"])
+    };
     let options = CompileOptions {
-        required_capabilities: vec!["text".into()],
-        required_protocols: ["openai", "anthropic", "local"]
-            .into_iter()
-            .map(str::to_owned)
+        required_capabilities: vec![capability.into()],
+        required_protocols: protocols
+            .iter()
+            .map(|protocol| (*protocol).to_owned())
             .collect(),
         required_context: 1,
         max_input_price: free_local_only.then_some(0.0),
@@ -55,7 +61,7 @@ pub(super) async fn resolve(
     } else {
         let choices = capability_routes_for_authority(
             &authority,
-            "text",
+            capability,
             &options.required_protocols,
             options.now,
         )
@@ -138,10 +144,7 @@ pub(super) async fn resolve(
                             url::Host::Domain(host) => host == "localhost",
                         });
                 if !loopback
-                    || !matches!(
-                        prepared["protocol"].as_str(),
-                        Some("openai" | "local")
-                    )
+                    || !matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
                     || candidate["credential"]["kind"] != "local_identity"
                     || prepared["secret_reference"]
                         .as_str()
@@ -199,7 +202,7 @@ pub(super) async fn resolve(
             } else {
                 "/chat/completions"
             };
-            let endpoint = if base.ends_with(suffix) {
+            let endpoint = if capability == "tts" || base.ends_with(suffix) {
                 base
             } else {
                 private["endpoint"].as_str().ok_or_else(unavailable)?

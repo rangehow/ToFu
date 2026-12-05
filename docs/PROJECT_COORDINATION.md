@@ -1837,23 +1837,23 @@ distributions, wheels, bundles and reports (192 s). Sharing `work/` and
 with 4 shared paths in about 12 s. A folder with a project manifest at its root
 and bulky data is still prepared in one pass with its data shared.
 
-`preview_preparation` and the script write only into their scratch directory;
-nothing is created, changed or removed in the folder during a dry run. The
-script applies the owner's answers without Git:
-`python3 scripts/prepare_project_folder.py <folder> --nested-projects shared
---shared-folder work --shared-folder reference --apply`.
+Native preview writes only into scratch. Apply the owner's answers using
+`tofu project prepare-folder <folder> --nested-projects shared --shared-folder
+work --shared-folder reference --apply`.
 
-Every preflight refreshes the policy, so newly added bulky data (and nested
-projects, under a recorded `shared` answer) joins the shared set, which only
-grows; then it commits what the folder holds, because Workers start from its
-branch (owner decision 2026-11-12, "Task checkouts start at once" in
-`docs/modules/project_integration.md`). Data that appears between preflights,
-a Worker's outputs in its own checkout above all, is classified by the same
-policy at every staging and withheld unread; a checkout holding such data is
-never reclaimed ("Staging withholds what the content policy never versions" in
-`docs/modules/project_integration.md`). A repository with its own history is
-changed once, at its first delegation: its working tree is committed and
-`tofu.linearCheckpoint` set, unless its owner set that to `false`. Remaining refusals carry a `code`
+Native preflight classifies untracked files using the captured HEAD index and
+the existing Git ignore rules. Newly bulky or ignored data and nested projects
+covered by a recorded `shared` answer extend the read-only shared paths. Tofu
+preserves prior shared coverage even when a path is temporarily missing.
+It uses an explicit list of new versioned files so its exclusions cannot
+override the owner's Git ignore file. One native publication record advances the
+manifest, managed exclude section, index and branch together. A policy-only
+refresh keeps the current commit. Workers start with the resulting branch and
+the manifest's shared references (owner decision 2026-11-12, "Task checkouts
+start at once" in `docs/modules/project_integration.md`). Worker staging still
+classifies new output before publication ("Staging withholds what the content
+policy never versions" in `docs/modules/project_integration.md`).
+Existing user repositories retain their own history and settings. Refusals carry a `code`
 naming the cause and a bilingual remedy without Git commands: a subdirectory of
 another repository, a linked worktree, a missing or remote root, an unwritable
 folder, an unborn repository with staged files (Tofu does not commit someone

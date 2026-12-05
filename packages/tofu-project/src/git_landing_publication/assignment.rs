@@ -75,6 +75,7 @@ pub fn deliver_assignment_delta(
     let record_path = pending_path(&index);
     if record_path.exists()
         || managed_adoption::pending(root)
+        || input_snapshot::policy_journal_path(&index).exists()
         || delivery_ref(root, &reference, env)?.is_some()
     {
         let _lock = IndexLock::acquire(&index)?;
@@ -442,9 +443,9 @@ fn previous_delivery(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Option<Value>> {
     let root = Path::new(top);
-    if managed_adoption::pending(root) {
+    if managed_adoption::pending(root) || input_snapshot::policy_journal_path(index).exists() {
         return Err(ProjectError::workspace_busy(
-            "Managed adoption recovery is pending",
+            "Managed workspace recovery is pending",
         ));
     }
     let existing = if record_path.exists() {

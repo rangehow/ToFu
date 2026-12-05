@@ -7,6 +7,12 @@ use tofu_contracts::swarm_native_dispatch::{
     NativeSwarmLaunch, LAUNCH_MODE, WORKER_JOB_CONTRACT, WORKER_JOB_KIND, WORKER_TASK_PREFIX,
 };
 
+pub(super) fn run_digest(run: &str) -> Option<&str> {
+    let digest = run.strip_prefix("swarm-run:")?;
+    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(digest)
+}
+
 pub(super) fn launch(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -86,6 +92,7 @@ pub(super) fn launch(
         "_swarmParentTaskId":caller,"_swarmParentAttemptId":accepted.attempt_id,
     }});
     let identity = lifecycle::session_identity(&swarm, &run, &accepted.conversation_id, &config)?;
+    retire_predecessor(database, tx, request, &swarm, &run)?;
     lifecycle::session_save_exact(
         database,
         tx,
@@ -159,6 +166,61 @@ pub(super) fn launch(
         },
     )?)?;
     bounded_response(&json!({"admitted":true,"identity":identity,"job":queued["job"]}))
+}
+
+fn retire_predecessor(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+    swarm: &str,
+    next_run: &str,
+) -> io::Result<()> {
+    let Some(previous) = lifecycle::session_header(database, tx, swarm)? else {
+        return Ok(());
+    };
+    let old_run = &previous.document.task_id;
+    let Some(digest) = run_digest(old_run) else {
+        return Err(conflict("Existing Swarm requires its own teardown"));
+    };
+    if old_run == next_run || previous.state.status != SESSION_TERMINATED
+        || swarm != format!("swarm:{}:{}", tx.owner_user_id(), previous.document.conv_id)
+    {
+        return Err(conflict("Existing Swarm is not a replaceable terminal run"));
+    }
+    let identity = lifecycle::session_identity(
+        swarm, old_run, &previous.document.conv_id, &previous.document.config,
+    )?;
+    let owner = tx.owner_user_id();
+    let refused = || conflict("Previous Swarm has no exact terminal Worker evidence");
+    let job: Value = serde_json::from_slice(
+        &worker_job::get(database, tx, &format!("{WORKER_TASK_PREFIX}{digest}"), owner)?
+            .ok_or_else(refused)?,
+    )?;
+    if job["taskKind"] != WORKER_JOB_KIND || job["payload"]["contract"] != WORKER_JOB_CONTRACT
+        || job["payload"]["identity"] != identity || job["resultRef"] != old_run.as_str()
+    {
+        return Err(refused());
+    }
+    let (_, launch) = job_launch(&job)?;
+    let agent = read_agent_state(database, tx, swarm, &launch.agent_id)?.ok_or_else(refused)?;
+    if !matches!(
+        (job["status"].as_str(), agent.status.as_str()),
+        (Some("succeeded"), "completed") | (Some("failed"), "failed") | (Some("cancelled"), "cancelled")
+    ) {
+        return Err(refused());
+    }
+    let mut retirement = identity.as_object().cloned().ok_or_else(refused)?;
+    retirement.insert("disposition".into(), json!("replacement"));
+    let result = lifecycle::delete_exact(database, tx, &Request {
+        payload: retirement,
+        ..request.clone()
+    })?;
+    if result.as_deref().map(serde_json::from_slice::<Value>).transpose()?
+        .is_none_or(|receipt| receipt["deleted"] != true)
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 fn sha256_text(value: &Value) -> io::Result<String> {
@@ -331,6 +393,7 @@ pub(super) fn worker_complete(
     if result["ok"] != true {
         return Err(conflict("Worker lease changed before Swarm outcome commit"));
     }
+    lifecycle::archive_native_agent(database, tx, identity, &launch.agent_id, request.now_ms)?;
     bounded_response(&json!({"settled":true,"status":final_status}))
 }
 

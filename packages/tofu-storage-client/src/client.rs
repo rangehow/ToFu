@@ -1070,6 +1070,18 @@ impl StorageV2Client {
                 "Response file contains values requiring credential redaction",
             ).not_dispatched());
         }
+        if operation == "record.put"
+            && payload.is_some_and(|payload| {
+                payload.get("namespace").and_then(Value::as_str)
+                    == Some(tofu_db::working_facts_records::FACTS)
+            })
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Working facts contain values requiring credential redaction",
+            ).not_dispatched());
+        }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
     }
 

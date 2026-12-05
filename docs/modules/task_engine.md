@@ -457,6 +457,14 @@ Older launch records continue to
 support activity and completion recovery until their commands finish.
 [Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 
+The originating saved conversation can also use `kill` after a manual
+foreground-to-background handoff on Linux. The resident checks the original
+owner, tenant and conversation before asking its reaper to stop the process.
+The reaper verifies the kernel identity and holds the original child unreaped
+through both signals. Its PID stays reserved while descendants keep output
+pipes open or need KILL after the leader exits. Manual handoffs are tracked
+only in the resident that accepted them.
+
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected
 original attempt's configuration and uses the same stable owner, conversation,
@@ -465,7 +473,7 @@ the idle lane and queued human work in the transaction that creates the Turn
 and its worker job. The resident supplies the owned durable receipt bodies to
 the model and cleans up the launch journals after admission. Passive receipt
 consumption acknowledgements, the specialized project-dispatch continuation,
-termination of manual handoffs and older launch records, registered-workspace
+termination of older launch records, registered-workspace
 detachment, and pull-only delivery for child invocations remain migration gaps.
 
 The Rust API forwards swarm abort and agent stop to the configured resident

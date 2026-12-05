@@ -143,6 +143,7 @@ mod tests {
                 _web: Vec::new(),
                 workspace: None,
             }),
+            None,
         );
         home.set_nonblocking(true).unwrap();
         assert_eq!(

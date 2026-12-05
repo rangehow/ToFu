@@ -85,6 +85,7 @@ fn read_head(client: &StorageV2Client) -> Value {
             })
             .as_object(),
             None,
+                None,
         )
         .unwrap()
 }
@@ -98,6 +99,7 @@ fn read_turn(client: &StorageV2Client, report: &Publication) -> Value {
             })
             .as_object(),
             None,
+                None,
         )
         .unwrap()
 }

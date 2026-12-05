@@ -40,6 +40,11 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
 
+Open **持仓** on the same page to read saved positions and available cash.
+`GET /api/v4/trading/holdings` projects the owner’s book records in purchase
+date order. The row IDs are decimal strings, and purchase prices are the
+recorded book amounts. The page loads the portfolio on demand.
+
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day
 must still pass the checkpoint version fence before publication. A completed

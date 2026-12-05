@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "Home 命令 TCP 连接",
   "devicesPage.resources.pairedTcp": "获准配对节点 TCP 连接",
   "devicesPage.resources.onlineProviders": "在线出口 {n}",
-  "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。"
+  "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。",
+  "trading.portfolio": "持仓",
+  "trading.availableCash": "可用现金",
+  "trading.asset": "标的",
+  "trading.shares": "份额",
+  "trading.buyPrice": "买入价",
+  "trading.buyDate": "买入日期",
+  "trading.note": "备注",
+  "trading.empty": "暂无持仓"
 }

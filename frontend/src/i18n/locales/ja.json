@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "Home コマンドからの TCP 接続",
   "devicesPage.resources.pairedTcp": "許可済みペアノードからの TCP 接続",
   "devicesPage.resources.onlineProviders": "オンライン提供ノード · {n}",
-  "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。"
+  "devicesPage.resources.chatAboutAddress": "共有ネットワークリソース {address} の利用を手伝ってください。",
+  "trading.portfolio": "保有銘柄",
+  "trading.availableCash": "利用可能な現金",
+  "trading.asset": "銘柄",
+  "trading.shares": "保有数量",
+  "trading.buyPrice": "取得価格",
+  "trading.buyDate": "取得日",
+  "trading.note": "メモ",
+  "trading.empty": "保有銘柄はありません"
 }

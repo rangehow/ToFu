@@ -76709,6 +76709,77 @@ paths:
         documented: true
         owner: routes/api_v1/paper_builds.py
         handler: start_paper_build
+  /api/v4/trading/holdings:
+    get:
+      operationId: getTradingHoldings
+      tags: [trading]
+      summary: Read retained trading holdings and cash
+      description: Returns the authenticated owner's book positions ordered by purchase date and their stored available cash.
+      responses:
+        '200':
+          description: Owner-scoped book data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingPortfolio'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/holdings
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained trading holdings and cash
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_holdings.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}:
     get:
       operationId: getTradingReplay
@@ -95555,6 +95626,28 @@ components:
       description: API key bearer token. Issued via `POST /api/v4/keys` (admin scope) or the Settings
         UI.
   schemas:
+    TradingPortfolio:
+      type: object
+      additionalProperties: false
+      required: [holdings, available_cash]
+      properties:
+        holdings:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHolding'
+        available_cash: { type: number }
+    TradingHolding:
+      type: object
+      additionalProperties: false
+      required: [id, symbol, asset_name, shares, buy_price, buy_date, note]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        symbol: { type: string, minLength: 1 }
+        asset_name: { type: string }
+        shares: { type: number }
+        buy_price: { type: number }
+        buy_date: { type: string }
+        note: { type: string }
     TypedErrorEnvelope:
       type: object
       properties:

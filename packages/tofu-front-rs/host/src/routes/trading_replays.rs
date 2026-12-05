@@ -1,9 +1,12 @@
 //! Owner-scoped HTTP reads of completed trading replay receipts.
 
+use super::trading::{
+    manifest_is_missing, require_trading_owner, retained_row, PLUGIN_INCOMPATIBLE,
+};
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, require_owner_id, v4_bad_request, v4_forbidden, v4_json_response,
-    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    percent_decode_segment, v4_bad_request, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -29,20 +32,10 @@ pub(crate) async fn handle(
         (Some("days"), Some(date), None) if !date.is_empty() => Some(date),
         _ => return None,
     };
-    let Some(owner) = require_owner_id(principal).and_then(|owner| u64::try_from(owner).ok())
-    else {
-        return Some(v4_unauthorized(method, path, request_id));
+    let owner = match require_trading_owner(routes, principal, method, path, request_id) {
+        Ok(owner) => owner,
+        Err(response) => return Some(response),
     };
-    if !principal.is_some_and(|principal| {
-        principal.has_scope("tasks") && principal.has_scope("agents:trading")
-    }) {
-        return Some(v4_forbidden(
-            method,
-            "Missing trading replay capability",
-            path,
-            request_id,
-        ));
-    }
     let Some(run_id) = percent_decode_segment(run).and_then(|run| canonical_trading_run_id(&run))
     else {
         return Some(v4_bad_request(
@@ -83,9 +76,24 @@ pub(crate) async fn handle(
     let Some(key) = trading_row_key(owner, table, &primary) else {
         return Some(integrity());
     };
-    let query = Map::from_iter([("key".into(), json!(key))]);
+    let query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
     let receipt = match routes.query(TRADING_GET, query).await {
         Ok(value) => value,
+        Err(error) if error.code == PLUGIN_INCOMPATIBLE => match manifest_is_missing(routes, owner)
+            .await
+        {
+            Ok(true) => Value::Null,
+            Ok(false) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
+            Err(probe_error) => {
+                return Some(v4_storage_problem(
+                    method,
+                    &probe_error,
+                    path,
+                    request_id,
+                    true,
+                ))
+            }
+        },
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, true)),
     };
     if receipt.is_null() {
@@ -96,21 +104,15 @@ pub(crate) async fn handle(
             request_id,
         ));
     }
-    let row = &receipt["document"];
-    if row["owner_user_id"].as_u64() != Some(owner)
-        || row["key"] != key
-        || row["logical_table"] != table
-        || row["schema_version"] != 1
-        || !receipt["version"]
-            .as_u64()
-            .is_some_and(|version| version != 0)
-        || row["row"]["run_id"] != run_id
-    {
+    let Some(row) = retained_row(&receipt, owner, table, &key) else {
+        return Some(integrity());
+    };
+    if row["run_id"] != run_id {
         return Some(integrity());
     }
     let response = match day.as_deref() {
-        Some(day) if row["row"]["date"] == day => project_day(&run_id, day, &row["row"]),
-        None => project_status(&run_id, &row["row"]),
+        Some(day) if row["date"] == day => project_day(&run_id, day, row),
+        None => project_status(&run_id, row),
         _ => None,
     };
     Some(match response {

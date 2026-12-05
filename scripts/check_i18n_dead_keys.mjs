@@ -34,13 +34,13 @@ import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readI18nCatalog } from './gen_i18n_contract.mjs';
+import { frontendI18nHtmlFiles, i18nDataAttributes as dataAttributePattern } from './i18n_html_templates.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const frontendRoot = path.join(repositoryRoot, 'frontend/src');
-const dataAttributePattern = /data-i18n(?:-html|-placeholder|-title|-aria-label)?\s*=\s*["']([^"']+)["']/g;
 const sourceExtensions = new Set(['.ts', '.js', '.tsx', '.cjs', '.mjs']);
 
 // Concatenated prefix families with a verified call site; keys under these
@@ -138,24 +138,6 @@ function collectScriptKeys(filePath, source, referenced, catalogSet, dynamicPref
   for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);
 }
 
-async function optionalHtmlFiles() {
-  const files = [path.join(repositoryRoot, 'index.html'), path.join(repositoryRoot, 'static/admin.html')];
-  const htmlDirectories = [
-    path.join(repositoryRoot, 'static/settings_panels'),
-    path.join(repositoryRoot, 'frontend/src/application-shell/fragments'),
-  ];
-  for (const directory of htmlDirectories) {
-    try {
-      for (const name of await fs.readdir(directory)) {
-        if (name.endsWith('.html')) files.push(path.join(directory, name));
-      }
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  return files.sort();
-}
-
 // Server-side + test scan: Rust emitters and contracts ship dotted key literals
 // the HUD localizes, and browser tests assert on shipped literals. A raw
 // exact-catalog-literal scan over tracked files is sufficient — i18n keys are
@@ -195,7 +177,7 @@ async function referencedKeys(catalogSet) {
       filePath, await fs.readFile(filePath, 'utf8'), referenced, catalogSet, dynamicPrefixes,
     );
   }
-  for (const filePath of await optionalHtmlFiles()) {
+  for (const filePath of await frontendI18nHtmlFiles(repositoryRoot)) {
     try {
       const source = await fs.readFile(filePath, 'utf8');
       for (const match of source.matchAll(dataAttributePattern)) referenced.add(match[1]);

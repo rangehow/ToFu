@@ -835,6 +835,12 @@ material through the same configured `data_dir/config` directory as the HTTP
 model-routing owner. Static asset placement and the execution workspace do
 not select the key directory.
 
+SQLite supports a standalone blocking text request with a structured model
+identity and an offering whose provisioned input, output and cache rates are
+all zero. This path uses the owner catalog and the same durable checkpoints
+and event replay as blocking chat. Its request contains text messages, optional
+generation settings, and an empty or absent tools array.
+
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are
 disposed on terminal completion, including async and disconnected streaming

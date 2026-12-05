@@ -120,9 +120,13 @@ Verified live on 2026-12-04:
   history. Entry documents now state that status explicitly.
 - The Overleaf MCP catalog entry still expects the retired `tofu-overleaf-mcp`
   provider; the Rust launcher path is unimplemented.
-- `tofu ctl health`/`doctor` and `support_bundle` still contain Python
-  heredocs for Chromium environment and bytecode-cache inspection; those
-  diagnostics need native ports before they are reliable on this tree.
+- The `tofu healthcheck --runtime` / `doctor` browser probe is native as of
+  2026-12-05: it launches the discovered Chromium/headless shell directly with
+  `--dump-dom` and measures DOM glyph widths, so it needs no Python, Playwright
+  or the deleted `chromium_env` module. Discovery also recognizes Playwright's
+  `chrome-headless-shell-linux64/chrome-headless-shell` layout. `support_bundle`
+  and bytecode-cache inspection are Rust implementations; the earlier Python
+  heredoc follow-up is closed.
 - The Python test tree was not converted test-for-test: 5,904 test files and
   47,590 test functions were deleted. Rust behavioral suites cover the owners
   they exercised, but no coverage ledger yet maps each retired test to a Rust

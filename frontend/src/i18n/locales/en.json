@@ -7432,5 +7432,13 @@
   "convTools.footerAllEnabled": "All tools enabled · use /tools or /mcp to open quickly",
   "convTools.toastDisabled": "Disabled {name} in this conversation (prefix-stable)",
   "convTools.toastEnabled": "Restored {name} in this conversation",
-  "convTools.toastRestoredAll": "Restored all tools in this conversation"
+  "convTools.toastRestoredAll": "Restored all tools in this conversation",
+  "devicesPage.resources.publicPage": "Shared page",
+  "devicesPage.resources.publicSite": "Shared site",
+  "devicesPage.resources.homeWebRead": "Web reads from Home",
+  "devicesPage.resources.pairedWebRead": "Web reads from approved peers",
+  "devicesPage.resources.homeCommandTcp": "TCP from Home commands",
+  "devicesPage.resources.pairedTcp": "TCP from approved peers",
+  "devicesPage.resources.onlineProviders": "Online providers · {n}",
+  "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}."
 }

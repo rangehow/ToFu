@@ -518,67 +518,47 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }));
         }
     }
-    use tofu_resource_fabric::network::{http_service::{address, HttpService}, tcp_service::TcpService};
-    let mut services = std::collections::BTreeMap::<_, Vec<&str>>::new();
-    for export in &inventory.network_exports {
-        if !export.is_active(now) || !export.home_allowed || !export.node_exported
-            || !export.resource_allowed || !export.belongs_to_home(&inventory.home.node_id) {
-            continue;
-        }
-        let capability = if let Some(service) = HttpService::from_export(export)
-            .filter(|_| export.allows_consumer(&inventory.home.node_id))
-        {
-            Some((service.id().clone(), "http_read"))
-        } else {
-            TcpService::from_export(export).map(|service| {
-                let capability = if export.allowed_consumers.contains(&inventory.home.node_id) {
-                    "home_command_tcp"
-                } else {
-                    "tcp_forward"
-                };
-                (service.id().clone(), capability)
-            })
-        };
-        if let Some((id, capability)) = capability {
-            let list = services.entry(id).or_default();
-            if !list.contains(&capability) {
-                list.push(capability);
-            }
-        }
-    }
-    for (id, capabilities) in services {
-        let uri = address(&id);
-        let kind = if capabilities.as_slice() == ["http_read"] {
-            "http_service"
-        } else if capabilities.contains(&"http_read") {
-            "service"
-        } else {
-            "tcp_service"
-        };
-        if [id.as_str(), &uri, kind].iter().copied().chain(capabilities.iter().copied())
-            .any(|value| value.to_lowercase().contains(&needle))
-        {
-            rows.push(json!({"id": id, "name": id, "kind": kind, "uri": uri, "access": capabilities}));
-        }
-    }
-    use tofu_resource_fabric::network::public_page::{PublicWebScope, PublicWebShare};
+    use tofu_resource_fabric::network::catalog::{network_resources, NetworkResourceAccess, NetworkResourceKind};
     let Ok(web_grants) = tofu_resource_fabric::changes::delegated_public_web(config) else {
         return invalid_registration();
     };
-    for grant in web_grants {
-        let Some(share) = PublicWebShare::from_target(&grant.target) else {
-            return invalid_registration();
+    for resource in network_resources(&inventory, &web_grants, None, now) {
+        use NetworkResourceAccess::*;
+        let is_service = resource.kind == NetworkResourceKind::Service;
+        let paired_nodes = resource.access.contains(&PairedWebRead) || resource.access.contains(&PairedTcp);
+        let tcp = resource.access.contains(&HomeCommandTcp) || resource.access.contains(&PairedTcp);
+        let http = resource.access.contains(&HomeWebRead) || resource.access.contains(&PairedWebRead);
+        let kind = match resource.kind {
+            NetworkResourceKind::PublicPage => "public_page",
+            NetworkResourceKind::PublicSite => "public_site",
+            NetworkResourceKind::Service if !http => "tcp_service",
+            NetworkResourceKind::Service if !tcp => "http_service",
+            NetworkResourceKind::Service => "service",
         };
-        let uri = share.page().target();
-        let kind = match share.scope() {
-            PublicWebScope::Page => "public_page",
-            PublicWebScope::Site => "public_site",
-        };
-        if [uri, kind].iter().any(|value| value.to_lowercase().contains(&needle)) {
+        let mut access = Vec::new();
+        if !is_service {
+            access.push("public_read");
+        } else {
+            if resource.access.contains(&HomeWebRead) {
+                access.push("http_read");
+            }
+            if resource.access.contains(&PairedWebRead) {
+                access.push("paired_node_http");
+            }
+            if resource.access.contains(&HomeCommandTcp) {
+                access.push("home_command_tcp");
+            }
+            if resource.access.contains(&PairedTcp) {
+                access.push("tcp_forward");
+            }
+        }
+        if [resource.id.as_str(), &resource.address, kind].into_iter().chain(access.iter().copied())
+            .any(|value| value.to_lowercase().contains(&needle))
+        {
             rows.push(json!({
-                "id":grant.target, "name":uri, "kind":kind, "uri":uri,
-                "access":["public_read"], "follow_delegated_providers":true,
-                "paired_nodes":grant.paired_nodes,
+                "id":resource.id, "name":resource.name, "kind":kind, "uri":resource.address,
+                "access":access, "follow_delegated_providers":resource.follows_delegation,
+                "paired_nodes":paired_nodes,
             }));
         }
     }

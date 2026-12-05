@@ -1,6 +1,7 @@
 //! ToFu Network Fabric: directed reachability, topology, bidirectional service
 //! exports and network placement.
 
+pub mod catalog;
 pub mod http_service;
 pub mod placement;
 pub mod public_page;

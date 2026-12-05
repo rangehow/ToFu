@@ -2753,7 +2753,11 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
         let messages = request["messages"].as_array().unwrap();
         let stop = messages.last().and_then(|message| message["content"].as_str())
             .and_then(|text| text.strip_prefix("Kill handoff "));
-        let payload = if messages.iter().any(|message| message["role"] == "tool") {
+        let wake = messages.iter().any(|message| message["content"].as_str().is_some_and(|text|
+            text.contains("The background commands for the previous task have finished")));
+        let payload = if wake {
+            sse_text("Interrupted handoff reviewed.") + &sse_finish("stop")
+        } else if messages.iter().any(|message| message["role"] == "tool") {
             sse_text("Tool result reviewed.") + &sse_finish("stop")
         } else if let Some(id) = stop {
             sse_tool_call("handoff-kill", "kill", &json!({"id":id}).to_string())
@@ -2832,6 +2836,13 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     wait_until("handed off group including its TERM-resistant child exited", || {
         (quiescent(&leader) == Ok(true) && quiescent(&resistant) == Ok(true)).then_some(())
     });
+    let completed = wait_until("stored interruption of a manual handoff", || {
+        let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
+        let rows = client.query("queue.list", scope.as_object(), None, None).ok()?;
+        rows["items"].as_array()?.first().map(|row| row["backgroundCommand"].clone())
+    });
+    assert_eq!(completed["commandId"], id);
+    assert_eq!(completed["interrupted"], true);
     assert!(!stop_from(conversation, "handoff-stop-finished").contains("kill signalled"));
     child.terminate_and_expect_clean_exit();
     drop(client);

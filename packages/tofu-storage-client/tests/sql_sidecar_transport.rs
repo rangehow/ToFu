@@ -494,14 +494,76 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     terminal["status"] = json!("completed");
     terminal["event_type"] = json!("terminal_settlement");
     terminal["task_event"]["event"]["type"] = json!("done");
+    let continuation = json!({"user_id":11,"conversation_id":"owned-events","lane_id":"main"});
+    let proof = query(&owner, "turn.context.read", json!({
+        "user_id":11,"conversation_id":"owned-events","turn_id":turn,"replay":false,
+    }))["historyProof"].clone();
+    assert_eq!(proof["version"], 2);
+    terminal["model_continuation"] = json!({
+        "content":"answer",
+        "projection":{
+            "messages":[{"role":"assistant","content":"answer"}],
+            "turns":[[turn,"0".repeat(64)]],
+            "historyProof":proof,
+        },
+    });
+    let mut stale_terminal = terminal.clone();
+    stale_terminal["worker_claim"]["fencing_token"] =
+        json!(job["fencingToken"].as_u64().unwrap() + 100);
+    assert_eq!(
+        write(&owner, "turn.event.record", "stale-terminal", &stale_terminal)
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    assert!(query(&owner, "model_continuation.get", continuation.clone()).is_null());
     let done = write(&owner, "turn.event.record", "finish-events", &terminal).unwrap();
     assert_eq!(done["status"], "completed");
+    assert_eq!(done["model_continuation_status"], "stored");
     assert_eq!(
         write(&owner, "turn.event.record", "finish-events", &terminal).unwrap(),
         done
     );
     assert_eq!(read_events(&task).as_array().unwrap().len(), 4);
     assert_eq!(read_owned_turn()["projection"]["content"], "answer");
+    let stored = query(&owner, "model_continuation.get", continuation.clone());
+    assert_eq!(stored["messages"], terminal["model_continuation"]["projection"]["messages"]);
+    assert_eq!(stored["turns"][0][0], turn);
+    let digest = stored["turns"][0][1].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_ne!(digest, "0".repeat(64));
+    let unauthorized = |client: &StorageV2Client, payload: Value| {
+        client.query("model_continuation.get", payload.as_object(), None, None).unwrap_err().code
+    };
+    assert_eq!(unauthorized(&foreign, continuation.clone()), "database_forbidden");
+    let mut cross_tenant = continuation.clone();
+    cross_tenant["tenant_id"] = json!("other-tenant");
+    assert_eq!(unauthorized(&owner, cross_tenant), "database_forbidden");
+    assert!(query(
+        &foreign,
+        "model_continuation.get",
+        json!({"user_id":12,"conversation_id":"owned-events","lane_id":"main"}),
+    ).is_null());
+    let revision = query(&owner, "conversation.get", json!({
+        "conv_id":"owned-events",
+    }))["metadata"]["rev"].as_u64().unwrap();
+    let next = command(&owner, "turn.create_pair", "next-owner-events", json!({
+        "conversation_id":"owned-events","command_id":"next-owner-events",
+        "expected_conversation_revision":revision,"parent_turn_id":turn,
+        "input_projection":{"content":"Next"},
+    }));
+    let next_turn = &next["turn"]["turnId"];
+    let request = json!({"user_id":11,"conversation_id":"owned-events","turn_id":next_turn});
+    let context = query(&owner, "turn.context.read", request.clone());
+    assert_eq!(context["continuationStatus"], "available", "{context}");
+    assert_eq!(context["continuation"], stored);
+    assert_eq!(context["covered"], proof["count"].as_u64().unwrap() + 1);
+    assert_eq!(context["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(context["turns"][1]["turnId"], *next_turn);
+    assert_eq!(
+        foreign.query("turn.context.read", request.as_object(), None, None).unwrap_err().code,
+        "database_forbidden",
+    );
 
     let (tenant_turn, tenant_attempt, tenant_task) =
         queue(&owner, "tenant-bound-events", json!("tenant-scope"));

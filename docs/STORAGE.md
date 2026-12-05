@@ -470,8 +470,7 @@ owner's durable Turn headers; unverified proofs remain exact comparison data.
 
 ## Model continuation checkpoints
 
-`lib/storage/model_continuation.py` owns `model_continuation.get/put/delete`.
-These owner-scoped semantic operations retain one derived working-model view per
+`model_continuation.get/put/delete` retain one derived working-model view per
 existing conversation lane; SQL uses `storage_records`, while native TofuDB
 uses an owner-scoped continuation document. They do not edit Turn history.
 The checkpoint has no TTL and survives worker restart/cache eviction. It is
@@ -498,6 +497,10 @@ These live-CAS commands keep no duplicate payload in command receipt history.
 Restore still validates the complete prefix, policy and media against authority.
 Failure is observable and leaves the full transcript intact; subsequent prompt
 admission must safely bound a cold reconstruction.
+The native SQLite client can read this view by owner, conversation and lane.
+It can also request `turn.context.read` to verify the continuation and read
+the uncovered Turn suffix in one storage snapshot. Both reads require the
+configured owner and SQLite's owner-only tenant scope.
 
 Continuation persistence and get/put/delete execute natively on both authority
 families. Tofu-DB serves all three operations through the shared

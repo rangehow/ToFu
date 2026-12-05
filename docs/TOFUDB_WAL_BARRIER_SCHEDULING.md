@@ -4,6 +4,10 @@ This contract owns `packages/tofu-db/src/wal.rs` barrier scheduling and the
 page-read sub-stages in `packages/tofu-db/src/entity.rs`. Durability witnesses
 remain generation-bound as defined in [native storage](STORAGE_TOFUDB.md).
 
+The deterministic group-write fixture waits for each queued committer to acquire its
+WAL witness before it releases the held physical write. A torn group must fail
+acknowledgement for those witnesses and preserve the already acknowledged prefix.
+
 ## Problem, decision and alternatives
 
 A condition-variable notification is not retained while the WAL worker is in

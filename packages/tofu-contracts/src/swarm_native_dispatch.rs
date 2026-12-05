@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 
 pub const LAUNCH_MODE: &str = "native_launch";
 pub const WORKER_JOB_KIND: &str = "swarm-native-worker";
+pub const SQLITE_CAPABILITY: &str = "ownerScopedSwarmDispatch";
+pub const RUN_ID_PREFIX: &str = "swarm-run:";
+
+pub fn native_run_digest(run: &str) -> Option<&str> {
+    let digest = run.strip_prefix(RUN_ID_PREFIX)?;
+    (digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(digest)
+}
 pub const WORKER_TASK_PREFIX: &str = "swarm-native-worker:";
 pub const WORKER_JOB_CONTRACT: &str = "tofu.swarm-native-worker/v1";
 

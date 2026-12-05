@@ -6,8 +6,8 @@ use crate::engine::ports::{ProviderRequest, StreamItem};
 use crate::engine::types::{Message, ProviderOutcome};
 use serde::Deserialize;
 use tofu_contracts::automation_agent::{
-    child_principal, AgentBudget, AttemptBinding, AttemptIds, ConversationAction, QueueClaim,
-    ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
+    activated_skill_output, child_principal, AgentBudget, AttemptBinding, AttemptIds,
+    ConversationAction, QueueClaim, ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
 };
 use tofu_contracts::conversation_dispatch::protected;
 use tofu_contracts::project_dispatch::result_revision;
@@ -91,10 +91,18 @@ pub(super) fn progress(
                 "The automation Agent was withdrawn before entry",
             );
         }
-        if !args["skillSnapshotId"].is_null() || !args["targetMcpIds"].is_null() {
+        if !args["targetMcpIds"].is_null() {
             return fail(
                 "agent_dependencies_unavailable",
-                "The requested skill snapshot or MCP binding has no native execution admission",
+                "The requested MCP binding has no native execution admission",
+            );
+        }
+        if binding.skill_snapshot_id.as_ref().is_some_and(|snapshot| {
+            !cfg!(target_os = "linux") || activated_skill_output(run, step, snapshot).is_none()
+        }) {
+            return fail(
+                "agent_skill_snapshot_unavailable",
+                "The requested skill snapshot requires a completed activation in this Agent's dependency chain",
             );
         }
         let conversation_state = if create {
@@ -356,6 +364,65 @@ fn remaining_budget(controller: &Run<'_>, run: &Value) -> Result<AgentBudget, St
         tokens,
         deadline_ms: (deadline * 1000.0).floor() as u64,
     })
+}
+
+pub(in crate::engine::serve) fn load_skill_material(
+    ctx: &ServeContext,
+    job: &Value,
+    config: &Value,
+    budget: AgentBudget,
+) -> Result<Option<Message>, String> {
+    let binding: AttemptBinding = serde_json::from_value(config[ATTEMPT_FIELD].clone())
+        .map_err(|_| "The Agent Attempt binding is invalid")?;
+    let Some(snapshot) = &binding.skill_snapshot_id else {
+        return Ok(None);
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, job, budget, snapshot);
+        Err("The frozen skill artifact store is unavailable on this platform".into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let owner = ctx.owner_user_id;
+        let tenant = job["tenantId"]
+            .as_str()
+            .ok_or("The Agent job tenant is missing")?;
+        let request = json!({
+            "user_id":owner,"namespace":namespace("run"),"key":binding.run_key,"automation_tenant":tenant,
+        });
+        let row = ctx
+            .client
+            .query("record.get", request.as_object(), None, None)
+            .map_err(|error| error.message)?;
+        let run = &row["value"];
+        let ids = binding.attempt_ids(digest);
+        if run["contract"] != "tofu.automation-run/v1"
+            || run["ownerId"] != owner
+            || run["tenantId"].as_str().unwrap_or_default() != tenant
+            || !run["cancelCommand"].is_null()
+            || now_unix_ms() >= budget.deadline_ms
+            || !budget.admitted_by(run)
+            || job["payload"]["attemptId"] != ids.attempt
+            || job["payload"]["conversationId"] != binding.conversation_id
+            || AttemptBinding::from_step(&binding.run_key, run, &binding.step_id, digest).as_ref()
+                != Some(&binding)
+        {
+            return Err("The frozen skill snapshot no longer belongs to this Agent Attempt".into());
+        }
+        let content = super::skill_snapshots::agent_material(
+            ctx,
+            run,
+            tenant,
+            &binding,
+            snapshot,
+            budget.tokens,
+        )?;
+        Ok(Some(Message::text(
+            crate::engine::types::Role::System,
+            content,
+        )))
+    }
 }
 
 pub(in crate::engine::serve) struct AgentProvider<'a> {

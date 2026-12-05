@@ -2390,7 +2390,7 @@ paths:
     post:
       operationId: desktop_borrow_public_page
       summary: Read a web resource through an approved paired node
-      description: Accepts an active paired consumer and a public HTTP(S) URL or an approved tofu://service/<id> address. Named services require Accept application/vnd.tofu.public-page-stream. Public pages support this stream and legacy JSON.
+      description: Accepts an active paired consumer and a public HTTP(S) URL or a tofu://service/<id> address. Named HTTP reads require Accept application/vnd.tofu.public-page-stream. With a named address, Accept application/vnd.tofu.service-protocol+json reads the consumer's approved forwarding protocol without contacting a provider. Public pages support the stream and legacy JSON.
       requestBody:
         required: true
         content:
@@ -2408,11 +2408,17 @@ paths:
                 shared_export:
                   type: boolean
                   default: false
-                  description: Use an authorized public or named HTTP export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
+                  description: Use an authorized public or named HTTP export for an explicit command binding or a named local forward. The requesting node can also serve the request when covered by the approved paired-node audience.
       responses:
         '200':
-          description: Web resource response
+          description: Web resource response or approved forwarding protocol
           content:
+            application/vnd.tofu.service-protocol+json:
+              schema:
+                type: string
+                nullable: true
+                enum: [http, tcp, null]
+              description: The named service protocol for this pairing's existing approval. Null means the pairing has no current approval for the address.
             application/vnd.tofu.public-page-stream:
               schema:
                 type: string
@@ -2445,6 +2451,8 @@ paths:
           description: Pairing is unavailable to this credential
         '404':
           description: No authorized provider for the consumer and URL
+        '409':
+          description: Both HTTP and TCP are approved for the same logical service and consumer
         '503':
           description: Resource authority unavailable
       x-tofu-route:

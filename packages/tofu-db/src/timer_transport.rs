@@ -1,4 +1,4 @@
-//! The paid timer's one-time provider entry and durable cancellation receipt.
+//! The paid timer's one-time provider entry and durable provider observation.
 
 use std::io;
 
@@ -15,6 +15,49 @@ use crate::{
 
 use super::{conflict, invalid_data, invalid_input, owner_key, read_document};
 
+pub(super) fn recover(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &ModelTransportRequest,
+) -> io::Result<Option<Vec<u8>>> {
+    let payer = request
+        .evaluation
+        .payer
+        .as_ref()
+        .ok_or_else(|| invalid_input("Timer payer is missing"))?;
+    let (_, previous) = read_observation(database, tx, request, payer)?;
+    Ok(Some(serde_json::to_vec(&match previous {
+        Some(receipt) => json!({"outcome":"observed","observation":receipt["observation"]}),
+        None => json!({"outcome":"no_observation"}),
+    })?))
+}
+
+fn read_observation(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &ModelTransportRequest,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+) -> io::Result<(crate::entity::EntityKey, Option<Value>)> {
+    let key = owner_key(
+        tx,
+        MODEL_TRANSPORT_NAMESPACE,
+        request.observation_key(payer).as_bytes(),
+    )?;
+    let observation: Option<Value> = database
+        .entity_get(tx, &key)?
+        .map(|raw| serde_json::from_slice(&raw))
+        .transpose()?;
+    if observation
+        .as_ref()
+        .is_some_and(|receipt| !request.observation_matches(payer, receipt))
+    {
+        return Err(conflict(
+            "Timer model observation belongs to a different Worker claim",
+        ));
+    }
+    Ok((key, observation))
+}
+
 pub(super) fn execute(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -29,11 +72,14 @@ pub(super) fn execute(
         .as_ref()
         .filter(|_| request.valid(owner, timer_id))
         .ok_or_else(|| invalid_input("Invalid timer model transport request"))?;
+    let (observation_key, observation) = read_observation(database, tx, request, payer)?;
     let timer = read_document(database, tx, timer_id)?
         .map(Value::Object)
         .ok_or_else(|| conflict("Timer model transport target is missing"))?;
-    let cancelling = request.action == ModelTransportAction::CancelUnstarted;
-    let valid_status = if cancelling {
+    let observing = request.action == ModelTransportAction::Observe;
+    let cancelled_lease = request.action == ModelTransportAction::CancelUnstarted
+        || (observing && timer["status"] == "cancelled");
+    let valid_status = if cancelled_lease {
         timer["status"] == "cancelled" && timer["poll_count"] == evaluation.poll_count
     } else {
         evaluation_refusal(&timer, evaluation.poll_count).is_none()
@@ -42,8 +88,13 @@ pub(super) fn execute(
         return Err(conflict("Timer model transport frontier changed"));
     }
     let claim = &evaluation.worker_claim;
-    if worker_job::timer_model_transport_cursor(database, tx, timer_id, evaluation, cancelling)?
-        != claim.fencing_token
+    if worker_job::timer_model_transport_cursor(
+        database,
+        tx,
+        timer_id,
+        evaluation,
+        cancelled_lease,
+    )? != claim.fencing_token
     {
         return Err(conflict("Worker did not admit this paid model evaluation"));
     }
@@ -57,8 +108,23 @@ pub(super) fn execute(
     if previous.as_ref().is_some_and(|record| record != &entered) {
         return Err(conflict("Timer transport was already closed"));
     }
-    let outcome = if cancelling {
-        let outcome = if previous.is_some() || !gated {
+    let outcome = if observing {
+        if previous.is_none() || !gated {
+            return Err(conflict("Timer model transport was never entered"));
+        }
+        let record = request.observation_record(payer);
+        match observation {
+            Some(existing) if existing != record => {
+                return Err(conflict("Timer model observation was already recorded"));
+            }
+            Some(_) => {}
+            None => database.entity_put(tx, observation_key, serde_json::to_vec(&record)?)?,
+        }
+        "observed"
+    } else if cancelled_lease {
+        let outcome = if observation.is_some() {
+            "usage_recorded"
+        } else if previous.is_some() || !gated {
             "pending_usage"
         } else {
             crate::billing::settle_unstarted_model_check(database, tx, payer, held, at_ms / 1000)?;

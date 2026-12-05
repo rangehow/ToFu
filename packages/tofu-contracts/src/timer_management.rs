@@ -245,6 +245,45 @@ pub struct ModelCheckPayer {
 pub enum ModelTransportAction {
     Begin,
     CancelUnstarted,
+    Observe,
+    RecoverObservation,
+}
+
+/// Complete stop response and the original Chat usage counters. Incomplete
+/// exchanges never gain a receipt which could later authorize a charge.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerModelObservation {
+    pub text: String,
+    pub finish_reason: String,
+    pub usage: Value,
+}
+
+impl TimerModelObservation {
+    fn valid(&self) -> bool {
+        fn counter(value: &Value) -> Option<i64> {
+            value.as_i64().filter(|n| *n >= 0)
+        }
+        fn details(value: &Value, field: &str, maximum: i64) -> bool {
+            value.as_object().is_some_and(|values| {
+                values.len() == 1
+                    && counter(&value[field]).is_some_and(|count| count <= maximum)
+            })
+        }
+        let Some(usage) = self.usage.as_object() else { return false };
+        let Some(input) = counter(&self.usage["prompt_tokens"]) else { return false };
+        let Some(output) = counter(&self.usage["completion_tokens"]) else { return false };
+        let Some(total) = input.checked_add(output) else { return false };
+        self.finish_reason == "stop"
+            && self.text.len() <= 5000
+            && usage.iter().all(|(key, value)| match key.as_str() {
+                "prompt_tokens" | "completion_tokens" => true,
+                "total_tokens" => counter(value) == Some(total),
+                "prompt_tokens_details" => details(value, "cached_tokens", input),
+                "completion_tokens_details" => details(value, "reasoning_tokens", output),
+                _ => false,
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -252,6 +291,8 @@ pub enum ModelTransportAction {
 pub struct ModelTransportRequest {
     pub action: ModelTransportAction,
     pub evaluation: EvaluationAdmission,
+    #[serde(default)]
+    pub observation: Option<TimerModelObservation>,
 }
 
 impl ModelTransportRequest {
@@ -260,6 +301,10 @@ impl ModelTransportRequest {
             && self.evaluation.payer.as_ref().is_some_and(|payer| {
                 payer.price.is_some() && payer.matches(owner, timer, self.evaluation.poll_count)
             })
+            && match self.action {
+                ModelTransportAction::Observe => self.observation.as_ref().is_some_and(TimerModelObservation::valid),
+                _ => self.observation.is_none(),
+            }
     }
 
     pub fn record(&self, payer: &ModelCheckPayer, phase: &str) -> Value {
@@ -268,6 +313,20 @@ impl ModelTransportRequest {
             "version":1,"request_id":payer.request_id,"poll_count":self.evaluation.poll_count,
             "worker_id":claim.worker_id,"fencing_token":claim.fencing_token,"phase":phase,
         })
+    }
+
+    pub fn observation_key(&self, payer: &ModelCheckPayer) -> String {
+        format!("observation:{}", payer.request_id)
+    }
+
+    pub fn observation_record(&self, payer: &ModelCheckPayer) -> Value {
+        json!({
+            "transport":self.record(payer, "entered"),"payer":payer,"observation":self.observation,
+        })
+    }
+
+    pub fn observation_matches(&self, payer: &ModelCheckPayer, receipt: &Value) -> bool {
+        receipt["transport"] == self.record(payer, "entered") && receipt["payer"] == json!(payer)
     }
 }
 

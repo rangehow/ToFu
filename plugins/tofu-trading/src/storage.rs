@@ -225,11 +225,8 @@ impl TradingRepository {
         {
             return Err(RepositoryError::InvalidScope);
         }
-        let columns = spec["legacy_columns"]
-            .as_array()
-            .ok_or(RepositoryError::InvalidReceipt)?;
         let mut row = Map::new();
-        for field in columns {
+        for field in spec.columns {
             let column = field.as_str().ok_or(RepositoryError::InvalidReceipt)?;
             let value = if column == "user_id" {
                 json!(owner)
@@ -238,7 +235,7 @@ impl TradingRepository {
             };
             row.insert(column.to_owned(), value);
         }
-        let key = row_key(owner, table, &primary_values(spec, &row)?)?;
+        let key = row_key(owner, table, &primary_values(spec.primary_key, &row)?)?;
         let payload = json!({
             "document": {"key": key, "logical_table": table, "owner_user_id": owner,
                 "row": row, "source": "runtime", "schema_version": ROW_SCHEMA_VERSION},
@@ -265,7 +262,7 @@ impl TradingRepository {
             .as_u64()
             .filter(|&version| version > 0)
             .ok_or(RepositoryError::InvalidReceipt)?;
-        let key = row_key(owner, table, &primary_values(spec, row)?)
+        let key = row_key(owner, table, &primary_values(spec.primary_key, row)?)
             .map_err(|_| RepositoryError::InvalidReceipt)?;
         if document["logical_table"] != table
             || document["key"] != key
@@ -296,10 +293,7 @@ fn check_write_receipt(row: &StoredRow, receipt: &Value) -> Result<(), Repositor
 pub fn row_key(owner: u64, table: &str, primary: &[Value]) -> Result<String, RepositoryError> {
     let prefix = trading_owner_prefix(owner, table).ok_or(RepositoryError::InvalidScope)?;
     let spec = trading_owned_table(table).ok_or(RepositoryError::InvalidScope)?;
-    let width = spec["legacy_order_by"]
-        .as_array()
-        .ok_or(RepositoryError::InvalidReceipt)?
-        .len();
+    let width = spec.primary_key.len();
     if primary.len() != width
         || primary
             .iter()
@@ -315,10 +309,11 @@ pub fn row_key(owner: u64, table: &str, primary: &[Value]) -> Result<String, Rep
     Ok(key)
 }
 
-fn primary_values(spec: &Value, row: &Map<String, Value>) -> Result<Vec<Value>, RepositoryError> {
-    spec["legacy_order_by"]
-        .as_array()
-        .ok_or(RepositoryError::InvalidReceipt)?
+fn primary_values(
+    fields: &[Value],
+    row: &Map<String, Value>,
+) -> Result<Vec<Value>, RepositoryError> {
+    fields
         .iter()
         .map(|field| {
             let name = field.as_str().ok_or(RepositoryError::InvalidReceipt)?;

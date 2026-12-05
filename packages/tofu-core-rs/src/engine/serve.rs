@@ -3904,6 +3904,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let background_recovery = super::tools::command_background_records::recover(
         &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
+        Arc::clone(&registry),
     );
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let mut claim_seq: u64 = 1;

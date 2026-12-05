@@ -948,7 +948,7 @@ async fn handle_chat_stream_direct(
         });
         let mut terminal_chunk = None;
         let mut anthropic_stopped = false;
-        let mut paid_usage = direct_chat_billing::StreamUsage::default();
+        let mut paid_usage = tofu_contracts::direct_model_pricing::OpenAiChatUsage::default();
         while let Some(line) = line_rx.recv().await {
             if settlement.is_some() {
                 paid_usage.observe(&line);
@@ -980,7 +980,11 @@ async fn handle_chat_stream_direct(
             let _ = tx.send(sse_task_error(failure)).await;
         }
         let paid_ok = if let Some(settlement) = settlement {
-            if let Err(error) = paid_usage.finish(settlement, failure.is_none()).await {
+            let usage = terminal_chunk
+                .as_ref().filter(|_| failure.is_none())
+                .and_then(|chunk| chunk.finish_reason.as_deref())
+                .and_then(|reason| paid_usage.finish(reason));
+            if let Err(error) = direct_chat_billing::settle_stream_usage(settlement, usage).await {
                 let _ = tx.send(direct_chat_billing::error_event(&error)).await;
                 false
             } else {

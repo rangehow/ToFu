@@ -1045,8 +1045,11 @@ fn verify_paid_headless_text(
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
     let settled = loop {
         let response = read_events(server.address);
-        let events = response["data"]["events"].as_array().unwrap();
-        if let Some(event) = events.iter().find(|event| event["type"] == "done") {
+        if response["data"]["done"] == true {
+            assert_eq!(response["data"]["status"], "done");
+            let event = response["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["type"] == "done").expect("paid text terminal event");
+            assert_eq!(event["taskId"], task);
             assert_eq!(event["content"], "Handoff complete.");
             break response;
         }

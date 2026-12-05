@@ -30,9 +30,22 @@ fn tofudb_usage_recovery_checks_durable_attempt_and_effects() {
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
     ));
     let authority = authority_with_owner(Some(database), 1);
+    verify_tofudb(root, authority.port);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn daemon_usage_recovery_checks_durable_attempt_and_effects() {
+    let root = scratch("daemon-usage-recovery-read");
+    let authority = start_native_authority(&root, false);
+    verify_tofudb(root, authority.address.port());
+}
+
+fn verify_tofudb(root: PathBuf, port: u16) {
     let client = StorageV2Client::new(ClientConfig::new(
         "127.0.0.1",
-        authority.port,
+        port,
         TOKEN.as_bytes(),
         1,
         Some(1),
@@ -40,7 +53,7 @@ fn tofudb_usage_recovery_checks_durable_attempt_and_effects() {
     .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let connection = json!({
-        "host":"127.0.0.1", "port":authority.port, "token":TOKEN, "ownerId":1, "tenantId":1,
+        "host":"127.0.0.1", "port":port, "token":TOKEN, "ownerId":1, "tenantId":1,
     });
     verify(root, connection, |op, body, receipt| {
         client
@@ -68,6 +81,25 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
             "configuration_unavailable",
             false,
             json!([]),
+        ),
+        (
+            "malformed-effect",
+            "operation_unconfirmed",
+            false,
+            json!([{
+                "toolName":"write_file", "toolCallId":"malformed-file", "status":"completed",
+                "executionEffect":{"state":"returned","scope":"attempt","recovery":"reconcile"},
+            }]),
+        ),
+        (
+            "missing-effect-receipt",
+            "operation_unconfirmed",
+            false,
+            json!([{
+                "toolName":"write_file","toolCallId":"missing-file","status":"error",
+                "executionEffect":{"state":"entered","scope":"attempt","recovery":"reconcile",
+                    "operationId":"00112233445566778899aabbccddeeff"},
+            }]),
         ),
         ("usage-complete", "not_applicable", true, json!([])),
     ] {
@@ -156,6 +188,32 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
             "{head}"
         );
         assert!(body.is_empty(), "{head}");
+        let confirmed = json!({"commandId":format!("try-{turn}"), "confirmed":true,
+            "expectedProjectionRevision":revision,"budget":preview["budget"]});
+        let submitted =
+            request_with_body(server.address, "POST", &route, None, &confirmed.to_string());
+        let refused = json_response(&submitted, 409);
+        assert_eq!(
+            refused["error"]["kind"], "usage_recovery_blocked",
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["message"], *reason, "{refused}");
+        assert_eq!(
+            refused["conflictTurn"]["projectionRevision"], *revision,
+            "{refused}"
+        );
+        let mut stale = confirmed;
+        stale["expectedProjectionRevision"] = json!(revision.as_u64().unwrap() + 1);
+        let rejected = request_with_body(server.address, "POST", &route, None, &stale.to_string());
+        let conflict = json_response(&rejected, 409);
+        assert_eq!(
+            conflict["error"]["kind"], "projection_conflict",
+            "{conflict}"
+        );
+        assert_eq!(
+            conflict["conflictTurn"]["projectionRevision"], *revision,
+            "{conflict}"
+        );
         assert_eq!(json_response(&get(server.address, &route), 200), preview);
     }
     let mismatch = get(

@@ -1021,26 +1021,26 @@ pub(super) fn tool_run_command_with_background(
         #[cfg(target_os = "linux")]
         CommandDirectory::Approved { directory, .. } => directory.directory_path(),
         CommandDirectory::Project(workspace) => match args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        Some(rel) => match resolve_confined_path(workspace, rel) {
-            Ok(p) if p.is_dir() => p,
-            Ok(_) => {
-                return ToolRun::Finished {
-                    output: format!("Error: cwd {rel:?} is not a directory"),
-                    is_error: true,
-                };
-            }
-            Err(err) => {
-                return ToolRun::Finished {
-                    output: format!("Error: invalid cwd {rel:?}: {err}"),
-                    is_error: true,
-                };
-            }
-        },
-        None => workspace.to_path_buf(),
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rel) => match resolve_confined_path(workspace, rel) {
+                Ok(path) if path.is_dir() => path,
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: cwd {rel:?} is not a directory"),
+                        is_error: true,
+                    };
+                }
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: invalid cwd {rel:?}: {err}"),
+                        is_error: true,
+                    };
+                }
+            },
+            None => workspace.to_path_buf(),
         },
     };
 

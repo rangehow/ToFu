@@ -89,6 +89,8 @@ fn nonempty_text(value: &str, maximum: usize) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorKeyMutation {
+    #[serde(rename = "user_id")]
+    pub requester_owner_user_id: u64,
     pub actor: AccountPatchActor,
     pub operator_key: serde_json::Map<String, serde_json::Value>,
 }
@@ -110,6 +112,7 @@ impl OperatorKeyMutation {
         };
         let key = &self.operator_key;
         (positive_owner(*owner_user_id)
+            && *owner_user_id == self.requester_owner_user_id
             && nonempty_text(credential_id, 128)
             && tenant_id.is_empty()
             && key.len() == fields.len() && fields.iter().all(|field| key.contains_key(*field))

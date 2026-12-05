@@ -419,12 +419,16 @@ fn verify(root: PathBuf, connection: Value) {
         let payload = json!({"owner_user_id":OWNER,"tenant_id":"","credential_id":key["id"],
             "updates":{"scopes":["conversations","admin"]}});
         let mut signed = json!({
+            "user_id":OWNER,
             "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-admin","tenant_id":""},
             "operator_key": payload,
         });
         let write = |payload: &Value, id| client.command("credential.update", payload.as_object(), Some(id), None);
         assert_eq!(write(&payload, "operator-key:raw-patch").unwrap_err().code, "database_unsupported");
         assert_eq!(write(&signed, "operator-key:change-tier").unwrap_err().code, "database_forbidden");
+        signed["user_id"] = json!(OWNER + 1);
+        assert_eq!(write(&signed, "operator-key:wrong-requester").unwrap_err().code, "database_forbidden");
+        signed["user_id"] = json!(OWNER);
         signed["operator_key"]["updates"] = json!({"name":"Rejected member command"});
         signed["actor"]["credential_id"] = json!("admin-user-fixture-member");
         assert_eq!(write(&signed, "operator-key:member-patch").unwrap_err().code, "database_forbidden");

@@ -474,6 +474,7 @@ fn operator_key_payload(
         false, None, None,
     ))?;
     Ok(Map::from_iter([
+        ("user_id".into(), json!(owner)),
         ("actor".into(), json!(AccountPatchActor::Credential {
             owner_user_id: owner, credential_id: actor.key_id.clone(), tenant_id: String::new(),
         })),

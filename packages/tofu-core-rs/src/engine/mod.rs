@@ -48,6 +48,7 @@ pub mod resident;
 pub mod seal_codec;
 pub mod serve;
 pub mod session;
+pub mod scratch;
 pub mod settlement;
 pub mod steer;
 pub mod storage_v2;

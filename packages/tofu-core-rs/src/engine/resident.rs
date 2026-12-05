@@ -365,6 +365,7 @@ struct ForegroundCommandSlot {
 /// Live backgrounded command tracked by the resident execution host.
 pub struct BackgroundCommandHandle {
     pub owner_user_id: u64,
+    pub task_id: String,
     pub command_id: String,
     pub command: String,
     pub pid: u32,
@@ -377,8 +378,10 @@ pub struct BackgroundCommandHandle {
 impl BackgroundCommandHandle {
     /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
     /// tracking its liveness until physical exit.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_tracker(
         owner_user_id: u64,
+        task_id: String,
         command_id: String,
         command: String,
         pid: u32,
@@ -403,6 +406,7 @@ impl BackgroundCommandHandle {
         });
         Arc::new(Self {
             owner_user_id,
+            task_id,
             command_id,
             command,
             pid,
@@ -813,6 +817,27 @@ impl ActiveTurnRegistry {
             .unwrap_or_else(|e| e.into_inner());
         bg.retain(|_, existing| existing.is_running());
         bg.insert(handle.command_id.clone(), handle);
+    }
+
+    /// Whether a Turn still owns a foreground or background command. A
+    /// background command outlives its Turn's tool host, so its managed
+    /// scratch may only be removed after this returns false.
+    pub fn task_has_live_commands(&self, task_id: &str) -> bool {
+        {
+            let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            if turns
+                .get(task_id)
+                .is_some_and(|turn| !turn.foreground_commands.is_empty())
+            {
+                return true;
+            }
+        }
+        let bg = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        bg.values()
+            .any(|handle| handle.task_id == task_id && handle.is_running())
     }
 
     /// List running background commands strictly belonging to `owner_user_id`.

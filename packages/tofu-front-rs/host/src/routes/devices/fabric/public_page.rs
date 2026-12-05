@@ -25,7 +25,7 @@ use tofu_resource_fabric::network::{
     NetworkServiceExport,
 };
 
-type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
+pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
 struct SelectedWebProvider {
     binding: CommandBinding,
@@ -108,7 +108,7 @@ impl NativeRoutes {
         if exports.is_empty() {
             return Ok(None);
         }
-        let Some((inventory, mut bindings)) = self.web_provider_inventory(owner, tenant, source, exports).await? else {
+        let Some((inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, exports).await? else {
             return Ok(None);
         };
         let now = now_millis() as f64 / 1000.0;
@@ -139,7 +139,7 @@ impl NativeRoutes {
         Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream }))
     }
 
-    async fn web_provider_inventory(
+    pub(super) async fn egress_provider_inventory(
         &self,
         owner: i64,
         tenant: &str,
@@ -214,7 +214,7 @@ impl NativeRoutes {
             HttpService::from_export(export).is_some_and(|service| service.id() == id)
                 && source.is_none_or(|(node, _)| export.allows_consumer(node) && export.provider_node_id != *node)
         }).collect();
-        let Some((mut inventory, mut bindings)) = self.web_provider_inventory(owner, tenant, source, candidates).await? else {
+        let Some((mut inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, candidates).await? else {
             return Ok(None);
         };
         bindings.retain(|_, (binding, _)| {
@@ -381,9 +381,10 @@ async fn live_provider(
         return Ok(None);
     };
     let binding = CommandBinding::new(owner, tenant, id, credential);
-    if !routes
-        .desktop_commands
-        .public_web_scope_available(&binding, PublicWebScope::Page)
+    if !routes.desktop_commands.public_web_scope_available(&binding, PublicWebScope::Page)
+        && !routes.desktop_commands.web_feature_available(
+            &binding, tofu_resource_fabric::network::tcp_service::FEATURE,
+        )
     {
         return Ok(None);
     }
@@ -453,7 +454,7 @@ pub(super) async fn approve_http_service(
     Ok(changes::share_http_service(config, &service, &home, providers, paired_nodes))
 }
 
-async fn offered_providers(
+pub(super) async fn offered_providers(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,

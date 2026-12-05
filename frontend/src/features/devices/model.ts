@@ -487,6 +487,8 @@ export type ResourceChangeIntent =
   | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }
+  | { operation: 'share_tcp_service'; service_id: string; endpoint: string }
+  | { operation: 'revoke_tcp_service'; service_id: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;

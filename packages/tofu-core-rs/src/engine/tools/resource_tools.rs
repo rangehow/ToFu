@@ -17,7 +17,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use http_offers to find the exact endpoints already offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Connect applications to a TCP service with tofu node forward and its service address. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -51,7 +51,8 @@ fn query_schema() -> Value {
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
             "placement": placement_advice::schema(),
-            "http_offers": {"type":"boolean","description":"List exact HTTP service endpoints offered by paired nodes, for review before sharing."},
+            "service_offers": {"type":"boolean","description":"List exact HTTP and TCP endpoints offered by paired nodes, for review before sharing."},
+            "http_offers": {"type":"boolean","description":"List only HTTP endpoints offered by paired nodes."},
             "shared_roots_on": {"type":"string","description":"List the current workspace shares advertised by one paired node ID."},
         },
         "additionalProperties": false
@@ -310,7 +311,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Approval allows this Home’s paired nodes to connect in both directions. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -439,9 +440,9 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }
         }
     }
-    if args["http_offers"] == true {
+    if args["service_offers"] == true || args["http_offers"] == true {
         return match native_manifest_evidence(ctx, &native_credentials, now) {
-            Ok(manifests) => http_service_offers(&manifests, args["query"].as_str().unwrap_or_default()),
+            Ok(manifests) => named_service_offers(&manifests, args["query"].as_str().unwrap_or_default(), args["service_offers"] == true),
             Err(error) => error,
         };
     }
@@ -512,16 +513,38 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             }));
         }
     }
-    let http_services: std::collections::BTreeSet<_> = inventory.network_exports.iter()
-        .filter(|export| export.is_active(now) && export.home_allowed && export.resource_allowed
-            && export.belongs_to_home(&inventory.home.node_id) && export.allows_consumer(&inventory.home.node_id))
-        .filter_map(tofu_resource_fabric::network::http_service::HttpService::from_export)
-        .map(|service| service.id().clone())
-        .collect();
-    for id in http_services {
-        let uri = tofu_resource_fabric::network::http_service::address(&id);
-        if [id.as_str(), "http_service", &uri].iter().any(|value| value.to_lowercase().contains(&needle)) {
-            rows.push(json!({"id": id, "name": id, "kind": "http_service", "uri": uri}));
+    use tofu_resource_fabric::network::{http_service::{address, HttpService}, tcp_service::TcpService};
+    let mut services = std::collections::BTreeMap::<_, Vec<&str>>::new();
+    for export in &inventory.network_exports {
+        if !export.is_active(now) || !export.home_allowed || !export.node_exported
+            || !export.resource_allowed || !export.belongs_to_home(&inventory.home.node_id) {
+            continue;
+        }
+        let capability = if let Some(service) = HttpService::from_export(export)
+            .filter(|_| export.allows_consumer(&inventory.home.node_id))
+        {
+            Some((service.id().clone(), "http_read"))
+        } else {
+            TcpService::from_export(export).map(|service| (service.id().clone(), "tcp_forward"))
+        };
+        if let Some((id, capability)) = capability {
+            let list = services.entry(id).or_default();
+            if !list.contains(&capability) {
+                list.push(capability);
+            }
+        }
+    }
+    for (id, capabilities) in services {
+        let uri = address(&id);
+        let kind = match capabilities.as_slice() {
+            ["http_read"] => "http_service",
+            ["tcp_forward"] => "tcp_service",
+            _ => "service",
+        };
+        if [id.as_str(), &uri, kind].iter().copied().chain(capabilities.iter().copied())
+            .any(|value| value.to_lowercase().contains(&needle))
+        {
+            rows.push(json!({"id": id, "name": id, "kind": kind, "uri": uri, "access": capabilities}));
         }
     }
     ToolRun::Finished {
@@ -530,28 +553,38 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     }
 }
 
-fn http_service_offers(manifests: &[tofu_resource_fabric::NodeManifest], query: &str) -> ToolRun {
-    use tofu_resource_fabric::network::{http_service::{address, HttpService}, BridgeKind};
+fn named_service_offers(manifests: &[tofu_resource_fabric::NodeManifest], query: &str, include_tcp: bool) -> ToolRun {
+    use tofu_resource_fabric::network::{http_service::{address, HttpService}, tcp_service::{self, TcpService}, BridgeKind};
 
     let needle = query.trim().to_lowercase();
     let mut offers = Vec::new();
     for manifest in manifests {
         let Some(network) = &manifest.network else { continue };
         for offer in &network.exported_services {
-            let Some(service) = HttpService::from_target(&offer.target) else { continue };
-            if service.id() != &offer.service_id || service.protocol() != offer.protocol
-                || offer.bridge_kind != BridgeKind::ServiceRelay {
+            if offer.bridge_kind != BridgeKind::ServiceRelay {
                 continue;
             }
-            if [service.id().as_str(), service.endpoint(), manifest.node.id.as_str(), &manifest.node.name]
+            let endpoint = if let Some(service) = HttpService::from_target(&offer.target)
+                .filter(|service| service.id() == &offer.service_id && service.protocol() == offer.protocol)
+            {
+                service.endpoint().to_owned()
+            } else if include_tcp && offer.protocol == tcp_service::PROTOCOL {
+                let Some(service) = TcpService::from_target(&offer.target)
+                    .filter(|service| service.id() == &offer.service_id) else { continue };
+                service.endpoint().to_owned()
+            } else {
+                continue;
+            };
+            if [offer.service_id.as_str(), &endpoint, manifest.node.id.as_str(), &manifest.node.name]
                 .iter().any(|value| value.to_lowercase().contains(&needle))
             {
-                offers.push(json!({"service_id":service.id(), "endpoint":service.endpoint(),
-                    "uri": address(service.id()), "node_id":manifest.node.id, "node":manifest.node.name}));
+                offers.push(json!({"service_id":offer.service_id, "endpoint":endpoint, "protocol":offer.protocol,
+                    "uri": address(&offer.service_id), "node_id":manifest.node.id, "node":manifest.node.name}));
             }
         }
     }
-    ToolRun::Finished { output: json!({"evidence":"paired_node_http_offers","offers":offers}).to_string(), is_error: false }
+    let evidence = if include_tcp { "paired_node_service_offers" } else { "paired_node_http_offers" };
+    ToolRun::Finished { output: json!({"evidence":evidence,"offers":offers}).to_string(), is_error: false }
 }
 
 fn native_manifest_evidence(
@@ -622,7 +655,7 @@ fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_http_service", "revoke_http_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},

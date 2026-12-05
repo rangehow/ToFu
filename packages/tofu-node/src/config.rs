@@ -782,7 +782,7 @@ pub(crate) fn set_http_service_shared(
     set_network_export(service.id().as_str(), service.target(), service.protocol(), shared)
 }
 
-fn set_network_export(id: &str, target: &str, protocol: &str, shared: bool) -> Result<bool, String> {
+pub(crate) fn set_network_export(id: &str, target: &str, protocol: &str, shared: bool) -> Result<bool, String> {
     update(
         |cfg| {
             let fabric = cfg

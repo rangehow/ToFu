@@ -231,7 +231,7 @@ impl Response {
 trait Io: Read + Write + Send {}
 impl<T: Read + Write + Send> Io for T {}
 
-fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
+pub(crate) fn dial(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Error> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| Error::Connection(format!("failed to resolve {host}: {e}")))?
@@ -420,7 +420,7 @@ fn request_head(
     method: &str,
     url: &Url,
     headers: &[(String, String)],
-    body_len: usize,
+    body_len: Option<usize>,
     via_proxy: Option<&Url>,
 ) -> Result<String, Error> {
     let target = match via_proxy {
@@ -454,8 +454,12 @@ fn request_head(
         }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    if body_len > 0 || method == "POST" {
-        head.push_str(&format!("Content-Length: {body_len}\r\n"));
+    match body_len {
+        Some(length) if length > 0 || method == "POST" => {
+            head.push_str(&format!("Content-Length: {length}\r\n"));
+        }
+        Some(_) => {}
+        None => head.push_str("Transfer-Encoding: chunked\r\n"),
     }
     if url.scheme == "http" {
         if let Some(auth) = via_proxy.and_then(proxy_authorization) {
@@ -476,6 +480,36 @@ pub fn send(
     options: &Options,
     on_socket: &mut dyn FnMut(&TcpStream),
 ) -> Result<Response, Error> {
+    send_body(method, url, headers, RequestBody::Bytes(body), options, on_socket)
+}
+
+enum RequestBody<'a> {
+    Bytes(&'a [u8]),
+    #[cfg(unix)]
+    Stream(&'a mut dyn Read),
+}
+
+/// Flush each available read of an interactive upload before waiting for
+/// the next one. A stream that starts with one byte can expect a response
+/// before its socket reaches EOF.
+#[cfg(unix)]
+pub(crate) fn send_interactive(
+    url: &Url,
+    headers: &[(String, String)],
+    input: &mut dyn Read,
+    options: &Options,
+) -> Result<Response, Error> {
+    send_body("PUT", url, headers, RequestBody::Stream(input), options, &mut |_| {})
+}
+
+fn send_body(
+    method: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    body: RequestBody<'_>,
+    options: &Options,
+    on_socket: &mut dyn FnMut(&TcpStream),
+) -> Result<Response, Error> {
     if url.scheme != "http" && url.scheme != "https" {
         return Err(Error::Invalid(format!(
             "No connection adapters were found for {:?}",
@@ -483,7 +517,12 @@ pub fn send(
         )));
     }
     let proxy = options.proxy.map(parse_proxy).transpose()?;
-    let head = request_head(method, url, headers, body.len(), proxy.as_ref())?;
+    let content_length = match &body {
+        RequestBody::Bytes(bytes) => Some(bytes.len()),
+        #[cfg(unix)]
+        RequestBody::Stream(_) => None,
+    };
+    let head = request_head(method, url, headers, content_length, proxy.as_ref())?;
     let (host, port) = match &proxy {
         Some(p) => (p.host.clone(), p.port()),
         None => (url.host.clone(), url.port()),
@@ -502,10 +541,28 @@ pub fn send(
     } else {
         Box::new(tcp)
     };
-    io.write_all(head.as_bytes())
-        .and_then(|_| io.write_all(body))
-        .and_then(|_| io.flush())
-        .map_err(Error::from_io)?;
+    io.write_all(head.as_bytes()).map_err(Error::from_io)?;
+    match body {
+        RequestBody::Bytes(bytes) => io.write_all(bytes).map_err(Error::from_io)?,
+        #[cfg(unix)]
+        RequestBody::Stream(input) => {
+            io.flush().map_err(Error::from_io)?;
+            let mut buffer = [0; 8192];
+            loop {
+                let size = input.read(&mut buffer).map_err(Error::from_io)?;
+                if size == 0 {
+                    io.write_all(b"0\r\n\r\n").map_err(Error::from_io)?;
+                    break;
+                }
+                write!(io, "{size:x}\r\n")
+                    .and_then(|()| io.write_all(&buffer[..size]))
+                    .and_then(|()| io.write_all(b"\r\n"))
+                    .and_then(|()| io.flush())
+                    .map_err(Error::from_io)?;
+            }
+        }
+    }
+    io.flush().map_err(Error::from_io)?;
     let mut reader = BufReader::new(io);
     let (status, headers) = loop {
         let (status, headers) = read_head(&mut reader)?;
@@ -711,9 +768,9 @@ mod tests {
     fn header_injection_is_refused() {
         let url = parse_url("http://127.0.0.1:1/").unwrap();
         let bad = vec![("X-A".to_string(), "v\r\nInjected: 1".to_string())];
-        assert!(request_head("GET", &url, &bad, 0, None).is_err());
+        assert!(request_head("GET", &url, &bad, Some(0), None).is_err());
         let ok = vec![("user-agent".to_string(), "mine".to_string())];
-        let head = request_head("POST", &url, &ok, 0, None).unwrap();
+        let head = request_head("POST", &url, &ok, Some(0), None).unwrap();
         assert!(head.contains("user-agent: mine\r\n") && !head.contains("Tofu/"));
         assert!(head.contains("Content-Length: 0\r\n"));
     }

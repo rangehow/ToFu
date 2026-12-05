@@ -25,6 +25,7 @@ pub fn protocol_features() -> Value {
     {
         features[STREAM_FEATURE] = json!(1);
         features[tofu_resource_fabric::network::http_service::FEATURE] = json!(1);
+        features[tofu_resource_fabric::network::tcp_service::FEATURE] = json!(1);
     }
     #[cfg(not(unix))]
     let _ = STREAM_FEATURE;

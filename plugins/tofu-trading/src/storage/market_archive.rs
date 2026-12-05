@@ -1,17 +1,16 @@
-//! Read-only conversion of archived market rows to validated replay inputs.
+//! Convert the shared immutable archive projection to replay inputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use serde_json::{Map, Value};
-use tofu_storage_client::contract::{trading_list_limit, trading_market_archive};
+use tofu_storage_client::contract::TRADING_LIST;
+use tofu_storage_client::trading_archive::ArchiveScan;
 
-use super::{decode_trading_receipt, RepositoryError, TradingRepository};
+use super::{RepositoryError, TradingRepository};
 use crate::market::Bar;
 
 impl TradingRepository {
     /// Read archived bars for every requested symbol in an inclusive range.
-    /// The archive's zero/open convention means unavailable at the next open.
     pub fn archived_bars(
         &self,
         symbols: &[String],
@@ -22,58 +21,35 @@ impl TradingRepository {
         if unique.is_empty() || unique.len() != symbols.len() || start > end {
             return Err(RepositoryError::InvalidArchiveSelection);
         }
-        let archive = trading_market_archive();
-        let limit = trading_list_limit();
+        let start = start.to_string();
+        let end = end.to_string();
         let mut bars = Vec::new();
         for symbol in unique {
-            let prefix = archive
-                .symbol_prefix(symbol)
+            let mut scan = ArchiveScan::new(symbol, &start, &end)
                 .ok_or(RepositoryError::InvalidArchiveSelection)?;
-            let mut after = None;
             let mut selected = BTreeMap::new();
             loop {
-                let page = self.list_page(
-                    archive.table,
-                    archive.owner,
-                    &prefix,
-                    after.as_deref(),
-                    limit,
-                    |receipt| {
-                        decode_trading_receipt(archive.table, archive.owner, receipt, |row| {
-                            archive
-                                .row_key(text(row, "symbol")?, text(row, "date")?)
-                                .ok_or(RepositoryError::InvalidReceipt)
-                        })
-                    },
-                )?;
-                let more = page.len() == limit;
-                after = page.last().map(|row| row.key.clone());
-                for stored in page {
-                    let row = stored.data;
-                    if text(&row, "symbol")? != symbol {
-                        continue;
-                    }
-                    let date_text = text(&row, "date")?;
-                    let date: NaiveDate = date_text
+                let query = scan.query(self.client.owner_id());
+                let response = self.client.query(TRADING_LIST, Some(&query), None, None)?;
+                let page = scan
+                    .accept(&response)
+                    .ok_or(RepositoryError::InvalidReceipt)?;
+                for row in page.bars {
+                    let date: NaiveDate = row
+                        .date
                         .parse()
                         .map_err(|_| RepositoryError::InvalidReceipt)?;
-                    if date.to_string() != date_text {
-                        return Err(RepositoryError::InvalidReceipt);
-                    }
-                    if (start..=end).contains(&date) {
-                        selected.insert(
+                    selected.insert(
+                        date,
+                        Bar {
+                            symbol: symbol.into(),
                             date,
-                            Bar {
-                                symbol: symbol.into(),
-                                date,
-                                open: archived_price(&row, "open")?,
-                                // The historical writer stored the close or fund NAV in `nav`.
-                                close: archived_price(&row, "nav")?,
-                            },
-                        );
-                    }
+                            open: row.open,
+                            close: row.nav,
+                        },
+                    );
                 }
-                if !more {
+                if !page.has_more {
                     break;
                 }
             }
@@ -83,24 +59,5 @@ impl TradingRepository {
             bars.extend(selected.into_values());
         }
         Ok(bars)
-    }
-}
-
-fn text<'a>(row: &'a Map<String, Value>, name: &str) -> Result<&'a str, RepositoryError> {
-    row.get(name)
-        .and_then(Value::as_str)
-        .ok_or(RepositoryError::InvalidReceipt)
-}
-
-fn archived_price(row: &Map<String, Value>, field: &str) -> Result<Option<f64>, RepositoryError> {
-    match row.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            let price = value
-                .as_f64()
-                .filter(|price| price.is_finite() && *price >= 0.0)
-                .ok_or(RepositoryError::InvalidReceipt)?;
-            Ok((price > 0.0).then_some(price))
-        }
     }
 }

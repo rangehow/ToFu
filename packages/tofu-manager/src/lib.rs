@@ -25,6 +25,7 @@ pub mod datapaths;
 pub mod envpolicy;
 pub mod execution_plan;
 pub mod fingerprint;
+mod source_identity;
 pub mod front_door;
 pub mod http;
 pub mod json;

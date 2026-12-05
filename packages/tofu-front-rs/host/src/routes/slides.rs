@@ -21,11 +21,12 @@ use crate::routes::{
 use crate::BoxBody;
 use http::header::{CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 const MAX_TEMPLATE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PATCH_OPERATIONS: usize = 16;
 
 pub struct TemplateUpload {
     pub owner_user_id: i64,
@@ -37,6 +38,15 @@ pub struct TemplateUpload {
 pub type TemplateImport = dyn Fn(TemplateUpload) -> std::io::Result<Value> + Send + Sync;
 pub type PageInventory = dyn Fn(PathBuf, u32) -> std::io::Result<Option<Value>> + Send + Sync;
 pub type PageHtml = dyn Fn(PathBuf, u32) -> std::io::Result<Option<String>> + Send + Sync;
+pub struct PagePatch {
+    pub project_root: PathBuf,
+    pub workdir: PathBuf,
+    pub owner_user_id: i64,
+    pub page: u32,
+    pub operations: Vec<Value>,
+}
+
+pub type PatchPage = dyn Fn(PagePatch) -> std::io::Result<Value> + Send + Sync;
 
 enum SlidesRoute {
     ImportTemplate,
@@ -124,18 +134,21 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64)
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
         return WorkdirCheck::NotFound;
     };
-    let manifest_uid = match manifest.get("user_id") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
-    };
-    if manifest_uid != owner_id {
+    if job_owner(manifest.get("user_id")) != owner_id {
         return WorkdirCheck::NotFound;
     }
     if manifest.get("state").and_then(Value::as_str) == Some("running") {
         return WorkdirCheck::Fallthrough;
     }
     WorkdirCheck::Owned(workdir)
+}
+
+pub fn job_owner(owner: Option<&Value>) -> i64 {
+    match owner {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,22 +365,61 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let ops_ok = parsed
+            let Some(ops) = parsed
                 .get("ops")
                 .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
-            if !ops_ok {
+                .filter(|ops| !ops.is_empty())
+            else {
                 return Some(v4_bad_request(
                     method,
                     "ops must be a non-empty array",
                     path,
                     request_id,
                 ));
-            }
-            match resolve_finished_workdir(routes, &task_id, owner_id) {
-                WorkdirCheck::NotFound => Some(v4_not_found(method, "not_found", path, request_id)),
-                WorkdirCheck::Fallthrough | WorkdirCheck::Owned(_) => None,
-            }
+            };
+            let WorkdirCheck::Owned(workdir) = resolve_finished_workdir(routes, &task_id, owner_id)
+            else {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            };
+            let Some(patch) = routes.slide_page_patch.clone() else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "slides_patch_unavailable",
+                    "Editing deck pages needs the native slides runtime",
+                    path,
+                    request_id,
+                ));
+            };
+            let request = PagePatch {
+                project_root: routes.project_root(),
+                workdir,
+                owner_user_id: owner_id,
+                page,
+                operations: ops.iter().take(MAX_PATCH_OPERATIONS).cloned().collect(),
+            };
+            let response = match tokio::task::spawn_blocking(move || patch(request)).await {
+                Ok(Ok(mut result)) => {
+                    if result["ok"] == true {
+                        result["preview_url"] =
+                            json!(format!("/api/v4/slides/{task_id}/pages/{page}.png"));
+                        result["download"] = json!(format!("/api/v4/slides/{task_id}/file"));
+                    }
+                    v4_json_response(method, StatusCode::OK, &result, request_id)
+                }
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    v4_not_found(method, "not_found", path, request_id)
+                }
+                _ => v4_problem_with_code(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "slides_patch_failed",
+                    "Slide edit could not be committed",
+                    path,
+                    request_id,
+                ),
+            };
+            Some(response)
         }
         SlidesRoute::DeckFile { task_id } => {
             let workdir = match resolve_finished_workdir(routes, &task_id, owner_id) {

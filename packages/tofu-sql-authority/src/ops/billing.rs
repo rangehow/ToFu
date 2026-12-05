@@ -423,9 +423,9 @@ pub(crate) fn apply_model_check_hold(
     session: &Session<'_>,
     payer: &tofu_contracts::timer_management::ModelCheckPayer,
     claim: &tofu_contracts::timer_management::EvaluationClaim,
-    held: i64,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
 ) -> OpResult<bool> {
-    let Some([reserve, admission]) = payer.wallet_entries(claim, held, now_seconds() as u64) else {
+    let Some([reserve, admission]) = payer.wallet_entries(claim, terms, now_seconds() as u64) else {
         return fail("database_protocol_error", "Invalid timer wallet hold");
     };
     let reserved = wallet_apply_inner(session, reserve.as_object().unwrap(), true)?;
@@ -533,7 +533,7 @@ pub(crate) fn timer_model_transport_hold(
     session: &Session<'_>,
     payer: &tofu_contracts::timer_management::ModelCheckPayer,
     claim: &tofu_contracts::timer_management::EvaluationClaim,
-) -> OpResult<(i64, bool)> {
+) -> OpResult<tofu_contracts::timer_management::ModelTransportHold> {
     let reserve = ledger_find_row(session, &payer.wallet, "reserve", "reserve", &payer.request_id)?;
     let admission = ledger_find_row(session, &payer.wallet, "request_admission", "reserve", &payer.request_id)?;
     if let (Some(reserve), Some(admission)) = (reserve, admission) {
@@ -544,29 +544,44 @@ pub(crate) fn timer_model_transport_hold(
     fail("database_forbidden", "Timer transport differs from its paid admission")
 }
 
-/// The surrounding timer transaction has proved no provider entry was possible.
-pub(crate) fn settle_unstarted_model_check(
+/// Called only inside the timer transaction that verified the provider evidence.
+pub(crate) fn settle_model_check(
     session: &Session<'_>,
-    owner: i64,
     payer: &tofu_contracts::timer_management::ModelCheckPayer,
-    held: i64,
+    proof: &Value,
 ) -> OpResult<()> {
+    let (Some(held), Some(cost)) = (proof["reserved_micro"].as_i64(), proof["cost_micro"].as_i64()) else {
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
+    };
     let invoice = json!({
         "user_id":payer.wallet,"ref_id":payer.request_id,"kind":"request_invoice",
         "amount_micro":0,"ref_type":"reserve","allow_negative":true,
         "ledger_id":format!("{}:invoice", payer.request_id),
-        "note":payer.zero_invoice(owner as u64, held).to_string(),
+        "note":proof.to_string(),
     });
     let settle = json!({
-        "user_id":payer.wallet,"ref_id":payer.request_id,"reserved_micro":held,"actual_micro":0,
-        "note":"Timer cancelled before provider entry",
+        "user_id":payer.wallet,"ref_id":payer.request_id,"reserved_micro":held,"actual_micro":cost,
+        "note":"Timer request invoice",
         "release_id":format!("{}:release", payer.request_id),
         "debit_id":format!("{}:debit", payer.request_id),
     });
-    if wallet_apply_inner(session, invoice.as_object().unwrap(), true)?["applied"] != true
-        || wallet_settle_inner(session, settle.as_object().unwrap(), true)?["applied"] != true
+    let existing = ledger_find_row(session, &payer.wallet, "request_invoice", "reserve", &payer.request_id)?;
+    let entry = match existing {
+        Some(row) => ledger_document(&row)?,
+        None => wallet_apply_inner(session, invoice.as_object().unwrap(), true)?["entry"].clone(),
+    };
+    let recorded = entry["note"].as_str()
+        .and_then(|note| serde_json::from_str::<Value>(note).ok());
+    if recorded.as_ref() != Some(proof) {
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
+    }
+    wallet_settle_inner(session, settle.as_object().unwrap(), true)?;
+    let release = ledger_find_row(session, &payer.wallet, "reserve_release", "reserve", &payer.request_id)?;
+    let debit = ledger_find_row(session, &payer.wallet, "debit", "task", &payer.request_id)?;
+    if release.and_then(|row| row.opt_int("amount_micro")) != Some(held)
+        || debit.and_then(|row| row.opt_int("amount_micro")) != cost.checked_neg()
     {
-        return fail("database_conflict", "Timer wallet entry was already settled");
+        return fail("database_conflict", "Timer invoice differs from its ledger evidence");
     }
     Ok(())
 }

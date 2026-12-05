@@ -55,6 +55,21 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     session.lock_key("timer", &timer_id);
     let (observation_key, observation) = read_observation(session, owner, &request)?;
     let receipt = &observation["value"];
+    let claim = &evaluation.worker_claim;
+    if request.action == ModelTransportAction::SettleObservation {
+        if observation.is_null() {
+            return Ok(json!({"outcome":"pending_usage"}));
+        }
+        let hold = billing::timer_model_transport_hold(session, payer, claim)?;
+        let Some(invoice) = payer
+            .observed_quote(&hold, &receipt["observation"])
+            .and_then(|quote| payer.invoice(owner as u64, hold.held_micro, Some(quote)))
+        else {
+            return fail("database_conflict", "Timer observation has no exact admitted price");
+        };
+        billing::settle_model_check(session, payer, &invoice)?;
+        return Ok(json!({"outcome":"settled","cost_micro":invoice["cost_micro"]}));
+    }
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&timer_id, owner],
@@ -74,13 +89,12 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     if !valid_status {
         return fail("database_conflict", "Timer model transport frontier changed");
     }
-    let claim = &evaluation.worker_claim;
     if worker_jobs::timer_model_transport_cursor(session, owner, &timer_id, evaluation, cancelled_lease)?
         != claim.fencing_token
     {
         return fail("database_conflict", "Worker did not admit this paid model evaluation");
     }
-    let (held, gated) = billing::timer_model_transport_hold(session, payer, claim)?;
+    let hold = billing::timer_model_transport_hold(session, payer, claim)?;
     let key = format!("{owner}:{}", payer.request_id);
     let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,"key":key});
     let previous = records::record_get_owned(session, read.as_object().unwrap())?;
@@ -96,7 +110,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         records::record_put_owned(session, record.as_object().unwrap())
     };
     let outcome = if observing {
-        if previous.is_null() || !gated {
+        if previous.is_null() || !hold.gated {
             return fail("database_conflict", "Timer model transport was never entered");
         }
         let record = request.observation_record(payer);
@@ -113,10 +127,13 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     } else if cancelled_lease {
         let outcome = if !observation.is_null() {
             "usage_recorded"
-        } else if !previous.is_null() || !gated {
+        } else if !previous.is_null() || !hold.gated {
             "pending_usage"
         } else {
-            billing::settle_unstarted_model_check(session, owner, payer, held)?;
+            let Some(invoice) = payer.invoice(owner as u64, hold.held_micro, None) else {
+                return fail("database_conflict", "Cannot encode unstarted timer invoice");
+            };
+            billing::settle_model_check(session, payer, &invoice)?;
             "cancelled_unstarted"
         };
         let finish = json!({
@@ -129,7 +146,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         }
         write(outcome, previous["version"].as_u64().unwrap_or(0))?;
         outcome
-    } else if !gated {
+    } else if !hold.gated {
         return fail("database_conflict", "Timer payment predates the provider entry gate");
     } else if !previous.is_null() {
         "already_entered"

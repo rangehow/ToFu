@@ -6,14 +6,35 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tofu_front_host::{resource_egress, routes::NativeRoutes};
-use tofu_resource_fabric::network::public_page::{PublicPage, FEATURE};
+use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebScope, PublicWebShare};
 use tofu_resource_fabric::network::relay_socket;
 
 #[tokio::test]
 async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
-    let directory = new_temp_dir("public-page");
+    exercise_public_web_share(PublicWebScope::Page).await;
+}
+
+#[tokio::test]
+async fn shared_public_site_authorizes_other_paths_at_one_origin() {
+    exercise_public_web_share(PublicWebScope::Site).await;
+}
+
+async fn exercise_public_web_share(scope: PublicWebScope) {
+    let directory = new_temp_dir("public-web");
     let store = Wave7MockStore::new();
     let target = "https://pages.example/article";
+    let page = PublicPage::parse(target).unwrap();
+    let share = PublicWebShare::for_request(page.clone(), scope).unwrap();
+    let (share_operation, revoke_operation, endpoint) = match scope {
+        PublicWebScope::Page => ("share_public_page", "revoke_public_page", target),
+        PublicWebScope::Site => (
+            "share_public_site",
+            "revoke_public_site",
+            "https://pages.example/from-chat",
+        ),
+    };
+    let feature = scope.feature();
+    let page_feature = PublicWebScope::Page.feature();
     store.records.lock().unwrap().extend([
         (
             ("desktop.node.v1".into(), "1:gpu-01".into()),
@@ -49,15 +70,15 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
     let mut agent = json!({
         "agent_id":"gpu-01", "protocol_version":3, "execution_slots":0, "active_command_ids":[],
-        "protocol_features":{"resource_manifest":1,(FEATURE):1}, "capabilities":{"egress":true},
+        "protocol_features":{"resource_manifest":1,(page_feature):1}, "capabilities":{"egress":true},
         "manifest":{
             "schema":"tofu.node-manifest/v1",
             "node":{"id":"gpu-01","name":"GPU","kind":"server","platform":"linux","architecture":"x86_64","boot_id":"boot-1"},
             "inventory":{"generation":1,"discovery_state":"complete","discovery_source":"native","collected_at":now,"ttl_seconds":300},
             "network":{
-                "exported_services":[{"service_id":"article","target":target,"protocol":"https","bridge_kind":"service_relay"}],
+                "exported_services":[{"service_id":"article","target":share.target(),"protocol":"https","bridge_kind":"service_relay"}],
                 "reachability":[{
-                    "source_node_id":"gpu-01","target":target,"access_kind":"native","protocol":"https",
+                    "source_node_id":"gpu-01","target":share.target(),"access_kind":"native","protocol":"https",
                     "state":"reachable","evidence_source":"probe","observed_at":now,"ttl_seconds":300,"revision":1
                 }]
             }
@@ -86,11 +107,12 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
             serde_json::from_slice::<Value>(&body).unwrap()
         }
     };
+    agent["protocol_features"][feature] = json!(1);
+    let mut manifest_update = agent.clone();
     let first = poll(&attached, agent.clone(), json!([])).await;
     assert_eq!(first["manifest_resync_required"], false, "{first}");
     agent.as_object_mut().unwrap().remove("manifest");
 
-    let page = PublicPage::parse(target).unwrap();
     let read = |owner, page| {
         let path = directory.0.clone();
         tokio::task::spawn_blocking(move || {
@@ -103,12 +125,13 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     let other_page = PublicPage::parse("https://pages.example/other").unwrap();
     assert!(read(1, other_page).await.unwrap().unwrap().is_none());
     assert!(read(1, page.clone()).await.unwrap().unwrap().is_none());
+    let reviewed_endpoint = share.page().target();
     let confirm_change = |operation| {
         let routes = Arc::clone(&routes);
         let headers = headers.clone();
         let owner = &admin;
         async move {
-            let body = json!({"operation":operation,"endpoint":target});
+            let body = json!({"operation":operation,"endpoint":endpoint});
             let created = routes
                 .handle(
                     &Method::POST,
@@ -125,6 +148,10 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
             let bytes = created.into_body().collect().await.unwrap().to_bytes();
             assert!(status.is_success(), "{}", String::from_utf8_lossy(&bytes));
             let draft: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                draft["data"]["preview"]["intent"]["endpoint"],
+                reviewed_endpoint
+            );
             let id = draft["data"]["id"].as_str().unwrap();
             let path = format!("/api/v4/resources/changes/{id}/confirm");
             let receipt = routes
@@ -151,7 +178,9 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
             assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
         }
     };
-    confirm_change("share_public_page").await;
+    confirm_change(share_operation).await;
+    let other_port = PublicPage::parse("https://pages.example:8443/article").unwrap();
+    assert!(read(1, other_port).await.unwrap().unwrap().is_none());
     let fetch = read(1, page.clone());
     assert_eq!(
         poll(&unrelated, agent.clone(), json!([])).await["commands"],
@@ -174,7 +203,7 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     assert_eq!(command["type"], "egress_http");
     assert_eq!(
         command["params"],
-        json!({"target":FEATURE,"method":"GET","url":target})
+        json!({"target":feature,"method":"GET","url":target})
     );
     assert_eq!(command["home_tiers"]["egress"], true);
     poll(&attached, agent.clone(), json!([{"id":command["id"],"error":null,"result":{
@@ -184,7 +213,30 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body_b64, "ZnJvbSBub2Rl");
 
-    confirm_change("revoke_public_page").await;
+    if scope == PublicWebScope::Site {
+        let mut old_agent = agent.clone();
+        old_agent["protocol_features"]
+            .as_object_mut()
+            .unwrap()
+            .remove(feature);
+        poll(&attached, old_agent, json!([])).await;
+        assert!(read(1, page.clone()).await.unwrap().unwrap().is_none());
+
+        manifest_update["manifest"]["inventory"]["generation"] = json!(2);
+        manifest_update["manifest"]["network"]["reachability"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "source_node_id":"gpu-01","target":target,"access_kind":"native","protocol":"https",
+                "state":"policy_denied","evidence_source":"probe","observed_at":now,
+                "ttl_seconds":300,"revision":2,"http_status":403
+            }));
+        let updated = poll(&attached, manifest_update, json!([])).await;
+        assert_eq!(updated["manifest_resync_required"], false, "{updated}");
+        assert!(read(1, page.clone()).await.unwrap().unwrap().is_none());
+    }
+
+    confirm_change(revoke_operation).await;
     assert!(read(1, page).await.unwrap().unwrap().is_none());
     assert_eq!(
         poll(&attached, agent, json!([])).await["commands"],

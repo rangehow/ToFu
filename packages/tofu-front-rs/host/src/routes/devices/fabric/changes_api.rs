@@ -397,13 +397,14 @@ pub(in crate::routes::devices) async fn confirm(
             } else {
                 String::new()
             };
-            let candidate = if let ChangeIntent::SharePublicPage { endpoint } = &record.intent {
-                match super::public_page::approve_page(
+            let candidate = if let Some((scope, endpoint, true)) = record.intent.public_web_request() {
+                match super::public_page::approve_web_share(
                     routes,
                     owner,
                     &tenant_id_str(Some(principal)),
                     existing,
                     endpoint,
+                    scope,
                 ).await {
                     Ok(result) => result,
                     Err(error) => return storage(error),

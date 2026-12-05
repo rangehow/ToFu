@@ -765,9 +765,9 @@ mod tests {
     }
 }
 
-/// Change one exact webpage export without changing the node's egress ceiling.
-pub(crate) fn set_public_page_shared(
-    page: &tofu_resource_fabric::network::public_page::PublicPage,
+/// Change one public web export without changing the node's egress ceiling.
+pub(crate) fn set_public_web_shared(
+    share: &tofu_resource_fabric::network::public_page::PublicWebShare,
     shared: bool,
 ) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
@@ -784,24 +784,24 @@ pub(crate) fn set_public_page_shared(
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .ok_or("Invalid local exported_services configuration")?;
-            let matches_page = |row: &Value| {
-                row["target"] == page.target()
-                    && row["protocol"].as_str().unwrap_or("https") == page.protocol()
+            let matches_share = |row: &Value| {
+                row["target"] == share.target()
+                    && row["protocol"].as_str().unwrap_or("https") == share.page().protocol()
                     && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
             };
             if shared {
-                if exports.iter().any(matches_page) {
+                if exports.iter().any(matches_share) {
                     return Ok(false);
                 }
-                let digest = Sha256::digest(page.target().as_bytes());
+                let digest = Sha256::digest(share.target().as_bytes());
                 exports.push(json!({
                     "service_id": format!("page-{digest:x}"),
-                    "target": page.target(), "protocol": page.protocol(), "bridge_kind": "service_relay",
+                    "target": share.target(), "protocol": share.page().protocol(), "bridge_kind": "service_relay",
                 }));
                 return Ok(true);
             }
             let before = exports.len();
-            exports.retain(|row| !matches_page(row));
+            exports.retain(|row| !matches_share(row));
             Ok(before != exports.len())
         },
         |result| matches!(result, Ok(true)),

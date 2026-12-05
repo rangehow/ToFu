@@ -4333,7 +4333,7 @@ mod tests {
                 SwarmAgentState {
                     agent_id: "agent-b".into(),
                     role: "coder".into(),
-                    status: "running".into(),
+                    status: "queued".into(),
                     cancel: agent_b_cancel.clone(),
                 },
             ],
@@ -4382,10 +4382,6 @@ mod tests {
         assert!(agent_a_cancel.is_cancelled());
         assert!(!agent_b_cancel.is_cancelled());
 
-        {
-            let mut active = handler.swarms.active.lock().unwrap();
-            active.sessions.get_mut(&(7, "swarm-1".to_owned())).unwrap().agents[1].status = "queued".into();
-        }
         let queued = CommandControlClient::call(
             &ep, "swarm_agent_stop", "run-1", 7, json!({"agent_id":"agent-b"}), None,
         ).unwrap();

@@ -17,6 +17,7 @@
 //! cleanly to Python's live `MCPBridge`.
 
 use crate::auth::AuthContext;
+use crate::routes::execution::McpSettingsSnapshot;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
@@ -59,6 +60,44 @@ fn config_path(routes: &NativeRoutes, owner_user_id: i64) -> PathBuf {
         .config_dir()
         .join("mcp_servers")
         .join(format!("{owner_user_id}.json"))
+}
+
+async fn settings_snapshot(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    config: &Map<String, Value>,
+) -> Option<McpSettingsSnapshot> {
+    let snapshot = match (principal, routes.task_execution()) {
+        (Some(principal), Some(port)) => {
+            let principal = principal.clone();
+            let port = port.clone();
+            tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
+                .await.ok()?.ok()?
+        }
+        _ => None,
+    };
+    snapshot.or_else(|| (!has_any_enabled_server(config)).then(McpSettingsSnapshot::default))
+}
+
+fn settings_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    crate::routes::v4_problem_with_code(
+        method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+        "The owner MCP Settings snapshot is unavailable.", path, request_id,
+    )
+}
+
+fn apply_cached_status(row: &mut Value, settings: &McpSettingsSnapshot, name: &str) {
+    if let Some(live) = settings.servers.get(name) {
+        row["connected"] = json!(true);
+        row["parked"] = json!(live.parked);
+        row["tools_count"] = json!(live.tool_names.len());
+        row["server_version"] = json!(live.server_version);
+        row["server_impl_name"] = json!(live.server_impl_name);
+        row["protocol_version"] = json!(live.protocol_version);
+        row["compatibility_notice"] = json!(live.compatibility_notice);
+    }
+    row["breaker"] = settings.breaker.get(name).cloned().unwrap_or(Value::Null);
+    row["cred_health"] = settings.cred_health.get(name).cloned().unwrap_or(Value::Null);
 }
 
 pub(super) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
@@ -534,17 +573,12 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        if routes.has_recent_mcp_activity() {
-            return None;
-        }
-        let config = load_config(routes, owner)?;
-        if has_any_enabled_server(&config) {
-            return None;
-        }
-        // Check stale overleaf migration needed -> fall through if so.
-        if config.contains_key("overleaf") {
-            return None;
-        }
+        let Some(config) = load_config(routes, owner) else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
+        let Some(settings) = settings_snapshot(routes, principal, &config).await else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
         let mut servers = Vec::with_capacity(config.len());
         for (name, val) in &config {
             let Some(srv_cfg) = val.as_object() else {
@@ -555,7 +589,7 @@ pub async fn handle(
                 .and_then(Value::as_object)
                 .is_some_and(|e| !e.is_empty());
             let disabled = disabled_tools_list(srv_cfg);
-            servers.push(json!({
+            let mut row = json!({
                 "name": name,
                 "config": Value::Object(redact_config(srv_cfg)),
                 "has_env": has_env,
@@ -573,7 +607,15 @@ pub async fn handle(
                 "compatibility_notice": null,
                 "breaker": null,
                 "cred_health": null,
-            }));
+            });
+            if let Some(live) = settings.servers.get(name) {
+                row["tool_names"] = json!(live.tool_names);
+                row["enabled_tools_count"] = json!(live.tool_names.iter()
+                    .filter(|tool| !disabled.contains(tool))
+                    .count());
+            }
+            apply_cached_status(&mut row, &settings, name);
+            servers.push(row);
         }
         return Some(v4_conditional_read_response(
             method,
@@ -628,13 +670,12 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        if routes.has_recent_mcp_activity() {
-            return None;
-        }
-        let config = load_config(routes, owner)?;
-        if has_any_enabled_server(&config) || config.contains_key("overleaf") {
-            return None;
-        }
+        let Some(config) = load_config(routes, owner) else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
+        let Some(settings) = settings_snapshot(routes, principal, &config).await else {
+            return Some(settings_unavailable(method, path, request_id));
+        };
         let doc = catalog_doc();
         let curated = doc
             .get("catalog")
@@ -684,7 +725,9 @@ pub async fn handle(
             );
             obj.insert("breaker".to_owned(), Value::Null);
             obj.insert("cred_health".to_owned(), Value::Null);
-            entries.push(Value::Object(obj));
+            let mut row = Value::Object(obj);
+            apply_cached_status(&mut row, &settings, &sid);
+            entries.push(row);
         }
         for (sid, val) in &config {
             if catalog_ids.contains(sid) {
@@ -704,7 +747,7 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Custom MCP server (from mcp_servers.json)");
-            entries.push(json!({
+            let mut row = json!({
                 "id": sid,
                 "name": sid,
                 "description": desc,
@@ -730,7 +773,9 @@ pub async fn handle(
                 "stored_env_keys": env_keys,
                 "breaker": null,
                 "cred_health": null,
-            }));
+            });
+            apply_cached_status(&mut row, &settings, sid);
+            entries.push(row);
         }
         return Some(v4_conditional_read_response(
             method,
@@ -738,7 +783,7 @@ pub async fn handle(
             &json!({
                 "catalog": entries,
                 "health_probe_contract": health_probe,
-                "mcp_tool_summary": { "servers": [], "total": 0 },
+                "mcp_tool_summary": settings.tool_summary,
             }),
             request_id,
         ));

@@ -113,6 +113,12 @@ pub(super) struct CredentialState {
     reviewed: BTreeMap<String, BTreeSet<String>>,
 }
 
+impl CredentialState {
+    pub(super) fn cached_health(&self) -> &BTreeMap<String, Value> {
+        &self.health
+    }
+}
+
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl Bridge {

@@ -853,3 +853,250 @@ fn verify_parallel_control(sqlite: bool) {
     assert_eq!(reopened["data"]["events"], persisted["events"]);
     assert_eq!(reopened["data"]["run"]["final"], expected);
 }
+
+#[test]
+fn sqlite_orchestration_passive_loop_keeps_incomplete_outcome() {
+    verify_passive_loop(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_passive_loop_keeps_incomplete_outcome() {
+    verify_passive_loop(false);
+}
+
+fn verify_passive_loop(sqlite: bool) {
+    let root = scratch("orchestration-passive-loop");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = if let Some(sql) = &sql {
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":native.as_ref().unwrap().address.port(),
+            "token":TOKEN,"tenantId":1,"ownerId":1})
+    };
+    let start = |root, connection| {
+        start_server_at_connection(root, connection, |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let server = start(root.clone(), connection.clone());
+    let definition = json!({
+        "schema":"tofu.orchestration/v1","name":"Bounded passive loop",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"cycle","type":"control","kind":"loop","params":{
+                "max_iterations":2,"stop_condition":"verdict:STOP","verifier":"none"
+            }},
+            {"id":"body","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[
+            {"from":"start","to":"cycle"},{"from":"cycle","to":"stop"},
+            {"from":"cycle","to":"body"},{"from":"body","to":"cycle","kind":"loop"}
+        ]
+    });
+    let input = "preserve the passive loop context";
+    let post = |path, payload: &Value| {
+        request_with_body(server.address, "POST", path, None, &payload.to_string())
+    };
+    let validation = json_response(
+        &post(
+            "/api/v4/orchestrations/validate",
+            &json!({
+                "definition":definition
+            }),
+        ),
+        200,
+    );
+    assert_eq!(validation["data"]["valid"], true, "{validation}");
+    let payload = json!({"definition":definition,"input":input});
+    let live = post(LIVE, &payload);
+    let durable = post(DURABLE, &payload);
+    assert!(
+        live.starts_with("HTTP/1.1 200 ") && durable.starts_with("HTTP/1.1 201 "),
+        "ephemeral start {live}\ndurable start {durable}"
+    );
+    let live = json_response(&live, 200);
+    let durable = json_response(&durable, 201);
+    let live_id = live["data"]["start"]["id"].as_str().unwrap();
+    let run_id = durable["data"]["start"]["id"].as_str().unwrap();
+    let live = json_response(&get(server.address, &format!("{LIVE}/poll/{live_id}")), 200);
+    let events_path = format!("{DURABLE}/{run_id}/events");
+    let durable = json_response(&get(server.address, &events_path), 200);
+    let live = &live["data"];
+    let durable = &durable["data"];
+    assert_eq!(live["result"]["final"], input);
+    assert_eq!(
+        live["result"]["loop_exits"],
+        json!([
+            {"node_id":"cycle","reason":"max_iterations","iterations":2}
+        ])
+    );
+    assert_eq!(durable["run"]["final"], input);
+    assert_eq!(durable["run"]["outcome"], live["result"]["outcome"]);
+    let outcome = &durable["run"]["outcome"];
+    assert_eq!(outcome["category"], "incomplete");
+    assert_eq!(outcome["stop_reason"], "max_iterations");
+    assert_eq!(outcome["ok"], false);
+    for page in [live, durable] {
+        assert_eq!(page["status"], "error");
+        assert_eq!(page["done"], true);
+        let timeline: Vec<&str> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event["type"].as_str())
+            .filter(|kind| {
+                matches!(
+                    *kind,
+                    "flow_start" | "loop_start" | "loop_iteration" | "flow_complete" | "step_start"
+                )
+            })
+            .collect();
+        assert_eq!(
+            timeline,
+            [
+                "flow_start",
+                "loop_start",
+                "loop_iteration",
+                "loop_iteration",
+                "flow_complete"
+            ]
+        );
+        let iterations: Vec<Value> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "loop_iteration")
+            .map(|event| event["iteration"].clone())
+            .collect();
+        assert_eq!(iterations, [json!(1), json!(2)]);
+    }
+
+    let mut effect = definition.clone();
+    effect["nodes"][2] = json!({"id":"body","type":"role","role":"worker"});
+    for path in [LIVE, DURABLE] {
+        let response = post(path, &json!({"definition":effect,"input":input}));
+        assert_eq!(
+            json_response(&response, 501)["code"],
+            "execution_operation_unsupported"
+        );
+    }
+
+    let evidence = json!({
+        "run_id":"forged-loop-proof","user_id":1,"tenant_id":"","input":input,
+        "completed_control_flow":{
+            "definition":definition,"final":input,"events":[
+                {"type":"execution_journal_start"},{"type":"execution_journal_ready"},
+                {"type":"flow_start","name":definition["name"],"nodes":4},
+                {"type":"loop_start","node_id":"cycle","max_iterations":2,"planner":null},
+                {"type":"loop_iteration","node_id":"cycle","iteration":1,"max":2},
+                {"type":"loop_iteration","node_id":"cycle","iteration":2,"max":2},
+                {"type":"flow_complete","status":"completed","agents_run":0,"ok":false,
+                 "lifecycle_status":"error","stop_reason":"max_iterations",
+                 "outcome_category":"incomplete","finish_reason":"incomplete","outcome":outcome}
+            ]
+        }
+    });
+    let mut missing = evidence.clone();
+    missing["completed_control_flow"]["events"]
+        .as_array_mut()
+        .unwrap()
+        .remove(5);
+    let mut bad_outcome = evidence.clone();
+    bad_outcome["completed_control_flow"]["events"][6]["lifecycle_status"] = json!("done");
+    bad_outcome["completed_control_flow"]["events"][6]["ok"] = json!(true);
+    let mut bad_output = evidence;
+    bad_output["completed_control_flow"]["final"] = json!("forged result");
+    for (name, mut evidence) in [
+        ("missing-iteration", missing),
+        ("false-success", bad_outcome),
+        ("wrong-final", bad_output),
+    ] {
+        evidence["run_id"] = json!(name);
+        if let Some(sql) = &sql {
+            assert!(sql
+                .try_seed("orchestration.run.create", evidence.clone(), name)
+                .unwrap_err()
+                .message
+                .contains("completed control flow requires its ordered events"));
+        } else {
+            let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
+            let client = StorageV2Client::new(config).unwrap();
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            assert_eq!(
+                client
+                    .command(
+                        "orchestration.run.create",
+                        evidence.as_object(),
+                        Some(name),
+                        None
+                    )
+                    .unwrap_err()
+                    .code,
+                "database_protocol_error"
+            );
+        }
+        assert!(
+            get(server.address, &format!("{DURABLE}/{name}/events")).starts_with("HTTP/1.1 404 ")
+        );
+    }
+
+    let mut bypass = definition.clone();
+    bypass["nodes"][1]["params"]["verifier"] = json!("critic");
+    bypass["nodes"].as_array_mut().unwrap().push(json!({
+        "id":"choose","type":"control","kind":"branch"
+    }));
+    bypass["edges"][0]["to"] = json!("choose");
+    bypass["edges"].as_array_mut().unwrap().extend([
+        json!({"from":"choose","to":"stop"}),
+        json!({"from":"choose","to":"cycle"}),
+    ]);
+    for (path, status) in [(LIVE, 200), (DURABLE, 201)] {
+        let response = post(path, &json!({"definition":bypass,"input":input}));
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    }
+
+    if let Some(sql) = &sql {
+        sql.execute_fixture_sql(concat!(
+            "CREATE TRIGGER fail_control_loop BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type='loop_iteration' BEGIN SELECT RAISE(ABORT, 'fixture loop failure'); END",
+        ));
+        let failed = post(DURABLE, &payload);
+        sql.execute_fixture_sql("DROP TRIGGER fail_control_loop");
+        assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
+        let failed_run = sql
+            .authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(operation, payload)| {
+                operation == "orchestration.run.create"
+                    && payload.get("completed_control_flow").is_some()
+            })
+            .unwrap()
+            .1["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            get(server.address, &format!("{DURABLE}/{failed_run}/events"))
+                .starts_with("HTTP/1.1 404 ")
+        );
+    }
+
+    drop(server);
+    let server = start(root, connection);
+    let reopened = json_response(&get(server.address, &events_path), 200);
+    assert_eq!(reopened["data"]["events"], durable["events"]);
+    assert_eq!(reopened["data"]["run"]["outcome"], outcome.clone());
+}

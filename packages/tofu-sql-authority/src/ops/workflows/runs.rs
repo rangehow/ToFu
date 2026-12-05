@@ -146,17 +146,13 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return protocol("completed control flow requires a final result");
         };
         let input = text_or_empty(payload, "input");
-        let Some(events) = completed_control_events(definition, &input, final_text, &completed["events"]) else {
+        let Some(completion) = completed_control_events(definition, &input, final_text, &completed["events"]) else {
             return protocol("completed control flow requires its ordered events");
         };
-        let finish = events.last().expect("validated control flow has a finish");
-        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY
-            || finish["lifecycle_status"] != "done"
-            || finish["ok"] != true
-        {
+        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY {
             return protocol("invalid completed control flow outcome");
         }
-        Some((final_text, events))
+        Some((final_text, completion))
     } else {
         None
     };
@@ -216,19 +212,22 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         }
         return text_role::stage(session, &run_id, user_id, now, &role);
     }
-    if let Some((final_text, events)) = completed {
+    if let Some((final_text, completion)) = completed {
         let mut boundary = Payload::from_iter([
             ("run_id".into(), json!(run_id)),
             ("user_id".into(), json!(user_id)),
             ("tenant_id".into(), json!(tenant_id)),
         ]);
-        for (index, event) in events.iter().enumerate() {
+        for (index, event) in completion.events.iter().enumerate() {
             boundary.insert("sequence".into(), json!(index + 1));
             boundary.insert("event".into(), event.clone());
             append_event(session, &boundary)?;
         }
-        boundary.insert("status".into(), json!("done"));
+        boundary.insert("status".into(), json!(completion.status));
         boundary.insert("final".into(), json!(final_text));
+        if let Some(reason) = completion.error {
+            boundary.insert("error".into(), json!(reason));
+        }
         if run_update(session, &boundary)?["changed"] != true {
             return fail(
                 "database_conflict",

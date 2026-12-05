@@ -29,6 +29,7 @@ pub mod assignment_publication;
 pub mod orchestration_control_recovery;
 pub mod orchestration_human_gate;
 pub mod orchestration_parallel_control;
+pub mod orchestration_passive_loop;
 pub mod orchestration_role_chain;
 pub mod orchestration_subflow;
 pub mod pending_guidance;

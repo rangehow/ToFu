@@ -7,12 +7,22 @@ pub const CAPABILITY: &str = "ownerScopedHeadlessClientTools";
 pub const PAID_CONTEXT: &str = "paidHeadlessRoute";
 pub const STORAGE_TENANT_METADATA: &str = "_headlessStorageTenant";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaidProtocol {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaidRoute {
     pub owner: u64,
     pub wallet: String,
     pub storage_tenant: Option<u64>,
+    #[serde(default)]
+    pub protocol: PaidProtocol,
     pub price: super::direct_model_pricing::DirectModelPriceWitness,
 }
 

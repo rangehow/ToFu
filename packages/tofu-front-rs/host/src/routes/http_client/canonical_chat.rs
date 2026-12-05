@@ -16,6 +16,7 @@ pub(super) enum RoutePolicy {
     ExplicitZeroLocal,
     ExplicitZeroOwned,
     PaidLocal,
+    PaidHeadlessLocal,
 }
 
 pub(super) async fn resolve(
@@ -31,6 +32,8 @@ pub(super) async fn resolve(
 ) -> Result<ResolvedProviderTarget, String> {
     let local_only = !matches!(policy, RoutePolicy::Owned | RoutePolicy::ExplicitZeroOwned);
     let free_only = matches!(policy, RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned);
+    let paid = matches!(policy, RoutePolicy::PaidLocal | RoutePolicy::PaidHeadlessLocal);
+    let anthropic_paid = policy == RoutePolicy::PaidHeadlessLocal;
     let model = requested_model
         .map(str::trim)
         .filter(|name| !name.is_empty());
@@ -125,13 +128,13 @@ pub(super) async fn resolve(
                 }
             }
             let candidate = candidate.to_json();
-            if matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned | RoutePolicy::PaidLocal) {
+            if paid || matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned) {
                 let Some(rates) = tofu_contracts::direct_model_pricing::usd_rates(
                     &candidate["offering"]["actual_pricing"],
                 ) else {
                     continue;
                 };
-                if (rates == [0.0; 4]) != (policy != RoutePolicy::PaidLocal) {
+                if (rates == [0.0; 4]) == paid {
                     continue;
                 }
             }
@@ -157,8 +160,10 @@ pub(super) async fn resolve(
                             url::Host::Ipv6(ip) => ip.is_loopback(),
                             url::Host::Domain(host) => host == "localhost",
                         });
+                let local_protocol = matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
+                    || (anthropic_paid && prepared["protocol"] == "anthropic");
                 if !loopback
-                    || !matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
+                    || !local_protocol
                     || candidate["credential"]["kind"] != "local_identity"
                     || prepared["secret_reference"]
                         .as_str()
@@ -210,8 +215,8 @@ pub(super) async fn resolve(
                 continue;
             }
             let protocol = metadata["protocol"].as_str().ok_or_else(unavailable)?;
-            let paid_chat = if policy == RoutePolicy::PaidLocal {
-                if protocol != "openai" {
+            let paid_chat = if paid {
+                if !(protocol == "openai" || (anthropic_paid && protocol == "anthropic")) {
                     continue;
                 }
                 let Some(output_limit) = metadata["max_output_tokens"]

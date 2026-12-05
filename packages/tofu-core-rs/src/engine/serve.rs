@@ -2586,6 +2586,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let automation_skill_material = match automation_budget {
+        Some(budget) => match automation::load_skill_material(ctx, &job, &attempt["config"], budget) {
+            Ok(material) => material,
+            Err(detail) => {
+                eprintln!("tofu-engine serve: automation skill input refused for {attempt_id}: {detail}");
+                settle_pending("automation_agent_skill_input_invalid");
+                return;
+            }
+        },
+        None => None,
+    };
     // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
@@ -3426,7 +3437,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
-                    Ok(messages) => {
+                    Ok(mut messages) => {
+                        if let Some(material) = automation_skill_material {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, material);
+                        }
                         let projection = Arc::new(LiveProjection::new(
                             base_revision,
                             1,

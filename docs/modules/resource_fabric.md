@@ -589,7 +589,9 @@ binding. When no primary or sole binding exists, supply its alias.
 The approval shows the reviewed node and directory and the writable binding
 addresses it affects. An exact directory-based execution upgrade uses the
 same address evidence. If that request matches multiple writable bindings,
-the review shows them together and omits a default address.
+the review shows them together and omits a default address. A Home path
+covered by several writable registrations requires a logical workspace
+selection.
 
 **Problem.** An execution upgrade could show a newly derived registration
 address after a move even though the current workspace kept its original ID.

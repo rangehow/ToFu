@@ -1625,3 +1625,84 @@ fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn public_tofudb_free_agent_text_uses_structured_model_selection() {
+    const OUTPUT: &str = "The canonical local model completed the task.";
+    let root = unique_test_dir("tofudb-free-agent-text");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    let credential = json!({
+        "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": "free-agent-text",
+        "name": "Headless agent", "prefix": "tofu_live_", "scopes": ["agents:run", "tasks"],
+        "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
+        "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
+    });
+    client
+        .command("credential.create", credential.as_object(), Some("free-agent-owner"), None)
+        .unwrap();
+
+    let (observed, requests) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.send(read_http_post_json(&mut socket)).unwrap();
+        let response = json!({
+            "choices": [{"message": {"content": OUTPUT}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11},
+        })
+        .to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    let mut catalog = fixture_model_routing(&provider.base_url(), "");
+    catalog["credentials"][0]["kind"] = json!("local_identity");
+    catalog["offerings"][0]["actual_pricing"] = json!({
+        "currency": "USD", "unit": "per_million_tokens",
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+    });
+    let commit_catalog = |expected_revision, catalog: Value, command_id: &str| {
+        let payload = json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": expected_revision,
+            "document": catalog, "updated_at": 11.0 + f64::from(expected_revision),
+        });
+        client
+            .command("model_routing.commit", payload.as_object(), Some(command_id), None)
+            .unwrap();
+    };
+    commit_catalog(0, catalog.clone(), "free-agent-catalog");
+
+    let app = ComposedHttp::start(&root, &storage);
+    let request = json!({
+        "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+        "messages": [{"role": "user", "content": "Make a deliverable."}],
+    });
+    let result = app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 200);
+    let wire = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(wire["model"], "gpt-4.1-wire-routed");
+    assert_eq!(wire["messages"], request["messages"]);
+    assert_eq!(result["data"]["model"], "gpt-4.1");
+    assert_eq!(result["data"]["provider_id"], "local_mock");
+    assert_eq!(result["data"]["output"], OUTPUT);
+    let task = result["data"]["task_id"].as_str().unwrap();
+
+    catalog["revision"] = json!(2);
+    catalog["offerings"][0]["actual_pricing"]["cache_read"] = json!(1);
+    commit_catalog(1, catalog, "paid-agent-cache-pricing");
+    app.request("POST", "/api/v4/agent/run", TOKEN, Some(request), 503);
+    assert!(requests.try_recv().is_err());
+    drop(app);
+
+    let reopened = ComposedHttp::start(&root, &storage);
+    let events = reopened.request("GET", &format!("/api/v4/tasks/{task}/events"), TOKEN, None, 200);
+    assert_eq!(events["data"]["events"][1]["type"], "done");
+    assert_eq!(events["data"]["events"][1]["content"], OUTPUT);
+    drop(reopened);
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}

@@ -45,6 +45,13 @@ executes trusted build scripts, tests and plugins with the caller's permissions;
 it is not an OS, network or credential sandbox. Continue to respect existing
 storage, authentication, and test isolation requirements.
 
+The front host's `audit_endpoint_coverage_inventory` checks ownership against
+`contracts/api_endpoint_index_v1.json` using a mock store and synthetic
+requests. It reports the observed HTTP status counts and lists fixture requests
+that return `501` or `503`. FrontHost mounts the two conversation streams
+outside this fixture. End-to-end coverage comes from authorized HTTP cases
+that exercise the real resident and selected storage authority.
+
 ## Legacy compatibility and local source-bound post-build oracles
 
 `scripts/remote_cargo.py` never submits Hope jobs. It accepts literal `build`,

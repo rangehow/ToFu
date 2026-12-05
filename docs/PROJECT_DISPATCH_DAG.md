@@ -18,6 +18,8 @@ The coordinator management view reads and changes follow-up through
 and a stable command key. A lifecycle receipt and its dispatch head commit use
 the same storage transaction. Missing lifecycle metadata on older projects
 means active. Restoring follow-up uses the existing project coordinator.
+The follow-up panel and the lead office archive use the shared browser
+disclosure control.
 
 The main coordinator's native `router_project` tool reads follow-up, pauses it
 and can archive a verified current DAG under its owner delegation. It checks

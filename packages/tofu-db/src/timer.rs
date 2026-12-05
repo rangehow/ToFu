@@ -27,6 +27,9 @@ use crate::generated_tofudb_ir::{
 };
 use crate::versioned_document::{self, PutRequest};
 
+#[path = "timer_transport.rs"]
+mod model_transport;
+
 const LOGICAL_NAMESPACE: &str = "timers";
 const COUNT_KEY: &[u8] = b"count";
 const POLL_SEQUENCE_KEY: &[u8] = b"sequence";
@@ -598,6 +601,11 @@ pub enum Request {
         admission: tofu_contracts::timer_management::EvaluationAdmission,
         updated_at_ms: u64,
     },
+    ModelTransport {
+        timer_id: String,
+        request: tofu_contracts::timer_management::ModelTransportRequest,
+        updated_at_ms: u64,
+    },
     LiteralCheck {
         timer_id: String,
         request: tofu_contracts::timer_management::LiteralCheck,
@@ -660,6 +668,7 @@ impl Request {
                 | Self::Update { .. }
                 | Self::Deliver { .. }
                 | Self::AdmitEvaluation { .. }
+                | Self::ModelTransport { .. }
                 | Self::LiteralCheck { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
@@ -690,6 +699,11 @@ impl Request {
             Self::Get { timer_id, .. } => timer_id.len(),
             Self::AdmitEvaluation { timer_id, admission, .. } if admission.valid() => {
                 timer_id.len() + admission.worker_claim.worker_id.len()
+            }
+            Self::ModelTransport { timer_id, request, updated_at_ms }
+                if *updated_at_ms != 0 && request.valid(owner, timer_id) =>
+            {
+                timer_id.len() + request.evaluation.worker_claim.worker_id.len()
             }
             Self::LiteralCheck { timer_id, request, updated_at_ms }
                 if request.valid() && *updated_at_ms != 0 =>
@@ -786,6 +800,7 @@ impl Request {
             | Self::Update { timer_id, .. }
             | Self::Deliver { timer_id, .. }
             | Self::AdmitEvaluation { timer_id, .. }
+            | Self::ModelTransport { timer_id, .. }
             | Self::LiteralCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
@@ -1048,6 +1063,8 @@ pub(crate) fn execute(
             };
             Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
         }
+        Request::ModelTransport { timer_id, request, updated_at_ms } =>
+            model_transport::execute(database, tx, timer_id, request, *updated_at_ms),
         Request::LiteralCheck { timer_id, request, updated_at_ms } => {
             use tofu_contracts::timer_management::{
                 evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,

@@ -4,7 +4,7 @@ use super::*;
 use crate::generated_project_dispatch_storage as contract;
 use crate::versioned_document::{self, PutRequest};
 use tofu_contracts::project_dispatch::{
-    dependency_states_permit, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
+    dependency_evidence_consumed, dependency_states_permit, LINKED_REWORK_CONFIG, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
     TextDependencyGraph,
 };
 
@@ -216,6 +216,20 @@ fn check_participants(
     }
 }
 
+pub(crate) fn verify_linked_rework(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    project: &str,
+    assignment: &Value,
+) -> io::Result<()> {
+    let owner = transaction.owner_user_id();
+    if assignment["grant"]["owner"] != owner || assignment["request"]["projectPath"] != project {
+        return Err(conflict("Invalid linked project rework scope"));
+    }
+    let key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    check_dependencies(database, transaction, assignment, &key, false)
+}
+
 fn check_dependencies(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -226,7 +240,7 @@ fn check_dependencies(
     let unready = || conflict("Project consultation prerequisite is no longer ready");
     let request = &row["request"];
     let mut graph = TextDependencyGraph::new(row).ok_or_else(unready)?;
-    if request["dependencies"].is_null() || request["dependencies"].as_array().is_some_and(Vec::is_empty) {
+    if graph.is_empty() {
         return Ok(());
     }
     let binding = record(database, transaction, BINDINGS, project_key)?
@@ -421,6 +435,9 @@ pub(super) fn create_pair(
             "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
         },
     }).as_object().unwrap().clone();
+    if !frozen["reworkOf"].is_null() {
+        pair.config.insert(LINKED_REWORK_CONFIG.into(), Value::Bool(true));
+    }
     if document.is_segmented() {
         pair.config.insert(
             tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG.into(),
@@ -558,7 +575,8 @@ pub(super) fn reserve_model(
         return Err(conflict("Project coordination binding changed"));
     }
     check_participants(database, transaction, [coordinator, conversation_id], project, created)?;
-    check_dependencies(database, transaction, row, &project_key, true)?;
+    check_dependencies(database, transaction, row, &project_key,
+        dependency_evidence_consumed(request, config))?;
     let source = &request["authorizationSource"];
     let source_id = source["turnId"]
         .as_str()
@@ -638,5 +656,6 @@ pub(super) fn check_queue_association(
     {
         return Err(refusal());
     }
-    check_dependencies(database, transaction, row, &key, true)
+    check_dependencies(database, transaction, row, &key,
+        dependency_evidence_consumed(&row["request"], config))
 }

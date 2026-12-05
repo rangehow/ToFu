@@ -8274,8 +8274,15 @@ a TofuDB or SQLite authority that advertises consultation dispatch. A supported 
 freezes one model request, a finite token allowance, a deadline, a human source
 Turn, and the exact recipient. An authority advertising text prerequisites
 can also admit a consultation after the referenced native text results and
-their ancestors are reviewed at the pinned revisions. Explicit execution
-profiles, delegated work, attachments, acceptance checks, and dependencies
+their ancestors are reviewed at the pinned revisions. A linked tool-free
+rework requires a completed predecessor with the exact grant and result
+revisions and an explicit rework review. Authorization and Turn birth verify
+that evidence inside their storage transactions. The birth config records
+that the predecessor was verified. An earlier Attempt without that evidence
+must recheck the predecessor before queueing or reserving model usage.
+
+Explicit execution profiles, delegated work, attachments, acceptance checks, and
+dependencies
 that require a file delivery receipt use separate admission evidence.
 An authority or assignment outside this scope receives
 `project_dispatch_scope_unavailable`.

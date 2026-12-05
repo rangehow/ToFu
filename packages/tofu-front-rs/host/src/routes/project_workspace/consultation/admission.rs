@@ -35,7 +35,7 @@ fn finite_budget(budget: &Value) -> bool {
             .is_some_and(|value| value.is_finite() && value > 0.0)
 }
 
-fn check_request(row: &Value, text_dependencies: bool) -> Result<(), Error> {
+fn check_request(row: &Value, text_dependencies: bool, linked_rework: bool) -> Result<(), Error> {
     let request = &row["request"];
     let source = &request["authorizationSource"];
     if !fields(
@@ -62,10 +62,8 @@ fn check_request(row: &Value, text_dependencies: bool) -> Result<(), Error> {
     {
         return Err(Error::InvalidInput);
     }
-    if !supported(row, text_dependencies)
-        || ["reworkOf", "delegationInputHash"]
-            .iter()
-            .any(|key| request.get(*key).is_some())
+    if !supported(row, text_dependencies, linked_rework)
+        || request.get("delegationInputHash").is_some()
     {
         return Err(Error::Unsupported);
     }
@@ -145,7 +143,7 @@ impl Proposal {
                     "revision":1,"lifecycleVersion":1,"revoked":false,"createdAt":dispatch.now,
                 },
             });
-            check_request(&row, dispatch.text_dependencies)?;
+            check_request(&row, dispatch.text_dependencies, dispatch.linked_rework)?;
             Ok(row)
         }).collect::<Result<_, Error>>()?;
         Ok(Self {
@@ -259,6 +257,7 @@ impl Dispatch<'_> {
                 .await?;
             let mut rows = proposal.rows.clone();
             let mut source_witness = Value::Null;
+            let mut verify_linked_rework = false;
             for row in &mut rows {
                 row["grant"]["bindingRevision"] = binding["revision"].clone();
                 let id = identity(&row["id"])?;
@@ -277,6 +276,16 @@ impl Dispatch<'_> {
                     .any(|entry| matches!(entry["status"].as_str(), Some("invalid" | "unknown")))
                 {
                     return Err(Error::Refused(RetryRefusal::InvalidRecord));
+                }
+                if let Some(reference) = rework_reference(&row["request"], id)
+                    .map_err(|_| Error::InvalidInput)?
+                {
+                    verify_linked_rework = true;
+                    if !evidence.dependencies.iter().any(|state| {
+                        &state["reference"] == reference && state["status"] == "ready"
+                    }) {
+                        return Err(Error::Refused(RetryRefusal::InvalidRecord));
+                    }
                 }
                 source_witness = json!({
                     "conversation_id":evidence.source_turn["conversationId"],
@@ -300,10 +309,13 @@ impl Dispatch<'_> {
             if let Some(manifest) = &proposal.manifest {
                 changes.extend(append_document(&mut head, "batches", manifest.clone())?);
             }
-            let payload = json!({
+            let mut payload = json!({
                 "user_id":self.principal.owner,"project_path":self.project,"expected_revision":version,
                 "head":head,"turn_witnesses":[source_witness],"changes":changes,
             });
+            if verify_linked_rework {
+                payload["verify_linked_rework"] = Value::Bool(true);
+            }
             let digest = Sha256::digest(payload.to_string().as_bytes());
             match self
                 .routes

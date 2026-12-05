@@ -76,6 +76,14 @@ Knowledge image drafts. It identifies these formats by their byte signatures.
 Image drafts reuse the owner’s source and digest identity, expose authenticated
 source and preview URLs, and use the same draft cleanup as documents.
 
+An ordinary image Turn submits its Knowledge attachment IDs. The storage
+authority resolves and retains each image in the transaction that creates the
+Turn and its worker. The Turn projection and checkpoint keep the image
+reference and digest. The resident opens the original under the signed-in
+owner and verifies the retained digest, size and format before encoding the
+image into an OpenAI Chat Completions request. Regenerate reopens the same
+retained source for the same submitted Turn.
+
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the
 displayed attachment from its own record, and promotes any draft in the same
@@ -169,6 +177,16 @@ analysis and experiment records before committing the claims and task result.
 This recovery path supports claims tied to one experiment run.
 
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
+
+`GET /api/v4/research/capabilities` projects the enabled tools already indexed
+by the authenticated owner and tenant's live resident MCP bridge. The API uses
+the authenticated control endpoint for the current execution incarnation and
+reads its catalog snapshot. A catalog read performs no new connection, remote
+tool listing, or invocation. For an owner with no enabled MCP server it returns
+the built-in capability list with an empty tool inventory. An enabled owner
+whose live snapshot is unavailable receives `503 mcp_runtime_unavailable`.
+Catalog entries describe tools and retain the existing explicit binding and
+receipt requirements for any execution.
 
 **Paper search batches — Problem:** the research-only and full-catalog adapters share the `web_search` array schema, but a Paper-local slice discarded accepted occurrences. **Decision:** send every valid occurrence through the shared ordered runner. Preserve per-item freshness and vertical (including an explicitly forced vertical), input order for model feedback, and `_q` plus zero-based `_queryIndex` for repeated-query attribution. The executable contract rejects invalid calls before any provider entry; the legacy no-contract path reports invalid entries while running valid siblings.
 

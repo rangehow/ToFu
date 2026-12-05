@@ -728,8 +728,14 @@ async function _submitComposerDraft() {
     }
     let acknowledgement;
     let selectedInjectMode = injectMode;
+    let ownedImagePayload;
     for (let submissionAttempt = 0; submissionAttempt < 2; submissionAttempt += 1) {
       try {
+        if (!selectedInjectMode && !ownedImagePayload && draft.images.length) {
+          const images = await Promise.all(draft.images.map((image) =>
+            _ensureComposerImageAttachment(image, sendStart.signal)));
+          ownedImagePayload = { ...msgPayload, images };
+        }
         /* Every repeat sends the same frozen request and command identity,
          * so a commit whose ACK was lost replays instead of duplicating.
          * A Stop never aborts the request already sent: its answer (aborted
@@ -740,7 +746,8 @@ async function _submitComposerDraft() {
           signal: sendStart.signal,
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
-            conv, msgPayload, sendConfig, buildTurnSubmissionExtra({
+            conv, (selectedInjectMode ? msgPayload : ownedImagePayload || msgPayload),
+            sendConfig, buildTurnSubmissionExtra({
               commandId: draft.commandId,
               settings: sendSettings,
               config: sendConfig,

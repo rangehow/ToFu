@@ -997,27 +997,27 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
     Ok(Value::Object(result))
 }
 
-/// Resolve and retain attended document input in the owning Turn transaction.
-pub(super) fn retain_turn_documents(
+/// Resolve and retain an attended Knowledge source in the owning Turn transaction.
+pub(super) fn retain_turn_attachments(
     session: &Session<'_>,
     user_id: i64,
+    kind: tofu_contracts::turn_attachments::TurnAttachmentKind,
     attachments: &Value,
 ) -> OpResult<Vec<Value>> {
-    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
-
-    let ids = submitted_document_ids(attachments).map_err(protocol_error)?;
+    let ids = kind.submitted_ids(attachments).map_err(protocol_error)?;
     let mut lock_order = ids.clone();
     lock_order.sort_unstable();
+    lock_order.dedup();
     for id in lock_order {
         session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
     }
     let unavailable = || Failure::from(StorageError::new(
-        "database_conflict", "A submitted document attachment is unavailable",
+        "database_conflict", kind.unavailable_message(),
     ));
     ids.into_iter().map(|id| {
         let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?
             .ok_or_else(unavailable)?);
-        let projection = document_projection(id, &metadata).ok_or_else(unavailable)?;
+        let projection = kind.projection(id, &metadata).ok_or_else(unavailable)?;
                 let retained_scope = match metadata["scope"].as_str() {
             Some("draft") => Some("attachment"),
             Some("library") => Some("shared"),

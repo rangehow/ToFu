@@ -11,8 +11,8 @@ use crate::routes::{now_millis, RouteStorageError};
 use sha2::{Digest, Sha256};
 use tofu_project::dispatch_continuation_delegation::cont_execution_status;
 use tofu_contracts::project_dispatch::{
-    result_revision, segmented_ready, text_references, DependencyScope, DispatchDocument,
-    TextDependency, TextDependencyGraph, SEGMENTED_GRANTS_CAPABILITY,
+    result_revision, rework_reference, segmented_ready, text_references, DependencyScope, DispatchDocument,
+    TextDependency, TextDependencyGraph, LINKED_REWORK_CAPABILITY, SEGMENTED_GRANTS_CAPABILITY,
 };
 use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_project::dispatch_repo_core::{
@@ -125,6 +125,7 @@ struct Dispatch<'a> {
     principal: RetryPrincipal<'a>,
     now: f64,
     text_dependencies: bool,
+    linked_rework: bool,
     segmented_grants: bool,
 }
 
@@ -135,10 +136,12 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-fn supported(row: &Value, text_dependencies: bool) -> bool {
+fn supported(row: &Value, text_dependencies: bool, linked_rework: bool) -> bool {
     let request = &row["request"];
-    text_references(request, row["id"].as_str().unwrap_or_default())
+    let id = row["id"].as_str().unwrap_or_default();
+    text_references(request, id)
         .is_some_and(|references| text_dependencies || references.is_empty())
+        && rework_reference(request, id).is_ok_and(|reference| linked_rework || reference.is_none())
         && request["budget"]["maxModelRequests"].as_u64() == Some(1)
         && ["profile", "delegation", "coordinatorWake"]
             .iter()
@@ -342,7 +345,7 @@ impl Dispatch<'_> {
                 })),
             )
             .await?;
-        let dependencies = if supported(row, self.text_dependencies) {
+        let dependencies = if supported(row, self.text_dependencies, self.linked_rework) {
             self.dependency_states(row, binding).await?
         } else {
             Vec::new()
@@ -513,7 +516,7 @@ impl Dispatch<'_> {
         let Some((attempt, turn)) = self.execution(row, true).await? else {
             return Err(Error::Refused(RetryRefusal::InvalidRecord));
         };
-        if !supported(row, true) || !attempt["config"]["_projectConsultationV1"].is_string() {
+        if !supported(row, true, true) || !attempt["config"]["_projectConsultationV1"].is_string() {
             return Err(Error::Unsupported);
         }
         let execution = execution_view(&attempt, &turn);
@@ -557,7 +560,7 @@ impl Dispatch<'_> {
         let document = self.active_document("assignments", id).await?;
         let mut row = document.record().clone();
         self.require_owner(&row)?;
-        if !supported(&row, true) {
+        if !supported(&row, true, true) {
             return Err(Error::Unsupported);
         }
         let next_revision = expected_revision.checked_add(1).ok_or(Error::InvalidInput)?;
@@ -597,7 +600,7 @@ impl Dispatch<'_> {
         let document = self.active_document("assignments", id).await?;
         self.require_owner(document.record())?;
         if (document.is_segmented() && !self.segmented_grants)
-            || !supported(document.record(), self.text_dependencies) {
+            || !supported(document.record(), self.text_dependencies, self.linked_rework) {
             return Err(Error::Unsupported);
         }
         let binding = self
@@ -648,14 +651,14 @@ impl Dispatch<'_> {
             .map_err(Error::Refused)?;
         if candidates
             .iter()
-            .all(|child| !supported(&child.row, self.text_dependencies))
+            .all(|child| !supported(&child.row, self.text_dependencies, self.linked_rework))
         {
             return Err(Error::Unsupported);
         }
         let mut assignments = Vec::with_capacity(members.len());
         let mut dispatches = Vec::with_capacity(members.len());
         for (child, plan) in candidates.iter().zip(plans) {
-            let outcome = if supported(&child.row, self.text_dependencies) {
+            let outcome = if supported(&child.row, self.text_dependencies, self.linked_rework) {
                 match plan {
                     Ok(plan) => self.apply(&child.row, plan).await,
                     Err(refusal) => Err(Error::Refused(refusal)),
@@ -723,6 +726,7 @@ fn context<'a>(
         },
         now: now_seconds(),
         text_dependencies: false,
+        linked_rework: false,
         segmented_grants: false,
     })
 }
@@ -813,6 +817,7 @@ async fn available_context<'a>(
         return Err(Error::Unsupported);
     }
     context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
+    context.linked_rework = capability[LINKED_REWORK_CAPABILITY] == 1;
     context.segmented_grants = capability[SEGMENTED_GRANTS_CAPABILITY] == 1;
     Ok(context)
 }

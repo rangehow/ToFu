@@ -443,9 +443,17 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     };
     let mut input_projection = normalize_projection_document(&input_projection)?;
     if dispatch_principal.is_some() {
-        if let Some(attachments) = input_projection.get("attachments") {
-            let retained = crate::ops::knowledge::retain_turn_documents(session, user_id, attachments)?;
-            input_projection.insert("attachments".into(), Value::Array(retained));
+        use tofu_contracts::turn_attachments::TurnAttachmentKind;
+        for (field, kind) in [
+            ("attachments", TurnAttachmentKind::Document),
+            ("images", TurnAttachmentKind::Image),
+        ] {
+            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+                let retained = crate::ops::knowledge::retain_turn_attachments(
+                    session, user_id, kind, attachments,
+                )?;
+                input_projection.insert(field.into(), Value::Array(retained));
+            }
         }
     }
     session.fetch_one(
@@ -1771,14 +1779,18 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             return fail("turn_parent_invalid", "The submitted regenerate Turn is missing");
         };
         let projection = projection_map(session, &parent)?;
+        let images = get(&projection, "images");
+        let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
             || !get(&projection, "content").as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(get(&projection, "convRefs"))
                     || get(&projection, "attachments").as_array().is_some_and(|entries| !entries.is_empty())
+                    || retained_images
             })
-            || ["images", "videos", "pdfTexts"].iter()
+            || ["videos", "pdfTexts"].iter()
                 .any(|key| truthy(get(&projection, key)))
+            || (truthy(images) && (operation != "regenerate" || !retained_images))
             || (truthy(get(&projection, "attachments"))
                 && (operation != "regenerate"
                     || !tofu_contracts::document_attachments::valid_retained_documents(get(&projection, "attachments"))))

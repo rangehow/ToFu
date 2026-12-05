@@ -5691,11 +5691,17 @@ pub(crate) fn create_pair(
     }
     let mut input_projection = request.input_projection.clone();
     if request.dispatch_principal.is_some() {
-        if let Some(attachments) = input_projection.get("attachments") {
-            let retained = crate::knowledge::retain_turn_documents(
-                database, transaction, attachments, request.committed_at_ms,
-            )?;
-            input_projection.insert("attachments".into(), Value::Array(retained));
+        use tofu_contracts::turn_attachments::TurnAttachmentKind;
+        for (field, kind) in [
+            ("attachments", TurnAttachmentKind::Document),
+            ("images", TurnAttachmentKind::Image),
+        ] {
+            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+                let retained = crate::knowledge::retain_turn_attachments(
+                    database, transaction, kind, attachments, request.committed_at_ms,
+                )?;
+                input_projection.insert(field.into(), Value::Array(retained));
+            }
         }
     }
     let output_ordinal = input_ordinal
@@ -14134,14 +14140,18 @@ pub(crate) fn attempt_create(
             .ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
         let parent: Value = serde_json::from_slice(&parent)
             .map_err(|_| invalid_data("Submitted regenerate Turn cannot be decoded"))?;
+        let images = &parent["projection"]["images"];
+        let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
                     || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
+                    || retained_images
             })
-            || ["images", "videos", "pdfTexts"].iter()
+            || ["videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || (json_truthy(images) && (request.operation != "regenerate" || !retained_images))
             || (json_truthy(&parent["projection"]["attachments"])
                 && (request.operation != "regenerate"
                     || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))

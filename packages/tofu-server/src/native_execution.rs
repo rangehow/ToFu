@@ -24,6 +24,7 @@ use tofu_execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, Role,
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
+use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
@@ -756,6 +757,28 @@ impl TaskExecutionPort for NativeExecution {
         crate::research_protocol_draft::execute(self.compaction_storage.as_ref(), owner, request, self.compaction_transport())
     }
 
+    fn mcp_catalog_snapshot(&self, principal: &AuthContext) -> Option<Vec<Value>> {
+        let owner = u64::try_from(principal.owner_user_id?).ok().filter(|owner| *owner > 0)?;
+        let (storage, _) = self.compaction_storage.as_ref()?;
+        if owner != storage.owner_id() {
+            return None;
+        }
+        let tenant = storage.tenant_id();
+        let bound_tenant = tenant.map(|tenant| tenant.to_string());
+        let local_scope = principal.via_open_mode && principal.tenant_id.is_none();
+        if !local_scope && principal.tenant_id != bound_tenant {
+            return None;
+        }
+        let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
+        let value = CommandControlClient::call(
+            &endpoint, "mcp_catalog_snapshot", "", owner, json!({"tenantId": tenant}), None,
+        ).ok()?;
+        match value {
+            Value::Array(rows) if rows.iter().all(Value::is_object) => Some(rows),
+            _ => None,
+        }
+    }
+
     fn supports_durable_research_review(&self, owner: i64) -> bool {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
@@ -1229,6 +1252,7 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             return Err(invalid("messages", "This engine does not support message reasoning metadata."));
         }
         messages.push(Message {
+            images: Vec::new(),
             role,
             content,
             tool_calls,

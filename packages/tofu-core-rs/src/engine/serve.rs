@@ -75,7 +75,7 @@ use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
     SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
 };
-use super::types::{Message, Role, ToolCall};
+use super::types::{Message, MessageImage, Role, ToolCall};
 
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
@@ -99,6 +99,7 @@ mod research_harvest;
 mod research_survey_map;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
+mod image_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -1672,6 +1673,7 @@ fn load_initial_messages(
         let projection = parent["projection"].as_object();
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         let mut formatted = content.to_owned();
+        let mut images = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
             use tofu_tasks_handlers::conv_message_builder::{
                 format_conversation_references, format_reply_quotes,
@@ -1733,10 +1735,22 @@ fn load_initial_messages(
                     }
                 }
             }
+            if let Some(entries) = projection.get("images").and_then(Value::as_array) {
+                use tofu_contracts::image_attachments::ImageReference;
+                for entry in entries.iter().filter(|entry| {
+                    entry["kind"] == "image" && entry.get("attachmentId").is_some()
+                }) {
+                    let reference = ImageReference::from_projection(entry)
+                        .ok_or("Invalid retained image attachment")?;
+                    images.push(MessageImage::Reference(reference));
+                }
+            }
         }
-        if !formatted.is_empty() {
+        if !formatted.is_empty() || !images.is_empty() {
             let role = if actor == "assistant" { Role::Assistant } else { Role::User };
-            chain.push(Message::text(role, formatted));
+            let mut message = Message::text(role, formatted);
+            message.images = images;
+            chain.push(message);
         }
         cursor = parent
             .get("parentTurnId")
@@ -2762,9 +2776,15 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let consultation_provider = consultation.as_ref().map(|admission| {
         project_consultation::SingleCall::new(&provider, admission)
     });
+    let owned_image_provider = image_input::OwnedImageProvider {
+        provider: &provider,
+        client: &ctx.client,
+        owner: ctx.owner_user_id,
+        data_root: &ctx.data_root,
+    };
     let provider_port: &dyn ProviderPort = match &consultation_provider {
         Some(provider) => provider,
-        None => &provider,
+        None => &owned_image_provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
     turn_web_cfg.search_enabled = web_search_enabled;
@@ -3452,6 +3472,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
+        handler.bind_mcp_catalog(Arc::clone(mcp));
         let probe = Arc::clone(mcp);
         let bound_owner = authority.owner_user_id;
         handler.bind_github_account_probe(Arc::new(move |owner, mut params| {

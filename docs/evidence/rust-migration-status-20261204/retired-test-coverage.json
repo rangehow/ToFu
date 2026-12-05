@@ -127,7 +127,7 @@
       "functions": 298,
       "decision": "gap",
       "suites": [],
-      "note": "Python trading plugin backend was deleted; only static templates/JS remain. Restoring it needs a Rust plugin host or an explicit product retirement."
+      "note": "The native trading crate and its simulation tests cover historical fee calculations, fill accounting and shared equity arithmetic. The retained browser UI, full simulation and backtest workflow, durable records and plugin route registrations still need runtime coverage."
     },
     {
       "owner": "scripts",

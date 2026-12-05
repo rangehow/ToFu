@@ -36,16 +36,19 @@ in timed fixture waits and passed in isolation with the same test binary.
 On `f6456e092`, the four storage fixture regressions (generation handover,
 SIGKILL recovery, owned outbox worker and background WAL drain) passed in
 one run. The generation test group also passed all 16 entries, including
-the internal child entry. The same binary completed all 2,861 library test
-entries in two groups. The disk fastpath group recorded 19 passes and one
-ignored test. The remaining group used tmpfs and recorded 2,786 passes and
-55 ignored tests. Both groups recorded zero failures, with a matching binary
-hash before and after the runs.
+the internal child entry. The subsequent backup isolation revision
+`4dd861324`, merged in `a83e73498`, completed all 2,862 library test entries
+in two groups. The disk fastpath group recorded 19 passes and one ignored test.
+The remaining group used tmpfs and recorded 2,787 passes and 55 ignored tests.
+Both groups recorded zero failures, with a matching binary hash before and
+after the runs. Neither group created a shared default backup directory.
 
 The root Cargo workspace passed 927 tests on `1ae4c7299` with eight ignored
-and zero failures. The Rust contract check passed on `bbb658712`. All 64
-supported Cargo manifests passed locked offline Linux dependency resolution
-on `ea05666af`, including the updated server and execution-host lockfiles.
+and zero failures. The CLI and manager suites on the native-source installer
+revision `1a253fbeb` passed 170 tests, with one ignored and zero failures.
+The Rust contract check passed on `bbb658712`. All 64 supported Cargo
+manifests passed locked offline Linux dependency resolution on `ea05666af`,
+including the updated server and execution-host lockfiles.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

@@ -52,7 +52,7 @@ fn install_signal_pipe(server: std::sync::Arc<Server>) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: tofu-manager manager [--source-root PATH]");
+    eprintln!("usage: tofu-manager manager [--source-root PATH] [--stop-source-on-exit]");
     std::process::exit(2);
 }
 
@@ -82,6 +82,7 @@ fn main() {
         usage();
     }
     let mut source_root = None;
+    let mut stop_source_on_exit = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -90,6 +91,7 @@ fn main() {
                     rest.next().unwrap_or_else(|| usage()),
                 ))
             }
+            "--stop-source-on-exit" => stop_source_on_exit = true,
             _ => usage(),
         }
     }
@@ -128,6 +130,14 @@ fn main() {
     let signal = server.shutdown_signal.load(Ordering::SeqCst);
     if signal != 0 {
         slog!(Info, "Received signal {signal} — shutting down supervisor.");
+        if stop_source_on_exit {
+            if let Err(error) = server.stop_source_on_exit() {
+                slog!(Error, "Source project shutdown failed: {error}");
+                std::process::exit(1);
+            }
+            slog!(Info, "Supervisor and source project stopped.");
+            return;
+        }
     }
     slog!(Info, "Supervisor stopped.");
     if let Some((request, image)) = server.pending_exec() {

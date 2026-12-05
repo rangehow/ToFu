@@ -85,7 +85,8 @@ fn prepared() -> (tempfile::TempDir, Value) {
     } = case;
     drop(store);
     drop(writer);
-    let client = Client::open(_directory.path());
+    let data_dir = _directory.path().join("authority");
+    let client = Client::open(&data_dir);
     let payload = claim(&request);
     assert_ne!(
         client.call("goal_claim", payload.clone(), 4096, false)["accepted"],
@@ -99,7 +100,7 @@ fn prepared() -> (tempfile::TempDir, Value) {
         first
     );
     drop(client);
-    let mut database = AuthorityDatabase::open(_directory.path()).unwrap();
+    let mut database = AuthorityDatabase::open(&data_dir).unwrap();
     let authorization = prepare_target(&mut database, &request);
     drop(database);
     (_directory, group(&authorization))
@@ -108,7 +109,7 @@ fn prepared() -> (tempfile::TempDir, Value) {
 #[test]
 fn goal_cabi_claim_and_whole_handoff_reuse_one_capability_set_after_lost_response() {
     let (directory, payload) = prepared();
-    let client = Client::open(directory.path());
+    let client = Client::open(&directory.path().join("authority"));
     let first = client.call("goal_handoff", payload.clone(), BOUND + 4096, false);
     assert_eq!(first["accepted"], true);
     assert_eq!(first["capability_id"], Value::Null);
@@ -156,7 +157,7 @@ fn goal_cabi_claim_and_whole_handoff_reuse_one_capability_set_after_lost_respons
 #[test]
 fn concurrent_goal_cabi_requests_never_publish_distinct_lease_sets() {
     let (directory, payload) = prepared();
-    let client = Client::open(directory.path());
+    let client = Client::open(&directory.path().join("authority"));
     let barrier = std::sync::Barrier::new(2);
     let results = std::thread::scope(|scope| {
         let call = || {
@@ -186,9 +187,9 @@ fn concurrent_goal_cabi_requests_never_publish_distinct_lease_sets() {
 fn grouped_leases_and_claims_refuse_after_runtime_retirement() {
     let (directory, payload) = prepared();
     let mut secret = [82_u8; 32];
+    let data_dir = directory.path().join("authority");
     let runtime = Arc::new(
-        crate::embed::EmbeddedRuntime::open(directory.path(), 7, Some(3), None, &mut secret)
-            .unwrap(),
+        crate::embed::EmbeddedRuntime::open(&data_dir, 7, Some(3), None, &mut secret).unwrap(),
     );
     let authorization = &payload["goal_handoff"]["authorization"];
     let leases = runtime
@@ -219,7 +220,7 @@ fn goal_cabi_preflight_owner_and_deadline_refusals_leave_complete_handoff_availa
         "extra",
     ] {
         let (directory, payload) = prepared();
-        let client = Client::open(directory.path());
+        let client = Client::open(&directory.path().join("authority"));
         let mut bad = payload.clone();
         match damage {
             "owner" => bad["goal_handoff"]["owner_user_id"] = json!(8),
@@ -274,7 +275,10 @@ fn export_goal_bridge_fixture_only_to_explicit_new_test_directory() {
         }
     }
     std::fs::create_dir(&destination).unwrap();
-    copy_tree(directory.path(), &destination.join("authority"));
+    copy_tree(
+        &directory.path().join("authority"),
+        &destination.join("authority"),
+    );
     std::fs::write(
         destination.join("request.json"),
         serde_json::to_vec(&payload).unwrap(),

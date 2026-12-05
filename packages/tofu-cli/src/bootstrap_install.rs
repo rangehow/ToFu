@@ -3,6 +3,8 @@
 //! Replaces `bootstrap_pkg/install.py` natively inside `tofu`, and dispatches
 //! `tofu install <exec|tx|wheels|artifacts|conda-deps|requirements|pip|mypyc>`.
 
+mod native_source;
+
 use crate::bootstrap_status::EventBus;
 use crate::bounded_exec;
 use crate::install_tx;
@@ -668,6 +670,7 @@ fn print_usage() {
 Usage: tofu install <ACTION> [ARGS...]
 
 Installer and pre-boot dependency subcommands:
+  source [OPTIONS]             Prepare and start the compiled Rust workspace
   exec [OPTS] -- <CMD...>     Run bounded command with redaction, watchdog & retry
   tx <commit|discard>         Transactional environment marker commit & cleanup
   wheels <ACTION>             Portable Python wheelhouse admission & bundling
@@ -692,6 +695,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             print_usage();
             0
         }
+        "source" => native_source::run(rest),
         "exec" => bounded_exec::run_cli(rest),
         "tx" => install_tx::run_cli(rest),
         "wheels" => python_wheels::run_wheels_cli(rest),

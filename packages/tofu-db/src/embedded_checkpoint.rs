@@ -168,8 +168,9 @@ mod tests {
     #[test]
     fn owned_lease_uses_the_running_authority_and_refuses_foreign_scope_and_closed_calls() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let runtime = runtime(directory.path());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
+        let runtime = runtime(&data_dir);
         let mut foreign = scope();
         foreign.owner = 8;
         assert!(matches!(
@@ -217,7 +218,7 @@ mod tests {
         ));
         drop(lease);
         drop(runtime);
-        let db = AuthorityDatabase::open(directory.path()).unwrap();
+        let db = AuthorityDatabase::open(&data_dir).unwrap();
         let mut tx = db.begin(3, 7).unwrap();
         let key = crate::versioned_document::record_key(
             3,
@@ -247,8 +248,9 @@ mod tests {
     #[test]
     fn runtime_close_joins_entered_checkpoint_flush_before_retiring_drivers() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let runtime = runtime(directory.path());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
+        let runtime = runtime(&data_dir);
         let barrier = crate::wal::WalBarrier::default();
         runtime
             .database
@@ -289,8 +291,9 @@ mod tests {
     #[test]
     fn disarmed_embedded_runtime_refuses_checkpoint_effects_without_opening_an_authority() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
-        let runtime = runtime(directory.path());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
+        let runtime = runtime(&data_dir);
         runtime.disarm_drop();
         assert!(matches!(
             runtime.checkpoint_lease(scope(), 4096, 1048576, 1024, "run"),
@@ -306,11 +309,11 @@ mod measurements {
     #[test]
     fn embedded_checkpoint_binding_metadata_cost() {
         let directory = tempfile::tempdir().unwrap();
-        drop(crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap());
+        let data_dir = directory.path().join("authority");
+        drop(crate::authority::AuthorityDatabase::initialize(&data_dir).unwrap());
         let mut secret = b"checkpoint-runtime-cost-secret-0001".to_vec();
-        let runtime = Arc::new(
-            EmbeddedRuntime::open(directory.path(), 7, Some(3), None, &mut secret).unwrap(),
-        );
+        let runtime =
+            Arc::new(EmbeddedRuntime::open(&data_dir, 7, Some(3), None, &mut secret).unwrap());
         let threads_before = std::fs::read_dir("/proc/self/task").unwrap().count();
         let mut nanos = Vec::new();
         for index in 0..8 {

@@ -213,31 +213,28 @@ Antigravity ACP (including `session/set_model` and streamed `agent_thought_chunk
 reasoning deltas) and OpenCode ACP stdio adapters, local stdio service with
 concurrent Stop/steer/approval resolution and per-turn `purpose` capability
 enforcement, typed failure/status mapping, and a capability audit that binds
-every true flag to adapter behavior. Interactive personal Antigravity chat turns
-are wired through the composer model picker (`externalRuntime: {runtime: "acp",
-subscription: "antigravity"}` in `contracts/conversation_settings_v1.json`) and
-a thin Python stdio client glue (`lib/tasks_pkg/external_runtime_bridge.py`) to
-the compiled Rust `tofu-agent-runtime` binary. Because durable conversation
-attempts strip raw HTTP API scopes (`executionScopes: []` in
-`contracts/conversation_execution_identity_v1.json`), an authenticated admin
-request that selects Antigravity stamps the attempt-bound
-`external_runtime.local_cli.antigravity` capability at command acceptance; the
-worker verifies that exact `(conversationId, turnId, attemptId)` binding plus
-current personal host mode and verified `local_cli` account binding before
-launching the CLI (dropping the `admin` scope check on worker validation was
-rejected because it would let non-admin `chat`-scoped API keys invoke the host
-CLI). Verified Antigravity model IDs
+every true flag to adapter behavior. Interactive personal Antigravity text Turns
+accept `externalRuntime: {runtime: "acp", subscription: "antigravity"}` through
+ordinary native Turn creation when the live resident advertises the ACP path.
+An authenticated personal administrator's request issues
+`external_runtime.local_cli.antigravity` as part of the accepted Attempt.
+The resident checks the exact conversation, Turn and Attempt grant, the current
+host mode and the verified local CLI account before invoking the Rust ACP
+adapter. It opens a sandboxed session in managed scratch and uses the retained
+bounded text handoff when the conversation has prior context. Streamed text
+and reasoning use the existing durable Turn events and settlement. Stop
+cancels the active ACP process, and takeover retires a previously entered ACP
+Attempt without replaying it. Continuing or regenerating that Attempt requires
+a fresh interactive admission. Verified Antigravity model IDs
 are served from a reconstructible owner-scoped disk cache written on
 `/api/v4/oauth/antigravity/verify` and `/status` (never spawning `agy` on
 `GET /api/v4/server-config`).
 
 Not yet wired in this change:
 
-* Non-Antigravity external runtimes (Codex app-server, OpenCode ACP) are not
-  yet wired into the interactive composer selector; the Python thin glue
-  explicitly admits only verified personal Antigravity ACP interactive chat
-  turns and refuses Flow, Goal Mode, background/scheduled, and child-worker
-  tasks.
+* Non-Antigravity external runtimes (Codex app-server, OpenCode ACP) still
+  await interactive composer admission. Flow, Goal Mode, scheduled work,
+  child Workers and non-text Antigravity input are outside this native path.
 * Durable runtime-session binding persistence across process restarts must be
   implemented by the Rust conversation/storage owner; `tofu-agent-runtime`
   retains warm sessions in process and rebuilds lost sessions from a bounded

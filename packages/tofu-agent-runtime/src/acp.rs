@@ -93,6 +93,8 @@ pub struct AcpRuntime {
     models: Vec<RuntimeModel>,
     current_model: BTreeMap<String, String>,
     sequence: u64,
+    cancel_observer: Option<Box<dyn Fn(CancelHandle) -> Box<dyn Send> + Send>>,
+    cancel_registration: Option<Box<dyn Send>>,
 }
 
 impl AcpRuntime {
@@ -109,11 +111,22 @@ impl AcpRuntime {
             models: Vec::new(),
             current_model: BTreeMap::new(),
             sequence: 0,
+            cancel_observer: None,
+            cancel_registration: None,
         })
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
         &self.binding
+    }
+
+    /// Observe a fresh child's whole lifetime, before the initialize request.
+    pub fn observe_cancellation(
+        mut self,
+        register: impl Fn(CancelHandle) -> Box<dyn Send> + Send + 'static,
+    ) -> Self {
+        self.cancel_observer = Some(Box::new(register));
+        self
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {
@@ -337,6 +350,9 @@ impl AcpRuntime {
             Some(handler),
             ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
+        if let Some(register) = &self.cancel_observer {
+            self.cancel_registration = Some(register(process.lifetime_cancel_handle()));
+        }
         self.process = Some(process);
         self.initialized = false;
         if let Err(error) = self.initialize() {
@@ -757,8 +773,8 @@ fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
     let mut search: Vec<PathBuf> = std::env::var("PATH")
         .unwrap_or_default()
         .split(':')
-        .filter(|part| !part.is_empty())
         .map(PathBuf::from)
+        .filter(|part| part.is_absolute())
         .collect();
     if let Ok(home) = std::env::var("HOME") {
         search.push(Path::new(&home).join(".local/bin"));

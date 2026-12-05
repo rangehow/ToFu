@@ -36,6 +36,7 @@ tofu-project = { path = "../tofu-project" }
 tofu-process-identity = { path = "../tofu-process-identity" }
 tofu-conversation-sync = { path = "../tofu-conversation-sync" }
 tofu-core-utils = { path = "../tofu-core-utils" }
+tofu-agent-runtime = { path = "../tofu-agent-runtime" }
 tofu-core-lib = { path = "../tofu-core-lib" }
 tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle" }
 tofu-compaction = { path = "../tofu-compaction" }

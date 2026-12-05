@@ -1,6 +1,5 @@
 //! Video-only Turn admission and the resulting native Gemini request.
 use super::*;
-use tofu_core_rs::engine::storage_v2::read_attempt;
 use tofu_storage_client::{KnownCredentialRedactor, StorageV2Client};
 
 #[test]
@@ -189,21 +188,7 @@ fn assert_video_request(
     let zero_bytes = bytes.len() - 12;
     let padding = "A".repeat(zero_bytes.div_ceil(3) * 4 - 1);
     for step in 0..4 {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let state = read_attempt(&client, 1, &attempt, false).unwrap();
-            if state["status"] == "completed" {
-                break;
-            }
-            assert!(
-                state["status"] != "failed"
-                    && Instant::now() < deadline
-                    && resident.child.try_wait().unwrap().is_none(),
-                "attempt={state}\n{}",
-                std::fs::read_to_string(&log_path).unwrap()
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
+        checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
         let wire = provider_rx.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
         let parts = &wire["contents"][0]["parts"];
         let expected = match step {

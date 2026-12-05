@@ -145,6 +145,27 @@ impl ApiStoragePort for Wave8MockStore {
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
+            "paper.library.get" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |(value, _)| value.clone()))
+            }
+            "paper.report.reopen" => {
+                let hash = payload["paper_hash"].as_str().unwrap_or("");
+                let lang = payload["preferred_lang"].as_str().unwrap_or("");
+                let key = ("paper-report-fixture".to_owned(), format!("{owner}:{hash}:{lang}"));
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |(value, _)| value.clone()))
+            }
             "model_routing.get" => {
                 let guard = self.model_routing_doc.lock().unwrap();
                 match guard.as_ref() {
@@ -264,6 +285,30 @@ impl ApiStoragePort for Wave8MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(1);
         match operation {
+            "paper.library.put" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let read_json = |field: &str| {
+                    serde_json::from_str::<Value>(payload[field].as_str().expect(field))
+                        .expect(field)
+                };
+                let row = json!({
+                    "id": id,
+                    "title": payload["title"],
+                    "paperHash": payload["paper_hash"],
+                    "arxivId": payload["arxiv_id"],
+                    "pdfFilename": payload["pdf_filename"],
+                    "parsedText": payload["parsed_text"],
+                    "pageCount": payload["page_count"],
+                    "folderId": payload["folder_id"],
+                    "createdAt": payload["created_at"],
+                    "images": read_json("images"),
+                    "qaHistory": read_json("qa_history"),
+                    "babelCache": read_json("babel_cache"),
+                });
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                self.records.lock().unwrap().insert(key, (row, 1));
+                Ok(json!({"saved": true, "id": id}))
+            }
             "timer.cancel" => Ok(json!({"changed": false})),
             "record.put" => {
                 let ns = payload
@@ -1983,4 +2028,174 @@ async fn live_task_stream_reads_indexed_callback_events_and_terminal_checkpoint(
         serde_json::from_str::<Value>(std::str::from_utf8(&remaining).unwrap().strip_prefix("data: ").unwrap()).unwrap(),
         json!({"type":"done","status":"done","content":"finished"}),
     );
+}
+#[tokio::test]
+async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
+    use http_body_util::BodyExt;
+
+    let exchange = Arc::new(ChatExchange::default());
+    let provider = spawn_mock_external_http_server(
+        "# Native report\n\nThe local provider completed this report.",
+        Some(exchange.clone()),
+    )
+    .await;
+    let store = Wave8MockStore::new();
+    store.set_mock_provider(&format!("http://{provider}"));
+    let dir = new_temp_dir("paper-report-live-lookup");
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(dir.0.join("data"));
+    let owner = make_principal(1, "paper-owner", &["admin"]);
+    let foreign = make_principal(2, "other-paper-owner", &["admin"]);
+    let mut other_tenant = owner.clone();
+    other_tenant.tenant_id = Some("other".to_owned());
+    let hash = "a7cb2c8516a84065b9005ec4aee67491";
+    store.records.lock().unwrap().insert(
+        ("paper-report-fixture".into(), format!("1:{hash}:en")),
+        (
+            json!({"report":{"lang":"en","report":"# Earlier saved paper","meta":{}},"siblings":[]}),
+            1,
+        ),
+    );
+
+    async fn post(
+        routes: &NativeRoutes,
+        principal: &AuthContext,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        let response = routes
+            .handle(
+                &Method::POST,
+                path,
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                Some(principal),
+                "paper-live-fixture",
+            )
+            .await
+            .expect("native Paper route");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice::<Value>(&bytes).unwrap()["data"].clone()
+    }
+
+    let started = post(
+        &routes,
+        &owner,
+        "/api/v4/paper/report/start",
+        json!({"paper_hash":hash,"lang":"en","text":"An isolated paper fixture","model":"mock-gpt"}),
+    )
+    .await;
+    let task_id = started["task_id"].as_str().unwrap();
+    routes.note_paper_report_start();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        exchange.started.notified(),
+    )
+    .await
+    .expect("real native task must reach the local provider");
+
+    let lookup_path = "/api/v4/paper/report/lookup";
+    let data = json!({"paper_hash":hash,"lang":"en","include_cache":true});
+    let connected = post(&routes, &owner, lookup_path, data.clone()).await;
+    assert_eq!(
+        connected,
+        json!({"task_id":task_id,"status":"running","paper_hash":hash})
+    );
+    assert_eq!(
+        post(&routes, &foreign, lookup_path, data.clone()).await,
+        json!({"ok":false})
+    );
+    assert_eq!(
+        post(
+            &routes,
+            &other_tenant,
+            lookup_path,
+            json!({"paper_hash":hash,"lang":"en"}),
+        )
+        .await,
+        json!({"ok":false})
+    );
+    assert_eq!(
+        post(
+            &routes,
+            &owner,
+            lookup_path,
+            json!({"paper_hash":hash,"lang":"zh","include_cache":true})
+        )
+        .await,
+        json!({"ok": false}),
+    );
+
+    let query = format!("task_id={task_id}");
+    for unauthorized in [&foreign, &other_tenant] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/paper/report/poll",
+                Some(&query),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(unauthorized),
+                "paper-live-fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    exchange.release.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/paper/report/poll",
+                Some(&query),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&owner),
+                "paper-live-fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let snapshot = &value["data"];
+        if snapshot["status"] == "done" {
+            assert_eq!(
+                snapshot["report"],
+                "# Native report\n\nThe local provider completed this report."
+            );
+            assert_eq!(snapshot["workerActive"], false);
+            break;
+        }
+        assert_eq!(snapshot["status"], "running", "{snapshot}");
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let cached = post(&routes, &owner, lookup_path, data).await;
+    assert_eq!(cached["cached"], true);
+    assert_eq!(cached["report"], "# Earlier saved paper");
+
+    let terminal = post(
+        &routes,
+        &owner,
+        lookup_path,
+        json!({"paper_hash":hash,"lang":"en"}),
+    )
+    .await;
+    assert_eq!(
+        terminal,
+        json!({"task_id":task_id,"status":"done","paper_hash":hash})
+    );
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
 }

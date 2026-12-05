@@ -55,6 +55,8 @@ pub(crate) struct PaperTaskRecord {
     pub(crate) task_id: String,
     pub(crate) kind: String,
     pub(crate) owner_user_id: i64,
+    tenant: String,
+    report_language: Option<String>,
     pub(crate) paper_hash: String,
     pub(crate) status: String,
     pub(crate) progress: f64,
@@ -90,10 +92,24 @@ impl PaperTaskRecord {
                 }
             }
         }
+        if self.kind == "report" {
+            obj.insert("workerActive".to_owned(), json!(self.is_live()));
+            if let Some(report) = self.result["content"].as_str() {
+                obj.insert("report".to_owned(), json!(report));
+            }
+        }
         if let Some(err) = &self.error {
             obj.insert("error".to_owned(), Value::String(err.clone()));
         }
         Value::Object(obj)
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running") && !self.aborted
+    }
+
+    fn is_owned_by(&self, owner_id: i64, tenant: &str) -> bool {
+        self.owner_user_id == owner_id && self.tenant == tenant
     }
 }
 
@@ -102,11 +118,11 @@ fn task_registry() -> &'static Mutex<HashMap<String, PaperTaskRecord>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn get_paper_task(owner_id: i64, task_id: &str) -> Option<Value> {
+pub(crate) fn get_paper_task(owner_id: i64, tenant: &str, task_id: &str) -> Option<Value> {
     let guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get(task_id)
-        .filter(|r| r.owner_user_id == owner_id)
+        .filter(|r| r.is_owned_by(owner_id, tenant))
         .map(PaperTaskRecord::to_json)
 }
 
@@ -121,6 +137,35 @@ pub(crate) fn lookup_paper_task(owner_id: i64, kind: &str, paper_hash: &str) -> 
         })
         .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at))
         .map(PaperTaskRecord::to_json)
+}
+
+pub(crate) fn lookup_paper_report_task(
+    owner_id: i64,
+    tenant: &str,
+    paper_hash: &str,
+    language: &str,
+    live_only: bool,
+) -> Option<Value> {
+    let tasks = task_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let task = tasks
+        .values()
+        .filter(|task| {
+            task.is_owned_by(owner_id, tenant)
+                && task.kind == "report"
+                && task.paper_hash == paper_hash
+                && task.report_language.as_deref() == Some(language)
+        })
+        .max_by(|left, right| {
+            left.created_at
+                .total_cmp(&right.created_at)
+                .then_with(|| left.task_id.cmp(&right.task_id))
+        })?;
+    if live_only && !task.is_live() {
+        return None;
+    }
+    Some(json!({"task_id":task.task_id,"status":task.status,"paper_hash":task.paper_hash}))
 }
 
 pub(crate) fn abort_paper_task(owner_id: i64, task_id: &str) -> bool {
@@ -705,6 +750,11 @@ fn spawn_paper_background_task(
         task_id: task_id.clone(),
         kind: kind.to_owned(),
         owner_user_id: owner_id,
+        tenant: tenant.clone(),
+        report_language: fallback_result["lang"]
+            .as_str()
+            .filter(|_| kind == "report")
+            .map(str::to_owned),
         paper_hash: paper_hash.clone(),
         status: "running".to_owned(),
         progress: 0.05,

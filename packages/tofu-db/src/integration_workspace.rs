@@ -1007,6 +1007,14 @@ fn register(
     // atomically below, with constant-cost ownership checks after bootstrap.
     ensure_checkout_claims(database, tx)?;
     let existing = read_workspace(database, tx, owner, project_root, task_id)?;
+    if let Some(require_absent) = request.payload.get("require_absent") {
+        if require_absent != true {
+            return Err(invalid_input("invalid integration registration precondition"));
+        }
+        if existing.is_some() {
+            return Err(conflict("Workspace registration already exists"));
+        }
+    }
     if existing
         .as_ref()
         .is_some_and(|workspace| delivery_denied(&origin_document(&workspace.origin_raw)))
@@ -1113,6 +1121,14 @@ fn transition_public(
     let now = number(&request.payload, "now")?;
     let mut workspace = required_workspace(database, tx, owner, project_root, task_id)?;
     let old = workspace.clone();
+    if let Some(witness) = request.payload.get("workspace_witness") {
+        if action != "checkpoint" && action != "discard" {
+            return Err(invalid_input("unexpected integration workspace witness"));
+        }
+        if witness != &workspace_projection(&old) && !(action == "discard" && old.state == "discarded") {
+            return Err(conflict("Integration workspace changed during the operation"));
+        }
+    }
     if matches!(action, "submit" | "retry")
         && delivery_denied(&origin_document(&workspace.origin_raw))
     {

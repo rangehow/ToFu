@@ -42,6 +42,19 @@ owner's workspace and event records, Git refs, and working-tree evidence for
 the same project. The integration center shows the checked revision and both
 check outcomes independently of task and workspace state. When a registered
 checkout cannot be scanned, the response carries `dirty.scanned: false`.
+Registration verifies that the writer is a distinct checkout registered to the
+same Git repository. The selected authority reserves the work ID and checkout
+ownership together. A repeat of the same registration returns its current
+state, including any later checkpoint. Discard parks the existing work item
+in storage and preserves its Git and workspace evidence.
+A checkpoint captures the writer through a private index and pins the result
+under the existing work-item ref. The authority compares the whole registered
+workspace snapshot before recording the new checkpoint. A definite stale
+receipt restores the accepted pin. When an acknowledgement is uncertain, the
+pin and ref history keep the Git objects reachable for recovery.
+A local SHA-1 fixture measured one 141-byte reflog entry for the initial pin.
+Repeating the identical pin added zero bytes. Git's configured reflog expiry
+governs retention of the prior pins.
 Delivered or merged rows without records remain visibly unverified. Acceptance
 is scoped to the recorded candidate; it does not turn working-tree delivery
 into a gated operation. Artifact/research/creative acceptance remains with its

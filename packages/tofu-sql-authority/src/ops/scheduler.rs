@@ -341,6 +341,19 @@ fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
+    session.lock_key("scheduler_task", &task_id);
+    let owner_fields = if payload.contains_key(tofu_contracts::scheduler_owner_control::OWNER_CONTROL) {
+        let Some(control) = tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload) else {
+            return fail("database_protocol_error", "Invalid scheduled owner control");
+        };
+        let Value::Object(row) = scheduler_get(session, payload)? else {
+            return Ok(json!({"changed":false}));
+        };
+        Some(control.updates(&row))
+    } else {
+        None
+    };
+    let payload = owner_fields.as_ref().unwrap_or(payload);
     let mut updates: Vec<(&str, SqlValue)> = Vec::new();
     let mut raw: Vec<(&str, &Value)> = Vec::new();
     for column in SCHEDULER_COLUMNS {
@@ -361,7 +374,6 @@ fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     if raw.is_empty() && tools.is_none() {
         return fail("database_protocol_error", "Empty scheduler update");
     }
-    session.lock_key("scheduler_task", &task_id);
     let has_updated_at = raw.iter().any(|(key, _)| *key == "updated_at");
     let mut integers = Vec::with_capacity(raw.len());
     for (key, value) in &raw {

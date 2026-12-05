@@ -38,7 +38,9 @@ their resident execution path.
 
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary
-uses the same owned task query. Manual scheduled-agent delivery commits its
+uses the same owned task query. Pause and resume change the enabled state and
+owner pause marker from the current stored task inside one transaction.
+Manual scheduled-agent delivery commits its
 Turn, worker job and execution count together through that session. A busy
 target leaves the scheduled task unchanged.
 

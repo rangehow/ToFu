@@ -2583,6 +2583,11 @@ and preserves Turn/projection revisions, timestamps and conversation sync heads.
 SQL stores already expose the actor column. Tests live in
 `packages/tofu-db/src/turn_byte_window_tests.rs` and run as `byte_window_tests`.
 
+The legacy Turn PNG preview reads the selected TofuDB or SQLite authority at
+the requested owner, conversation, Turn, image index and projection revision.
+A stale projection returns a conflict. An absent image or a different owner's
+Turn returns not found.
+
 Turn image and media attachment arrays have no private count admission ceiling.
 Generated validators derive this from the canonical schema. Owner-scoped media
 resolution processes the complete list, deduplicates identities and replaces

@@ -1101,6 +1101,11 @@ pub enum Request {
         updates: Map<String, Value>,
         updated_at_ms: u64,
     },
+    OwnerControl {
+        task_id: String,
+        control: tofu_contracts::scheduler_owner_control::OwnerControl,
+        updated_at_ms: u64,
+    },
     ManualDelivery {
         task_id: String,
         delivery: Delivery,
@@ -1150,6 +1155,7 @@ impl Request {
             Self::Create { .. }
                 | Self::Ensure { .. }
                 | Self::Update { .. }
+                | Self::OwnerControl { .. }
                 | Self::ManualDelivery { .. }
                 | Self::SettleExecution { .. }
                 | Self::RecordResult { .. }
@@ -1215,6 +1221,12 @@ impl Request {
                     return Err(invalid_input("invalid scheduler task update"));
                 }
                 Ok(task_id.len() + serde_json::to_vec(updates).map_or(0, |raw| raw.len()))
+            }
+            Self::OwnerControl { task_id, control, updated_at_ms } => {
+                if !valid_task_id(task_id) || !control.valid() || *updated_at_ms == 0 {
+                    return Err(invalid_input("invalid scheduled owner control"));
+                }
+                Ok(task_id.len() + control.updated_at.len())
             }
             Self::ManualDelivery { task_id, delivery, updated_at_ms } => {
                 if !valid_task_id(task_id) || delivery.target.is_empty() || delivery.target.len() > 512
@@ -1605,17 +1617,16 @@ pub(crate) fn execute(
                 .map_err(|_| invalid_data("global scheduler list cannot be encoded"))?;
             Ok(Some(response))
         }
-        Request::Update {
-            task_id,
-            updates,
-            updated_at_ms,
-        } => {
+        Request::Update { task_id, updated_at_ms, .. }
+        | Request::OwnerControl { task_id, updated_at_ms, .. } => {
             let Some(mut document) = read_document(database, transaction, task_id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
             delete_indexes(database, transaction, &document)?;
-            for (field, value) in updates {
-                document.insert(field.clone(), value.clone());
+            match request {
+                Request::Update { updates, .. } => document.extend(updates.clone()),
+                Request::OwnerControl { control, .. } => document.extend(control.updates(&document)),
+                _ => unreachable!("scheduler update request"),
             }
             validate_document(&document, transaction.owner_user_id(), task_id)?;
             put_document(

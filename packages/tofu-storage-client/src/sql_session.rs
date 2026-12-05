@@ -283,6 +283,7 @@ fn supported_kind(
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
         | "project.dispatch.get"
@@ -671,6 +672,11 @@ impl SessionTransport for SqlSession {
         let scheduler_kind = match operation {
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
+            "scheduler.task.update"
+                if payload.get("owner_control").is_some_and(Value::is_object) =>
+            {
+                Some("command")
+            }
             _ => None,
         };
         if scheduler_kind.is_some()
@@ -874,7 +880,7 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || (paper_library_read(operation)
+            || ((paper_library_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && device_wait_kind.is_none()

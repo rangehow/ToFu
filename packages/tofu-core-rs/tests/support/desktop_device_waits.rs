@@ -1206,10 +1206,11 @@ fn exercise_public_resident_await_device(
         let content = last["content"].to_string();
         let events = if last["role"] == "tool" {
             observed.send(Probe::Result(content)).unwrap();
-            sse_text("I have finished this turn.") + &sse_finish("stop")
+            sse_text("I have finished this turn.\n\n[END_TURN: done]") + &sse_finish("stop")
         } else if content.contains("Device online: nonhuman notice") {
             observed.send(Probe::Reconnected).unwrap();
-            sse_text("I received the desktop connection notice.") + &sse_finish("stop")
+            sse_text("I received the desktop connection notice.\n\n[END_TURN: done]")
+                + &sse_finish("stop")
         } else {
             let (case, selector) = if content.contains("fixture-case-online") {
                 ("online", "ONLINE WORKSTATION")
@@ -1291,7 +1292,7 @@ fn exercise_public_resident_await_device(
             Probe::Result(result) => assert!(result.contains(expected), "{case}: {result}"),
             _ => panic!("Missing tool result for {case}"),
         }
-        wait_until("await_device source Turn completion", || {
+        wait_until(&format!("{case} await_device source Turn completion"), || {
             let row = read_turn_record(client, OWNER_ID, &conversation, turn).ok()?;
             (row["status"] == "completed").then_some(row)
         });

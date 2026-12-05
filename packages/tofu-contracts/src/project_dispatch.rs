@@ -8,6 +8,8 @@ pub const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
 pub const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
 pub const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 pub const SEGMENTED_GRANTS_CAPABILITY: &str = "projectConsultationSegmentedGrants";
+pub const LINKED_REWORK_CAPABILITY: &str = "projectConsultationLinkedRework";
+pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
 pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
 
@@ -148,25 +150,73 @@ pub fn text_references<'a>(request: &'a Value, assignment_id: &str) -> Option<&'
     references
         .iter()
         .all(|reference| {
-            reference
-                .as_object()
-                .is_some_and(|fields| fields.len() == 3)
-                && reference["assignmentId"].as_str().is_some_and(|id| {
-                    !id.is_empty()
-                        && id.len() <= 128
-                        && id != assignment_id
-                        && id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-                        && ids.insert(id)
-                })
-                && ["grantRevision", "resultRevision"].iter().all(|field| {
-                    reference[*field]
-                        .as_u64()
-                        .is_some_and(|revision| revision > 0)
-                })
+            valid_text_reference(reference, assignment_id)
+                && ids.insert(reference["assignmentId"].as_str().unwrap())
         })
         .then_some(references)
+}
+
+fn valid_text_reference(reference: &Value, assignment_id: &str) -> bool {
+    reference
+        .as_object()
+        .is_some_and(|fields| fields.len() == 3)
+        && reference["assignmentId"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id != assignment_id
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        })
+        && ["grantRevision", "resultRevision"].iter().all(|field| {
+            reference[*field]
+                .as_u64()
+                .is_some_and(|revision| revision > 0)
+        })
+}
+
+pub fn rework_reference<'a>(
+    request: &'a Value,
+    assignment_id: &str,
+) -> Result<Option<&'a Value>, &'static str> {
+    let Some(reference) = request
+        .get("reworkOf")
+        .filter(|reference| !reference.is_null())
+    else {
+        return Ok(None);
+    };
+    if !valid_text_reference(reference, assignment_id)
+        || text_references(request, assignment_id).is_none_or(|references| {
+            references
+                .iter()
+                .any(|dependency| dependency["assignmentId"] == reference["assignmentId"])
+        })
+    {
+        return Err("Invalid linked rework reference");
+    }
+    Ok(Some(reference))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ReviewRequirement {
+    Accept,
+    Rework,
+}
+
+fn review_requirements<'a>(
+    request: &'a Value,
+    id: &str,
+) -> Option<Vec<(&'a Value, ReviewRequirement)>> {
+    let mut references = text_references(request, id)?
+        .iter()
+        .map(|reference| (reference, ReviewRequirement::Accept))
+        .collect::<Vec<_>>();
+    references.extend(
+        rework_reference(request, id)
+            .ok()?
+            .map(|reference| (reference, ReviewRequirement::Rework)),
+    );
+    Some(references)
 }
 
 pub struct DependencyScope<'a> {
@@ -196,7 +246,7 @@ pub struct TextDependency {
 /// Traverse the immutable graph while reading each assignment at most once.
 pub struct TextDependencyGraph {
     root: String,
-    references: Vec<Value>,
+    references: Vec<(Value, ReviewRequirement)>,
     pending: Vec<String>,
     discovered: HashSet<String>,
     nodes: HashMap<String, TextDependency>,
@@ -206,21 +256,24 @@ pub struct TextDependencyGraph {
 impl TextDependencyGraph {
     pub fn new(root: &Value) -> Option<Self> {
         let id = root["id"].as_str()?;
-        let references = text_references(&root["request"], id)?;
+        let references = review_requirements(&root["request"], id)?;
         let mut graph = Self {
             root: id.to_owned(),
-            references: references.to_vec(),
+            references: references
+                .iter()
+                .map(|(reference, review)| ((*reference).clone(), *review))
+                .collect(),
             pending: Vec::new(),
             discovered: HashSet::from([id.to_owned()]),
             nodes: HashMap::new(),
             exceeded: false,
         };
-        graph.discover(references);
+        graph.discover(&references);
         Some(graph)
     }
 
-    fn discover(&mut self, references: &[Value]) {
-        for reference in references {
+    fn discover(&mut self, references: &[(&Value, ReviewRequirement)]) {
+        for (reference, _) in references {
             let id = reference["assignmentId"]
                 .as_str()
                 .expect("validated reference ID");
@@ -236,14 +289,18 @@ impl TextDependencyGraph {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.references.is_empty()
+    }
+
     pub fn next_assignment(&mut self) -> Option<String> {
         self.pending.pop()
     }
 
     pub fn add(&mut self, id: String, node: TextDependency, scope: &DependencyScope<'_>) {
         if row_in_scope(&node.assignment, &id, scope) {
-            if let Some(references) = text_references(&node.assignment["request"], &id) {
-                self.discover(references);
+            if let Some(references) = review_requirements(&node.assignment["request"], &id) {
+                self.discover(&references);
             }
         }
         self.nodes.insert(id, node);
@@ -252,10 +309,17 @@ impl TextDependencyGraph {
     pub fn states(&self, scope: &DependencyScope<'_>, binding: &Value) -> Vec<Value> {
         self.references
             .iter()
-            .map(|reference| {
+            .map(|(reference, required_review)| {
                 let mut ancestors = HashSet::from([self.root.as_str()]);
                 let mut checked = HashSet::new();
-                let mut state = self.edge(scope, binding, reference, &mut ancestors, &mut checked);
+                let mut state = self.edge(
+                    scope,
+                    binding,
+                    reference,
+                    *required_review,
+                    &mut ancestors,
+                    &mut checked,
+                );
                 if self.exceeded && state["status"] == "ready" {
                     state = unknown(reference);
                 }
@@ -270,8 +334,9 @@ impl TextDependencyGraph {
         scope: &DependencyScope<'_>,
         binding: &Value,
         reference: &'a Value,
+        required_review: ReviewRequirement,
         ancestors: &mut HashSet<&'a str>,
-        checked: &mut HashSet<(&'a str, u64, u64)>,
+        checked: &mut HashSet<(&'a str, u64, u64, ReviewRequirement)>,
     ) -> Value {
         let id = reference["assignmentId"]
             .as_str()
@@ -280,6 +345,7 @@ impl TextDependencyGraph {
             id,
             reference["grantRevision"].as_u64().unwrap(),
             reference["resultRevision"].as_u64().unwrap(),
+            required_review,
         );
         if ancestors.contains(id) {
             return unknown(reference);
@@ -293,6 +359,7 @@ impl TextDependencyGraph {
         let mut state = text_state(
             scope,
             reference,
+            required_review,
             &TextEvidence {
                 assignment: &node.assignment,
                 attempt: &node.attempt,
@@ -305,12 +372,15 @@ impl TextDependencyGraph {
         if !row_in_scope(&node.assignment, id, scope) {
             return state;
         }
-        let Some(children) = text_references(&node.assignment["request"], id) else {
+        let Some(children) = review_requirements(&node.assignment["request"], id) else {
             return predominant(state, unknown(reference));
         };
         ancestors.insert(id);
-        for child in children {
-            state = predominant(state, self.edge(scope, binding, child, ancestors, checked));
+        for (child, review) in children {
+            state = predominant(
+                state,
+                self.edge(scope, binding, child, review, ancestors, checked),
+            );
         }
         ancestors.remove(id);
         state
@@ -448,6 +518,73 @@ mod tests {
     }
 
     #[test]
+    fn linked_rework_requires_the_exact_completed_rework_review() {
+        let binding = json!({
+            "projectPath":"/scope","conversationId":"lead","availability":"available","revision":4
+        });
+        let scope = DependencyScope {
+            owner: 1,
+            tenant: &Value::Null,
+            project: "/scope",
+        };
+        let mut root = assignment("root", None);
+        root["request"]["reworkOf"] = reference("first");
+        let mut predecessor = assignment("first", None);
+        predecessor["execution"] = json!({"attemptId":"attempt","turnId":"result"});
+        predecessor["modelAttempts"] = json!([{
+            "phase":"settled","usage_complete":true,"root_task_id":"task","attempt_task_id":"task"
+        }]);
+        let attempt = json!({
+            "attemptId":"attempt","turnId":"result","conversationId":"first","taskId":"task","status":"completed",
+            "config":{
+                (ADMISSION):{"version":1,"owner":1,"tenant":null,"projectPath":"/scope",
+                    "assignmentId":"first","revision":1,"recipientId":"first"},
+                (CONSULTATION):"frozen","executionLimits":{"max_tool_calls":0}
+            }
+        });
+        let turn = json!({
+            "turnId":"result","currentAttemptId":"attempt","conversationId":"first","actor":"assistant",
+            "status":"completed","projectionRevision":3,"modelContextRevision":2,
+        });
+        let mut graph_for = |decision, review_revision, revoked| {
+            let mut graph = TextDependencyGraph::new(&root).unwrap();
+            assert_eq!(graph.next_assignment().as_deref(), Some("first"));
+            predecessor["review"] = json!({"decision":decision,"resultRevision":review_revision});
+            predecessor["grant"]["revoked"] = json!(revoked);
+            graph.add(
+                "first".to_owned(),
+                TextDependency {
+                    assignment: predecessor.clone(),
+                    attempt: attempt.clone(),
+                    turn: turn.clone(),
+                    stopped: false,
+                    participants_valid: true,
+                },
+                &scope,
+            );
+            graph.states(&scope, &binding)
+        };
+        assert!(dependency_states_permit(
+            &graph_for("rework", 2, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("accept", 2, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("rework", 3, false),
+            false
+        ));
+        assert!(!dependency_states_permit(
+            &graph_for("rework", 2, true),
+            true
+        ));
+        root["request"]["dependencies"] = json!([reference("first")]);
+        assert!(TextDependencyGraph::new(&root).is_none());
+    }
+
+    #[test]
     fn unavailable_or_revised_results_defer_only_unborn_assignments() {
         for state in ["unknown", "waiting_review", "invalid"] {
             let states = [json!({"status":state,"reason":"result_changed"})];
@@ -455,6 +592,11 @@ mod tests {
             assert!(dependency_states_permit(&states, true));
         }
     }
+}
+
+/// A historical linked Attempt requires a live predecessor until birth evidence is present.
+pub fn dependency_evidence_consumed(request: &Value, config: &Value) -> bool {
+    request["reworkOf"].is_null() || config[LINKED_REWORK_CONFIG] == true
 }
 
 /// After birth, missing or changed evidence cannot undo consumed inputs.
@@ -482,6 +624,7 @@ pub fn result_revision(turn: &Value) -> Option<u64> {
 fn text_state(
     scope: &DependencyScope<'_>,
     reference: &Value,
+    required_review: ReviewRequirement,
     evidence: &TextEvidence<'_>,
 ) -> Value {
     let TextEvidence {
@@ -551,6 +694,21 @@ fn text_state(
     }
     let (status, reason) = check_dependency_evidence(assignment, attempt, turn, true, false);
     let revision = json!(result_revision(turn));
+    if required_review == ReviewRequirement::Rework {
+        if status != "ready" {
+            return state(&status, &reason);
+        }
+        let review = &assignment["review"];
+        if revision != reference["resultRevision"]
+            || review["resultRevision"] != reference["resultRevision"]
+        {
+            return state("invalid", "result_changed");
+        }
+        if review["decision"] != "rework" {
+            return state("invalid", "review_rejected");
+        }
+        return state("ready", "ready");
+    }
     let (status, reason) = evaluate_dependency_edge(
         assignment,
         reference,

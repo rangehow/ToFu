@@ -505,7 +505,8 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on its paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
                 "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains the registered workspace node must report before starting the command, for example cargo."},
                 "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. ToFu supplies a local GET URL for HTTP or local host:port for TCP. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\".", "additionalProperties": {"type": "string"}},
-                "timeout_seconds": {"type": "number"}
+                "timeout_seconds": {"type": "number"},
+                "background": {"type":"boolean", "description":"Start a local command without waiting for exit. Requires a saved owner conversation and completion storage."}
             },
             "required": ["command"]
         }),

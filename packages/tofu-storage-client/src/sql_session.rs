@@ -651,6 +651,12 @@ impl SessionTransport for SqlSession {
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
         }).flatten();
+        use tofu_db::ui_language::{owned_mirror_request, UI_LANGUAGE_NAMESPACE};
+        let ui_language_record = matches!(operation, "record.get" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str) == Some(UI_LANGUAGE_NAMESPACE);
+        if ui_language_record && !owned_mirror_request(self.owner, operation, payload) {
+            return Ok(refusal("database_forbidden", "UI language preference failed owner, language or revision verification"));
+        }
         let myday_record = matches!(operation, "record.get" | "record.list" | "record.put")
             && payload.get("namespace").and_then(Value::as_str) == Some(MYDAY_GOAL_NAMESPACE);
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
@@ -899,7 +905,7 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
-        } else if myday_record {
+        } else if myday_record || ui_language_record {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if scheduler_kind.is_some() {
             scheduler_kind
@@ -993,7 +999,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1025,6 +1031,7 @@ impl SessionTransport for SqlSession {
                 && !desktop_record
                 && !manual_record
                 && !draft_record
+                && !ui_language_record
                 && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))

@@ -696,6 +696,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1384,6 +1386,7 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-utils",
  "tofu-db",
+ "tofu-knowledge-studio",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-project",
@@ -1461,6 +1464,31 @@ dependencies = [
  "tofu-db",
  "tofu-project",
  "tofu-storage-client",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-knowledge-studio"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "fancy-regex",
+ "flate2",
+ "hex",
+ "indexmap",
+ "memchr",
+ "percent-encoding",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "unicode-normalization",
+ "url",
  "uuid",
 ]
 

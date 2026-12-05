@@ -27,6 +27,8 @@ pub enum Status {
 #[serde(deny_unknown_fields)]
 struct RunRecord {
     input: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scenario: Option<[u8; 32]>,
     status: Status,
     // Keep the checkpoint bytes opaque to transports that normalize JSON
     // numbers with a different floating-point parser.
@@ -89,6 +91,7 @@ pub struct ReplaySession<'store, 'market> {
     run_id: Uuid,
     version: u64,
     input: [u8; 32],
+    scenario: Option<[u8; 32]>,
     status: Status,
 }
 
@@ -99,6 +102,26 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
         market: &'market MarketHistory,
         config: ReplayConfig,
     ) -> Result<Self, SessionError> {
+        Self::open_bound(repository, run_id, market, config, None)
+    }
+
+    pub fn open_scenario(
+        repository: &'store TradingRepository,
+        run_id: Uuid,
+        market: &'market MarketHistory,
+        config: ReplayConfig,
+        scenario: [u8; 32],
+    ) -> Result<Self, SessionError> {
+        Self::open_bound(repository, run_id, market, config, Some(scenario))
+    }
+
+    fn open_bound(
+        repository: &'store TradingRepository,
+        run_id: Uuid,
+        market: &'market MarketHistory,
+        config: ReplayConfig,
+        scenario: Option<[u8; 32]>,
+    ) -> Result<Self, SessionError> {
         let replay = Replay::new(market, config.clone())?;
         let input = replay.input_identity()?;
         let key = [json!(run_id.to_string())];
@@ -107,6 +130,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             None => {
                 let record = RunRecord {
                     input,
+                    scenario,
                     status: Status::Running,
                     checkpoint: None,
                 };
@@ -118,7 +142,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             }
         };
         let record = read_record(&row)?;
-        if record.input != input {
+        if record.input != input || record.scenario != scenario {
             return Err(SessionError::ChangedInputs);
         }
         let replay = match record.checkpoint {
@@ -134,6 +158,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             run_id,
             version: row.version,
             input,
+            scenario,
             status: record.status,
         })
     }
@@ -149,7 +174,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
     }
 
     pub fn read_step(&self, date: NaiveDate) -> Result<Option<StepReceipt>, SessionError> {
-        read_step(self.repository, self.run_id, date)
+        read_replay_day(self.repository, self.run_id, date)
     }
 
     pub fn settle_day(
@@ -196,6 +221,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             self.run_id,
             &RunRecord {
                 input: self.input,
+                scenario: self.scenario,
                 status,
                 checkpoint: Some(
                     serde_json::to_string(&staged.checkpoint()?)
@@ -226,7 +252,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
                 let stored = self
                     .repository
                     .get(RUN_TABLE, &[json!(self.run_id.to_string())])?;
-                let accepted = read_step(self.repository, self.run_id, date)?;
+                let accepted = read_replay_day(self.repository, self.run_id, date)?;
                 match (stored, accepted) {
                     (Some(row), Some(accepted)) if row.data == header && accepted == receipt => {
                         version = row.version;
@@ -268,7 +294,10 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             .get(RUN_TABLE, &[json!(self.run_id.to_string())])?
             .ok_or(SessionError::InvalidRecord)?;
         let record = read_record(&row)?;
-        if row.version < self.version || record.input != self.input {
+        if row.version < self.version
+            || record.input != self.input
+            || record.scenario != self.scenario
+        {
             return Err(SessionError::InvalidRecord);
         }
         let checkpoint = record.checkpoint.ok_or(SessionError::InvalidRecord)?;
@@ -294,7 +323,18 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
     }
 }
 
-fn read_step(
+pub fn read_replay_status(
+    repository: &TradingRepository,
+    run_id: Uuid,
+) -> Result<Option<Status>, SessionError> {
+    repository
+        .get(RUN_TABLE, &[json!(run_id.to_string())])?
+        .as_ref()
+        .map(|row| read_record(row).map(|record| record.status))
+        .transpose()
+}
+
+pub fn read_replay_day(
     repository: &TradingRepository,
     run_id: Uuid,
     date: NaiveDate,

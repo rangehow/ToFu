@@ -12,6 +12,9 @@ pub enum TurnAttachmentKind {
 }
 
 impl TurnAttachmentKind {
+    pub const EDITABLE_MEDIA: [(&'static str, Self); 2] =
+        [("images", Self::Image), ("videos", Self::Video)];
+
     pub fn requires_retention(self, input: &Value) -> bool {
         match self {
             Self::Document => true,

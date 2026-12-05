@@ -466,19 +466,24 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
     use tofu_contracts::document_attachments::submitted_document_ids;
     use tofu_contracts::image_attachments::submitted_image_ids;
+    use tofu_contracts::video_attachments::submitted_video_ids;
 
     let attachments = submitted_document_ids(update.get("attachments").unwrap_or(&Value::Null));
     let images = submitted_image_ids(update.get("images").unwrap_or(&Value::Null));
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images"))
+    let videos = submitted_video_ids(update.get("videos").unwrap_or(&Value::Null));
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images" | "videos"))
         && attachments.is_ok()
         && update.get("images").is_none_or(Value::is_array)
         && images.is_ok()
+        && update.get("videos").is_none_or(Value::is_array)
+        && videos.is_ok()
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
         && update.get("convRefs").is_none_or(valid_conversation_references)
         && update.get("content").and_then(Value::as_str).is_some_and(|text| {
             !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
                 || attachments.is_ok_and(|ids| !ids.is_empty())
                 || images.is_ok_and(|ids| !ids.is_empty())
+                || videos.is_ok_and(|ids| !ids.is_empty())
         })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
@@ -14355,15 +14360,16 @@ pub(crate) fn attempt_create(
             }
             if request.attended_dispatch.is_some() {
                 let mut next = apply_attended_input_edit(&parent, input_update)?;
-                if let Some(images) = input_update.get("images") {
+                for (field, kind) in tofu_contracts::turn_attachments::TurnAttachmentKind::EDITABLE_MEDIA {
+                    let Some(media) = input_update.get(field) else { continue };
                     let retained = crate::knowledge::retain_turn_attachments(
                         database,
                         transaction,
-                        tofu_contracts::turn_attachments::TurnAttachmentKind::Image,
-                        images,
+                        kind,
+                        media,
                         request.committed_at_ms,
                     )?;
-                    next.insert("images".into(), Value::Array(retained));
+                    next.insert(field.into(), Value::Array(retained));
                 }
                 next
             } else {

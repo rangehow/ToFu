@@ -2103,7 +2103,10 @@ impl LifecycleManager {
             server.verify().map(|()| server.binary.clone())
         } else {
             server_binary::discover(&self.project, &self.source_root, &env).ok_or_else(|| {
-                format!("Rust serving binary 'tofu-server' not found; build it with: {}", server_binary::BUILD_HINT)
+                format!(
+                    "Rust serving binary 'tofu-server' not found; build it with: {}",
+                    server_binary::BUILD_HINT
+                )
             })
         };
         let server_bin = match selected {
@@ -2740,7 +2743,10 @@ impl LifecycleManager {
         requested_at: Option<f64>,
         engine_override: Option<&Value>,
     ) -> Object {
-        let _preparation = self.restart_preparation.lock().unwrap_or_else(|error| error.into_inner());
+        let _preparation = self
+            .restart_preparation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let started = Instant::now();
         let (launch_env, preparation_args, configuration) = {
             let mut s = self.lock();
@@ -2865,10 +2871,19 @@ impl LifecycleManager {
         }
         let mut preparation_environment = composition.environment.clone();
         let operation = format!("manager {source} before shutdown");
-        let server = match server_binary::prepare_restart(&self.project, &self.source_root, &preparation_environment) {
+        let server = match server_binary::prepare_restart(
+            &self.project,
+            &self.source_root,
+            &preparation_environment,
+        ) {
             Ok(server) => server,
             Err(error) => {
-                return self.refuse_restart(&mut self.lock(), "server preparation", &error, Object::new());
+                return self.refuse_restart(
+                    &mut self.lock(),
+                    "server preparation",
+                    &error,
+                    Object::new(),
+                );
             }
         };
         let mut retention_reason = String::new();
@@ -4130,7 +4145,8 @@ impl LifecycleManager {
                             sha256: runtime.str_of("binarySha256").to_owned(),
                             source_revision: Some(revision.to_owned()),
                         };
-                        if let Err(error) = server_binary::retain_ready(&self.project, pid, &server) {
+                        if let Err(error) = server_binary::retain_ready(&self.project, pid, &server)
+                        {
                             mlog!(Warning, "Could not retain ready Rust executable: {error}");
                         }
                     }

@@ -3,19 +3,21 @@
 
 use super::TreeVersion;
 use crate::path::normalize_relative;
-use crate::workspace_directory::{ignored_directory, DirectoryEntry, DirectoryListing, DirectoryOptions, DirectoryRead};
+use crate::workspace_directory::{
+    ignored_directory, DirectoryEntry, DirectoryListing, DirectoryOptions, DirectoryRead,
+};
 use crate::workspace_file::{validate_limit, FilePrefix, FileRead, HARD_READ_MAX_BYTES};
 
-mod stream;
 mod mutation;
 mod scoped;
+mod stream;
 pub use mutation::{mutate_file, upload_file, FileDurabilityError};
-pub use scoped::{FileAccess, ScopedFilesystem};
 use rustix::fs::{
     fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, AtFlags, Dir,
     FileType, Mode, OFlags,
 };
 use rustix::io::Errno;
+pub use scoped::{FileAccess, ScopedFilesystem};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -220,8 +222,15 @@ pub fn list_directory(root: &Path, request: &DirectoryRead) -> io::Result<FilePr
     let relative = normalize_relative(&request.relative).map_err(io::Error::other)?;
     let directory = open_relative_directory(root, &relative)?;
     let listing = DirectoryListing::default();
-    let encoded_bytes = serde_json::to_vec(&listing).map_err(io::Error::other)?.len();
-    let mut walk = DirectoryWalk { options: request.options, relative, listing, encoded_bytes };
+    let encoded_bytes = serde_json::to_vec(&listing)
+        .map_err(io::Error::other)?
+        .len();
+    let mut walk = DirectoryWalk {
+        options: request.options,
+        relative,
+        listing,
+        encoded_bytes,
+    };
     walk.listing.truncated = walk.visit(&directory, "")?;
     walk.listing.into_prefix()
 }
@@ -237,9 +246,19 @@ impl DirectoryWalk {
     /// Returns true only after encountering an eligible entry beyond a bound.
     fn visit(&mut self, directory: &OwnedFd, parent: &str) -> io::Result<bool> {
         for name in names(directory)? {
-            let Ok(component) = name.to_str() else { continue };
-            let path = if parent.is_empty() { component.to_owned() } else { format!("{parent}/{component}") };
-            let full_path = if self.relative.is_empty() { path.clone() } else { format!("{}/{path}", self.relative) };
+            let Ok(component) = name.to_str() else {
+                continue;
+            };
+            let path = if parent.is_empty() {
+                component.to_owned()
+            } else {
+                format!("{parent}/{component}")
+            };
+            let full_path = if self.relative.is_empty() {
+                path.clone()
+            } else {
+                format!("{}/{path}", self.relative)
+            };
             if normalize_relative(&full_path).as_ref() != Ok(&full_path) {
                 continue;
             }
@@ -250,7 +269,11 @@ impl DirectoryWalk {
             };
             let size = match FileType::from_raw_mode(stat.st_mode) {
                 FileType::RegularFile => Some(stat.st_size.try_into().unwrap_or(0)),
-                FileType::Directory if self.options.include_ignored || !ignored_directory(component) => None,
+                FileType::Directory
+                    if self.options.include_ignored || !ignored_directory(component) =>
+                {
+                    None
+                }
                 _ => continue,
             };
             if self.listing.entries.len() == self.options.max_entries {
@@ -521,11 +544,22 @@ mod tests {
         fs::write(root.join("docs/target/build"), b"ignored").unwrap();
         fs::write(root.join("outside"), b"outside").unwrap();
         symlink("..", root.join("docs/outside-link")).unwrap();
-        fs::write(root.join("docs/slash\\looks-like-nesting"), b"not a logical path").unwrap();
+        fs::write(
+            root.join("docs/slash\\looks-like-nesting"),
+            b"not a logical path",
+        )
+        .unwrap();
 
-        let mut options = DirectoryOptions { recursive: true, include_ignored: false, max_entries: 2 };
+        let mut options = DirectoryOptions {
+            recursive: true,
+            include_ignored: false,
+            max_entries: 2,
+        };
         let list = |options| {
-            let request = DirectoryRead { relative: "docs".into(), options };
+            let request = DirectoryRead {
+                relative: "docs".into(),
+                options,
+            };
             DirectoryListing::decode(list_directory(&root, &request).unwrap(), options).unwrap()
         };
         let default = list(options);
@@ -544,7 +578,10 @@ mod tests {
         let complete = list(options);
         assert!(!complete.truncated);
         assert_eq!(complete.entries[2].path, "target/build");
-        let outside = DirectoryRead { relative: "docs/outside-link".into(), options };
+        let outside = DirectoryRead {
+            relative: "docs/outside-link".into(),
+            options,
+        };
         assert!(list_directory(&root, &outside).is_err());
     }
 
@@ -563,14 +600,24 @@ mod tests {
             FileType::Fifo,
             Mode::RUSR,
             0,
-        ).unwrap();
+        )
+        .unwrap();
         let read = |relative: &str| {
-            read_file_prefix(&root, &FileRead { relative: relative.into(), max_bytes: 4 })
+            read_file_prefix(
+                &root,
+                &FileRead {
+                    relative: relative.into(),
+                    max_bytes: 4,
+                },
+            )
         };
         let prefix = read("docs/text").unwrap();
         assert_eq!(prefix.total_bytes, 9);
         assert_eq!(prefix.bytes, b"read");
-        assert_eq!(FilePrefix::read(prefix.into_reader(), 4).unwrap().bytes, b"read");
+        assert_eq!(
+            FilePrefix::read(prefix.into_reader(), 4).unwrap().bytes,
+            b"read"
+        );
         for invalid in ["shortcut/text", "link", "docs", "fifo", "../outside"] {
             assert!(read(invalid).is_err(), "{invalid}");
         }

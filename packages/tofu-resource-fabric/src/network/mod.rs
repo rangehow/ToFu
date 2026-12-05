@@ -5,9 +5,9 @@ pub mod catalog;
 pub mod http_service;
 pub mod placement;
 pub mod public_page;
+pub mod reachability;
 #[cfg(target_os = "linux")]
 pub mod relay_socket;
-pub mod reachability;
 pub mod service_exports;
 pub mod tcp_service;
 pub mod topology;

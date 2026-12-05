@@ -195,7 +195,11 @@ fn default_filesystem(node: &NodeId, path: &str) -> String {
     format!("{node}:{path}")
 }
 
-pub(crate) fn resource_id_for(node: &NodeId, name: &str, explicit: Option<&ResourceId>) -> Result<ResourceId> {
+pub(crate) fn resource_id_for(
+    node: &NodeId,
+    name: &str,
+    explicit: Option<&ResourceId>,
+) -> Result<ResourceId> {
     match explicit {
         Some(id) => Ok(id.clone()),
         None => ResourceId::parse(format!("{node}.{name}")),

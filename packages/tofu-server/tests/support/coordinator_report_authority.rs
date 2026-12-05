@@ -421,6 +421,19 @@ fn verify(
     let restored = write_head(4, &second_head["value"], "report-restore-attention");
     let second_head = head();
     assert_eq!(second_head["version"], restored["version"]);
+    let mut forged_file = attached_report.clone();
+    forged_file["files"][1]["info"]["sha256"] = json!("0".repeat(64));
+    assert!(client
+        .command(
+            PUBLISH_OPERATION,
+            forged_file.as_object(),
+            Some("attached-report-forged-digest"),
+            None,
+        )
+        .is_err());
+    assert_eq!(head(), second_head);
+    assert_eq!(turn(&third), Value::Null);
+    assert_eq!(read_report_artifacts(client), json!([]));
     let attached_receipt = client
         .command(
             PUBLISH_OPERATION,

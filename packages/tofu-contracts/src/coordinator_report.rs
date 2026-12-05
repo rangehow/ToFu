@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 pub const PUBLISH_OPERATION: &str = "project.coordinator.report.publish";
 pub const ATTEMPT_SCOPE: &str = "_coordinatorReportScope";
 pub const PUBLICATION_CAPABILITY: &str = "ownerScopedCoordinatorReportPublication";
+pub const FILES_CAPABILITY: &str = "ownerScopedCoordinatorReportFiles";
 
 /// A report cannot replace another binding at the same revision or a newer
 /// binding's head. An older binding's unread state does not cross replacement.

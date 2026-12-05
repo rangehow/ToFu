@@ -16,38 +16,49 @@ const STALE_TASK: &str = "c1111111111111111111111111111111";
 
 #[test]
 fn sqlite_coordinator_tool_publishes_a_visible_report() {
-    verify(true, true, false);
+    verify(true, true, false, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_tool_publishes_a_visible_report() {
-    verify(false, true, false);
+    verify(false, true, false, false);
 }
 
 #[test]
 fn sqlite_coordinator_turn_reaches_the_model() {
-    verify(true, false, false);
+    verify(true, false, false, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_turn_reaches_the_model() {
-    verify(false, false, false);
+    verify(false, false, false, false);
 }
 
 #[test]
 fn sqlite_coordinator_report_links_task_titles_through_the_receipt() {
-    verify(true, true, true);
+    verify(true, true, true, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_links_task_titles_through_the_receipt() {
-    verify(false, true, true);
+    verify(false, true, true, false);
 }
 
-fn verify(sqlite: bool, publish: bool, task_links: bool) {
+#[test]
+fn sqlite_coordinator_report_publishes_owned_workspace_files() {
+    verify(true, true, false, true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_report_publishes_owned_workspace_files() {
+    verify(false, true, false, true);
+}
+
+fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -181,6 +192,13 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
             "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
     ), 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    if report_files {
+        let saved = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
+        let workspace = std::path::Path::new(saved["config"]["projectPath"].as_str().unwrap());
+        std::fs::create_dir_all(workspace).unwrap();
+        std::fs::write(workspace.join("findings.md"), "# Validated project findings\n").unwrap();
+        std::fs::write(workspace.join("decision.pdf"), b"%PDF-1.4\n").unwrap();
+    }
     drop(initial);
 
     let state = root.join("data/execution-service.json");
@@ -239,6 +257,12 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
             return;
         }
         let mut arguments = json!({"title":TITLE,"message":MESSAGE,"kind":"progress"});
+        if report_files {
+            let schema = request["tools"].as_array().unwrap().iter()
+                .find(|tool| tool["function"]["name"] == "report_to_user").unwrap();
+            assert_eq!(schema["function"]["parameters"]["properties"]["files"]["type"], "array");
+            arguments["files"] = json!(["findings.md", "decision.pdf"]);
+        }
         if task_links {
             arguments["kind"] = json!("delivery");
             arguments["tasks"] = json!([
@@ -265,7 +289,7 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
             "stop",
         );
         offer.send(receipt).unwrap();
-        if task_links {
+        if task_links || report_files {
             return;
         }
         let (mut wire, fresh) = receive();
@@ -409,6 +433,30 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
         let prefix = format!("1:{}:", tofu_project::dispatch_repo_ext::seg_key(&parts));
         let query = json!({"namespace":"project.coordinator.report_links.v1","prefix":prefix,"user_id":1});
         assert_eq!(client.query("record.list", query.as_object(), None, None).unwrap(), json!([]));
+        responder.join().unwrap();
+        return;
+    }
+    if report_files {
+        let files = receipt["files"].as_array().unwrap_or_else(|| panic!("{receipt}"));
+        assert_eq!(files.len(), 2, "{receipt}");
+        for (file, filename, kind) in [
+            (&files[0], "findings.md", "document"),
+            (&files[1], "decision.pdf", "file"),
+        ] {
+            assert_eq!(file["filename"], filename, "{receipt}");
+            assert_eq!(file["kind"], kind, "{receipt}");
+            let query = json!({"user_id":1,"artifact_id":file["artifactId"],"include_content":true});
+            let artifact = client.query("artifact.get", query.as_object(), None, None).unwrap();
+            assert_eq!(artifact["meta"]["responseFile"]["filename"], filename, "{artifact}");
+        }
+        let turn_id = receipt["turnId"].as_str().unwrap();
+        let deliverables = json_response(&get(cold_api.address, &format!(
+            "/api/v4/project/coordination/deliverables?path={encoded}&conversationId={CONVERSATION}"
+        )), 200);
+        let report = deliverables["data"]["items"].as_array().unwrap().iter()
+            .find(|item| item["id"] == format!("report:{turn_id}"))
+            .unwrap_or_else(|| panic!("Missing report in deliverables: {deliverables}"));
+        assert_eq!(report["files"], receipt["files"], "{deliverables}");
         responder.join().unwrap();
         return;
     }

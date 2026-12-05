@@ -17,12 +17,14 @@ use super::storage_tools::{storage_err_run, StorageToolContext};
 
 pub(in crate::engine) const NAME: &str = "report_to_user";
 
-pub(in crate::engine) fn specification() -> &'static Value {
-    static SPEC: OnceLock<Value> = OnceLock::new();
-    SPEC.get_or_init(|| {
+pub(in crate::engine) fn specification(accepts_files: bool) -> &'static Value {
+    static TEXT: OnceLock<Value> = OnceLock::new();
+    static WITH_FILES: OnceLock<Value> = OnceLock::new();
+    let specification = if accepts_files { &WITH_FILES } else { &TEXT };
+    specification.get_or_init(|| {
         let contract = coordinator_report_tasks::project_contract();
         let report = &contract["$defs"]["reportRequest"]["properties"];
-        json!({
+        let mut specification = json!({
             "type": "function",
             "function": {
                 "name": NAME,
@@ -34,17 +36,22 @@ pub(in crate::engine) fn specification() -> &'static Value {
                         "title": report["title"],
                         "message": report["message"],
                         "tasks": contract["$defs"]["reportTaskTitles"],
-                        "files": contract["$defs"]["reportFilePaths"],
                     },
                     "required": ["title", "message"],
                     "additionalProperties": false,
                 },
             },
-        })
+        });
+        if accepts_files {
+            specification["function"]["parameters"]["properties"]["files"] =
+                contract["$defs"]["reportFilePaths"].clone();
+        }
+        specification
     })
 }
 
 pub(in crate::engine) struct Binding {
+    pub accepts_files: bool,
     pub scope: ReportScope,
     pub turn_id: String,
     pub attempt_id: String,
@@ -105,6 +112,11 @@ pub(super) fn execute(
         };
     }
     if !args.files.is_empty() {
+        if !binding.accepts_files {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Report files require a verified workspace and a storage authority that supports them".into(),
+            };
+        }
         let Some(root) = publication_root else {
             return ToolRun::RefusedBeforeEntry {
                 reason: "No verified conversation workspace for report files".into(),

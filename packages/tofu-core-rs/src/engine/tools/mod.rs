@@ -356,7 +356,7 @@ impl ProductionToolPort {
     pub(super) fn with_coordinator_report(mut self, binding: coordinator_report::Binding) -> Self {
         self.tool_schemas.insert(
             coordinator_report::NAME.into(),
-            coordinator_report::specification()["function"]["parameters"].clone(),
+            coordinator_report::specification(binding.accepts_files)["function"]["parameters"].clone(),
         );
         self.coordinator_report = Some(binding);
         self

@@ -245,6 +245,17 @@ late results of the next search. The shared network route owner retains its
 existing single-flight probes; the engine breaker itself does not serialize
 concurrent queries or share one query's result with another.
 
+The native Rust wave now ports the core policy (2026-12-06): a process-global
+per-engine last-failure map keeps an engine in a 120 s probe window; the wave
+stops waiting once at least one engine has returned a nonempty result and every
+remaining engine is a probe. Unfinished probes are reported as
+`engine_unavailable[name] = 'recovery_pending'`. It does not reproduce the
+legacy engine breaker's queued-probe `recovery_cancelled` label or its
+background settlement of a dropped probe. The first search after a host start
+still waits for the full wave; later searches on the same long-lived host stop
+waiting for recently failed engines. The probe test is
+`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`.
+
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it
 while the relevant pages were still downloading, ending the search with nothing

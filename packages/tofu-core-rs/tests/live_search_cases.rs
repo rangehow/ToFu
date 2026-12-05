@@ -84,17 +84,19 @@ fn live_search_depth_cases() {
     fs::create_dir_all(&root).unwrap();
 
     let filter = std::env::var("TOFU_LIVE_CASE").ok();
+    let config_dir = root.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("server_config.json"), "{}\n").unwrap();
+    // One long-lived host shares engine health across cases, matching the
+    // resident execution host rather than paying first-call latency every time.
+    let client = McpHostClient::with_native_network(binary.clone(), 7, config_dir);
     let mut summary = String::new();
     for case in cases()
         .into_iter()
         .filter(|case| filter.as_deref().is_none_or(|id| id == case.id))
     {
         let case_root = root.join(case.id);
-        let config_dir = case_root.join("config");
         let archive_root = case_root.join("archive");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::write(config_dir.join("server_config.json"), "{}\n").unwrap();
-        let client = McpHostClient::with_native_network(binary.clone(), 7, config_dir);
         let config = WebToolConfig {
             search_enabled: true,
             home_resources: Some(HomeResourceEndpoint {
@@ -158,8 +160,8 @@ fn live_search_depth_cases() {
         );
         eprint!("{line}");
         summary.push_str(&line);
-        client.close();
     }
+    client.close();
     fs::write(root.join("summary.txt"), summary).unwrap();
     eprintln!("receipts: {}", root.display());
 }

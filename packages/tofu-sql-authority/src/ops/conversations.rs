@@ -1435,12 +1435,10 @@ fn conversation_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = conversation_identity(payload)?;
     session.lock_key("conversation", &format!("{user_id}:{conv_id}"));
-    if session
-        .fetch_one("SELECT 1 AS present FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
-        .is_some()
-    {
-        return Ok(json!({"restored": false, "conflict": true, "missing": false}));
-    }
+    let active_owner = session
+        .fetch_one("SELECT user_id FROM storage_conversations WHERE id=?", &params![conv_id.as_str()])?
+        .map(|row| row.int("user_id"))
+        .transpose()?;
     let identity = params![conv_id.as_str(), user_id];
     let Some(header) = session.fetch_one(
         "SELECT * FROM storage_conversation_trash \
@@ -1448,8 +1446,12 @@ fn conversation_restore(session: &Session<'_>, payload: &Payload) -> OpResult<Va
         &identity,
     )?
     else {
-        return Ok(json!({"restored": false, "conflict": false, "missing": true}));
+        let conflict = active_owner == Some(user_id);
+        return Ok(json!({"restored": false, "conflict": conflict, "missing": !conflict}));
     };
+    if active_owner.is_some() {
+        return Ok(json!({"restored": false, "conflict": true, "missing": false}));
+    }
     let restored_revision = int_or_zero(header.get("rev"))? + 1;
     let settings = clone::settings_without_live_runtime(header.get("settings_json"))?;
     session.execute(

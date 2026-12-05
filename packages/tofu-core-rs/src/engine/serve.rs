@@ -60,6 +60,7 @@ use super::resident::{
     ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, PendingHumanGateRegistry,
     ResidentControlHandler, RetainedSourceFingerprint, FORMAT as CONTROL_FORMAT,
 };
+use super::scratch::{ScratchBinding, ScratchRoot};
 use super::session::{
     run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
 };
@@ -1425,6 +1426,7 @@ struct ServeContext {
     domain_cli: Arc<DomainCliPool>,
     pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
+    scratch: Option<ScratchBinding>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -2898,6 +2900,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if let Some(scratch) = ctx.scratch.clone() {
+        tools = tools.with_scratch(scratch);
+    }
     if device_wait_allowed {
         tools = tools.with_device_wait(super::tools::device_wait::Binding {
             allow_selector: ctx.device_wait_selector_available,
@@ -3768,6 +3773,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         domain_cli: Arc::clone(&domain_cli),
         pyhost: pyhost.clone(),
         browser,
+        scratch: match ScratchRoot::open(&config.data_root) {
+            Ok(root) => Some(ScratchBinding::Ready(Arc::new(root))),
+            Err(error) => {
+                eprintln!(
+                    "tofu-engine serve: managed scratch unavailable at {}: {error}",
+                    config.data_root.join("scratch").display()
+                );
+                Some(ScratchBinding::Unavailable(format!(
+                    "managed scratch unavailable: {error}"
+                )))
+            }
+        },
         shutdown: Arc::clone(&shutdown),
     });
 

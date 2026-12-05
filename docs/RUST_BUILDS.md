@@ -15,6 +15,9 @@ Chromium, then runs the same Vite build and Chromium canary.
 The Python wrappers and parity oracles described below were retired on
 2026-12-04. The current process and storage recovery tests are exposed by
 `make test-chaos`; the HTTP and SSE suites are exposed by `make test-api`.
+The native DAG HTTP fixture starts its loopback provider's request window after
+the server is ready to receive the DAG. It checks two Worker requests, one
+Coordinator request and both durable Worker outcomes.
 
 Owner: the owning crate and its Cargo invocation. The local source-bound
 post-build parity runner is `scripts/local_rust_parity.py` (specification:

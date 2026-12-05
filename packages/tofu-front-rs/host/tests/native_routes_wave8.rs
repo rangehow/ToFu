@@ -29,6 +29,7 @@ struct Wave8MockStore {
     model_routing_doc: Mutex<Option<Value>>,
     artifacts: Mutex<HashMap<(i64, String), Value>>,
     oauth_tokens: Mutex<HashMap<(i64, String), Value>>,
+    paper_library: Mutex<HashMap<(i64, String), Value>>,
 }
 
 impl Wave8MockStore {
@@ -174,6 +175,15 @@ impl ApiStoragePort for Wave8MockStore {
                 }
             }
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
+            "task_results.abort_requested" => {
+                let tid = payload["task_id"].as_str().expect("task ID");
+                let records = self.task_results.lock().unwrap();
+                let requested = records.get(tid).is_some_and(|record| {
+                    record["user_id"] == owner
+                        && record["abort_requested_at"].as_u64().is_some_and(|at| at > 0)
+                });
+                Ok(json!({"requested": requested}))
+            }
             "task_results.replay_get" => {
                 let tid = payload["key"].as_str().unwrap_or("");
                 let guard = self.task_results.lock().unwrap();
@@ -249,6 +259,16 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "optimizer.proposal.list" | "worker_job.active.list" | "daily_report.list" => {
                 Ok(json!([]))
+            }
+            "paper.library.get" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .paper_library
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
             }
             "tenant_user.list" => Ok(json!({ "users": [] })),
             "conversation.list" => Ok(json!({ "conversations": [] })),
@@ -389,6 +409,18 @@ impl ApiStoragePort for Wave8MockStore {
                     .unwrap()
                     .insert((owner, doc_id), doc.clone());
                 Ok(json!({ "inserted": true, "document": doc }))
+            }
+            "paper.library.put" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.paper_library
+                    .lock()
+                    .unwrap()
+                    .insert((owner, id), Value::Object(payload.clone()));
+                Ok(json!({ "saved": true }))
             }
             "oauth_token.put" => {
                 let prov = payload
@@ -1468,7 +1500,8 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             std::time::Duration::from_secs(5),
             http_body_util::BodyExt::collect(response.into_body()),
         ).await.expect("provider stream closes").unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        let stream = String::from_utf8_lossy(&body);
+        assert!(stream.contains("[DONE]"), "{endpoint}: {stream}");
         assert_eq!(store.task_results.lock().unwrap()[&stream_task]["content"], "Hello Wave8!");
         let events = store.task_events.lock().unwrap();
         let sequence: Vec<_> = events[&stream_task].iter().map(|row| {
@@ -2199,3 +2232,6 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
     );
     assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
 }
+
+#[path = "native_routes_wave8/paper_stop.rs"]
+mod paper_stop;

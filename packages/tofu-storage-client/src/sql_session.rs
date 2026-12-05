@@ -271,11 +271,15 @@ fn paper_library_read(operation: &str) -> bool {
 }
 
 fn paper_cache_read(operation: &str) -> bool {
-    matches!(operation, "paper.report.reopen" | "paper.library.identity")
+    matches!(operation, "paper.report.reopen" | "paper.library.identity" | "paper.podcast.get")
 }
 
 fn paper_library_write(operation: &str) -> bool {
     matches!(operation, "paper.library.put" | "paper.library.delete")
+}
+
+fn conversation_lifecycle_write(operation: &str) -> bool {
+    matches!(operation, "conversation.delete" | "conversation.restore" | "conversation.clone")
 }
 
 fn supported_kind(
@@ -316,6 +320,7 @@ fn supported_kind(
         "system.metrics" => Some("metrics"),
         operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
         operation if paper_library_write(operation) => Some("command"),
+        operation if conversation_lifecycle_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
@@ -1306,6 +1311,9 @@ impl SessionTransport for SqlSession {
             || (manual_record && record_digest.is_none())
             || ((paper_library_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
+            || (conversation_lifecycle_write(operation)
+                && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                    || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
             || ((paper_library_read(operation) || paper_library_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"

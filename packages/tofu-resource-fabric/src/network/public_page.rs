@@ -16,6 +16,9 @@ use url::{Host, Url};
 pub const FEATURE: &str = "fabric_public_page";
 pub const SERVICE_SCOPE: &str = "public_web_read";
 pub const SITE_FEATURE: &str = "fabric_public_site";
+pub const STREAM_FEATURE: &str = "fabric_public_stream";
+pub const STREAM_COMMAND: &str = "resource_public_page_stream";
+pub const STREAM_MEDIA_TYPE: &str = "application/vnd.tofu.public-page-stream";
 const SITE_SERVICE_SCOPE: &str = "public_site_read";
 const SITE_TARGET_PREFIX: &str = "public-site:";
 pub const MAX_TARGET_BYTES: usize = 512;
@@ -269,6 +272,41 @@ pub fn place_public_page_for(
 }
 
 pub const PEER_PAGE_PATH: &str = "/api/desktop/public-page";
+
+/// The HTTP metadata preceding the raw body on a paired byte stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicPageHead {
+    pub status: u16,
+    pub content_type: String,
+    pub location: Option<String>,
+    pub content_length: Option<u64>,
+}
+
+impl PublicPageHead {
+    pub fn encode(&self) -> std::io::Result<Vec<u8>> {
+        use std::io;
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        let len = u16::try_from(json.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut frame = Vec::with_capacity(2 + json.len());
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&json);
+        Ok(frame)
+    }
+
+    pub fn read(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+        use std::io;
+        let mut len = [0; 2];
+        reader.read_exact(&mut len)?;
+        let mut bytes = vec![0; u16::from_be_bytes(len).into()];
+        reader.read_exact(&mut bytes)?;
+        let head: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if !(200..600).contains(&head.status) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(head)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

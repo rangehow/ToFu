@@ -578,6 +578,17 @@ fn audit_mock_accepts_an_unversioned_document_write() {
 }
 
 #[tokio::test]
+async fn task_abort_refuses_a_replay_record_without_status() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    let response = routes.handle(
+        &Method::POST, "/api/v4/tasks/missing-status/abort", None, &HeaderMap::new(),
+        bytes::Bytes::new(), Some(&admin), "missing-status",
+    ).await.expect("task abort belongs to native routes");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn audit_endpoint_coverage_inventory() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
@@ -1058,6 +1069,9 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         "tok-limited".to_owned(),
         make_principal(2, "key_limited", &["conversations"], false),
     );
+    let mut owner_principal = make_principal(1, "key_owner", &["admin"], false);
+    owner_principal.tenant_id = None;
+    tokens.insert("tok-owner".to_owned(), owner_principal);
     tokens.insert(
         "tok-bridge".to_owned(),
         make_principal(1, "bridge-1", &["agents:bridge"], false),
@@ -1090,6 +1104,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
 
     let admin_hdr = [
         ("Authorization", "Bearer tok-admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let owner_hdr = [
+        ("Authorization", "Bearer tok-owner"),
         ("Content-Type", "application/json"),
     ];
     let limited_hdr = [
@@ -1165,12 +1183,22 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     // DX channel returns 409 when not enabled in deployment/config; zero upstream hits.
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/channels/dx", &admin_hdr, b"").await;
     assert_eq!(st, 409);
-    // Project integration status requires an active project or `?path=` (400 when none active).
+    // A tenant administrator cannot read personal project integration state.
     let (st, _, _) = send_raw(
         front_addr,
         "GET",
         "/api/v4/project/integration/status",
         &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403);
+    // With the owner scope and no active project or `?path=`, the request is invalid.
+    let (st, _, _) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/project/integration/status",
+        &owner_hdr,
         b"",
     )
     .await;

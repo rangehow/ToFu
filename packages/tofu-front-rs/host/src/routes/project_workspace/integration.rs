@@ -10,6 +10,7 @@ use tofu_project::git_lanes_engine::{
 use tofu_project::workspace_meta::da_project_acceptance;
 
 pub(super) mod writer;
+pub(super) mod repository;
 
 fn integration_owner(
     principal: Option<&AuthContext>,

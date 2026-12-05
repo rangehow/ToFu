@@ -10,10 +10,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod checkpoint;
 mod candidate;
+mod checkpoint;
+mod create;
 pub use candidate::{CandidatePreparation, CandidateTransaction};
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
+pub use create::create_integration_writer;
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();
@@ -40,6 +42,15 @@ fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
 
 pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
     project_identity(path).map(|(root, _)| root)
+}
+
+/// Let Git retire stale administrative entries without touching any checkout.
+pub fn prune_integration_worktrees(path: &Path) -> ProjectResult<()> {
+    let root = integration_project_root(path)?;
+    lanes_git(
+        &root, &["worktree", "prune", "--expire=now"], &HashMap::new(), &[], "", None, true,
+    )?;
+    Ok(())
 }
 
 pub struct IntegrationWriter {

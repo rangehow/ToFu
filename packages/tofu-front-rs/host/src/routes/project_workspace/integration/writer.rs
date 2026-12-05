@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tofu_contracts::integration_execution::{IntegrationExecution, SubmissionCheckpoint};
 use tofu_project::git_lanes_engine::{
-    integration_project_root, integration_writer, prepare_integration_checkpoint, CheckpointPin,
+    create_integration_writer, integration_project_root, integration_writer,
+    prepare_integration_checkpoint, CheckpointPin,
 };
 
 pub(in crate::routes::project_workspace) async fn mutate(
@@ -22,6 +23,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         Err(response) => return *response,
     };
     let register = path == "/api/v4/project/integration/register";
+    let create = path == "/api/v4/project/integration/create";
     let checkpoint = path == "/api/v4/project/integration/checkpoint";
     let queue = match path {
         "/api/v4/project/integration/submit" => Some("integration.workspace.submit"),
@@ -30,6 +32,8 @@ pub(in crate::routes::project_workspace) async fn mutate(
     };
     let fields: &[&str] = if register {
         &["path", "title", "workId", "workspacePath"]
+    } else if create {
+        &["path", "title", "workId"]
     } else {
         &["path", "workId"]
     };
@@ -82,7 +86,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         return v4_internal_error(method, "internal_error", path, request_id);
     };
     let command = Some(format!("integration-writer:{receipt}"));
-    if !register {
+    if !register && !create {
         if existing.is_null() {
             return v4_not_found(
                 method,
@@ -219,13 +223,6 @@ pub(in crate::routes::project_workspace) async fn mutate(
             request_id,
         );
     }
-    let Some(workspace) = parsed
-        .get("workspacePath")
-        .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty() && !path.contains('\0'))
-    else {
-        return v4_bad_request(method, "workspacePath is required", path, request_id);
-    };
     let title = parsed
         .get("title")
         .and_then(Value::as_str)
@@ -235,20 +232,57 @@ pub(in crate::routes::project_workspace) async fn mutate(
         return v4_bad_request(method, "Workspace title is too long", path, request_id);
     }
     let root = context.clone();
-    let checkout = expand_user_abs(workspace);
-    let writer =
+    let (workspace, head, pending) = if create {
+        if !existing.is_null() {
+            let same = (existing["managed"] == true || existing["managed"] == 1)
+                && existing["title"] == title
+                && !matches!(
+                    existing["state"].as_str(),
+                    Some("discarded" | "merged") | None
+                );
+            return if same {
+                v4_json_response(method, StatusCode::OK, &registration(&existing), request_id)
+            } else {
+                existing_workspace_conflict(method, path, request_id)
+            };
+        }
+        let managed_root = routes.data_dir().join("integration/worktrees");
+        let safe_work = tofu_core_lib::git_benchmark::ic_safe_task(work);
+        let made = tokio::task::spawn_blocking(move || {
+            create_integration_writer(&root, &managed_root, owner, &safe_work)
+        })
+        .await;
+        match made {
+            Ok(Ok(writer)) => (writer.checkout.clone(), writer.base.clone(), Some(writer)),
+            Ok(Err(tofu_project::error::ProjectError::WorkspaceBusy(detail))) => {
+                return crate::routes::v4_conflict(method, &detail, path, request_id);
+            }
+            Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
+            Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
+        }
+    } else {
+        let Some(workspace) = parsed
+            .get("workspacePath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty() && !path.contains('\0'))
+        else {
+            return v4_bad_request(method, "workspacePath is required", path, request_id);
+        };
+        let checkout = expand_user_abs(workspace);
         match tokio::task::spawn_blocking(move || integration_writer(&root, Path::new(&checkout)))
             .await
         {
-            Ok(Ok(writer)) => writer,
+            Ok(Ok(writer)) => (writer.checkout, writer.head, None),
             Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
             Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
-        };
+        }
+    };
     let same = |row: &Value| {
         row["user_id"] == owner
-            && row["project_root"] == json!(writer.project)
+            && row["project_root"] == json!(context)
             && row["task_id"] == work
-            && row["workspace_path"] == json!(writer.checkout)
+            && row["workspace_path"] == json!(workspace)
+            && (row["managed"] == true || row["managed"] == 1) == create
             && row["title"] == title
             && !matches!(row["state"].as_str(), Some("discarded" | "merged") | None)
     };
@@ -256,36 +290,53 @@ pub(in crate::routes::project_workspace) async fn mutate(
         return v4_json_response(method, StatusCode::OK, &registration(&existing), request_id);
     }
     if !existing.is_null() {
-        return v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "integration_workspace_conflict",
-            "The work ID already has a different or retired registration",
-            path,
-            request_id,
-        );
+        return existing_workspace_conflict(method, path, request_id);
     }
     let mut payload = identity();
-    payload.extend(json!({
-        "title":title,"workspace_path":writer.checkout,"base_sha":writer.head,"origin_json":"{}",
-        "managed":false,"require_absent":true,"now":now_seconds(),
-    }).as_object().expect("registration fields").clone());
+    payload.extend(
+        json!({
+            "title":title,"workspace_path":workspace,"base_sha":head,"origin_json":"{}",
+            "managed":create,"require_absent":true,"now":now_seconds(),
+        })
+        .as_object()
+        .expect("registration fields")
+        .clone(),
+    );
     let result = routes
         .command("integration.workspace.register", payload, command)
         .await;
-    if let Err(error) = result {
-        if error.code != "database_conflict" && !error.retryable {
-            return v4_storage_problem(method, &error, path, request_id, false);
+    let row = match result {
+        Ok(receipt) if receipt["ok"] == true => {
+            json!({"task_id":work,"workspace_path":workspace,"base_sha":head,
+                "state":"running","managed":create,"origin":{}})
         }
-        match routes.query("integration.workspace.get", identity()).await {
-            Ok(row) if same(&row) => {
-                return v4_json_response(method, StatusCode::OK, &registration(&row), request_id)
+        Ok(_) => {
+            return v4_internal_error(
+                method,
+                "integration_registration_receipt_invalid",
+                path,
+                request_id,
+            )
+        }
+        Err(error) if error.code == "database_conflict" || error.retryable => {
+            match routes.query("integration.workspace.get", identity()).await {
+                Ok(row) if same(&row) => row,
+                _ => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            _ => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    if let Some(pending) = pending {
+        let result = tokio::task::spawn_blocking(move || pending.confirm()).await;
+        if !result.is_ok_and(|result| result.is_ok()) {
+            return v4_internal_error(
+                method,
+                "integration_creation_intent_retained",
+                path,
+                request_id,
+            );
         }
     }
-    let row = json!({"task_id":work,"workspace_path":writer.checkout,"base_sha":writer.head,
-        "state":"running","managed":false,"origin":{}});
     v4_json_response(method, StatusCode::OK, &registration(&row), request_id)
 }
 
@@ -300,6 +351,17 @@ fn queued_reply(
         StatusCode::OK,
         &json!({"ok":true,"workId":execution.work_id,"state":row["state"],"jobId":execution.job_id,
             "baseSha":execution.base_sha,"checkpointSha":execution.checkpoint_sha}),
+        request_id,
+    )
+}
+
+fn existing_workspace_conflict(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "integration_workspace_conflict",
+        "The work ID already has a different or retired registration",
+        path,
         request_id,
     )
 }

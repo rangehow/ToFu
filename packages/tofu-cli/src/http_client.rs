@@ -112,6 +112,22 @@ pub fn request_json(
     body: Option<&Value>,
     timeout_secs: f64,
 ) -> Result<HttpResponse, HttpError> {
+    request_json_with_headers(host, port, method, path, body, &[], timeout_secs)
+}
+
+/// As [`request_json`], with extra request headers (for example a bearer
+/// token). `Host`, `Accept`, `Content-Type`, `Content-Length` and `Connection`
+/// stay owned by this client and are never overridden.
+#[allow(clippy::too_many_arguments)]
+pub fn request_json_with_headers(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, String)],
+    timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
     let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
     let mut stream = connect_host(host, port, duration)?;
     let _ = stream.set_nodelay(true);
@@ -137,6 +153,17 @@ pub fn request_json(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             bytes.len()
         ));
+    }
+    for (name, value) in headers {
+        let reserved = name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("accept")
+            || name.eq_ignore_ascii_case("content-type")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection");
+        if reserved || value.contains(['\r', '\n']) {
+            continue;
+        }
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str("\r\n");
 

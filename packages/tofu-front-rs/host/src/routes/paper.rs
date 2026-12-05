@@ -32,11 +32,6 @@
 //! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (no-TTS fast-path)
 //! - `GET` / `HEAD` `/api/v4/paper/report/export` (`format=md` native; `html`/`pdf`/illustrated fall through)
-//!
-//! Dynamic fallthrough to Python:
-//! - Any library row whose PDF exists on disk with size `< 2048` bytes falls
-//!   through cleanly to Python so `validate_pdf_bytes` distinguishes valid tiny
-//!   PDFs from truncated upload stubs.
 
 use crate::auth::AuthContext;
 use crate::routes::conversations::decode_standard_base64;
@@ -59,6 +54,7 @@ use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const LIB_TITLE_CAP: usize = 500;
@@ -1275,9 +1271,8 @@ fn basename_str(raw: &str) -> String {
         .to_owned()
 }
 
-/// Evaluate ghost status of one projected paper row. Returns `None` if a small
-/// `< 2048`-byte PDF exists on disk and needs Python `validate_pdf_bytes`.
-fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> Option<bool> {
+/// Classify one shelf row while keeping short valid PDFs visible.
+fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> bool {
     let fn_raw = paper
         .get("pdfFilename")
         .and_then(Value::as_str)
@@ -1289,23 +1284,28 @@ fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> Option<bool
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        return Some(arxiv.is_empty());
+        return arxiv.is_empty();
     }
     let filename = basename_str(fn_raw);
     if filename.is_empty() {
-        return Some(true);
+        return true;
     }
     let full_path = paper_root.join(&filename);
     match std::fs::metadata(&full_path) {
-        Ok(meta) => {
-            if meta.len() < GHOST_PDF_MAX_STUB_BYTES {
-                None // Fall through to Python `validate_pdf_bytes`
-            } else {
-                Some(false)
+        Ok(meta) if !meta.is_file() => true,
+        Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => false,
+        Ok(_) => {
+            let mut bytes = Vec::new();
+            let result = std::fs::File::open(&full_path).and_then(|file| {
+                file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes)
+            });
+            match result {
+                Ok(_) => bytes.len() < GHOST_PDF_MAX_STUB_BYTES as usize
+                    && !tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes),
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(true),
-        Err(_) => Some(false), // Transient stat error: never hide real paper
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -1421,7 +1421,7 @@ async fn handle_library_list(
             continue;
         };
         let projected = project_library_row(obj, summaries);
-        let is_ghost = check_ghost_row(&root, &projected)?;
+        let is_ghost = check_ghost_row(&root, &projected);
         if !is_ghost {
             papers.push(Value::Object(projected));
         }
@@ -1462,7 +1462,7 @@ async fn handle_library_get(
     let mut projected = project_library_row(&row, false);
     projected.remove("babelCache");
     let root = paper_dir(routes);
-    if check_ghost_row(&root, &projected)? {
+    if check_ghost_row(&root, &projected) {
         return Some(v4_not_found(method, "not_found", path, request_id));
     }
     Some(v4_conditional_read_response(

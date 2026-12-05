@@ -146,14 +146,14 @@ impl InventoryTracker {
 
         let runtime = self.current_runtime();
         let storage = resources::storage_facts(agent_id, share_roots, permissions.allows("write"));
-        let models = Value::Array(resources::declared_models(agent_id));
-        let services = Value::Array(resources::declared_services());
+        let node_config = crate::config::load();
+        let models = Value::Array(resources::declared_models(&node_config, agent_id));
+        let services = Value::Array(resources::declared_services(&node_config));
         let caps = json!(resources::declared_capabilities(
             permissions,
             !models.as_array().is_some_and(Vec::is_empty)
         ));
 
-        let node_config = crate::config::load();
         let network_exports = network::exported_services(&node_config);
         if !self.sent_snapshot || self.resync_needed || self.last_network_exports != network_exports {
             self.generation += 1;

@@ -32,6 +32,8 @@ pub fn collect_observations(
     revision: u64,
 ) -> Vec<Value> {
     let pages = public_page_exports(cfg);
+    let shared_targets: std::collections::HashSet<_> =
+        pages.iter().map(PublicPage::target).collect();
     let targets = cfg
         .get("resource_fabric")
         .and_then(|rf| rf.get("probe_targets"))
@@ -42,10 +44,8 @@ pub fn collect_observations(
             let target = entry["target"].as_str()?;
             let url = entry["url"].as_str()?;
             let protocol = entry["protocol"].as_str().unwrap_or("https");
-            (!target.is_empty()
-                && !url.is_empty()
-                && !pages.iter().any(|page| page.target() == target))
-            .then_some((target, url, protocol, None))
+            (!target.is_empty() && !url.is_empty() && !shared_targets.contains(target))
+                .then_some((target, url, protocol, None))
         })
         .chain(
             pages

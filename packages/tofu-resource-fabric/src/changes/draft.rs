@@ -12,10 +12,27 @@ pub enum DraftRequest {
     ShareNamedService(NamedServiceRequest),
     MoveNamedService(NamedServiceMoveRequest),
     ExtendNamedServiceAccess(NamedServiceAccessRequest),
+    ApproveCommandAccess(Vec<DraftRequest>),
 }
 
 impl DraftRequest {
     pub fn parse(input: &Value, invalid_exact: &str) -> Result<Self, String> {
+        if input["operation"] == "approve_command_access" {
+            let Some(changes) = input["changes"].as_array()
+                .filter(|changes| changes.len() >= 2 && input.as_object().map_or(0, Map::len) == 2)
+            else {
+                return Err("Provide at least two command access prerequisites.".into());
+            };
+            let requests = changes.iter().map(|change| {
+                match change["operation"].as_str() {
+                    Some("enable_workspace_execution" | "share_public_page" | "share_named_service" | "extend_named_service_access") => {
+                        Self::parse(change, invalid_exact)
+                    }
+                    _ => Err("Only command access prerequisites can be grouped.".into()),
+                }
+            }).collect::<Result<Vec<_>, _>>()?;
+            return Ok(Self::ApproveCommandAccess(requests));
+        }
         if input["operation"] == "move_named_service" {
             return Err(invalid_exact.to_owned());
         }

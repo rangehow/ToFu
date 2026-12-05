@@ -140,6 +140,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     std::fs::write(
         &provider_config,
         json!({"agent_id":"tcp-provider",
+            "attachments":[{"id":"fixture-provider","label":"Fixture","url":home, "state":"active","secret":"tcp-provider-token"}],
             "share_roots":[{"name":"files", "path":provider_root, "filesystem_id":"provider-volume"}]
         }).to_string(),
     )
@@ -157,6 +158,13 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
             String::from_utf8_lossy(&offer.stderr)
         );
     }
+    let delegation = Command::new(&binary)
+        .args(["config", "delegate-public-web", "fixture-provider", "--json"])
+        .env("TOFU_DESKTOP_CONFIG", &provider_config)
+        .output()
+        .await
+        .unwrap();
+    assert!(delegation.status.success(), "{}", String::from_utf8_lossy(&delegation.stderr));
     let log_path = directory.0.join("provider.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut provider = Command::new(&binary)
@@ -353,7 +361,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
 
     let workspace = fixture_change(address, &owner, json!({
         "operation":"register_workspace", "name":"Consumer project", "workspace_root":consumer_root,
-        "workspace_write":true, "workspace_exec":true,
+        "workspace_write":true,
         "native":{"node_id":"tcp-consumer", "root_id":"tcp-consumer.files", "filesystem_id":"consumer-volume"}
     })).await;
     let workspace = workspace["data"]["preview"]["workspace_id"]
@@ -386,10 +394,55 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let refused = workspace_command(&directory.0, &json!({
         "workspace":"Consumer project", "services":services
     }), "touch unapproved-dependencies-ran").await;
-    let tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { service_reviews, .. } = refused
+    let tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { approval: Some(approval), service_reviews, .. } = refused
         else { panic!("The paired command entered before its dependencies were approved."); };
+    let workspace_request = &plan["execution"]["review_request"];
+    assert_eq!(approval.refusal()["review_request"], *workspace_request);
     assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *pending_reviews);
     assert!(!consumer_root.join("unapproved-dependencies-ran").exists());
+
+    let group = json!({"operation":"approve_command_access", "changes":[
+        workspace_request, pending_reviews[1]["review_request"], pending_reviews[0]["review_request"],
+    ]});
+    let group_bytes = group.to_string();
+    let draft_count = || store.records.lock().unwrap().keys().filter(|(namespace, _)|
+        namespace == tofu_resource_fabric::changes::NAMESPACE).count();
+    let before = draft_count();
+    let (status, _, draft) = send_raw(address, "POST", reviews, &owner, group_bytes.as_bytes()).await;
+    assert_eq!(status, 201, "{draft}");
+    assert_eq!(draft_count(), before + 1);
+    let grouped = &draft["data"]["preview"]["intent"];
+    assert_eq!(grouped["operation"], "approve_command_access");
+    assert_eq!(grouped["changes"][0]["workspace_execution_review"]["node_id"], "tcp-consumer");
+    assert_eq!(grouped["changes"][1]["preview"]["intent"]["endpoint"], "https://unshared.example.test/file");
+    assert_eq!(grouped["changes"][2]["preview"]["intent"]["endpoint"], endpoint);
+    let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let receipt_body = br#"{"follow_delegated_providers":true}"#;
+    assert_eq!(send_raw(address, "POST", &confirm, &owner, b"{}").await.0, 400);
+    let config = (tofu_resource_fabric::registered::CONFIG_NAMESPACE.into(), "1".into());
+    let original = store.records.lock().unwrap()[&config].clone();
+    let policy = ("desktop.device_policy.v1".into(), "1".into());
+    store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = false.into();
+    let (status, _, denied) = send_raw(address, "POST", &confirm, &owner, receipt_body).await;
+    assert_eq!(status, 400, "{denied}");
+    assert!(denied["detail"].as_str().unwrap_or_default().contains("TCP endpoint"), "{denied}");
+    assert_eq!(store.records.lock().unwrap()[&config], original);
+    store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = true.into();
+    let still_pending = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":services
+    })).await.unwrap();
+    assert_eq!(still_pending, plan);
+    store.lose_resource_receipt.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(send_raw(address, "POST", &confirm, &owner, receipt_body).await.0, 503);
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+    assert_eq!(receipt["data"]["revision"], original.1 + 1);
+    let runnable = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":services
+    })).await.unwrap();
+    assert_eq!(runnable["execution"]["run_command"]["services"], services);
+    assert_eq!(runnable["execution"]["run_command"]["cwd"], cwd);
 
     let home_only = json!({"SERVICE_ADDR":"tofu://service/home-only"});
     let pending_extension = workspace_placement(&directory.0, json!({

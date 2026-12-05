@@ -102,9 +102,17 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             composition.run_timer_schedule(&logger, stopping).await
         })
     };
+    let dispatch_sweeper = composition.storage_owner_id.and_then(|owner| i64::try_from(owner).ok())
+        .map(|owner| tofu_front_host::project_dispatch_service::spawn_sweeper(
+            Arc::clone(&composition.native_routes), owner,
+        ));
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
     let _ = timer_recovery.await;
+    if let Some(sweeper) = dispatch_sweeper {
+        sweeper.abort();
+        let _ = sweeper.await;
+    }
     served.map_err(|error| ServerError::Serve(error.to_string()))?;
     composition.execution.shutdown();
     composition.lifecycle.transition(LifecycleState::Stopped);

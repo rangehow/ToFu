@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tofu_core_rs::engine::memory_store::MemoryStore;
 use tofu_core_rs::engine::ports::{DurableStore, StoreError};
 use tofu_core_rs::engine::provider_adapters::ProviderVendor;
@@ -54,11 +54,14 @@ pub struct NativeEngineConfig {
 }
 
 /// Production `EnginePortsFactory`.
+pub type RouterProjectFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::RouterProjectTool>> + Send + Sync;
+
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
     command_registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
+    router_project: std::sync::OnceLock<Arc<RouterProjectFactory>>,
     search: Option<SearchHosts>,
 }
 
@@ -75,8 +78,13 @@ impl NativeEnginePortsFactory {
             command_registry: ActiveTurnRegistry::new(),
             human_gates: PendingHumanGateRegistry::new(),
             browser: None,
+            router_project: std::sync::OnceLock::new(),
             search: None,
         }
+    }
+
+    pub fn install_router_project(&self, factory: Arc<RouterProjectFactory>) {
+        let _ = self.router_project.set(factory);
     }
 
     pub fn with_browser(mut self, browser: Arc<tofu_browser::bridge::BrowserBridge>) -> Self {
@@ -144,7 +152,15 @@ impl NativeEnginePortsFactory {
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         let owner_route = task.context.get("headlessCheckpoint")
             .and_then(|_| task.context["headlessRoute"].as_object());
-        self.provider_with_owner_route(task, owner_route, true)
+        let dispatch_route = self.config.storage_client.as_ref().and_then(|client| {
+            let dispatch = task.context["dagNodeId"].is_string() || task.context["dagCoordinatorWake"] == true;
+            (dispatch && self.config.default_provider_base_url.is_none()).then(|| {
+                serde_json::Map::from_iter([("tenantId".to_owned(), json!(
+                    client.tenant_id().map(|tenant| tenant.to_string()).unwrap_or_default()
+                ))])
+            })
+        });
+        self.provider_with_owner_route(task, owner_route.or(dispatch_route.as_ref()), true)
     }
 
     /// Resolve an authenticated domain's model round through the shared provider.
@@ -323,6 +339,31 @@ impl NativeEnginePortsFactory {
                 if !specs.is_empty() { tools = Some(specs); }
             }
         }
+        if advertise_resource_tools && self.router_project.get().and_then(|factory| factory(task)).is_some() {
+            let specs = tools.get_or_insert_with(Vec::new);
+            specs.retain(|spec| spec["function"]["name"] != "router_project");
+            specs.push(json!({"type": "function", "function": {
+                "name": "router_project",
+                "description": "Pause follow-up or archive a fully verified project under the owner's standing delegation. Use the project's current lifecycle and verified DAG revisions.",
+                "parameters": {"type": "object", "properties": {
+                    "projectPath": {"type": "string"},
+                    "action": {"enum": ["get", "pause", "archive"]},
+                    "expectedRevision": {"type": "integer"},
+                    "evidenceDagRevision": {"type": "integer"},
+                    "reason": {"type": "string"},
+                    "idempotencyKey": {"type": "string"}
+                }, "required": ["projectPath", "action"]}
+            }}));
+        }
+        if task.context["dagNodeId"].as_str().is_some() {
+            let can_write = task.context["writeScopes"].as_array().is_some_and(|scopes| !scopes.is_empty());
+            let schemas = tofu_core_rs::engine::tools::registry::builtin_tool_schemas()
+                .into_iter().collect::<std::collections::BTreeMap<_, _>>();
+            tools = Some(schemas.into_iter()
+                .filter(|(name, _)| tofu_core_rs::engine::tools::tool_role_policy::dag_worker_tool(name, can_write))
+                .map(|(name, schema)| json!({"type":"function","function":{"name":name,"parameters":schema}}))
+                .collect());
+        }
         Ok(Arc::new(ResilientStreamingProvider {
             routes,
             transport,
@@ -497,6 +538,33 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 Arc::clone(client),
                 task.identity.conversation_id.clone(),
             );
+        }
+        use tofu_core_rs::engine::tools::SessionRole;
+        let node_id = task.context.get("dagNodeId").and_then(Value::as_str);
+        let role = SessionRole::resolve(
+            task.context.get("sessionRole").and_then(Value::as_str),
+            node_id.is_some_and(|id| !id.is_empty()),
+        );
+        tools = tools.with_session_role(role);
+        if let Some(tool) = self.router_project.get().and_then(|factory| factory(task)) {
+            tools = tools.with_router_project(tool);
+        }
+        if role == SessionRole::TaskWorkerL2
+            && task.context["writeScopes"].as_array().is_none_or(Vec::is_empty)
+        {
+            tools = tools.with_dag_read_only();
+        }
+        if role == SessionRole::TaskWorkerL2 {
+            if let (Some(client), Some(project), Some(node_id), Ok(owner)) = (
+                &self.config.storage_client,
+                task.context.get("projectPath").and_then(Value::as_str),
+                node_id,
+                i64::try_from(task.identity.owner_user_id),
+            ) {
+                tools = tools.with_dag_pulse(crate::dag_pulse::DispatchLeasePulse::start(
+                    Arc::clone(client), owner, project.to_owned(), node_id.to_owned(), task.identity.conversation_id.clone(),
+                ));
+            }
         }
         Ok(EnginePorts {
             provider,

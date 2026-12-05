@@ -50,6 +50,11 @@ pub(super) async fn deliver(
             request_id,
         );
     };
+    if let Some(refusal) = super::project_follow_up_refusal(
+        routes, owner, metadata.as_ref(), method, path, request_id,
+    ).await {
+        return refusal;
+    }
     let tools_config = task.get("tools_config").cloned().unwrap_or(Value::Null);
     let tools = tools_config
         .as_str()

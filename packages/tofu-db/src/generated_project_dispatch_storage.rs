@@ -12,6 +12,13 @@ pub const COLLECTIONS: &[&str] = &[
     "accounts",
     "model_attempts",
     "indexes",
+    "scoped_directives",
+    "dag_revisions",
+    "task_nodes",
+    "decisions",
+    "lifecycle_events",
+    "dispatch_effects",
+    "decision_memos",
 ];
 pub const PROJECT_PATH_CHARACTERS: usize = 4096;
 pub const IDENTITY_CHARACTERS: usize = 256;

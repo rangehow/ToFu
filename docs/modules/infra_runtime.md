@@ -11,9 +11,25 @@ the approval record. Preparation leaves the current server available.
 The browser finishes a requested restart when a ready server reports a new
 boot ID. A repeat boot ID means the previous process is still serving. The
 health response identifies the running Rust executable by digest so the
-browser can report a process replacement that reused the same binary. A Rust
-source change reaches this path after a new server binary has been built and
-installed for the manager to launch.
+browser can report a process replacement that reused the same binary.
+
+For a Git source installation, the manager selects the committed revision
+when the restart begins. A private Git index materializes that revision in a
+stable build directory under `target/tofu-managed-server`, and local Cargo
+prepares a release executable with the committed lockfile. Source preparation,
+build and executable validation run before the manager's shutdown commit
+point. A refusal stays visible in the restart record while the old process
+serves. The launch plan carries the executable digest and source revision.
+Once the new PID is ready and runs that digest, one recovery executable is
+retained for automatic restarts. Explicit `TOFU_SERVER_BINARY` pins and
+installed packages use their selected executable without invoking Cargo.
+
+The preparation directory keeps one source snapshot and one Cargo target.
+The December 5 checkout used 301 MiB for the snapshot. The ready recovery
+slot retains one additional executable. The supervisor watchdog recognizes
+the Rust manager manifest as its checkout sentinel. Manager reload compares
+the executable on disk with the running image and re-executes the recorded
+launch path when a new image has been installed.
 
 ## Entry points and owners
 

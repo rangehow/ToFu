@@ -262,7 +262,7 @@ function _setExtRuntime(entry) {
   _applyModelUI(config._modelIsProvisional ? null : config.model);
 }
 if (typeof window !== 'undefined') {
-  const onExt = e => e?.detail?.subscription ? _setExtRuntime(e.detail) : _refreshServerConfigAfterSave?.();
+  const onExt = () => _refreshServerConfigAfterSave?.();
   window.addEventListener('tofu:ext-models', onExt);
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => window.removeEventListener('tofu:ext-models', onExt));
 }
@@ -372,7 +372,7 @@ const _modelPickerStartup = createModelPickerStartup({
       _configuredFallbackModelId = String(data.model_defaults?.fallback_model || '').trim();
       if (Array.isArray(data.external_runtimes)) {
         _extRuntimes = data.external_runtimes;
-        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.refreshing && !e.models?.length);
+        const p = !_extWarmed && _extRuntimes.find(e => e?.subscription === 'antigravity' && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
         if (p && Api?.oauth?.antigravityStatus) {
           _extWarmed = true;
           Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
@@ -464,7 +464,7 @@ function _maybeAutoOpenSettings(modelRoutingDocument) {
   const fromBootstrap = params.get('setup') === '1';
   const accesses = modelRoutingDocument?.provider_accesses || [];
   const credentials = modelRoutingDocument?.credentials || [];
-  const noKeys = !_extRuntimes.some(e => e?.connected)
+  const noKeys = !_extRuntimes.some(e => e?.connected && e.availability !== 'no_route')
     && (!accesses.some(a => a.enabled) || !credentials.some(c => c.enabled));
 
   if (fromBootstrap || noKeys) {

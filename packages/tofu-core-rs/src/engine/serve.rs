@@ -3009,7 +3009,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
-        tools = tools.with_command_stdin().with_owner_command_background(&attempt_config)
+        tools = tools.with_command_stdin().with_owner_command_background(&attempt_config, &ctx.data_root)
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;
@@ -3889,6 +3889,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         shutdown: Arc::clone(&shutdown),
     });
 
+    #[cfg(target_os = "linux")]
+    let background_recovery = super::tools::command_background_records::recover(
+        &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
+    );
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
@@ -4025,6 +4029,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let _ = handle.join();
     }
     registry.shutdown_background_commands();
+    #[cfg(target_os = "linux")]
+    let _ = background_recovery.join();
     if let Some(ref mcp) = mcp_client {
         mcp.close();
     }

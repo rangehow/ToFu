@@ -31,7 +31,7 @@ use super::fs_ops::resolve_confined_path;
 
 /// Bounded capture per stream (stdout/stderr) while continuing to drain pipes
 /// so noisy commands cannot deadlock or OOM the execution host.
-const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+pub(super) const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 /// Grace window between `SIGTERM` and `SIGKILL` when reaping a process group.
 const REAP_GRACE_MS: u64 = 200;
 
@@ -339,10 +339,10 @@ fn execute_shell(
     spec: &CommandSpec,
     cancel: &CancelToken,
     services: Option<super::command_services::CommandServiceLease>,
-    background: Option<super::command_background::Delivery>,
+    background: Option<super::command_background::Prepared>,
 ) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(&spec.command);
+    command.arg("-c").arg(background.as_ref().map_or(spec.command.as_str(), |start| start.shell()));
     execute_prepared_command_with_background(&mut command, spec, cancel, false, services, background)
 }
 
@@ -590,7 +590,7 @@ fn execute_prepared_command_with_background(
     cancel: &CancelToken,
     clean_git_environment: bool,
     mut services: Option<super::command_services::CommandServiceLease>,
-    background: Option<super::command_background::Delivery>,
+    background: Option<super::command_background::Prepared>,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -637,12 +637,13 @@ fn execute_prepared_command_with_background(
     }).filter(|_| background.is_none() && cfg!(target_os = "linux"));
     let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
     let stderr_prompt = stdout_prompt.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
+    let disk_capture = background.as_ref().is_some_and(|start| start.uses_launch_gate());
     cmd.current_dir(&spec.cwd)
         .env_clear()
         .envs(&env)
-        .stdin(if events.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(if events.is_some() || disk_capture { Stdio::piped() } else { Stdio::null() })
+        .stdout(if disk_capture { Stdio::null() } else { Stdio::piped() })
+        .stderr(if disk_capture { Stdio::null() } else { Stdio::piped() });
 
     #[cfg(unix)]
     {
@@ -1096,6 +1097,12 @@ pub(super) fn tool_run_command_with_background(
         registry,
     };
 
+    let background = match background.map(|delivery| delivery.prepare(command)).transpose() {
+        Ok(start) => start,
+        Err(error) => return ToolRun::RefusedBeforeEntry {
+            reason: format!("Cannot prepare durable background command: {error}"),
+        },
+    };
     let directly_backgrounded = background.is_some();
     let outcome = execute_shell(&spec, cancel, services, background);
     if outcome.cancelled && cancel.is_cancelled() {

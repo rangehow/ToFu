@@ -20,7 +20,7 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
-import { parseToolResourceReviewRequest, toolResourceReviewPresentation, type ToolResourceReviewRequest } from '../../presentation/resource-review';
+import { parseToolResourceReviewRequest, toolResourceReviewPresentation, type ToolResourceReviewRequest, type ResourceReviewOrigin } from '../../presentation/resource-review';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -211,7 +211,8 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
 export function handleToolCardClick(
   event: Event,
   openConversation: (conversationId: string) => void,
-  openResourceReview?: (request: ToolResourceReviewRequest, isCurrent: () => boolean) => Promise<void>,
+  openResourceReview?: (request: ToolResourceReviewRequest, isCurrent: () => boolean, origin?: ResourceReviewOrigin) => Promise<void>,
+  activeConversationId?: string,
 ): void {
   const target = event.target as Partial<Element> | null;
   if (!target || typeof target.closest !== 'function') return;
@@ -225,7 +226,14 @@ export function handleToolCardClick(
     const route = location?.hash;
     review.disabled = true;
     const restore = () => { review.disabled = false; };
-    void openResourceReview(request, () => location?.hash === route).then(restore, restore);
+    const isCurrent = () => location?.hash === route;
+    const turnId = review.closest<HTMLElement>('[data-turn-id]')?.dataset.turnId;
+    const rawRound = review.closest<HTMLElement>('details[data-rn]')?.dataset.rn;
+    const round = Number(rawRound);
+    const opening = activeConversationId && turnId && rawRound && Number.isSafeInteger(round) && round >= 0
+      ? openResourceReview(request, isCurrent, { conversation_id: activeConversationId, turn_id: turnId, round })
+      : openResourceReview(request, isCurrent);
+    void opening.then(restore, restore);
     return;
   }
   const button = (target as Element).closest<HTMLElement>('[data-tool-open-conversation]');

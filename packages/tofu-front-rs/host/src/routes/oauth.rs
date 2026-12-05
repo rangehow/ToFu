@@ -64,6 +64,68 @@ fn find_antigravity_cli() -> Option<PathBuf> {
     None
 }
 
+fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("runtime-catalog-cache")
+        .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
+}
+
+fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    ctx.owner_user_id == Some(PERSONAL_USER_ID)
+        && ctx.tenant_id.is_none()
+        && cfg!(unix)
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+}
+
+/// Project the existing personal CLI binding and its reconstructible catalog for the composer.
+pub(super) async fn antigravity_runtime_catalog(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) -> Option<Value> {
+    let ctx =
+        principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
+    let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
+    let routing = routes.query("model_routing.get", boundary).await.ok()?;
+    let accounts = routing
+        .get("document")?
+        .get(tofu_oauth::accounts::ACCOUNT_FIELD)?
+        .as_array()?;
+    let verified = accounts.iter().any(|row| {
+        row.get("provider").and_then(Value::as_str) == Some("antigravity")
+            && row.get("method").and_then(Value::as_str) == Some("local_cli")
+            && row
+                .get("expires_at")
+                .and_then(Value::as_f64)
+                .is_some_and(|time| time >= 1.0)
+    });
+    if !verified {
+        return None;
+    }
+
+    let cached = tokio::fs::read(antigravity_cache_path(&routes.data_dir()))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
+    let models = cached
+        .as_ref()
+        .and_then(|entry| entry.get("models"))
+        .map(tofu_oauth::flow_manager::antigravity_normalize_models)
+        .unwrap_or_default();
+    Some(json!({
+        "runtime": "acp",
+        "subscription": "antigravity",
+        "label": "Antigravity (CLI)",
+        "brand": "antigravity",
+        "connected": true,
+        "refreshing": models.is_empty(),
+        "models": models,
+    }))
+}
+
 fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
@@ -90,9 +152,7 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     if status["state"] == "ready" {
         let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(probe.models));
         if !models.is_empty() {
-            let path = data_dir.join("runtime-catalog-cache").join(
-                format!("antigravity_u{PERSONAL_USER_ID}.json"),
-            );
+            let path = antigravity_cache_path(data_dir);
             let cache = json!({
                 "runtime":"acp","subscription":"antigravity","updated_at":now_seconds() as u64,
                 "models":models,
@@ -153,11 +213,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let supported = ctx.owner_user_id == Some(PERSONAL_USER_ID)
-            && ctx.tenant_id.is_none()
-            && cfg!(unix)
-            && matches!(routes.auth_mode_state().mode, AuthMode::Open | AuthMode::Private);
-        if !supported {
+        if !supports_antigravity(routes, ctx) {
             return Some(v4_conditional_read_response(
                 method,
                 headers,

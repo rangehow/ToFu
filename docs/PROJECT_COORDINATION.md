@@ -3148,6 +3148,19 @@ alongside the native Worker could deliver the same commitment twice, so a
 retained row transfers to the existing Worker path before it can wake the lead.
 The current board's wake receipt still decides which commitments need delivery.
 
+The dispatch CAS accepts a due witness for a proposed commitment continuation.
+It checks the current Coordinator binding, the exact board version and each
+open, due, unwoken title and due time. It also checks that the cited source
+assignment still carries the proposal's delegation and original authorization
+source, with its grant active and its request unsettled. If a promise is
+re-dated or its source settles while the proposal is being prepared, the
+authority declines the CAS before changing the request or its indexes.
+Rechecking only the Turn or binding would miss a concurrent board edit.
+This witness provides a precondition for a future continuation producer,
+which must check the selected authority's `ownerScopedCoordinatorDueWitness`
+capability. Native request approval and Coordinator birth still need their own
+admission checks.
+
 A new assignment blocker requires the assignment evidence reader.
 Each owned binding and due minute retains one scheduler row and one
 Worker record. A representative reservation for `/fixture/project` with the

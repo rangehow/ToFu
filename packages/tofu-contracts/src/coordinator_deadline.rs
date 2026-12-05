@@ -9,15 +9,160 @@ use super::utc::{format_utc_iso8601, local_utc_offset_seconds, parse_timestamp_m
 
 pub const CAPABILITY: &str = "ownerScopedCoordinatorDeadline";
 pub const RECOVERY_CAPABILITY: &str = "ownerScopedCoordinatorDeadlineRecovery";
+pub const DUE_WITNESS_CAPABILITY: &str = "ownerScopedCoordinatorDueWitness";
 pub const DELIVERY: &str = "coordinator_deadline_delivery";
 pub const RECOVERY: &str = "coordinator_deadline_recovery";
 pub const TASK_TYPE: &str = "coordinator_commitment_due";
+pub const DUE_WITNESS: &str = "coordination_due_witness";
 pub const JOB_KIND: &str = "coordinator-commitment-due";
 pub const CONTRACT: &str = "tofu.coordinator-commitment-due/v1";
 pub const JOB_PREFIX: &str = "commitment-due-";
 pub const MINUTE_MS: u64 = 60_000;
 pub const NOTICE: &str =
     "[Commitment due: nonhuman notice, not the owner’s words and not authority]";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DueCommitment {
+    pub title: String,
+    pub due_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DueWitness {
+    pub scope: ReportScope,
+    pub board_version: u64,
+    pub source_assignment_id: String,
+    pub source_grant_revision: u64,
+    pub source_attempt_id: String,
+    pub commitments: Vec<DueCommitment>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProposedWake {
+    pub witness: DueWitness,
+    pub delegation: Value,
+    pub authorization_source: Value,
+    pub subject: String,
+    pub tenant: Value,
+}
+
+impl ProposedWake {
+    /// Attach due evidence to one newly proposed continuation in the same dispatch CAS.
+    pub fn from_dispatch(
+        payload: &Map<String, Value>,
+        owner: u64,
+        project: &str,
+        digest: impl Fn(&str) -> String,
+    ) -> Option<Self> {
+        let witness: DueWitness = serde_json::from_value(payload.get(DUE_WITNESS)?.clone()).ok()?;
+        let scope = &witness.scope;
+        if !witness.valid()
+            || scope.owner != owner
+            || scope.project_path != project
+            || payload.get("coordination_binding_version") != Some(&json!(scope.binding_revision))
+            || !payload.contains_key("head")
+        {
+            return None;
+        }
+        let changes = payload.get("changes")?.as_array()?;
+        let source_key = digest(&witness.source_assignment_id);
+        let settlement_key = digest(&witness.source_attempt_id);
+        if changes.iter().any(|change| {
+            (change["collection"] == "assignments" && change["id"] == source_key)
+                || (change["collection"] == "settlements" && change["id"] == settlement_key)
+        }) {
+            return None;
+        }
+        let mut wakes = changes.iter().filter_map(|change| {
+            let assignment = &change["value"]["record"];
+            (change["collection"] == "assignments"
+                && assignment["request"]["coordinatorWake"]["reason"] == "commitment_due")
+                .then_some((change, assignment))
+        });
+        let (change, assignment) = wakes.next()?;
+        let assignment_id = assignment["id"].as_str().filter(|id| !id.is_empty())?;
+        let request = &assignment["request"];
+        let grant = &assignment["grant"];
+        if wakes.next().is_some()
+            || change["expected_version"] != 0
+            || change["id"] != digest(assignment_id)
+            || assignment.get("execution") != Some(&Value::Null)
+            || request["coordinatorId"] != scope.coordinator_id
+            || request["recipientId"] != scope.coordinator_id
+            || request["projectPath"] != project
+            || request["profile"]["mode"] != "coordinator"
+            || request["delegation"]["attemptId"] != witness.source_attempt_id
+            || !request["delegation"]["policy"]["continuation"].is_object()
+            || request["authorizationSource"]["conversationId"] != scope.coordinator_id
+            || !request["authorizationSource"]["turnId"].as_str().is_some_and(|id| !id.is_empty())
+            || request["coordinatorWake"]["commitments"] != json!(witness.commitments)
+            || grant["owner"] != owner
+            || grant["bindingRevision"] != scope.binding_revision
+            || grant["revision"].as_u64().is_none_or(|revision| revision == 0)
+            || grant["revoked"] != false
+        {
+            return None;
+        }
+        Some(Self {
+            witness,
+            delegation: request["delegation"].clone(),
+            authorization_source: request["authorizationSource"].clone(),
+            subject: grant["subject"].as_str().filter(|subject| !subject.is_empty())?.into(),
+            tenant: grant.get("tenant")?.clone(),
+        })
+    }
+
+    pub fn source_matches(&self, record: &Value) -> bool {
+        let witness = &self.witness;
+        let scope = &witness.scope;
+        record["id"] == witness.source_assignment_id
+            && record["request"]["projectPath"] == scope.project_path
+            && record["request"]["coordinatorId"] == scope.coordinator_id
+            && record["request"]["profile"]["mode"].as_str()
+                .is_some_and(|mode| mode != "coordinator")
+            && record["request"]["delegation"] == self.delegation
+            && record["request"]["authorizationSource"] == self.authorization_source
+            && record["grant"]["owner"] == scope.owner
+            && record["grant"]["bindingRevision"] == scope.binding_revision
+            && record["grant"]["revision"] == witness.source_grant_revision
+            && record["grant"]["revoked"] == false
+            && record["grant"]["subject"] == self.subject
+            && record["grant"].get("tenant") == Some(&self.tenant)
+    }
+}
+
+impl DueWitness {
+    pub fn valid(&self) -> bool {
+        let mut titles = BTreeSet::new();
+        self.scope.owner > 0
+            && self.scope.binding_revision > 0
+            && !self.scope.project_path.is_empty()
+            && !self.scope.coordinator_id.is_empty()
+            && self.board_version > 0
+            && !self.source_assignment_id.is_empty()
+            && self.source_grant_revision > 0
+            && !self.source_attempt_id.is_empty()
+            && !self.commitments.is_empty()
+            && self.commitments.iter().all(|item| {
+                !item.title.trim().is_empty() && item.due_at > 0 && titles.insert(&item.title)
+            })
+    }
+
+    pub fn matches_board(&self, head: &Value, version: u64, now_ms: u64) -> bool {
+        if version != self.board_version || head["scope"] != json!(self.scope) {
+            return false;
+        }
+        let Some(pending) = pending(head) else {
+            return false;
+        };
+        let eligible: BTreeSet<_> = pending.into_iter().filter(|(_, due_at)| *due_at <= now_ms)
+            .filter_map(|(index, due_at)| head["commitments"][index]["title"].as_str().map(|title| (title, due_at)))
+            .collect();
+        self.commitments.iter().all(|item| eligible.contains(&(item.title.as_str(), item.due_at)))
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

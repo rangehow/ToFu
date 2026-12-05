@@ -54,14 +54,18 @@ pub(in crate::engine) fn permits_stop(context: &Map<String, Value>) -> bool {
             })
 }
 
+pub(in crate::engine) const BACKGROUND_POLL_WAIT_CAP_S: u64 = 1500;
+
 pub(in crate::engine) fn poll_specification() -> Value {
     json!({"type":"function","function":{
         "name":"poll",
-        "description":"Read local background commands in this conversation. Omit handles to list active commands, or pass handles for status and completed output.",
+        "description":"Read or wait on local background commands in this conversation. Omit handles to list active commands. With handles, wait_s returns when the requested work settles, new input arrives, or this turn is stopped.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
-            "command_id":{"type":"string","description":"Legacy spelling for id."}
+            "command_id":{"type":"string","description":"Legacy spelling for id."},
+            "wait_s":{"type":"integer","minimum":0,"maximum":BACKGROUND_POLL_WAIT_CAP_S,"default":0},
+            "mode":{"enum":["any","all"],"description":"Wait for any handle or all handles. Defaults to any."}
         }}
     }})
 }
@@ -83,7 +87,7 @@ pub(super) fn poll(port: &ProductionToolPort, name: &str, args: &Value, cancel: 
     #[cfg(target_os = "linux")]
     if port.command_poll_allowed {
         if let Ok(delivery) = Delivery::owned(port) {
-            return poll_owned(port, &delivery, name, args);
+            return poll_owned(port, &delivery, name, args, cancel);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -94,7 +98,9 @@ pub(super) fn poll(port: &ProductionToolPort, name: &str, args: &Value, cancel: 
 }
 
 #[cfg(target_os = "linux")]
-fn poll_owned(port: &ProductionToolPort, delivery: &Delivery, name: &str, args: &Value) -> ToolRun {
+fn poll_owned(
+    port: &ProductionToolPort, delivery: &Delivery, name: &str, args: &Value, cancel: &CancelToken,
+) -> ToolRun {
     use crate::engine::resident::BackgroundCommandScope;
     use tofu_tasks_handlers::handlers::{gateway_project, presenters};
 
@@ -111,8 +117,8 @@ fn poll_owned(port: &ProductionToolPort, delivery: &Delivery, name: &str, args: 
     } else {
         presenters::normalize_poll_ids(args)
     };
-    let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
     if ids.is_empty() {
+        let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
         return ToolRun::Finished {
             output: presenters::format_poll_dashboard(
                 &active.into_values().collect::<Vec<_>>(), &[], &[],
@@ -121,39 +127,73 @@ fn poll_owned(port: &ProductionToolPort, delivery: &Delivery, name: &str, args: 
         };
     }
 
-    let selected = ids.iter().filter(|id| !active.get(id.as_str())
-        .is_some_and(|state| state["status"] == "running"))
-        .map(|id| format!("background:{id}")).collect();
-    let completed = match super::command_background_wake::background_rows(storage, conversation, &selected) {
-        Ok(rows) => rows,
-        Err(error) => return ToolRun::Finished {
-            output: format!("Background command results unavailable ({}).", error.code),
-            is_error: true,
-        },
+    let wait_s = presenters::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
+    let wait_all = args["mode"] == "all";
+    // Register before reading the first snapshot. A completion or Stop
+    // during a read leaves a wake token for the first blocking receive.
+    let subscription = (wait_s > 0.0).then(|| registry.background_poll_events.subscribe(
+        port.owner_user_id, conversation, scope, &port.task_id,
+    ));
+    let _cancel_wake = subscription.as_ref().map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
+    let (snapshots, pending_input) = loop {
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: true };
+        }
+        let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
+        let selected = ids.iter().filter(|id| !active.get(id.as_str())
+            .is_some_and(|state| state["status"] == "running"))
+            .map(|id| format!("background:{id}")).collect();
+        let completed = match super::command_background_wake::background_rows(storage, conversation, &selected) {
+            Ok(rows) => rows,
+            Err(error) => return ToolRun::Finished {
+                output: format!("Background command results unavailable ({}).", error.code),
+                is_error: true,
+            },
+        };
+        let snapshots: Vec<_> = ids.iter().map(|id| {
+            let key = format!("background:{id}");
+            let durable = completed.get(&key).and_then(|row| {
+                let content = row["payload"]["text"].as_str()?;
+                let result = gateway_project::background_completion_body(id, content).unwrap_or(content);
+                Some(json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}))
+            });
+            durable.or_else(|| active.get(id).cloned())
+        }).collect();
+        let Some(waiter) = &subscription else { break (snapshots, false) };
+        let finished = snapshots.iter().filter(|info| {
+            info.as_ref().is_some_and(|info| info["status"] == "completed")
+        }).count();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || snapshots.iter().any(Option::is_none)
+            || finished == ids.len() || (!wait_all && finished > 0)
+        {
+            break (snapshots, false);
+        }
+        let foreign_result_ids = waiter.take_changed().into_iter()
+            .filter(|id| !ids.contains(id)).map(|id| format!("background:{id}")).collect();
+        let other_receipt = super::command_background_wake::background_rows(storage, conversation, &foreign_result_ids)
+            .is_ok_and(|rows| !rows.is_empty());
+        if other_receipt || registry.has_pending_steer(port.owner_user_id, &port.task_id, conversation) {
+            break (snapshots, true);
+        }
+        waiter.wait(deadline.saturating_duration_since(Instant::now()));
     };
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+
     let mut sections = Vec::new();
     let mut unavailable = Vec::new();
-    for id in ids {
-        let key = format!("background:{id}");
-        let durable = completed.get(&key).and_then(|row| {
-            let content = row["payload"]["text"].as_str()?;
-            let result = gateway_project::background_completion_body(&id, content).unwrap_or(content);
-            Some(json!({"command_id": id, "status":"completed", "elapsed_s":Value::Null, "result":result}))
-        });
-        let info = durable.as_ref().or_else(|| active.get(&id));
+    for (id, info) in ids.iter().zip(&snapshots) {
         let Some(info) = info else {
-            unavailable.push(id);
+            unavailable.push(id.as_str());
             continue;
         };
-        if info["status"] != "completed" && presenters::coerce_wait_s(args, f64::MAX) > 0.0 {
-            return ToolRun::RefusedBeforeEntry {
-                reason: "Use an immediate background command snapshot. Results are also delivered to this conversation.".into(),
-            };
-        }
         let text = if info["status"] == "publishing" {
             format!("{id}: the command exited and its result is being saved.")
         } else if legacy {
-            gateway_project::format_check_background_result(&id, info, &[], 0.0, 0.0, "")["tool_content"]
+            gateway_project::format_check_background_result(id, info, &[], 0.0, 0.0, "")["tool_content"]
                 .as_str().unwrap_or_default().to_owned()
         } else {
             presenters::format_poll_command_section(info, false, None, None)
@@ -163,6 +203,12 @@ fn poll_owned(port: &ProductionToolPort, delivery: &Delivery, name: &str, args: 
     let is_error = sections.is_empty();
     if !unavailable.is_empty() {
         sections.push(format!("Background command(s) unavailable in this conversation: {}.", unavailable.join(", ")));
+    } else if pending_input {
+        sections.push("The wait ended because new input is ready for this conversation.".into());
+    } else if wait_s > 0.0 && Instant::now() >= deadline
+        && snapshots.iter().flatten().any(|info| info["status"] != "completed")
+    {
+        sections.push("The wait limit was reached. Pending commands continue running.".into());
     }
     ToolRun::Finished { output: sections.join("\n\n"), is_error }
 }
@@ -269,6 +315,8 @@ pub(in crate::engine) struct Delivery {
     data_root: std::path::PathBuf,
     #[cfg(target_os = "linux")]
     wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
+    #[cfg(target_os = "linux")]
+    poll_events: Arc<super::command_background_wait::BackgroundPollEvents>,
 }
 
 impl Delivery {
@@ -322,6 +370,8 @@ impl Delivery {
             data_root: port.command_background_root.as_ref().expect("admitted root").clone(),
             #[cfg(target_os = "linux")]
             wake: port.command_background_wake.clone(),
+            #[cfg(target_os = "linux")]
+            poll_events: Arc::clone(&port.registry.as_ref().expect("admitted registry").background_poll_events),
         })
     }
 
@@ -518,6 +568,20 @@ impl Completion {
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn captures_handoff(&self) -> bool {
         self.record.captures_handoff()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn poll_notifier(&self) -> impl FnOnce() + Send + 'static {
+        let events = Arc::clone(&self.delivery.poll_events);
+        let owner = self.delivery.storage.owner_id();
+        let scope = self.storage_scope();
+        let conversation = self.delivery.conversation.clone();
+        let command = self.command_id.clone();
+        move || {
+            if let Some(scope) = scope {
+                events.command_settled(owner, &conversation, scope, &command);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

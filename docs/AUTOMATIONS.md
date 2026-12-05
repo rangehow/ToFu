@@ -1,7 +1,8 @@
 # Automation contract
 
 Responsibility: rule admission, trigger evidence, durable runs and fenced steps;
-entry points are `lib/automations/`.
+entry points are `packages/tofu-front-rs/host/src/routes/automations.rs` and
+`packages/tofu-core-rs/src/engine/serve/automation.rs`.
 Authorities: [automation v1](../contracts/automation_v1.schema.json),
 [action I/O](../contracts/automation_actions_v1.json), [execution owners](modules/scheduling_ops.md).
 
@@ -64,6 +65,16 @@ deduplicate through its stable effect identity.
 Draft definitions and cursors use generic CAS. Published definitions have a
 separate atomic owner. Lost acknowledgements require exact revision/digest
 readback; an unavailable or different record never implies success.
+
+## Native task-start presentation
+
+For normal human conversation generation on TofuDB, worker entry derives the
+tenant from its owned job and the origin from the submitted parent Turn. The
+same transaction commits the physical start and any matching delivery job. The
+resident walks the event subscription index under the producer fence, then runs
+`task.show_time` from the frozen start evidence. The run transition commits both
+the formatted output and its owned presentation reference. HTTP publication and
+replay decode the storage operation’s versioned definition envelope.
 
 ## Atomic execution admission
 

@@ -120,6 +120,8 @@ async fn verify_antigravity(
     else {
         return Ok(json!({"state":"unsupported"}));
     };
+    let mut boundary = model_routing_boundary(owner, "");
+    let stored = routes.query("model_routing.get", boundary.clone()).await?;
     let mut result = super::oauth::probe_antigravity(routes).await;
     let ready = match result["state"].as_str() {
         Some("ready") => true,
@@ -127,8 +129,6 @@ async fn verify_antigravity(
         _ => return Ok(result),
     };
 
-    let mut boundary = model_routing_boundary(owner, "");
-    let stored = routes.query("model_routing.get", boundary.clone()).await?;
     let storage_error = || {
         super::RouteStorageError::new(
             "database_integrity",

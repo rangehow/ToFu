@@ -502,45 +502,29 @@ async fn load_frozen_basis(
     Ok(Some(basis.clone()))
 }
 
-fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
-    let obj = raw.as_object()?;
-    let status = obj.get("status").and_then(Value::as_str)?;
-    if obj.get("published_resume_v1") == Some(&Value::Bool(true))
-        && matches!(status, "done" | "degraded")
-    {
-        let mut out = raw.clone();
-        tofu_research::research::records_action::recover_evidence(&mut out).ok()?;
-        let out = out.as_object_mut()?;
-        out.remove("published_resume_v1");
-        out.remove("checkpoint");
-        out.remove("request");
-        out.insert("resumable".to_owned(), Value::Bool(false));
-        return Some(Value::Object(out.clone()));
-    }
-    if obj.get("native_discovery") == Some(&Value::Bool(true))
+fn project_research_record(raw: &Value) -> Option<Value> {
+    let object = raw.as_object()?;
+    let status = object.get("status").and_then(Value::as_str)?;
+    if object.get("native_discovery") == Some(&Value::Bool(true))
         && matches!(status, "pending" | "running" | "interrupted" | "error")
     {
         return Some(tofu_contracts::research_discovery_birth::index(raw));
     }
-    if !matches!(status, "done" | "degraded") {
+    if !matches!(status, "pending" | "running" | "done" | "degraded" | "interrupted" | "error" | "aborted") {
         return None;
     }
-    // If a harvest discovery checkpoint exists, fall through to Python for `_recover_evidence`.
-    if obj
-        .get("checkpoint")
-        .and_then(|c| c.get("stages"))
-        .and_then(|s| s.get("harvest"))
-        .and_then(|h| h.get("artifact"))
-        .and_then(|a| a.get("discovery"))
-        .is_some_and(Value::is_object)
-    {
-        return None;
+    let mut projected = raw.clone();
+    // Retired runs cannot still hold a process-local execution registration.
+    if matches!(status, "pending" | "running") {
+        projected["status"] = json!("interrupted");
     }
-    let mut out = obj.clone();
-    out.insert("resumable".to_owned(), Value::Bool(false));
-    out.remove("checkpoint");
-    out.remove("request");
-    Some(Value::Object(out))
+    tofu_research::research::records_action::recover_evidence(&mut projected).ok()?;
+    let fields = projected.as_object_mut()?;
+    for internal in ["checkpoint", "request", "published_resume_v1"] {
+        fields.remove(internal);
+    }
+    fields.insert("resumable".into(), Value::Bool(false));
+    Some(projected)
 }
 
 fn normalize_zip_rel_path(raw: &str) -> Option<String> {
@@ -1046,8 +1030,9 @@ pub(crate) async fn handle(
             };
             let mut items = Vec::with_capacity(rows.len());
             for row in &rows {
-                let val = row.get("value")?;
-                let projected = project_terminal_record_if_clean(val)?;
+                let Some(projected) = row.get("value").and_then(project_research_record) else {
+                    return Some(v4_internal_error(method, "internal_error", path, request_id));
+                };
                 items.push(projected);
             }
             items.sort_by(|a, b| {
@@ -1095,8 +1080,12 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let val = row.get("value")?;
-            let mut projected = project_terminal_record_if_clean(val)?;
+            let Some(val) = row.get("value").filter(|value| value["task_id"] == task_id) else {
+                return Some(v4_internal_error(method, "internal_error", path, request_id));
+            };
+            let Some(mut projected) = project_research_record(val) else {
+                return Some(v4_internal_error(method, "internal_error", path, request_id));
+            };
             if row["version"].as_u64().is_some_and(|version| version > 0)
                 && super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
             {

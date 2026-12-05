@@ -50,6 +50,7 @@ tofu-channels-router = { path = "../../tofu-channels-router" }
 tofu-llm = { path = "../../tofu-llm" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-oauth = { path = "../../tofu-oauth" }
+tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
 tofu-mcp-and-tooling = { path = "../../tofu-mcp-and-tooling" }
 tofu-core-lib = { path = "../../tofu-core-lib" }
 tofu-core-utils = { path = "../../tofu-core-utils" }

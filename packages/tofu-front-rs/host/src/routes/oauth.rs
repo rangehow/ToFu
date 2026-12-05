@@ -3,8 +3,7 @@
 //! `lib/desktop/egress_preferences.py` + `lib/oauth/antigravity.py`):
 //! - `GET` / `HEAD` `/api/v4/oauth/egress-agent`
 //! - `POST` `/api/v4/oauth/egress-agent`
-//! - `GET` / `HEAD` `/api/v4/oauth/antigravity` (unsupported / missing_cli fast-path;
-//!   when `agy` CLI exists on PATH / `~/.local/bin`, falls through to Python ACP probe)
+//! - `GET` / `HEAD` `/api/v4/oauth/antigravity` probes the local ACP session.
 //!
 //! Dynamic fallthrough: whenever `routes.has_recent_desktop_poll()` is active
 //! (a desktop bridge polled within the last 30 seconds), `GET` and non-empty
@@ -13,15 +12,17 @@
 //! storage (`desktop.egress_agent.set`).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::routes::{
-    optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
+    now_seconds, optional_str, parse_json_body, random_hex, require_owner_id, v4_bad_request,
     v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
     v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tofu_agent_runtime::{acp::AcpRuntime, RuntimeBinding};
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
@@ -63,19 +64,44 @@ fn find_antigravity_cli() -> Option<PathBuf> {
     None
 }
 
-fn auth_mode_is_open_or_private(routes: &NativeRoutes) -> bool {
-    let path = routes.config_dir().join("auth_mode.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        // Default mode when auth_mode.json is absent is `open`.
-        return true;
+fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
+    let Some(executable) = executable.to_str() else {
+        return json!({"state":"unavailable"});
     };
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) else {
-        return true;
+    let Ok(workspace) = tempfile::tempdir() else {
+        return json!({"state":"unavailable"});
     };
-    matches!(
-        doc.get("mode").and_then(Value::as_str).unwrap_or("open"),
-        "open" | "private"
-    )
+    let Some(cwd) = workspace.path().to_str() else {
+        return json!({"state":"unavailable"});
+    };
+    let Ok(mut runtime) = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "antigravity-settings-status".into(),
+        driver: "acp".into(),
+        environment_id: "local".into(),
+        executable: executable.into(),
+        cwd: cwd.into(),
+        model_provider: String::new(),
+        options: Default::default(),
+    }) else {
+        return json!({"state":"unavailable"});
+    };
+    let probe = runtime.probe();
+    let mut status = json!({"state":probe.state});
+    if status["state"] == "ready" {
+        let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(probe.models));
+        if !models.is_empty() {
+            let path = data_dir.join("runtime-catalog-cache").join(
+                format!("antigravity_u{PERSONAL_USER_ID}.json"),
+            );
+            let cache = json!({
+                "runtime":"acp","subscription":"antigravity","updated_at":now_seconds() as u64,
+                "models":models,
+            });
+            let _ = tofu_core_utils::json_store::replace_json_atomically(&path, &cache);
+            status["models"] = json!(models);
+        }
+    }
+    status
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -130,7 +156,7 @@ pub(crate) async fn handle(
         let supported = ctx.owner_user_id == Some(PERSONAL_USER_ID)
             && ctx.tenant_id.is_none()
             && cfg!(unix)
-            && auth_mode_is_open_or_private(routes);
+            && matches!(routes.auth_mode_state().mode, AuthMode::Open | AuthMode::Private);
         if !supported {
             return Some(v4_conditional_read_response(
                 method,
@@ -139,14 +165,15 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        if find_antigravity_cli().is_some() {
-            // `agy` is installed on this host: fall through to Python ACP handshake.
-            return None;
-        }
+        let data_dir = routes.data_dir().to_path_buf();
+        let status = tokio::task::spawn_blocking(move || match find_antigravity_cli() {
+            Some(executable) => antigravity_status(&executable, &data_dir),
+            None => json!({"state": "missing_cli"}),
+        }).await.unwrap_or_else(|_| json!({"state":"unavailable"}));
         return Some(v4_conditional_read_response(
             method,
             headers,
-            &json!({"state": "missing_cli"}),
+            &status,
             request_id,
         ));
     }

@@ -31,6 +31,10 @@ The Rust machine-vault listing reads redacted entries from the encrypted
 vault. Legacy .secrets files stay in place and leave that listing readable.
 Explicit vault writes populate the encrypted store.
 
+The personal administrator's Antigravity status route opens a temporary
+session through the Rust ACP adapter. A verified session supplies the model
+catalog to the response and refreshes the owner-scoped runtime cache.
+
 ## Ownership
 
 | Concern | Owner |

@@ -87,6 +87,11 @@ both.
 | `ASSETS_CHECKLIST.md` | The exact image assets each store requires, with sizes and a screenshot shot list. |
 | `../../scripts/package_extension.sh` | Builds the upload `.zip` from `browser_extension/`, optionally swapping in `manifest.store.json`. |
 
+Local packaging uses Node, `zip` and `unzip`. It verifies the archive before
+replacing the output under `dist/`. Both variants contain only the distributable
+extension files. The application adds pairing information when serving the
+authenticated download.
+
 ## The 60-second version
 
 1. Register: Edge at

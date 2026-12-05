@@ -222,12 +222,12 @@ async fn settle(routes: &NativeRoutes, owner: i64, task: &str) -> Result<bool, R
             now,
         )
         .map_err(map_error)?;
-        (
-            analysis.result,
-            Some(json!({
-                "experiment_task":analysis.experiment_task, "run_id":analysis.run_id, "request_digest":digest,
-            })),
-        )
+        let evidence = if let [source] = analysis.sources.as_slice() {
+            json!({"request_digest":digest,"experiment_task":source["experiment_task"],"run_id":source["run_id"]})
+        } else {
+            json!({"request_digest":digest,"sources":analysis.sources})
+        };
+        (analysis.result, Some(evidence))
     } else {
         (
             prepare_manuscript_settlement(&journal, owner as u64, task, &workspace, now)

@@ -52,6 +52,30 @@ fn verify(sqlite: bool) {
         json!({"host":"127.0.0.1","port":native.as_ref().unwrap().0.port,"token":TOKEN,
             "ownerId":1,"tenantId":1})
     };
+    let seed = |owner, operation: &str, payload: Value, command_id: &str| {
+        if let Some(sql) = &sidecar {
+            sql.seed(operation, payload, command_id);
+        } else {
+            let authorities = native.as_ref().unwrap();
+            let port = if owner == 1 {
+                authorities.0.port
+            } else {
+                authorities.1.port
+            };
+            let client = StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                TOKEN.as_bytes(),
+                owner,
+                Some(1),
+            ))
+            .unwrap();
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+                .command(operation, payload.as_object(), Some(command_id), None)
+                .unwrap();
+        }
+    };
     let owned = "Owned + exact direction";
     let foreign = "Foreign direction";
     let owned_hash = &direction_read_candidates(owned)[0].0;
@@ -81,33 +105,44 @@ fn verify(sqlite: bool) {
                 "open_gaps":{"open_gaps":[{"id":"owned-gap"}]},"accepted":[{"id":"owned-idea"}],
                 "rejected":[{"id":"rejected-idea","scores":{"novelty":2}}]}});
         let command_id = format!("direction-fixture-{owner}-{kind}-{lang}");
-        if let Some(sql) = &sidecar {
-            sql.seed("research.artifact.upsert", payload, &command_id);
-        } else {
-            let authorities = native.as_ref().unwrap();
-            let port = if owner == 1 {
-                authorities.0.port
-            } else {
-                authorities.1.port
-            };
-            let client = StorageV2Client::new(ClientConfig::new(
-                "127.0.0.1",
-                port,
-                TOKEN.as_bytes(),
-                owner,
-                Some(1),
-            ))
-            .unwrap();
-            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-            client
-                .command(
-                    "research.artifact.upsert",
-                    payload.as_object(),
-                    Some(&command_id),
-                    None,
-                )
-                .unwrap();
+        seed(owner, "research.artifact.upsert", payload, &command_id);
+    }
+    for (owner, task, status) in [
+        (1, "legacy-closed", "done"),
+        (1, "legacy-stale", "running"),
+        (2, "legacy-foreign", "done"),
+    ] {
+        let mut record = json!({"schema_version":1,"task_id":task,"direction":owned,"lang":"en",
+            "status":status,"created_at":100,"updated_at":111,"request":{"internal":"historical private inputs"}});
+        let summary = record
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "request")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        record["checkpoint"] = json!({"stages":{"harvest":{"artifact":{"discovery":{"papers":[
+            {"arxivId":"2210.00001","paperId":"paper-one","title":"Archived source one"},
+            {"arxivId":"2210.00002","paperId":"paper-two","title":"Archived source two"}
+        ],"citation_edges":[{"from":"paper-one","to":"paper-two","relation":"cites"},
+            {"from":"paper-one","to":"unknown","relation":"cites"}]}}}}});
+        if status == "running" {
+            record["checkpoint"]["stages"]["survey"]["error"] = json!("Historical interruption");
         }
+        seed(
+            owner,
+            "record.put",
+            json!({"namespace":"research.runs.v1","key":format!("{owner}:{task}"),
+            "expected_version":0,"value":record}),
+            task,
+        );
+        seed(
+            owner,
+            "record.put",
+            json!({"namespace":"research.run_index.v1","key":format!("{owner}:9999999999899:{task}"),
+            "expected_version":0,"value":summary}),
+            &format!("{task}-index"),
+        );
     }
     let server = start_server_at_connection(root, connection, |_, _| {});
     let get = |path| json_response(&request(server.address, "GET", path), 200)["data"].clone();
@@ -144,6 +179,32 @@ fn verify(sqlite: bool) {
         .unwrap()
         .iter()
         .any(|item| item["lang"] == "en" && item["accepted"] == 1));
+
+    let completed = get("/api/v4/research/records/legacy-closed")["record"].clone();
+    assert_eq!(completed["status"], "done");
+    assert_eq!(completed["papers"][0]["title"], "Archived source one");
+    assert_eq!(completed["citation_edges"].as_array().unwrap().len(), 1);
+    assert_eq!(completed["citation_edges"][0]["to"], "paper-two");
+    assert!(completed.get("request").is_none() && completed.get("checkpoint").is_none());
+    let interrupted = get("/api/v4/research/records/legacy-stale")["record"].clone();
+    assert_eq!(interrupted["status"], "interrupted");
+    assert_eq!(interrupted["resumable"], false);
+    assert_eq!(interrupted["failed_stage"], "survey");
+    assert_eq!(interrupted["error"], "Historical interruption");
+    assert!(interrupted.get("request").is_none() && interrupted.get("checkpoint").is_none());
+    assert_eq!(
+        get("/api/v4/research/records/legacy-foreign")["record"],
+        Value::Null
+    );
+    let records = get("/api/v4/research/records");
+    assert_eq!(records["total"], 2);
+    let listed = records["items"].as_array().unwrap();
+    assert!(listed
+        .iter()
+        .any(|record| record["task_id"] == "legacy-stale" && record["status"] == "interrupted"));
+    assert!(listed
+        .iter()
+        .any(|record| record["task_id"] == "legacy-closed" && record["status"] == "done"));
 
     if sqlite {
         let fixture = server

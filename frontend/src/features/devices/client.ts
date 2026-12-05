@@ -9,7 +9,7 @@
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
   DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
-  HomeFacts, PermissionsView, ResourceChange, ResourceChangeRequest, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
+  HomeFacts, PermissionsView, ResourceChange, ResourceChangeDraftRequest, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
 } from './model';
 
 import type { ColabInventory } from './colab';
@@ -42,7 +42,7 @@ export interface DevicesClient {
   setCeiling(nodeId: string, tiers: Partial<Tiers>, expectedRevision: number): Promise<DevicePermissions>;
   setDefault(kind: DefaultKind, nodeId: string | null): Promise<DefaultsWriteResponse>;
   saveFabricConfig?(config: FabricOwnerConfig, expectedVersion?: number): Promise<FabricSnapshot>;
-  createResourceChange?(intent: ResourceChangeRequest): Promise<ResourceChange>;
+  createResourceChange?(intent: ResourceChangeDraftRequest): Promise<ResourceChange>;
   resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
   prepareResourceChange?(id: string): Promise<ResourceChange>;
   confirmResourceChange?(id: string, followDelegatedProviders?: boolean): Promise<ResourceChange>;

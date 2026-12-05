@@ -4,10 +4,10 @@ import { createAlert, createButton, createDialog, createSpinner } from '../../ui
 import { el } from './dom';
 import { colabSpecLabel } from './colab';
 import type { DevicesStore } from './live';
-import type { ResourceChange, ResourceChangeRequest } from './model';
+import type { ResourceChange, ResourceChangeDraftRequest } from './model';
 
 export async function prepareResourceChange(
-  store: DevicesStore, request: ResourceChangeRequest,
+  store: DevicesStore, request: ResourceChangeDraftRequest,
 ): Promise<ResourceChange> {
   const create = store.client.createResourceChange;
   if (!create) throw new Error(t('devicesPage.resources.unavailable'));
@@ -30,6 +30,7 @@ const settlementLabel = {
 export function openResourceChange(
   store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
   initial?: ResourceChange,
+  replaceReview?: (id: string) => Promise<ResourceChange>,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
@@ -351,6 +352,13 @@ export function openResourceChange(
     const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
+    if (change.state === 'revision_changed' && replaceReview) {
+      body.append(createButton({
+        label: t('devicesPage.retry'), variant: 'primary', disabled: busy,
+        onClick: () => void refreshReview(change.id),
+      }));
+      return;
+    }
     if (change.state !== 'awaiting_confirmation' && change.state !== 'model_endpoint_reviewed' && change.state !== 'applying') return;
     if (description) body.append(el('p', 'devices-muted', description));
     if (change.can_confirm && store.client.confirmResourceChange) {
@@ -420,8 +428,25 @@ export function openResourceChange(
     render();
   }
 
+  async function refreshReview(previousId: string): Promise<void> {
+    if (busy || !replaceReview || current?.id !== previousId) return;
+    busy = true;
+    error = '';
+    render();
+    try {
+      const replacement = await replaceReview(previousId);
+      if (!disposed) current = replacement;
+    } catch (failure) {
+      if (!disposed) error = failure instanceof Error ? failure.message : String(failure);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
   async function confirm(): Promise<void> {
-    if (busy || !store.client.confirmResourceChange) return;
+    if (busy || !store.client.confirmResourceChange || !current) return;
+    const reviewedId = current.id;
     busy = true;
     error = '';
     render();
@@ -430,14 +455,14 @@ export function openResourceChange(
       const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
         || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
       current = await (followsDelegation
-        ? store.client.confirmResourceChange(id, true)
-        : store.client.confirmResourceChange(id));
+        ? store.client.confirmResourceChange(reviewedId, true)
+        : store.client.confirmResourceChange(reviewedId));
       if (current.state === 'applied') void store.refresh();
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
       if (current && (current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && store.client.resourceChange) {
-        try { current = await store.client.resourceChange(id, controller.signal); } catch { /* Keep the last confirmed status. */ }
+        try { current = await store.client.resourceChange(reviewedId, controller.signal); } catch { /* Keep the last confirmed status. */ }
       }
     } finally {
       busy = false;

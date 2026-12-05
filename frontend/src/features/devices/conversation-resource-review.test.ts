@@ -36,6 +36,21 @@ describe('conversation resource review', () => {
     expect(confirmResourceChange).not.toHaveBeenCalled();
   });
 
+  it('reopens a tool-round review and refreshes only the exact outdated draft', async () => {
+    const origin = { conversation_id: 'reports', turn_id: 'worker-turn', round: 4 };
+    const replacement = { ...review, id: 'rch-' + 'b'.repeat(32) };
+    createResourceChange.mockResolvedValueOnce({ ...review, state: 'revision_changed' })
+      .mockResolvedValueOnce(replacement);
+    await openConversationResourceReview(workspaceRequest, () => true, origin);
+    expect(createResourceChange).toHaveBeenNthCalledWith(1, { ...workspaceRequest, review_origin: origin });
+    const refresh = openResourceChange.mock.calls[0][5];
+    await expect(refresh(review.id)).resolves.toEqual(replacement);
+    expect(createResourceChange).toHaveBeenNthCalledWith(2, {
+      ...workspaceRequest, review_origin: origin, replace_review: review.id,
+    });
+    expect(confirmResourceChange).not.toHaveBeenCalled();
+  });
+
   it('leaves the new conversation alone when the draft arrives after navigation', async () => {
     let active = true;
     createResourceChange.mockImplementationOnce(async () => { active = false; return review; });

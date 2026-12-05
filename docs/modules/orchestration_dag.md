@@ -85,13 +85,17 @@ with no verifier. Passive barrier paths return to the loop, and the body
 may contain one classifier-free first-edge branch. The exit leads to the
 graph stop. Replay records `loop_start`, each `loop_iteration`, and
 a `branch_pick` for each iteration through a branch. A single passive
-parallel fork with an explicit join can precede the loop or follow its
-exit. It merges the context once and records `parallel_start` at the
-corresponding point in replay. At the iteration limit the run retains its
-final context and reports the incomplete outcome `max_iterations`.
+parallel fork with an explicit join can precede the loop, follow its
+exit, or run in a classifier-free barrier-only body. An entry or exit fork
+merges the context once. A body fork merges the previous iteration's context
+and records `parallel_start` after each `loop_iteration`. Native admission
+checks the repeated result against the persisted Run state byte envelope
+before materializing it. At the iteration limit the run retains its final
+context and reports the incomplete outcome `max_iterations`.
 Both storage authorities verify the graph, event order, final bytes, and
-outcome before committing the terminal task. Role steps, verifiers, and
-parallel forks within the loop body still require the resident executor.
+outcome before committing the terminal task. Combining a first-edge branch
+with a body fork, or running role steps, verifiers, or implicit joins, requires
+the resident executor.
 
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an

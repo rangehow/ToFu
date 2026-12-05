@@ -628,6 +628,12 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
         let saved = json_response(&get(api.address, &format!(
             "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        let history = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress/history?path={encoded}")), 200);
+        assert!(history["data"]["tasks"].as_array().unwrap().iter().any(|task| {
+            task["title"] == "Deliver the verified findings" && task["dueAt"] == due * 1000
+                && task["onBoard"] == true
+        }), "{history}");
         let commitment = &saved["data"]["commitments"][0];
         assert_eq!(commitment["dueAt"], due * 1000, "{saved}");
         assert_eq!(commitment["wake"]["disposition"], "started", "{saved}");

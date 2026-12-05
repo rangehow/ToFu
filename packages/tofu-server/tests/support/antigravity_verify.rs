@@ -30,6 +30,8 @@ fn verify_host_account(sqlite: bool) {
     let tools = root.join("bin");
     std::fs::create_dir_all(&tools).unwrap();
     let cli = tools.join("agy");
+    let require_login = tools.join(".require-login");
+    let cache = root.join("data/runtime-catalog-cache/antigravity_u1.json");
     std::fs::write(
         &cli,
         r#"#!/bin/sh
@@ -39,7 +41,11 @@ while IFS= read -r request; do
       printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session","models":{"availableModels":[{"modelId":"bound-acp-model","name":"Bound ACP Model"}]}}}'
+      if [ -e "${0%/*}/.require-login" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session","models":{"availableModels":[{"modelId":"bound-acp-model","name":"Bound ACP Model"}]}}}'
+      fi
       ;;
     *) exit 70 ;;
   esac
@@ -80,4 +86,11 @@ done
         options["data"]["external_runtimes"][0]["models"][0]["id"],
         "bound-acp-model"
     );
+    assert!(cache.is_file());
+    std::fs::write(require_login, "").unwrap();
+    let logged_out = request(&origin, "", 200);
+    assert_eq!(logged_out["data"]["state"], "login_required");
+    let options = json_response(&get(server.address, "/api/v4/server-config"), 200);
+    assert_eq!(options["data"]["external_runtimes"], json!([]));
+    assert!(!cache.exists());
 }

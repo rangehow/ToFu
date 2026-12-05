@@ -519,13 +519,16 @@ The sidebar catalog `GET /api/v4/conversations` returns header metadata rows
 (`{ok, items}` with `X-Total-Count`, conditional via ETag). A row carries
 `busy: true` exactly when the owner's task registry still holds live work for
 that conversation (`list_running_tasks(user_id=…)` — carrier- and
-wedge-filtered, fail-closed to absent). The flag participates in the list
-ETag, so a busy↔idle transition always busts the conditional request; a 304
-never serves a stale busy projection. 
+wedge-filtered, fail-closed to absent). The ETag covers the returned rows,
+including busy state, pagination metadata and optional prefetch. A busy↔idle
+transition, a change in the total count on another page, or updated prefetch
+data refreshes the cached response.
 
 `contracts/conversation_lifecycle_v1.yaml` is the machine-readable authority
-for delete, restore, clone, purge, and trash retention. Public HTTP exposes only
-the first three:
+for delete, restore, clone, purge, and trash retention. Delete, restore and
+clone use the configured storage authority's owner-scoped transactions. A
+restore request outside the caller's active or recoverable records returns
+404.
 
 | Action | Endpoint | Success |
 |---|---|---|

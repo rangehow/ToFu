@@ -174,6 +174,15 @@ impl ApiStoragePort for Wave8MockStore {
                 }
             }
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
+            "task_results.abort_requested" => {
+                let tid = payload["task_id"].as_str().expect("task ID");
+                let records = self.task_results.lock().unwrap();
+                let requested = records.get(tid).is_some_and(|record| {
+                    record["user_id"] == owner
+                        && record["abort_requested_at"].as_u64().is_some_and(|at| at > 0)
+                });
+                Ok(json!({"requested": requested}))
+            }
             "task_results.replay_get" => {
                 let tid = payload["key"].as_str().unwrap_or("");
                 let guard = self.task_results.lock().unwrap();
@@ -1468,7 +1477,8 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             std::time::Duration::from_secs(5),
             http_body_util::BodyExt::collect(response.into_body()),
         ).await.expect("provider stream closes").unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        let stream = String::from_utf8_lossy(&body);
+        assert!(stream.contains("[DONE]"), "{endpoint}: {stream}");
         assert_eq!(store.task_results.lock().unwrap()[&stream_task]["content"], "Hello Wave8!");
         let events = store.task_events.lock().unwrap();
         let sequence: Vec<_> = events[&stream_task].iter().map(|row| {

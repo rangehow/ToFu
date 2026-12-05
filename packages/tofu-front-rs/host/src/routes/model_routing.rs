@@ -426,7 +426,7 @@ pub(crate) fn provider_bundle(document: &Map<String, Value>, provider_id: &str) 
     }))
 }
 
-fn model_routing_boundary(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
+pub(super) fn model_routing_boundary(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));

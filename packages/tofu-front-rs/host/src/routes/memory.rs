@@ -587,6 +587,10 @@ async fn handle_update_working_facts(
         ));
     };
 
+    let Some(committed_revision) = expected_revision.checked_add(1) else {
+        return Some(v4_bad_request(method, "Working facts revision is exhausted", path, request_id));
+    };
+
     // Validate command schema branch before touching storage.
     if action == "record" {
         if parsed.contains_key("note") {
@@ -808,7 +812,7 @@ async fn handle_update_working_facts(
     get_payload.insert("key".to_owned(), Value::String(key.clone()));
     get_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = match routes.query("record.get", get_payload).await {
+    let row = match routes.query("record.get", get_payload.clone()).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
@@ -1128,14 +1132,13 @@ async fn handle_update_working_facts(
         Value::from(expected_revision),
     );
     match routes
-        .command(
-            "record.put",
-            put_payload,
-            Some(format!("working-facts:{commit}")),
-        )
+        .command("record.put", put_payload, Some(format!("working-facts:{commit}")))
         .await
     {
-        Ok(_) => {}
+        Ok(receipt) if receipt["version"] == committed_revision => {}
+        Ok(_) => {
+            return Some(v4_internal_error(method, "Working facts write was not acknowledged", path, request_id));
+        }
         Err(error) if error.code == "database_conflict" => {
             return Some(v4_conflict(
                 method,
@@ -1144,7 +1147,21 @@ async fn handle_update_working_facts(
                 request_id,
             ));
         }
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => {
+            let readback_confirmed = if matches!(
+                error.code.as_str(),
+                "database_timeout" | "database_busy" | "database_unavailable"
+            ) {
+                matches!(routes.query("record.get", get_payload).await,
+                    Ok(record) if record["version"] == committed_revision
+                        && record["value"]["_commitDigest"] == commit)
+            } else {
+                false
+            };
+            if !readback_confirmed {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
+            }
+        }
     }
 
     let projected_after = project_fact_graph(&facts_map, &quoted)?;
@@ -1155,7 +1172,7 @@ async fn handle_update_working_facts(
     let data = json!({
         "schemaVersion": 1,
         "conversationId": conv_id,
-        "revision": expected_revision + 1,
+        "revision": committed_revision,
         "facts": selected,
         "semantics": WORKING_FACTS_SEMANTICS,
     });

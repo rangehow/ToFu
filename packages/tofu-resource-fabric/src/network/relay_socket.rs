@@ -603,8 +603,30 @@ mod workspace_dispatch_tests {
     use super::*;
     use rustix::fs::{flock, FlockOperation};
 
+    /// The handoff itself is checked in a dedicated process. Other tests in
+    /// this binary fork and exec concurrently, and a forked child inherits
+    /// every open descriptor until exec; a sibling can therefore hold the
+    /// transferred lease for a few microseconds after this test drops it.
+    /// That is fork inheritance, not a handoff failure, so the lock assertion
+    /// must not race sibling processes.
     #[test]
     fn a_transferred_workspace_lease_survives_the_home_connection() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "network::relay_socket::workspace_dispatch_tests::workspace_lease_handoff_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .status()
+            .expect("spawn the isolated lease-handoff check");
+        assert!(status.success(), "isolated lease-handoff check failed: {status}");
+    }
+
+    #[test]
+    #[ignore = "spawned by a_transferred_workspace_lease_survives_the_home_connection"]
+    fn workspace_lease_handoff_child() {
         let root = tempfile::tempdir().unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         let lease = file.reopen().unwrap();

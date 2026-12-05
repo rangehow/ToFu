@@ -603,17 +603,16 @@ fn read_skill_package_record_with_metadata(
     let Ok(text) = fs::read_to_string(skill_md) else {
         return SkillReadOutcome::Skip;
     };
+    let parse_native = || {
+        let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
+        (meta.into_iter().collect(), body)
+    };
     let (mut meta, body) = match metadata {
         SkillMetadataRead::Standard => match parse_frontmatter(&text) {
             FrontmatterOutcome::Parsed(m, b) => (m, b),
-            FrontmatterOutcome::NeedsYamlFallback => {
-                tofu_memory::frontmatter::parse_frontmatter(&text)
-            }
+            FrontmatterOutcome::NeedsYamlFallback => parse_native(),
         },
-        SkillMetadataRead::MemoryToggle => {
-            let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
-            (meta.into_iter().collect(), body)
-        }
+        SkillMetadataRead::MemoryToggle => parse_native(),
     };
 
     // An explicit frontmatter policy takes precedence over the package sidecar.

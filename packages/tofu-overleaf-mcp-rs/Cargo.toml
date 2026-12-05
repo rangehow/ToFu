@@ -1,0 +1,37 @@
+[package]
+name = "tofu-overleaf-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Native Overleaf MCP lease server: forwards project tools to overleaf-mcp-plus and adds bounded paper-build artifact leases"
+publish = false
+
+# Standalone like the other runtime crates: its own lock and build.
+[workspace]
+
+[lib]
+name = "tofu_overleaf_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tofu-overleaf-mcp"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+hex = "0.4"
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "client", "transport-child-process", "transport-io"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tofu-ops-tools = { path = "../tofu-ops-tools" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-std", "io-util", "fs", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

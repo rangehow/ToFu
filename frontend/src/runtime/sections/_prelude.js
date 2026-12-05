@@ -45,7 +45,7 @@ import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18
 import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
-import { recoverFeatureLoad } from '../core/feature-load-recovery';
+import { offerFeatureLoadRecovery } from '../core/feature-load-recovery';
 import { createComposerOptionsSheet } from '../composer-options-sheet';
 
 // Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
@@ -127,6 +127,7 @@ import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
 import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
+import { toast as showUiToast } from '../ui';
 import {
   NATIVE_BRIDGE_POLICY,
   createNativeVisibility,
@@ -164,13 +165,9 @@ import { createCoordinatorConversationGroups } from '../features/coordinator-con
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
 
-/* A failed lazy import is cached for the document's lifetime, so only the boot
- * recovery authority can heal a tab whose build generation has been pruned.
- * Direct section imports must hand the failure over instead of showing it. */
+/* Direct section imports share the shell's offer to recover failed assets. */
 const loadLazyFeature = (feature, load) => load().catch(error => {
-  if (recoverFeatureLoad(feature, error)) {
-    return new Promise(() => {});
-  }
+  offerFeatureLoadRecovery(feature, error);
   throw error;
 });
 
@@ -707,6 +704,7 @@ const composerOptionsSheet = createComposerOptionsSheet({
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
 retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
 retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
     typeof pushOnBuildId === 'function' ? pushOnBuildId(listener) : () => {}
@@ -714,25 +712,21 @@ const buildWatchController = createBuildWatchController({
   loadedBuildId: () => (
     typeof _loadedBuildId === 'function' ? _loadedBuildId() : null
   ),
-  isBusy: () => (
-    typeof _buildWatchBusy === 'function' ? _buildWatchBusy() : true
-  ),
-  now: () => Date.now(),
-  readReloadGuard: (key) => sessionStorage.getItem(key),
-  writeReloadGuard: (key, buildId) => sessionStorage.setItem(key, buildId),
-  showPendingNotice: () => {
-    if (typeof showToast === 'function') {
-      showToast('', t('buildWatch.title'), t('buildWatch.body'), 8000);
-    }
-  },
-  reload: () => {
-    if (typeof _reloadPage === 'function') _reloadPage();
+  showUpdateNotice: (buildId) => {
+    buildUpdateNotice?.dismiss();
+    buildUpdateNotice = buildId ? showUiToast(t('buildWatch.title'), {
+      duration: 0,
+      action: { label: t('boot.reload'), onClick: () => window.location.reload() },
+    }) : null;
   },
   onError: (error) => console.debug(
     '[BuildWatch] lifecycle error:', error?.message || error,
   ),
 });
-retainedCompositionLifecycle.add(() => buildWatchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  buildWatchController.destroy();
+  buildUpdateNotice?.dismiss();
+});
 /* Page teardown waits for a non-persisted pagehide. beforeunload also fires
  * for navigations that never unload (a cancelled leave prompt, a link that
  * answers with a download); destroying there left a live page whose dialogs

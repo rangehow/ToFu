@@ -3428,6 +3428,22 @@ async fn handle_task_requests(
         return v4_unauthorized(method, path, request_id);
     };
 
+    if let Some(attempt_id) = tofu_contracts::conversation_task_read::attempt_id(task_id)
+        .filter(|attempt| !attempt.contains("#agent:"))
+    {
+        return match round_receipt::list(routes, owner, task_id, attempt_id).await {
+            Ok(Some(evidence)) => {
+                v4_conditional_read_response(method, headers, &evidence, request_id)
+            }
+            Ok(None) => v4_not_found(method, "Task not found", path, request_id),
+            Err(_) => crate::routes::v4_service_unavailable(
+                method,
+                "Round evidence temporarily unavailable",
+                path,
+                request_id,
+            ),
+        };
+    }
     let accessible = if let Some((parent, _)) = task_id.split_once("#agent:") {
         persisted_task_accessible(routes, parent, owner).await
             && inspector_child_belongs_to_parent(routes, task_id, parent).await

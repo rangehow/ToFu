@@ -647,7 +647,6 @@
   "browser.lnaPolicy": "<strong>方式二（持久）</strong>：放置一个 Chrome 托管策略文件，内容为：",
   "browser.lnaTitle": "Chrome 142+ 可能反复弹出「访问本地网络设备」",
   "browser.stepDownloadBtn": "下载扩展 ZIP",
-  "buildWatch.body": "新版本已部署，将在当前任务结束且输入框为空时自动刷新以应用。",
   "buildWatch.title": "发现新版本",
   "cc.captured": "已保存 {domain} 的登录态，重试即可抓取",
   "chat.bilingualOriginal": "原文",

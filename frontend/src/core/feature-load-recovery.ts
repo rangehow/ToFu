@@ -1,21 +1,16 @@
 /**
- * Responsibility: decide when a failed lazy feature import may self-heal via
- * one bounded reload, and carry the pending feature entry across that reload.
- * Entries: createFeatureLoadRecovery, installFeatureLoadRecovery, recoverFeatureLoad.
- * Dependencies: injected clock,
- * storage, and reload ports.
+ * Responsibility: offer document recovery for failed lazy asset imports and
+ * carry the feature entry across a reload the user chooses.
+ * Entries: createFeatureLoadRecovery, installFeatureLoadRecovery, offerFeatureLoadRecovery.
  *
  * A failed dynamic import is cached by the browser module map for the whole
  * document lifetime, so retrying the same chunk URL cannot succeed — only a
- * reload clears it (the same reason a hard refresh "fixes" the feature
- * load-failed toast). The controller bounds that self-heal: at most one
- * reload per interval, with the pending feature re-invoked once after boot.
+ * reload clears it. The pending feature is re-invoked once after boot.
  */
 
 export const FEATURE_LOAD_RECOVERY_POLICY = Object.freeze({
   reloadGuardKey: 'tofu:feature-load-reload',
   pendingFeatureKey: 'tofu:feature-load-pending',
-  minReloadIntervalMs: 60_000,
   pendingMaxAgeMs: 5 * 60_000,
 });
 
@@ -24,25 +19,26 @@ export interface FeatureLoadRecoveryPorts {
   readValue(key: string): string | null;
   writeValue(key: string, value: string): void;
   removeValue(key: string): void;
+  offerReload(onClick: () => void): void;
   reload(): void;
   onError?(error: unknown): void;
 }
 
 export interface FeatureLoadRecovery {
   isModuleLoadFailure(error: unknown): boolean;
-  attemptRecovery(feature: string, error: unknown): boolean;
+  offerRecovery(feature: string, error: unknown): void;
   consumePendingFeature(): string | null;
 }
 
 // Bootstrap installs the document's one reload/replay authority. Nested route
-// imports use this explicit port; they never create storage or reload guards.
+// imports use this explicit port.
 let installedRecovery: FeatureLoadRecovery | null = null;
 export function installFeatureLoadRecovery(recovery: FeatureLoadRecovery): () => void {
   installedRecovery = recovery;
   return () => { if (installedRecovery === recovery) installedRecovery = null; };
 }
-export function recoverFeatureLoad(feature: string, error: unknown): boolean {
-  return installedRecovery?.attemptRecovery(feature, error) ?? false;
+export function offerFeatureLoadRecovery(feature: string, error: unknown): void {
+  installedRecovery?.offerRecovery(feature, error);
 }
 
 const FEATURE_NAME_PATTERN = /^[A-Za-z_$][\w$]{0,119}$/;
@@ -85,32 +81,22 @@ export function createFeatureLoadRecovery(
       || (error instanceof TypeError && MODULE_LOAD_FAILURE_PATTERN.test(message));
   };
 
-  const attemptRecovery = (feature: string, error: unknown): boolean => {
+  const offerRecovery = (feature: string, error: unknown): void => {
     const name = normalizedFeatureName(feature);
-    if (!name || !isModuleLoadFailure(error)) return false;
-    const now = nowMs();
+    if (!name || !isModuleLoadFailure(error)) return;
     try {
-      const last = Number(ports.readValue(
-        FEATURE_LOAD_RECOVERY_POLICY.reloadGuardKey) || 0);
-      if (Number.isFinite(last) && last > 0
-          && now - last < FEATURE_LOAD_RECOVERY_POLICY.minReloadIntervalMs) {
-        return false;
-      }
-      ports.writeValue(
-        FEATURE_LOAD_RECOVERY_POLICY.reloadGuardKey, String(now));
-      ports.writeValue(
-        FEATURE_LOAD_RECOVERY_POLICY.pendingFeatureKey, name);
-    } catch (storageError: unknown) {
-      reportError(storageError);
-      return false;
+      ports.offerReload(() => {
+        try {
+          ports.writeValue(FEATURE_LOAD_RECOVERY_POLICY.reloadGuardKey, String(nowMs()));
+          ports.writeValue(FEATURE_LOAD_RECOVERY_POLICY.pendingFeatureKey, name);
+        } catch (storageError: unknown) {
+          reportError(storageError);
+        }
+        ports.reload();
+      });
+    } catch (noticeError: unknown) {
+      reportError(noticeError);
     }
-    try {
-      ports.reload();
-    } catch (reloadError: unknown) {
-      reportError(reloadError);
-      return false;
-    }
-    return true;
   };
 
   const consumePendingFeature = (): string | null => {
@@ -142,7 +128,7 @@ export function createFeatureLoadRecovery(
 
   return Object.freeze({
     isModuleLoadFailure,
-    attemptRecovery,
+    offerRecovery,
     consumePendingFeature,
   });
 }

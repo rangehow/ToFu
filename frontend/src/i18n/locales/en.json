@@ -647,7 +647,6 @@
   "browser.lnaPolicy": "<strong>Option 2 (persistent)</strong>: drop a Chrome managed-policy file with this content:",
   "browser.lnaTitle": "Chrome 142+ may repeatedly prompt for \"local network access\"",
   "browser.stepDownloadBtn": "Download Extension ZIP",
-  "buildWatch.body": "A new build is deployed. The tab will reload to apply it once tasks finish and the composer is empty.",
   "buildWatch.title": "New version available",
   "cc.captured": "Session for {domain} saved — retry to fetch",
   "chat.bilingualOriginal": "Original",

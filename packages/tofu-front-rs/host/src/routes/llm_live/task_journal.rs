@@ -65,6 +65,11 @@ impl TaskJournal {
                 }
                 if let Some(tenant) = tofudb_tenant {
                     self.set_metadata(headless_client_sqlite::STORAGE_TENANT_METADATA, json!(tenant));
+                    // TofuDB acknowledges a byte-identical record before version
+                    // checking. Only this contender may win the task birth.
+                    if let Some(nonce) = &self.birth_nonce {
+                        self.set_metadata("_headlessBirthNonce", json!(nonce));
+                    }
                 } else {
                     self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
                 }

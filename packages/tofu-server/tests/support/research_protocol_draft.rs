@@ -789,6 +789,7 @@ fn verify_paid_headless_tools(
                 "key":task,"user_id":owner,"include_metadata":true,
             }).as_object(), None, None).unwrap();
             assert_eq!(row["metadata"]["_headlessStorageTenant"], json!(client.tenant_id()));
+            assert!(row["metadata"]["_headlessBirthNonce"].as_str().is_some_and(|nonce| nonce.len() == 32));
         }
         json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 200);
         json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 404);

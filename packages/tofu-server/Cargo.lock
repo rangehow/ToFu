@@ -2868,8 +2868,10 @@ name = "tofu-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "fs2",
  "http",
+ "http-body-util",
  "rustix",
  "serde",
  "serde_json",

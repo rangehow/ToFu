@@ -68,6 +68,34 @@ it('renders a review action only for a command proven to have stopped before ent
   }
 });
 
+it('opens the same review from a completed placement check that requires execution approval', () => {
+  const workspace = 'tofu://workspace/reports/files/';
+  const execution = {
+    state: 'approval_required', code: 'workspace_execution_approval_required',
+    review_request: { operation: 'enable_workspace_execution', workspace },
+  };
+  const evidence = 'authorized_resource_placement';
+  const placement = {
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence, execution }),
+  };
+  const selector = '[data-tool-workspace-execution-review]';
+  inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
+    expect(document.querySelector(selector)?.getAttribute('data-tool-workspace-execution-review')).toBe(workspace);
+  });
+  for (const other of [
+    { ...placement, toolName: 'read_files' },
+    { ...placement, status: 'error' },
+    { ...placement, toolContent: JSON.stringify({ execution }) },
+    { ...placement, toolContent: JSON.stringify({ evidence, execution: { ...execution, run_command: {} } }) },
+    { ...placement, toolContent: '', _snapshotToolResult: { preview: placement.toolContent, chars: 100 } },
+  ]) {
+    inspect(presentation.renderGenericResultHtml(other, {}, header), document => {
+      expect(document.querySelector(selector)).toBeNull();
+    });
+  }
+});
+
 describe('batch edit failure evidence', () => {
   it.each(['text', 'sparse projection'] as const)('keeps a whole-call %s error with six empty summaries', format => {
     const reason = 'Error: write refused before edit outcomes\n<script>unsafe()</script>';

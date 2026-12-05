@@ -222,6 +222,7 @@ pub struct ResolvedProviderRoute {
     pub inference_profile: Option<Value>,
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<u64>,
+    explicit_zero_price: bool,
     pub revision: u64,
 }
 
@@ -249,6 +250,28 @@ impl fmt::Debug for ResolvedProviderRoute {
 }
 
 impl ResolvedProviderRoute {
+    /// Prove that this Chat Completions route can make an additional summary
+    /// exchange without a wallet hold. Capacity and rates come from the same
+    /// authorized Offering used to materialize the wire endpoint.
+    pub(crate) fn scheduled_summary_context(&self, output_tokens: u64) -> Option<u64> {
+        let window = self.context_window?;
+        let max_output = self.max_output_tokens?;
+        let endpoint = ParsedHttpUrl::parse(&self.base_url).ok()?;
+        (self.explicit_zero_price
+            && self.dialect == ProviderDialect::Chat
+            && self.keyless_local
+            && !self.oauth_bearer
+            && self.api_key.is_empty()
+            && self.extra_headers.is_empty()
+            && self.vendor.default_headers().is_empty()
+            && self.inference_profile.is_none()
+            && endpoint.host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+            && output_tokens > 0
+            && output_tokens <= max_output
+            && output_tokens < window)
+            .then_some(window)
+    }
+
     /// Build a fingerprint-only `KnownCredentialRedactor` covering this route's
     /// resolved API key and any secret-bearing extra headers.
     pub fn credential_redactor(&self) -> KnownCredentialRedactor {
@@ -1088,6 +1111,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .get("context_window")
                 .and_then(Value::as_u64)
                 .filter(|&window| window > 0);
+            let explicit_zero_price = candidate
+                .offering
+                .get("actual_pricing")
+                .and_then(tofu_contracts::direct_model_pricing::usd_rates)
+                == Some([0.0; 4]);
 
             resolved.push(ResolvedProviderRoute {
                 provider_id: candidate.provider_id,
@@ -1128,6 +1156,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 inference_profile,
                 max_output_tokens,
                 context_window,
+                explicit_zero_price,
                 revision: row_rev,
             });
         }
@@ -2100,6 +2129,66 @@ mod tests {
         assert_eq!(capacity("off-gpt41"), Some(128_000));
         assert_eq!(capacity("smaller"), Some(32_768));
         assert_eq!(capacity("unknown"), None);
+    }
+
+    #[test]
+    fn scheduled_summary_requires_exact_free_loopback_quote_and_capacity() {
+        let price = json!({
+            "currency":"USD", "unit":"per_million_tokens",
+            "input":0, "output":0, "cache_read":0, "cache_write":0,
+        });
+        let resolve = |address: &str, price: Value, context: Value| {
+            let authority = json!({
+                "revision":1, "document":{
+                    "revision":1, "contract_version":MODEL_ROUTING_CONTRACT_VERSION,
+                    "creators":[{"creator_id":"local","name":"Local"}],
+                    "models":[{"creator_id":"local","model_id":"reply","capabilities":["text"],"context_window":65536}],
+                    "providers":[{"provider_id":"ollama","scope":"local"}],
+                    "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true}],
+                    "connections":[{"connection_id":"loopback","provider_access_id":"local","enabled":true,
+                        "base_url":address,"protocol":"local_serve"}],
+                    "credentials":[{"credential_id":"identity","provider_access_id":"local","kind":"local_identity",
+                        "enabled":true,"secret_reference":"","authorization":{"connection_ids":["loopback"],
+                            "models":[{"creator_id":"local","model_id":"reply"}]}}],
+                    "offerings":[{"offering_id":"text","provider_access_id":"local","identity_state":"confirmed",
+                        "model":{"creator_id":"local","model_id":"reply"},"capabilities":["text"],"enabled":true,
+                        "stale":false,"context_window":context,"actual_pricing":price}],
+                    "deployments":[{"deployment_id":"wire","offering_id":"text","connection_id":"loopback",
+                        "wire_model_id":"reply-wire","max_output_tokens":2048,
+                        "identity_confidence":"high","probe_status":"passed"}],
+                    "revocation_history":[],
+                }
+            });
+            let resolver = StorageProviderResolver::new(
+                MockModelRoutingStore::new(7, Some(authority), vec![]),
+                SecretKeySource::Explicit(test_fernet_key()),
+            );
+            resolver.resolve(&RouteLookup::for_model(7, "reply")).unwrap()
+        };
+        let local = "http://127.0.0.1:1234/v1";
+        let resolved = resolve(local, price.clone(), json!(16384));
+        assert_eq!(resolved.scheduled_summary_context(2048), Some(16_384));
+        assert_eq!(resolved.scheduled_summary_context(2049), None);
+        assert_eq!(
+            resolve("http://[::1]:1234/v1", price.clone(), json!(16384))
+                .scheduled_summary_context(2048),
+            Some(16_384),
+        );
+        assert_eq!(
+            resolve("http://localhost:1234/v1", price.clone(), json!(16384))
+                .scheduled_summary_context(2048),
+            None,
+        );
+        assert_eq!(
+            resolve(local, price.clone(), Value::Null).scheduled_summary_context(2048),
+            None,
+        );
+        let mut paid = price.clone();
+        paid["cache_write"] = json!(0.01);
+        assert_eq!(resolve(local, paid, json!(16384)).scheduled_summary_context(2048), None);
+        let mut incomplete = price;
+        incomplete.as_object_mut().unwrap().remove("cache_write");
+        assert_eq!(resolve(local, incomplete, json!(16384)).scheduled_summary_context(2048), None);
     }
 
     #[test]

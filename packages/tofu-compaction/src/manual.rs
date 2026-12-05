@@ -38,6 +38,11 @@ pub fn complete_raw_round(round_value: &Value) -> bool {
         )
 }
 
+/// Manual compaction reserves thirty percent of the available input for recent Turns.
+pub fn manual_preserve_budget(input_window: u64) -> i64 {
+    ((input_window.saturating_mul(3) / 10) as i64).max(1)
+}
+
 /// Compute `_raw_turn_boundary` given pre-measured per-turn token costs.
 pub fn raw_turn_boundary_from_costs(
     user_indices: &[usize],

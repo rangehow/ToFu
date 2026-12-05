@@ -896,3 +896,18 @@ it('links a resource draft to the owner review using its validated ID', () => {
   const invalid = { ...round, toolContent: JSON.stringify({ id: 'external", onclick="' }) };
   expect(presentation('en').renderCardHtml(invalid, chrome)).toBe('');
 });
+
+it('leaves a placement approval to the result renderer that owns the review button', () => {
+  const evidence = 'authorized_resource_placement';
+  const round: Round = { toolName: 'resource_query', toolArgs: '{}', status: 'done', roundNum: 2,
+    toolContent: JSON.stringify({ evidence, execution: {
+      state: 'approval_required', code: 'workspace_execution_approval_required',
+      review_request: { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' },
+    } }) };
+  const cards = presentation('en');
+  const header = { ...chrome, titleHtml: 'Place command' };
+  expect(cards.renderGenericCardHtml(round, header)).toBe('');
+  expect(cards.renderGenericCardHtml({ ...round, toolContent: JSON.stringify({
+    evidence, execution: { node: 'home' },
+  }) }, header)).toContain('home');
+});

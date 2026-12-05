@@ -233,6 +233,7 @@ pub trait DurableStore: Send + Sync {
         _content: &str,
         _messages: &[Message],
         _compacted: bool,
+        _applied_scheduled_request: Option<&str>,
     ) {
     }
     /// Commit the terminal event and the Turn's terminal projection together.

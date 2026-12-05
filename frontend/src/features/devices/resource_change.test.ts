@@ -369,3 +369,45 @@ it.each([
     close();
   }
 });
+
+it('shows each approved scope and confirms a grouped review once', async () => {
+  const binding = 'tofu://workspace/reports/files/';
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'approve_command_access', follow_delegated_providers: true,
+      changes: [
+        {
+          preview: { intent: { operation: 'enable_workspace_execution', workspace: binding } },
+          workspace_execution_review: { node_id: 'worker', path: '/srv/reports', addresses: [binding] },
+        },
+        { preview: { intent: { operation: 'share_public_page', endpoint: 'https://example.test/report',
+          paired_nodes: true, follow_delegated_providers: true } } },
+        { preview: { address: 'tofu://service/metrics', intent: {
+          operation: 'extend_named_service_access', service_id: 'metrics',
+          consumer: 'worker', endpoint: 'tcp://metrics.internal:5432', providers: ['provider'],
+        } } },
+      ],
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain(binding));
+    expect(document.body.textContent).toContain('/srv/reports');
+    expect(document.body.textContent).toContain('https://example.test/report');
+    expect(document.body.textContent).toContain(t('devicesPage.change.followDelegatedPageReview'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.shareWithPairedNodes'));
+    expect(document.body.textContent).toContain('tcp://metrics.internal:5432');
+    expect(confirm).not.toHaveBeenCalled();
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+      .filter(node => node.textContent === t('devicesPage.wizard.confirm'));
+    expect(buttons).toHaveLength(1);
+    buttons[0].click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id, true));
+  } finally {
+    close();
+  }
+});

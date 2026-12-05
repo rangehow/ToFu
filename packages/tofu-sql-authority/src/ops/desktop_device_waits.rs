@@ -126,13 +126,11 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
     if !settings.as_object().is_some_and(|settings| request.permits_conversation(settings, &config)) {
         return fail("database_forbidden", "Desktop wait requires a conversation with its own desktop capability");
     }
-    let agent_id = request.known_agent().map_err(registration_error)?;
-    let digest = format!("{:x}", Sha256::digest(format!("id:{agent_id}")));
     let created_at = records::now_ms() as u64;
     request.apply(
         owner,
         &config,
-        &digest[..32],
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
         created_at,
         || {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -140,6 +138,7 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
         },
         |operation| match operation {
             Online(node) => {
+                let agent_id = node["nodeId"].as_str().expect("verified active node");
                 let key = format!("{owner}:{agent_id}");
                 let row = get(session, waits::OBSERVATIONS, &key)?;
                 let stamp = waits::Observation::load(owner, agent_id, &row).map_err(registration_error)?;
@@ -220,11 +219,17 @@ fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Val
     if !request.permits_credential(&credential, now_ms) {
         return Err(forbidden());
     }
-    let mut pending =
-        match request.read_pending(owner, |namespace, key| get(session, namespace, key), registration_error)? {
-            WakeCandidate::Pending(pending) => pending,
-            WakeCandidate::Unchanged(response) => return Ok(response),
-        };
+    let mut pending = match request.read_pending(
+        owner,
+        &node["value"],
+        now_ms,
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
+        |namespace, key| get(session, namespace, key),
+        registration_error,
+    )? {
+        WakeCandidate::Pending(pending) => pending,
+        WakeCandidate::Unchanged(response) => return Ok(response),
+    };
 
     let conversation = pending.conversation.as_str();
     let header = session.fetch_one(
@@ -357,11 +362,20 @@ pub(crate) fn observe(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if !usable_bridge(session, owner, &observation, &node["value"], now_ms)? {
         return fail("database_forbidden", "Desktop observation requires the active owner bridge binding");
     }
+    let keys = waits::connection_lookup_keys(
+        &observation.agent_id,
+        node["value"]["name"].as_str().unwrap_or(""),
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
+    );
     let row = get(session, waits::OBSERVATIONS, &key)?;
     let previous = waits::Observation::load(owner, &observation.agent_id, &row).map_err(registration_error)?;
     let Some((next, new_connection, previous_observed_at)) = observation.publish(owner, previous, now_ms) else {
         return Ok(json!({"observed":false,"newConnection":false}));
     };
     put(session, waits::OBSERVATIONS, &key, &next, row["version"].as_u64().unwrap_or(0))?;
-    Ok(json!({"observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at}))
+    Ok(json!({
+        "observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at,
+        "lookupKeys":keys,"connectionEpoch":next["observation"]["connectionEpoch"],
+        "connectedAt":next["observation"]["connectedAt"],
+    }))
 }

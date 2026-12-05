@@ -1138,6 +1138,8 @@ fn exercise_public_resident_await_device(
     const CHAT_TOKEN: &str = "tofu_live_await_device_resident_owner";
     const ONLINE_TOKEN: &str = "tofu_live_await_device_online_bridge";
     const PARKED_TOKEN: &str = "tofu_live_await_device_parked_bridge";
+    const FIRST_SELECTOR_TOKEN: &str = "tofu_live_await_device_selector_first";
+    const SECOND_SELECTOR_TOKEN: &str = "tofu_live_await_device_selector_second";
     for (id, key, scopes) in [
         (
             "wait-resident-owner",
@@ -1146,6 +1148,8 @@ fn exercise_public_resident_await_device(
         ),
         ("online-bridge", ONLINE_TOKEN, json!(["agents:bridge"])),
         ("parked-bridge", PARKED_TOKEN, json!(["agents:bridge"])),
+        ("first-selector-bridge", FIRST_SELECTOR_TOKEN, json!(["agents:bridge"])),
+        ("second-selector-bridge", SECOND_SELECTOR_TOKEN, json!(["agents:bridge"])),
     ] {
         setup(
             "credential.create",
@@ -1157,10 +1161,7 @@ fn exercise_public_resident_await_device(
             }),
         );
     }
-    for (id, node, name) in [
-        ("online-bridge", "online-node", "Online Workstation"),
-        ("parked-bridge", "parked-node", "Parked Workstation"),
-    ] {
+    let register = |id: &str, node: &str, name: &str| {
         setup(
             "record.put",
             &format!("fixture-node-{node}"),
@@ -1178,11 +1179,15 @@ fn exercise_public_resident_await_device(
                 "value":{"version":1,"owner":OWNER_ID,"nodeId":node,"credentialId":id},
             }),
         );
-    }
+    };
+    register("online-bridge", "online-node", "Online Workstation");
+    register("parked-bridge", "parked-node", "Parked Workstation");
     for (conversation, enabled) in [
         ("await-online", true),
         ("await-parked", true),
         ("await-denied", false),
+        ("await-selector", true),
+        ("await-ambiguous", true),
     ] {
         setup(
             "conversation.create",
@@ -1196,7 +1201,7 @@ fn exercise_public_resident_await_device(
     enum Probe {
         Menu(String, usize),
         Result(String),
-        Reconnected,
+        Reconnected(String),
     }
     let (observed, probes) = std::sync::mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
@@ -1208,7 +1213,7 @@ fn exercise_public_resident_await_device(
             observed.send(Probe::Result(content)).unwrap();
             sse_text("I have finished this turn.\n\n[END_TURN: done]") + &sse_finish("stop")
         } else if content.contains("Device online: nonhuman notice") {
-            observed.send(Probe::Reconnected).unwrap();
+            observed.send(Probe::Reconnected(content)).unwrap();
             sse_text("I received the desktop connection notice.\n\n[END_TURN: done]")
                 + &sse_finish("stop")
         } else {
@@ -1216,6 +1221,10 @@ fn exercise_public_resident_await_device(
                 ("online", "ONLINE WORKSTATION")
             } else if content.contains("fixture-case-parked") {
                 ("parked", "parked-node")
+            } else if content.contains("fixture-case-selector") {
+                ("selector", "STRASSE-WORKSTATION")
+            } else if content.contains("fixture-case-ambiguous") {
+                ("ambiguous", "STRASSE-WORKSTATION")
             } else {
                 assert!(content.contains("fixture-case-denied"), "{content}");
                 ("denied", "parked-node")
@@ -1253,22 +1262,18 @@ fn exercise_public_resident_await_device(
         Some(&state),
     );
     let app = ComposedHttp::start_with_resident(root, storage, Some(&state));
-    let poll =
-        |node, key| {
-            app.request_with_auth(
-        "POST","/api/desktop/poll",&format!("X-Bridge-Secret: {key}"),
-        Some(json!({"agent":{
-            "agent_id":node,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
-            "protocol_features":{"resource_manifest":1},
-        }})), &[200],
-    )
-        };
-    poll("online-node", ONLINE_TOKEN);
-    for (case, advertised, expected) in [
-        ("online", 1, "is online now, so no wait was registered"),
-        ("parked", 1, "Registered wait"),
-        ("denied", 0, "await_device"),
-    ] {
+    let poll = |node, key, reported_name| {
+        app.request_with_auth(
+            "POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {key}"),
+            Some(json!({"agent":{
+                "agent_id":node,"name":reported_name,"protocol_version":3,
+                "execution_slots":1,"active_command_ids":[],
+                "protocol_features":{"resource_manifest":1},
+            }})), &[200],
+        )
+    };
+    poll("online-node", ONLINE_TOKEN, "Online Workstation");
+    let submit = |case: &str, advertised: usize, expected: &str| {
         let conversation = format!("await-{case}");
         let accepted = app.request(
             "POST",
@@ -1296,7 +1301,10 @@ fn exercise_public_resident_await_device(
             let row = read_turn_record(client, OWNER_ID, &conversation, turn).ok()?;
             (row["status"] == "completed").then_some(row)
         });
-    }
+    };
+    submit("online", 1, "is online now, so no wait was registered");
+    submit("parked", 1, "Registered wait");
+    submit("denied", 0, "await_device");
     let history = || {
         app.request(
             "GET",
@@ -1313,18 +1321,66 @@ fn exercise_public_resident_await_device(
     assert_eq!(parked.len(), 1, "{parked:?}");
     assert_eq!(parked[0]["conversationId"], "await-parked");
     assert_eq!(parked[0]["state"], "pending");
-    poll("parked-node", PARKED_TOKEN);
+    poll("parked-node", PARKED_TOKEN, "Parked Workstation");
     assert!(matches!(
         probes.recv_timeout(WATCHDOG).unwrap(),
-        Probe::Reconnected
+        Probe::Reconnected(content) if content.contains("agent parked-node")
     ));
     let delivered = history();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0]["waitId"], parked[0]["waitId"]);
     assert_eq!(delivered[0]["state"], "delivered");
     assert_eq!(delivered[0]["delivery"]["agentId"], "parked-node");
-    poll("parked-node", PARKED_TOKEN);
+    poll("parked-node", PARKED_TOKEN, "Parked Workstation");
     assert_eq!(history(), delivered);
+
+    submit("selector", 1, "Registered wait");
+    let selector_wait = || {
+        history().into_iter().find(|wait| wait["conversationId"] == "await-selector").unwrap()
+    };
+    let unknown = selector_wait();
+    assert_eq!(unknown["state"], "pending");
+    assert!(unknown["device"]["agentId"].is_null());
+    poll("online-node", ONLINE_TOKEN, "Straße-Workstation");
+    assert_eq!(selector_wait(), unknown);
+
+    register("first-selector-bridge", "first-selector-node", "Straße-Workstation");
+    register("second-selector-bridge", "second-selector-node", "Straße-Workstation");
+    let now = now_unix_ms();
+    let without_observation = client.command(
+        "record.put",
+        json!({
+            "namespace":"desktop.device_wait.v1","user_id":OWNER_ID,
+            "device_wait_delivery":{
+                "waitId":unknown["waitId"],"agentId":"first-selector-node",
+                "credentialId":"first-selector-bridge","tenantLabel":"",
+                "connectionEpoch":1,"connectedAt":now,"observedAt":now,
+            },
+        }).as_object(),
+        Some("selector-delivery-without-bridge-observation"),
+        None,
+    ).unwrap();
+    assert_eq!(without_observation["outcome"], "stale");
+    assert_eq!(selector_wait(), unknown);
+    std::thread::scope(|scope| {
+        scope.spawn(|| poll("first-selector-node", FIRST_SELECTOR_TOKEN, "Other reported name"));
+        scope.spawn(|| poll("second-selector-node", SECOND_SELECTOR_TOKEN, "Other reported name"));
+    });
+    let selected = selector_wait();
+    let chosen = selected["delivery"]["agentId"].as_str().unwrap();
+    assert!(matches!(chosen, "first-selector-node" | "second-selector-node"));
+    assert_eq!(selected["state"], "delivered");
+    assert_eq!(selected["waitId"], unknown["waitId"]);
+    assert_eq!(selected["device"]["agentId"], chosen);
+    assert!(matches!(
+        probes.recv_timeout(WATCHDOG).unwrap(),
+        Probe::Reconnected(content) if content.contains(&format!("agent {chosen}"))
+    ));
+    poll("first-selector-node", FIRST_SELECTOR_TOKEN, "Straße-Workstation");
+    poll("second-selector-node", SECOND_SELECTOR_TOKEN, "Straße-Workstation");
+    assert_eq!(selector_wait(), selected);
+    submit("ambiguous", 1, "Pass its agent ID");
+    assert_eq!(history().len(), 2);
     child.terminate_and_expect_clean_exit();
     drop(app);
     drop(provider);

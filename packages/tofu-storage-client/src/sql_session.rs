@@ -283,6 +283,7 @@ fn supported_kind(
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
         | "project.dispatch.get"
@@ -877,7 +878,7 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || (paper_library_read(operation)
+            || ((paper_library_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && device_wait_kind.is_none()

@@ -435,9 +435,16 @@ after exit, and retries the existing queue identity. The command stays
 single-execution even if its original resident is killed. The two SIGKILL
 resident fixtures measured 733 and 736 bytes of launch metadata. Stream
 files grow with command output and publication reads at most 512 KiB per
-stream. Once the selected authority commits the receipt, the resident
-removes that launch directory. An absent exit
-sentinel never supplies a guessed exit code. Automatic continuation,
+stream. An absent exit sentinel never supplies a guessed exit code.
+
+For ordinary saved conversations on Linux, all known local commands must
+publish before the resident submits a collective wake. It reads the selected
+original attempt's configuration and uses the same stable owner, conversation,
+and receipt-set identity for each admission retry. The Turn authority checks
+the idle lane and queued human work in the transaction that creates the Turn
+and its worker job. The resident supplies the owned durable receipt bodies to
+the model and cleans up the launch journals after admission. Passive receipt
+consumption acknowledgements, the specialized project-dispatch continuation,
 restored activity and kill controls, registered-workspace detachment, and
 pull-only delivery for child invocations remain migration gaps.
 

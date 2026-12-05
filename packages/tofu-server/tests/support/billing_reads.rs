@@ -1,4 +1,4 @@
-//! Payment and redemption reads through the public HTTP and durable authorities.
+//! Billing account reads through public HTTP and the durable authorities.
 
 use super::knowledge_batch_upload::json_response;
 use super::*;
@@ -54,7 +54,8 @@ fn tofudb_billing_reads_keep_account_and_admin_scope() {
 
 fn verify_sqlite_scope(connection: &Path) {
     use tofu_db::account_read::{
-        BILLING_SCOPE_FIELD as SCOPE_FIELD, PAYMENT_LIST, REDEEM_CODE_LIST,
+        BILLING_SCOPE_FIELD as SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST,
+        WALLET_GET,
     };
     let client = tofu_front_host::storage_auth::open_storage_client(connection, OWNER).unwrap();
     let mut foreign = json!({
@@ -67,6 +68,22 @@ fn verify_sqlite_scope(connection: &Path) {
             .unwrap_err()
             .code
     };
+    let wallet = json!({
+        "user_id":OTHER,
+        (SCOPE_FIELD):{"owner_user_id":OWNER,"access":"own_account"},
+    });
+    assert_eq!(query(WALLET_GET, &wallet), "database_forbidden");
+    let mut ledger = wallet;
+    ledger["limit"] = json!(1);
+    ledger["offset"] = json!(0);
+    ledger["kinds"] = json!(["topup"]);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
+    ledger["user_id"] = json!(ACCOUNT);
+    ledger[SCOPE_FIELD]["owner_user_id"] = json!(OWNER + 1);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
+    ledger[SCOPE_FIELD]["owner_user_id"] = json!(OWNER);
+    ledger["unexpected"] = json!(true);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
     assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
     foreign[SCOPE_FIELD]["owner_user_id"] = json!(OWNER + 1);
     assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
@@ -95,6 +112,17 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
             account,
         );
         assert_eq!(row["owner_user_id"], owner);
+    }
+    for (account, amount) in [(ACCOUNT, 12_000), (OTHER, 34_000)] {
+        let ledger_id = format!("{account}-deposit");
+        command(
+            "billing.wallet.apply",
+            json!({
+                "user_id":account,"kind":"topup","amount_micro":amount,"ref_type":"deposit",
+                "ref_id":ledger_id,"ledger_id":ledger_id,
+            }),
+            &ledger_id,
+        );
     }
     for (id, token, account, scope) in [
         ("billing-self", SELF_TOKEN, ACCOUNT, "conversations"),
@@ -151,7 +179,31 @@ fn verify(root: PathBuf, connection: Value) {
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFUDB_OWNER_ID", OWNER.to_string());
     });
-    let get = |path, token| request_with_token(server.address, "GET", path, Some(token));
+    let get = |path: &str, token: &str| request_with_token(server.address, "GET", path, Some(token));
+    let wallet = get("/api/v4/billing/wallet", SELF_TOKEN);
+    let ledger = get("/api/v4/billing/ledger?kinds=topup", SELF_TOKEN);
+    assert!(
+        wallet.starts_with("HTTP/1.1 200 ") && ledger.starts_with("HTTP/1.1 200 "),
+        "wallet: {wallet}\nledger: {ledger}"
+    );
+    let wallet = json_response(&wallet, 200);
+    assert_eq!(wallet["data"]["user_id"], ACCOUNT);
+    assert_eq!(wallet["data"]["balance_micro"], 12_000);
+    let ledger = json_response(&ledger, 200);
+    assert_eq!(ledger["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(ledger["data"]["entries"][0]["id"], format!("{ACCOUNT}-deposit"));
+    assert_eq!(ledger["data"]["entries"][0]["amount_micro"], 12_000);
+    for route in ["/api/v4/billing/wallet", "/api/v4/billing/ledger"] {
+        let foreign = format!("{route}?user_id={OTHER}");
+        json_response(&get(&foreign, SELF_TOKEN), 403);
+        let own = json_response(&get(&foreign, ADMIN_TOKEN), 200);
+        let amount = if route.ends_with("wallet") {
+            &own["data"]["balance_micro"]
+        } else {
+            &own["data"]["entries"][0]["amount_micro"]
+        };
+        assert_eq!(*amount, 34_000, "{route} {own}");
+    }
     let first = json_response(
         &get(
             "/api/v4/billing/payments?status=pending&limit=1",

@@ -1706,3 +1706,147 @@ fn public_tofudb_free_agent_text_uses_structured_model_selection() {
     backend.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
+
+fn exercise_blocking_provider_terminal_evidence(
+    root: &Path,
+    storage: &Path,
+    command: impl Fn(&str, &str, Value),
+    inspect: impl Fn(&str, Value) -> Value,
+) {
+    const UPSTREAM_PRIVATE: &str = "Do not expose raw provider failures";
+    command(
+        "credential.create",
+        "terminal-evidence-owner",
+        json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": "terminal-evidence-owner",
+            "name": "Blocking terminal evidence", "prefix": "tofu_live_",
+            "scopes": ["chat", "agents:run", "tasks"],
+            "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
+            "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    let provider = MockHttpServer::start(|mut socket| {
+        let call = read_http_post_json(&mut socket);
+        let response = match call["messages"][0]["content"].as_str() {
+            Some("provider error") => json!({"error": {"message": UPSTREAM_PRIVATE}}),
+            Some("missing completion reason") => json!({
+                "choices": [{"message": {"content": "This fragment is not a completion."}}]
+            }),
+            Some("valid tool completion") => json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": null, "tool_calls": [{
+                        "id": "call_123", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }]},
+                    "finish_reason": "tool_calls",
+                }],
+            }),
+            unexpected => panic!("Unexpected provider request {unexpected:?}"),
+        }
+        .to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    let mut catalog = fixture_model_routing(&provider.base_url(), "");
+    catalog["credentials"][0]["kind"] = json!("local_identity");
+    catalog["offerings"][0]["actual_pricing"] = json!({
+        "currency": "USD", "unit": "per_million_tokens",
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+    });
+    command(
+        "model_routing.commit",
+        "terminal-evidence-catalog",
+        json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 0,
+            "updated_at": 11.0, "document": catalog,
+        }),
+    );
+    let create_request = |prompt| json!({
+        "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let app = ComposedHttp::start(root, storage);
+    for path in ["/api/v4/chat/completions", "/api/v4/agent/run"] {
+        for prompt in ["provider error", "missing completion reason"] {
+            let failure = app.request("POST", path, TOKEN, Some(create_request(prompt)), 502);
+            assert!(!failure.to_string().contains(UPSTREAM_PRIVATE));
+        }
+    }
+    let mut tool_request = create_request("valid tool completion");
+    tool_request["tools"] = json!([{
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object"}},
+    }]);
+    let tool_result = app.request("POST", "/api/v4/chat/completions", TOKEN, Some(tool_request), 200);
+    assert_eq!(tool_result["data"]["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(tool_result["data"]["choices"][0]["message"]["tool_calls"][0]["id"], "call_123");
+    drop(app);
+
+    let summaries = inspect("task_results.summary_list", json!({"user_id": OWNER_ID, "limit": 8}));
+    let tasks = summaries["records"].as_array().unwrap();
+    assert_eq!(tasks.len(), 5);
+    let reopened = ComposedHttp::start(root, storage);
+    let mut failures = 0;
+    for task in tasks {
+        let id = task["task_id"].as_str().unwrap();
+        let events = reopened.request("GET", &format!("/api/v4/tasks/{id}/events"), TOKEN, None, 200);
+        let rows = events["data"]["events"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["type"], "start");
+        if task["status"] == "error" {
+            assert_eq!(rows[1]["type"], "error");
+            assert!(!rows[1].to_string().contains(UPSTREAM_PRIVATE));
+            failures += 1;
+        } else {
+            assert_eq!(task["status"], "done");
+            assert_eq!(rows[1]["type"], "done");
+            assert_eq!(rows[1]["finishReason"], "tool_calls");
+        }
+    }
+    assert_eq!(failures, 4);
+}
+
+#[test]
+fn public_blocking_provider_terminal_evidence_sqlite() {
+    let root = unique_test_dir("blocking-terminal-sqlite");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    exercise_blocking_provider_terminal_evidence(
+        &root,
+        &storage,
+        |op, id, payload| sqlite_fixture_command(&sidecar.backend, op, id, payload),
+        |op, payload| {
+            let op = &tofu_sql_authority::ops::registry()[op];
+            sidecar
+                .backend
+                .query(|session| (op.handler)(session, payload.as_object().unwrap()), Instant::now() + WATCHDOG)
+                .unwrap()
+        },
+    );
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_blocking_provider_terminal_evidence_tofudb() {
+    let root = unique_test_dir("blocking-terminal-tofudb");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    exercise_blocking_provider_terminal_evidence(
+        &root,
+        &storage,
+        |op, id, payload| {
+            client.command(op, payload.as_object(), Some(id), None).unwrap();
+        },
+        |op, payload| client.query(op, payload.as_object(), None, None).unwrap(),
+    );
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}

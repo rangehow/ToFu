@@ -128,6 +128,13 @@ fields in the submitted document. The server supplies the lifecycle timestamps
 when it starts or seals an experiment. Repeating the same save preserves the
 stored config and sealed experiment IDs remain closed.
 
+HTTP settings, the legacy Artificial Analysis key cleanup, and bootstrap
+provider staging hold `server_config.json.lock` across the read and atomic
+replacement. Locking the document itself would release protection when a writer
+renames another inode into place. Bootstrap preserves existing file permissions,
+uses private permissions for a new file, and returns an error if it cannot parse
+the saved object. Its pending provider draft keeps its separate atomic file.
+
 Provider metadata, never callbacks, is discoverable at
 `GET /api/v1/experiments/capabilities`.
 

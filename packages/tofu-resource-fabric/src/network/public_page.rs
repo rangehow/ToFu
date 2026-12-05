@@ -24,6 +24,8 @@ pub const STREAM_MEDIA_TYPE: &str = "application/vnd.tofu.public-page-stream";
 const SITE_SERVICE_SCOPE: &str = "public_site_read";
 const SITE_TARGET_PREFIX: &str = "public-site:";
 pub const MAX_TARGET_BYTES: usize = 512;
+/// Head limit shared by the local HTTP reader and the node HTTP transport.
+pub const MAX_HEADER_LINE: usize = 65536;
 /// Existing Desktop buffered-result envelope, including JSON and base64.
 pub const MAX_REPLY_BYTES: usize = 500_000;
 /// Existing paired public page request deadline, also used for local reads.
@@ -75,6 +77,10 @@ impl PublicPage {
         self.0.path()
     }
 
+    pub fn origin(&self) -> String {
+        self.0.origin().ascii_serialization()
+    }
+
     /// An origin-form HTTP target on this page's exact origin.
     pub fn on_same_origin(&self, path: &str) -> Option<Self> {
         if !path.starts_with('/') || path.starts_with("//") || !path.is_ascii()
@@ -82,7 +88,7 @@ impl PublicPage {
         {
             return None;
         }
-        Self::parse(&format!("{}{path}", self.0.origin().ascii_serialization()))
+        Self::parse(&format!("{}{path}", self.origin()))
     }
 
     /// Rebase a safe redirect onto this origin's local listener. A different
@@ -258,6 +264,7 @@ pub fn place_public_page(
         &inventory.home.node_id,
         page,
         |node, scope, delegated| !delegated && provider_supports_scope(node, scope),
+        false,
         now,
     )
     .map(|(decision, scope, _)| (decision, scope))
@@ -268,6 +275,7 @@ pub fn place_public_page_for(
     consumer: &NodeId,
     page: &PublicPage,
     provider_supports_scope: impl Fn(&NodeId, PublicWebScope, bool) -> bool,
+    shared_export: bool,
     now: f64,
 ) -> Result<(NetworkPlacementDecision, PublicWebScope, bool)> {
     let request = NetworkPlacementRequest {
@@ -281,15 +289,14 @@ pub fn place_public_page_for(
         data_classification: DataClassification::Public,
         requires_source_egress: false,
         preferred_provider_nodes: Vec::new(),
-        // The consumer has already attempted its ordinary network path.
-        excluded_provider_nodes: [consumer.clone()].into(),
+        excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
     };
     let shares: Vec<_> = public_web_shares(page).collect();
     let decision = place_network_with_exports(
         inventory,
         &request,
         now,
-        PlacementPaths::Ordinary,
+        if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
         |export| shares.iter().any(|share| share.delegates_export(export)),
         |export| {
             export.data_policy.allowed_environments.is_empty()
@@ -365,6 +372,24 @@ impl PublicPageHead {
 pub struct PeerPageRequest {
     pub node_id: NodeId,
     pub url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_export: bool,
+}
+
+pub fn copy_page_body(
+    head: &PublicPageHead,
+    body: &mut impl std::io::Read,
+    output: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    use std::io;
+    let received = io::copy(body, output)
+        .map_err(|error| io::Error::new(error.kind(), format!("The webpage stream did not finish: {error}")))?;
+    if !matches!(head.status, 204 | 304)
+        && head.content_length.is_some_and(|expected| expected != received)
+    {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "The webpage stream ended before confirming the complete body."));
+    }
+    Ok(())
 }
 
 /// A serving node can authorize trying another route only after DNS or TCP

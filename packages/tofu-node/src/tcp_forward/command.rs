@@ -9,13 +9,18 @@ use std::{
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
-use tofu_resource_fabric::{command_services::CommandServices, NodeId, ServiceId};
+use tofu_resource_fabric::{
+    command_services::CommandServices,
+    network::web_forward::{bind_command_web, WebForward},
+    NodeId, ServiceId,
+};
 
 type ActiveConnections = Arc<Mutex<Option<HashMap<usize, Arc<RelaySockets>>>>>;
 
 pub(crate) struct CommandForwarders {
     listeners: Vec<(TcpListener, JoinHandle<()>)>,
     active: ActiveConnections,
+    _web: Vec<WebForward>,
 }
 
 pub(crate) fn bind_command_services(
@@ -46,10 +51,12 @@ pub(crate) fn bind_command_services(
         .collect::<io::Result<_>>()?;
     let mut environment = BTreeMap::new();
     services.add_environment(&mut environment, &ports)?;
+    let web = bind_command_web(services, &mut environment, super::web::reader(home.clone(), true))?;
 
     let mut forwarders = CommandForwarders {
         listeners: Vec::new(),
         active: Arc::new(Mutex::new(Some(HashMap::new()))),
+        _web: web,
     };
     for (id, listener) in listeners {
         let accept = listener.try_clone()?;

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{
-    PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply, PAGE_REQUEST_TIMEOUT,
+    copy_page_body, PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply, PAGE_REQUEST_TIMEOUT,
 };
 
 const USAGE: &str = "usage: tofu node fetch <URL> [--home <attachment ID or name>] [--json]";
@@ -85,7 +85,7 @@ fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, St
 
 fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result<u16, String> {
     let PairedHome { base, secret, node_id } = paired_home(home)?;
-    let request = PeerPageRequest { node_id, url: url.into() };
+    let request = PeerPageRequest { node_id, url: url.into(), shared_export: false };
     match http::borrow_public_page(&base, &secret, &request, service || !as_json)
         .map_err(|failure| failure.message())?
     {
@@ -155,23 +155,12 @@ fn select_home<'a>(
 
 fn display_stream(head: PublicPageHead, mut body: impl Read) -> Result<u16, String> {
     let mut stdout = io::stdout().lock();
-    copy_body(&head, &mut body, &mut stdout)?;
+    copy_page_body(&head, &mut body, &mut stdout).map_err(|error| error.to_string())?;
     stdout.flush().map_err(|error| error.to_string())?;
     if !(200..300).contains(&head.status) {
         eprintln!("HTTP {}", head.status);
     }
     Ok(head.status)
-}
-
-pub(crate) fn copy_body(head: &PublicPageHead, body: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
-    let received = io::copy(body, output)
-        .map_err(|error| format!("The webpage stream did not finish: {error}"))?;
-    if !matches!(head.status, 204 | 304)
-        && head.content_length.is_some_and(|expected| expected != received)
-    {
-        return Err("The webpage stream ended before confirming the complete body.".into());
-    }
-    Ok(())
 }
 
 fn display(reply: PublicPageReply, borrowed: bool, as_json: bool) -> Result<u16, String> {

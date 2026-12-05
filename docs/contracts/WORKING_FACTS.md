@@ -63,7 +63,9 @@ and conversation. Every operation validates conversation ownership. The
 repository uses `record.get`/`record.put` with expected-version CAS, never direct
 SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
-must query; there is no blind retry or exactly-once claim.
+must query; there is no blind retry or exactly-once claim. The Rust HTTP handler
+checks the exact next revision on the receipt and reads the same scoped record
+once when the write acknowledgement is uncertain.
 
 The SQLite transport recomputes the existing aggregate key and verifies the
 consumer cursor prefix from the configured owner and named conversation. The

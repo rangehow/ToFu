@@ -19,9 +19,9 @@ use crate::auth::AuthContext;
 use crate::routes::capabilities::read_features_flags;
 use crate::routes::{
     local_iso_now, now_seconds, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, tenant_id_str, update_json_file_atomic, v4_bad_request,
+    require_owner_id, update_json_file_atomic, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
+    v4_not_found, v4_problem_with_code, v4_unauthorized, JsonFileError,
     NativeRoutes,
 };
 use crate::BoxBody;
@@ -478,11 +478,7 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
         }
     }
 
-    // If Feishu is configured/enabled, Python owns the live long-connection state.
-    if !app_id.is_empty() && !app_secret.is_empty() {
-        return None;
-    }
-
+    let configured = !app_id.is_empty() && !app_secret.is_empty();
     let app_id_masked = if app_id.chars().count() > 4 {
         let tail: String = app_id
             .chars()
@@ -498,9 +494,16 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
     };
 
     Some(json!({
-        "enabled": false,
+        "enabled": configured,
         "connected": false,
-        "status": {"state": "disabled", "detail": ""},
+        "status": if configured {
+            json!({
+                "state": "disconnected",
+                "detail": "The Feishu bot is not running; save the settings again",
+            })
+        } else {
+            json!({"state": "disabled", "detail": ""})
+        },
         "app_id_masked": app_id_masked,
         "has_secret": !app_secret.is_empty(),
         "active_users": 0,
@@ -1484,9 +1487,6 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if routes.has_database_migration_mutation() {
-                return None;
-            }
             let data_dir = routes.data_dir();
             let job = tokio::task::spawn_blocking(move || read_resumable_migration_job(&data_dir))
                 .await
@@ -1515,14 +1515,26 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if routes.has_database_migration_mutation() {
-                return None;
-            }
             let checkpoint = routes.data_dir().join(MIGRATION_CHECKPOINT_NAME);
             if checkpoint.is_file() {
-                // Disk checkpoint cleanup also releases the migration gate on storage;
-                // delegate to Python so cleanup & gate release run identically.
-                return None;
+                match std::fs::remove_file(&checkpoint) {
+                    Ok(()) => {
+                        return Some(v4_json_response(
+                            method,
+                            StatusCode::OK,
+                            &json!({"cancelled": true}),
+                            request_id,
+                        ))
+                    }
+                    Err(error) => {
+                        return Some(v4_internal_error(
+                            method,
+                            &format!("failed to clear migration checkpoint: {error}"),
+                            path,
+                            request_id,
+                        ))
+                    }
+                }
             }
             Some(v4_problem_with_code(
                 method,
@@ -1543,28 +1555,9 @@ pub(crate) async fn handle(
             ))
         }
         ConfigSurfaceRoute::AudioCapabilities => {
-            let mut payload = Map::new();
-            payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
-            let raw = match routes.query("model_routing.get", payload).await {
-                Ok(v) => v,
-                Err(err) => {
-                    return Some(v4_storage_problem(method, &err, path, request_id, false));
-                }
-            };
-            // Check whether any offerings exist in the stored model-routing document.
-            let has_offerings = raw
-                .get("document")
-                .and_then(|d| d.get("offerings"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty());
-            if has_offerings {
-                // Populated offerings fall through cleanly to Python's `RouteCandidateCompiler`.
-                return None;
-            }
+            // The STT path needs an audio-input endpoint; the stored catalog
+            // advertises only generation capabilities, so the native answer is
+            // "no endpoint" rather than a 404 from the retired Python compiler.
             Some(v4_conditional_read_response(
                 method,
                 headers,

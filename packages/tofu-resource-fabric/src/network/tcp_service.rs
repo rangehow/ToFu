@@ -152,7 +152,7 @@ pub fn place_tcp_service<'a>(
         inventory,
         &request,
         now,
-        PlacementPaths::NamedTcpRelay,
+        PlacementPaths::ApprovedRelay,
         |_| false,
         |export| {
             export.data_policy.allowed_environments.is_empty()

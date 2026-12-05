@@ -195,11 +195,12 @@ impl DesktopCommands {
     #[cfg(target_os = "linux")]
     pub(super) fn workspace_command_services_available(
         &self, link: &super::super::desktop_workspace::Link,
+        minimum_version: u64,
     ) -> bool {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
         self.engine.agent_snapshot(&binding.agent_key)["protocol_features"]
             [tofu_resource_fabric::native_workspace::EXEC_SERVICES_FEATURE]
-            .as_u64().is_some_and(|version| version >= 1)
+            .as_u64().is_some_and(|version| version >= minimum_version)
     }
 
     #[cfg(unix)]

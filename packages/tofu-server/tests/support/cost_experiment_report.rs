@@ -356,3 +356,75 @@ fn verify_settings(root: PathBuf, connection: Value) {
     );
     assert_eq!(std::fs::read(config_file).unwrap(), sealed_bytes);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn http_settings_waits_for_the_shared_server_configuration_writer() {
+    let root = scratch("http-config-lock");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_owner(Some(database), 1);
+    let config_dir = root.join("data/config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("server_config.json");
+    let lock_path = config_dir.join("server_config.json.lock");
+    std::fs::write(&config, "{}").unwrap();
+    let lock = std::fs::File::create(&lock_path).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+
+    let server = start_server_at_connection(
+        root,
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
+        |_, _| {},
+    );
+    let fd_path = format!("/proc/{}/fd", server.child.id());
+    let (send, received) = mpsc::channel();
+    let response = thread::scope(|scope| {
+        scope.spawn(|| {
+            let response = request_with_body(
+                server.address,
+                "POST",
+                SETTINGS,
+                None,
+                r#"{"hidden_models":["saved-by-http"]}"#,
+            );
+            send.send(response).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let early = loop {
+            if let Ok(response) = received.try_recv() {
+                break Some(response);
+            }
+            if std::fs::read_dir(&fd_path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).ok().as_ref() == Some(&lock_path))
+            {
+                break None;
+            }
+            if Instant::now() >= deadline {
+                drop(lock);
+                panic!("HTTP never reached the configuration writer lock");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let pending = config_dir.join("fixture-pending.json");
+        std::fs::write(
+            &pending,
+            r#"{"model_defaults":{"default_model":"concurrent-owner-write"}}"#,
+        )
+        .unwrap();
+        std::fs::rename(pending, &config).unwrap();
+        drop(lock);
+        early.unwrap_or_else(|| received.recv().unwrap())
+    });
+    json_response(&response, 200);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        saved["model_defaults"]["default_model"],
+        "concurrent-owner-write"
+    );
+    assert_eq!(saved["hidden_models"], json!(["saved-by-http"]));
+}

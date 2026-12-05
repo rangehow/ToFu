@@ -16,6 +16,9 @@ use std::time::Duration;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 
+#[path = "../../tofu-core-utils/src/server_config/lock.rs"]
+mod server_config_lock;
+
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STAGED_MODELS: usize = 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -890,11 +893,22 @@ pub fn persist_provider(
         .and_then(Value::as_object);
 
     let config_path = data_root.join("config/server_config.json");
-    let mut config: Map<String, Value> = fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let _config_lock =
+        server_config_lock::acquire(&config_path).map_err(|error| error.to_string())?;
+    let (mut config, config_mode): (Map<String, Value>, u32) =
+        match fs::read_to_string(&config_path) {
+            Ok(text) => (
+                serde_json::from_str(&text)
+                    .map_err(|error| format!("Invalid server configuration: {error}"))?,
+                fs::metadata(&config_path)
+                    .map_err(|error| error.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Map::new(), 0o600),
+            Err(error) => return Err(error.to_string()),
+        };
 
     let pending_path = data_root.join("config/.bootstrap-provider-pending.json");
     let previous_pending: Map<String, Value> = fs::read_to_string(&pending_path)
@@ -1034,7 +1048,7 @@ pub fn persist_provider(
     atomic_write_json(
         &config_path,
         &Value::Object(config),
-        None,
+        Some(config_mode),
         ".bootstrap-config-",
     )?;
     atomic_write_json(&pending_path, &pending, Some(0o600), ".bootstrap-provider-")?;

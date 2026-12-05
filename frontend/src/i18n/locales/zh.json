@@ -7489,5 +7489,11 @@
   "trading.addHolding": "新增持仓",
   "trading.assetName": "标的名称",
   "trading.holdingActions": "操作",
-  "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？"
+  "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？",
+  "trading.marketHistory": "归档行情",
+  "trading.startDate": "开始日期",
+  "trading.endDate": "结束日期",
+  "trading.navOrClose": "收盘价或净值",
+  "trading.openPrice": "开盘价",
+  "trading.historyEmpty": "这个日期范围内没有归档行情"
 }

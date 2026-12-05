@@ -104,6 +104,9 @@ mod usage_recovery_read;
 #[cfg(target_os = "linux")]
 #[path = "support/attended_deadline.rs"]
 mod attended_deadline;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_tool_budget.rs"]
+mod attended_tool_budget;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]
@@ -181,6 +184,8 @@ mod antigravity_conversation;
 #[cfg(unix)]
 #[path = "support/antigravity_verify.rs"]
 mod antigravity_verify;
+#[path = "support/antigravity_install.rs"]
+mod antigravity_install;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
 #[path = "support/automation_action_approval.rs"]

@@ -19,7 +19,7 @@
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/script`
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}` (RAW conditional/Range)
 //! - `POST` `/api/v4/paper/translate/cache`
-//! - `POST` `/api/v4/paper/report/cache` (fast-path cache miss; falls through on hit for image/sibling projection)
+//! - `POST` `/api/v4/paper/report/cache` (owned exact-language report, siblings and local figure evidence)
 //! - `POST` `/api/v4/paper/library/prune-broken` (fast-path when no `< 2048` B stub exists on disk)
 //! - `POST` `/api/v4/paper/documents/overleaf/remove`
 //! - `POST` `/api/v4/paper/documents/research/open`
@@ -2358,28 +2358,230 @@ async fn handle_report_cache(
         phash = paper_text_hash(paper_text);
     }
 
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("paper_hash".to_owned(), Value::String(phash));
-    payload.insert("lang".to_owned(), Value::String(lang));
-
-    match routes.query("paper.report.get", payload).await {
-        Ok(Value::Object(row))
-            if row
-                .get("report")
-                .and_then(Value::as_str)
-                .is_some_and(|r| !r.is_empty()) =>
-        {
-            // Cache hit: delegate to Python for full image-manifest injection & sibling projection.
-            None
-        }
-        _ => Some(v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({"ok": false}),
-            request_id,
-        )),
+    let review = is_review_family(&lang);
+    let parsed_lang = tofu_paper::review::parse_report_lang(&lang, None);
+    let ui_lang = parsed_lang["ui_lang"].as_str().unwrap_or("en");
+    let sibling_languages = tofu_paper::prompts_and_report::report_reopen_sibling_langs(ui_lang);
+    let mut groups = Map::new();
+    if !review {
+        groups.insert(lang.clone(), json!(sibling_languages));
     }
+    let request = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("paper_hash".into(), json!(phash)),
+        ("preferred_lang".into(), json!(lang)),
+        ("sibling_langs_by_base".into(), Value::Object(groups)),
+    ]);
+    let missing = || v4_json_response(method, StatusCode::OK, &json!({"ok": false}), request_id);
+    let Ok(bundle) = routes.query("paper.report.reopen", request).await else {
+        return Some(missing());
+    };
+    let row = &bundle["report"];
+    let Some(markdown) = row["report"].as_str().filter(|report| !report.is_empty()) else {
+        return Some(missing());
+    };
+    if row["lang"] != lang {
+        return Some(missing());
+    }
+
+    let images = if review {
+        Vec::new()
+    } else {
+        cached_report_images(routes, &phash)
+    };
+    let projected = tofu_paper::prompts_and_report::inject_images_into_report(
+        markdown, &images, ui_lang, !review, !review,
+    );
+    let mut fallback_title = String::new();
+    if is_safe_hash_dir(&phash)
+        && tofu_paper::prompts_and_report::extract_title_from_report(&projected).is_empty()
+    {
+        let request = Map::from_iter([
+            ("user_id".into(), json!(owner_id)),
+            ("paper_hash".into(), json!(phash)),
+            ("max_text_chars".into(), json!(0)),
+        ]);
+        if let Ok(row) = routes.query("paper.library.identity", request).await {
+            let title = row["title"].as_str().unwrap_or("").trim();
+            let arxiv = row["arxiv_id"]
+                .as_str()
+                .or_else(|| row["arxivId"].as_str())
+                .unwrap_or("")
+                .trim();
+            fallback_title = if !title.is_empty() {
+                title.to_owned()
+            } else if !arxiv.is_empty() {
+                format!("arXiv:{arxiv}")
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    let mut report = tofu_paper::prompts_and_report::ensure_title_heading_with_fallback(
+        &projected,
+        &fallback_title,
+    );
+    let mut meta = row["meta"]
+        .as_object()
+        .cloned()
+        .map_or(Value::Null, Value::Object);
+    let mut response = Map::new();
+    if let Some(siblings) = bundle["siblings"].as_array().filter(|_| !review) {
+        let find = |lang: &str| siblings.iter().find(|row| row["lang"] == lang);
+        let [insight_lang, termfill_lang, checkpoints_lang] = &sibling_languages;
+        if let Some(insight) = find(insight_lang) {
+            let section = insight["report"].as_str().unwrap_or("");
+            if !section.is_empty() && insight["meta"]["items"].is_object() {
+                response.insert(
+                    "insight".into(),
+                    json!({
+                        "items": insight["meta"]["items"],
+                        "baseline": insight["meta"]["baseline"],
+                        "usage": insight["meta"]["usage"],
+                        "markdown": section,
+                        "lang": ui_lang,
+                    }),
+                );
+            } else {
+                append_cached_report_section(&mut report, section);
+            }
+        }
+        if let Some(section) = find(termfill_lang)
+            .and_then(|termfill| termfill["report"].as_str())
+            .filter(|section| !section.trim().is_empty())
+        {
+            append_cached_report_section(&mut report, section);
+            if let Some(audit) = meta.get_mut("terminologyAudit") {
+                *audit = Value::Null;
+            }
+        }
+        if let Some(checkpoints) = find(checkpoints_lang)
+            .map(|row| &row["meta"]["items"])
+            .filter(|items| items.is_array())
+        {
+            response.insert(
+                "checkpoints".into(),
+                json!({"items":checkpoints,"lang":ui_lang}),
+            );
+        }
+    }
+
+    response.extend([
+        ("cached".into(), json!(true)),
+        ("report".into(), json!(report)),
+        ("paper_hash".into(), json!(phash)),
+        ("lang".into(), json!(lang)),
+        ("meta".into(), meta),
+    ]);
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &Value::Object(response),
+        request_id,
+    ))
+}
+
+fn append_cached_report_section(report: &mut String, section: &str) {
+    let section = section.trim();
+    if let Some(heading) = section.lines().next() {
+        if !report.contains(heading.trim()) {
+            report.truncate(report.trim_end().len());
+            report.push_str("\n\n");
+            report.push_str(section);
+            report.push('\n');
+        }
+    }
+}
+
+fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
+    let Some((directory, images)) = cached_report_image_manifest(routes, phash) else {
+        return Vec::new();
+    };
+    let prefix = format!("/api/paper/images/{phash}/");
+    images
+        .into_iter()
+        .filter(|image| {
+            image["url"]
+                .as_str()
+                .and_then(|url| url.strip_prefix(&prefix))
+                .and_then(|name| cached_report_image(&directory, name))
+                .is_some()
+        })
+        .collect()
+}
+
+pub(crate) fn legacy_cached_report_image(
+    routes: &NativeRoutes,
+    phash: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let (directory, images) = cached_report_image_manifest(routes, phash)?;
+    let expected = format!("/api/paper/images/{phash}/{name}");
+    images
+        .iter()
+        .any(|image| image["url"] == expected)
+        .then_some(())?;
+    cached_report_image(&directory, name)
+}
+
+fn cached_report_image_manifest(
+    routes: &NativeRoutes,
+    phash: &str,
+) -> Option<(PathBuf, Vec<Value>)> {
+    let directory = cached_report_image_dir(routes, phash)?;
+    let path = directory.join("manifest.json");
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if manifest["version"] != 8
+        || manifest["complete"] != true
+        || manifest["selection"].get("max_images") != Some(&Value::Null)
+    {
+        return None;
+    }
+    match manifest.get_mut("images")?.take() {
+        Value::Array(images) => Some((directory, images)),
+        _ => None,
+    }
+}
+
+fn cached_report_image_dir(routes: &NativeRoutes, phash: &str) -> Option<PathBuf> {
+    if !is_safe_hash_dir(phash) {
+        return None;
+    }
+    let directory = routes
+        .uploads_dir()
+        .canonicalize()
+        .ok()?
+        .join("papers")
+        .join("images")
+        .join(phash);
+    (directory.canonicalize().ok()? == directory).then_some(directory)
+}
+
+fn cached_report_image(directory: &Path, name: &str) -> Option<PathBuf> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    let (number, page) = stem.strip_prefix("fig_")?.split_once("_p")?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(number) || !digits(page) {
+        return None;
+    }
+    let file = directory.join(name);
+    let metadata = std::fs::symlink_metadata(&file).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let signature: &[u8] = match extension {
+        "png" => b"\x89PNG\r\n\x1a\n",
+        "jpg" | "jpeg" => b"\xff\xd8\xff",
+        _ => return None,
+    };
+    let mut prefix = [0; 8];
+    let prefix = &mut prefix[..signature.len()];
+    std::fs::File::open(&file).ok()?.read_exact(prefix).ok()?;
+    (prefix == signature).then_some(file)
 }
 
 async fn handle_library_prune_broken(

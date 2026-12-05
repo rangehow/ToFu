@@ -822,15 +822,21 @@ pub(crate) async fn handle(
                             request_id,
                         ));
                     }
-                    let file = paper_images_dir(routes, &phash).join(&fname);
-                    if !file.is_file() {
+                    let native = paper_images_dir(routes, &phash).join(&fname);
+                    let file = if native.is_file() {
+                        native
+                    } else if let Some(legacy) =
+                        super::paper::legacy_cached_report_image(routes, &phash, &fname)
+                    {
+                        legacy
+                    } else {
                         return Some(v4_not_found(
                             method,
                             "Paper image not found",
                             path,
                             request_id,
                         ));
-                    }
+                    };
                     let ct = guess_mime_type(&fname);
                     return Some(
                         serve_conditional_file(

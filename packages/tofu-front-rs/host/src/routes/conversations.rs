@@ -9009,7 +9009,20 @@ async fn handle_compact_conversation(
         .or_else(|| conv_obj.get("msgCount"))
         .or_else(|| conv_obj.get("msg_count"))
         .and_then(Value::as_i64);
-    if protection.is_none() && metadata_count == Some(0) {
+    if let Some(response) = schedule_compaction_or_get_pending(
+        routes,
+        conv_id,
+        owner_id,
+        protection.map(|(reason, _)| reason),
+        method,
+        path,
+        request_id,
+    )
+    .await
+    {
+        return Some(response);
+    }
+    if metadata_count == Some(0) {
         return Some(v4_problem_with_code(
             method,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -9018,99 +9031,6 @@ async fn handle_compact_conversation(
             path,
             request_id,
         ));
-    }
-
-    if let Some((reason, prot_label)) = protection {
-        let get_payload = scheduled_compaction_selector(conv_id, owner_id);
-        let existing = match routes.query("record.get", get_payload.clone()).await {
-            Ok(v) => v,
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-        };
-        if let Some(val) = existing
-            .as_object()
-            .and_then(|o| o.get("value"))
-            .and_then(Value::as_object)
-        {
-            if let (Some(req_id), Some(req_at)) = (
-                val.get("requestId").and_then(Value::as_str),
-                val.get("requestedAt").and_then(Value::as_i64),
-            ) {
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "scheduled": true,
-                        "alreadyScheduled": true,
-                        "requestId": req_id,
-                        "requestedAt": req_at,
-                        "protection": prot_label,
-                        "appliesAt": "next_reply",
-                    }),
-                    request_id,
-                ));
-            }
-        }
-        let Ok(new_req_id) = random_hex(16) else {
-            return None;
-        };
-        let requested_at = now_millis();
-        let value = json!({
-            "owner": owner_id,
-            "conversationId": conv_id,
-            "requestId": new_req_id,
-            "requestedAt": requested_at,
-            "reason": reason,
-        });
-        let mut put_payload = get_payload.clone();
-        put_payload.insert("value".to_owned(), value);
-        put_payload.insert("expected_version".to_owned(), Value::from(0));
-        let cmd_id = format!("working-view-compaction:{new_req_id}");
-        match routes
-            .command("record.put", put_payload, Some(cmd_id))
-            .await
-        {
-            Ok(_) => {
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "scheduled": true,
-                        "alreadyScheduled": false,
-                        "requestId": new_req_id,
-                        "requestedAt": requested_at,
-                        "protection": prot_label,
-                        "appliesAt": "next_reply",
-                    }),
-                    request_id,
-                ));
-            }
-            Err(err) if err.code == "database_conflict" => {
-                if let Ok(Value::Object(row)) = routes.query("record.get", get_payload).await {
-                    if let Some(val) = row.get("value").and_then(Value::as_object) {
-                        if let (Some(req_id), Some(req_at)) = (
-                            val.get("requestId").and_then(Value::as_str),
-                            val.get("requestedAt").and_then(Value::as_i64),
-                        ) {
-                            return Some(v4_json_response(
-                                method,
-                                StatusCode::OK,
-                                &json!({
-                                    "scheduled": true,
-                                    "alreadyScheduled": true,
-                                    "requestId": req_id,
-                                    "requestedAt": req_at,
-                                    "protection": prot_label,
-                                    "appliesAt": "next_reply",
-                                }),
-                                request_id,
-                            ));
-                        }
-                    }
-                }
-                return None;
-            }
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-        }
     }
 
     let Some(execution) = routes.task_execution().cloned() else {
@@ -9140,6 +9060,13 @@ async fn handle_compact_conversation(
     }).await;
     Some(match result {
         Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
+        Ok(Err(error))
+            if error.status == StatusCode::CONFLICT && error.code == "compaction_conversation_busy" =>
+        {
+            return schedule_compaction_or_get_pending(
+                routes, conv_id, owner_id, Some("compaction_conversation_busy"), method, path, request_id,
+            ).await;
+        }
         Ok(Err(error)) => v4_problem(
             method, error.status, &error.code, &error.title, &error.detail, path, request_id,
         ),
@@ -9147,6 +9074,88 @@ async fn handle_compact_conversation(
             method, StatusCode::SERVICE_UNAVAILABLE, "compaction_execution_failed",
             "Compaction execution failed", path, request_id,
         ),
+    })
+}
+
+async fn schedule_compaction_or_get_pending(
+    routes: &NativeRoutes,
+    conv_id: &str,
+    owner_id: i64,
+    reason: Option<&str>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let response = |id: &str, requested_at: i64, reason: Option<&str>, already_scheduled| {
+        let protection = match reason {
+            Some("coordinator_context_compaction_unsupported") => Some("coordinator"),
+            Some("project_context_compaction_unsupported") => Some("project"),
+            _ => None,
+        };
+        v4_json_response(method, StatusCode::OK, &json!({
+            "scheduled": true,
+            "alreadyScheduled": already_scheduled,
+            "requestId": id,
+            "requestedAt": requested_at,
+            "protection": protection,
+            "appliesAt": "next_reply",
+        }), request_id)
+    };
+    let existing_response = |row: &Value| -> Option<Response<BoxBody>> {
+        let marker = row.get("value")?;
+        if row["version"].as_u64().is_none_or(|version| version == 0)
+            || marker["owner"].as_i64() != Some(owner_id)
+            || marker["conversationId"].as_str() != Some(conv_id)
+        {
+            return None;
+        }
+        let id = marker["requestId"].as_str()?;
+        let requested_at = marker["requestedAt"].as_i64()?;
+        Some(response(id, requested_at, marker["reason"].as_str(), true))
+    };
+    let conflict = || v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "compaction_schedule_conflict",
+        "The scheduled compaction changed; reload before retrying",
+        path,
+        request_id,
+    );
+
+    let selector = scheduled_compaction_selector(conv_id, owner_id);
+    match routes.query("record.get", selector.clone()).await {
+        Ok(Value::Null) => {}
+        Ok(row) => return Some(existing_response(&row).unwrap_or_else(conflict)),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+    let reason = reason?;
+    let Ok(id) = random_hex(16) else {
+        return Some(v4_internal_error(
+            method, "Cannot assign a compaction request identity", path, request_id,
+        ));
+    };
+    let requested_at = now_millis();
+    let mut payload = selector.clone();
+    payload.insert("value".to_owned(), json!({
+        "owner": owner_id,
+        "conversationId": conv_id,
+        "requestId": id,
+        "requestedAt": requested_at,
+        "reason": reason,
+    }));
+    payload.insert("expected_version".to_owned(), Value::from(0));
+    Some(match routes.command("record.put", payload, Some(format!("working-view-compaction:{id}"))).await {
+        Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
+            response(&id, requested_at, Some(reason), false)
+        }
+        Ok(_) => v4_internal_error(method, "Storage did not acknowledge the compaction schedule", path, request_id),
+        Err(error) if error.code == "database_conflict" => {
+            match routes.query("record.get", selector).await {
+                Ok(row) => existing_response(&row).unwrap_or_else(conflict),
+                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     })
 }
 

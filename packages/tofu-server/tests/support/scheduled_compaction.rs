@@ -82,7 +82,7 @@ fn cancel_scheduled_compaction(sqlite: bool) {
         json!({
             "owner_user_id": owner, "tenant_id": "", "credential_id": "scheduled-compact-key",
             "account_user_id": wallet, "name": "Scheduled compaction", "prefix": "tofu_live_",
-            "secret_hash": format!("{:x}", Sha256::digest(token)), "scopes": ["conversations"],
+            "secret_hash": format!("{:x}", Sha256::digest(token)), "scopes": ["conversations", "chat"],
             "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": 100.0,
         }),
         "create-compaction-credential",
@@ -217,6 +217,49 @@ fn cancel_scheduled_compaction(sqlite: bool) {
     }), "seed-conflicting-marker-owner");
     assert!(!cancel("foreign-owner"));
     assert_eq!(marker()["value"]["owner"], owner + 1);
+
+    let ordinary = "ordinary-busy-compaction";
+    seed(
+        "conversation.create",
+        json!({"conv_id":ordinary,"user_id":owner,"settings":{"model":"gpt-4.1"}}),
+        "create-busy-compaction-conversation",
+    );
+    let submitted = request_with_body(
+        server.address,
+        "POST",
+        &format!("/api/v4/conversations/{ordinary}/turns"),
+        Some(token),
+        r#"{"commandId":"ordinary-compact-turn","message":"Keep the original","config":{"model":"gpt-4.1"}}"#,
+    );
+    let admitted = super::knowledge_batch_upload::json_response(&submitted, 200);
+    assert!(admitted["data"]["attempt"]["attemptId"].is_string(), "{admitted}");
+    let read_turns = || {
+        read("turn.list", json!({"conversation_id":ordinary,"user_id":owner}))
+    };
+    let original_turns = read_turns();
+    let original_workers = worker_jobs();
+    let compact = || {
+        let response = request_with_body(
+            server.address, "POST", &format!("/api/v4/conversations/{ordinary}/compact"),
+            Some(token), "{}",
+        );
+        super::knowledge_batch_upload::json_response(&response, 200)["data"].clone()
+    };
+    let first = compact();
+    assert_eq!(first["scheduled"], true);
+    assert_eq!(first["alreadyScheduled"], false);
+    assert!(first["protection"].is_null());
+    assert_eq!(first["appliesAt"], "next_reply");
+    let marker_key = format!("{owner}:{:x}", Sha256::digest(ordinary.as_bytes()));
+    let stored = read("record.get", json!({"namespace":NAMESPACE,"key":marker_key}));
+    assert_eq!(stored["value"]["requestId"], first["requestId"]);
+    assert_eq!(stored["value"]["owner"], owner);
+    assert_eq!(stored["value"]["conversationId"], ordinary);
+    let again = compact();
+    assert_eq!(again["alreadyScheduled"], true);
+    assert_eq!(again["requestId"], first["requestId"]);
+    assert_eq!(read_turns(), original_turns);
+    assert_eq!(worker_jobs(), original_workers);
 
     let seen = authority.seen.lock().unwrap();
     assert!(seen

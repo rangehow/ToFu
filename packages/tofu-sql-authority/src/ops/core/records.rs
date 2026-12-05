@@ -1353,6 +1353,28 @@ pub(crate) fn stage_orchestration_role_checkpoint(session: &Session<'_>, payload
     checkpoint_with_event(session, payload, true)
 }
 
+pub(super) fn require_live_chat_stream(session: &Session<'_>, task_id: &str, owner: i64) -> OpResult<()> {
+    session.lock_key("task_result", task_id);
+    let row = session.fetch_one(
+        "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
+        &params!["task_results", task_id],
+    )?;
+    if let Some(row) = row {
+        let record = load(row.get("value_json"))?;
+        if row.int("version")? == 1
+            && record["task_id"] == task_id
+            && record["user_id"].as_i64() == Some(owner)
+            && record["conv_id"] == ""
+            && record["status"] == "running"
+            && record[blocking_chat::RECORD_SCOPE] == true
+            && record[blocking_chat::STREAM_RECORD_SCOPE] == true
+        {
+            return Ok(());
+        }
+    }
+    fail("database_conflict", "Streaming completion checkpoint is no longer active")
+}
+
 fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: bool) -> OpResult<Value> {
     let Some(event) = payload.get("headless_event") else {
         if role_birth {
@@ -1384,6 +1406,9 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     }
     let checkpoint = checkpoint_task_result(session, payload, false)?;
     if checkpoint["owned"] == true {
+        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && value[blocking_chat::STREAM_RECORD_SCOPE] == true {
+            super::events::require_next_chat_sequence(session, &key, event["seq"].as_i64().unwrap_or_default())?;
+        }
         let append = json!({
             "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
         });
@@ -1616,6 +1641,8 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                     || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
                     || map_get(current_value, "task_id").as_str() != Some(key.as_str())
                     || map_get(current_value, "conv_id") != ""
+                    || map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE)
+                        != map_get(&checkpoint_value, blocking_chat::STREAM_RECORD_SCOPE)
                     || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at"))
             {
                 return Ok(result(false, 0, 0, false, Map::new()));

@@ -2192,6 +2192,9 @@ A direct settled Turn read runs the same Rust legacy normalizer as snapshot
 and page reads when its fast normalization declines a historical projection.
 Saved activity timelines and stable segment block IDs travel together in the
 existing turn-read envelope.
+When a settled projection lacks usable segments, the normalizer assembles its
+saved rounds and terminal text, restores saved notes at their original anchors,
+and assigns stable IDs while reserving the sidecar IDs.
 
 
 **Problem:** every snapshot and history page re-derives the stable segments

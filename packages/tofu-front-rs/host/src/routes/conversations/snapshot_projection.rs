@@ -1,24 +1,117 @@
 //! Project a stored Turn snapshot into the generated browser's reference view.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{json, Map, Value};
 use tofu_conversation_sync::tool_results::turns_with_lazy_tool_results;
+use tofu_core_lib::pycompat::{py_str, py_truthy};
 use tofu_core_lib::turn_projection::{
-    projection_with_reference_tool_segments, stable_segments_prepare, turn_without_provider_replay,
-    turns_with_lazy_legacy_images, turns_with_shared_tool_documents,
+    projection_with_reference_tool_segments, stable_segments_finalize, stable_segments_prepare,
+    turn_without_provider_replay, turns_with_lazy_legacy_images, turns_with_shared_tool_documents,
 };
+use tofu_tasks_handlers::segments::{merge_injected_note_segments, SEG_SYSTEM_NOTE};
+use tofu_tasks_handlers::wave4_pipeline::assemble_archived_rounds_and_tail;
+
+// TurnSystemNoteSegment.reason in contracts/conversation_sync_v3.yaml.
+const TURN_SYSTEM_NOTE_REASON_MAX_CHARS: usize = 160;
 
 pub(super) fn normalize_legacy(turn: &mut Value) -> bool {
-    let normalized = stable_segments_prepare(
-        &turn["projection"],
-        turn["actor"].as_str().unwrap_or("assistant"),
-        turn["status"].as_str().unwrap_or("completed"),
-        false,
-    );
-    if normalized["action"] != "done" {
-        return false;
-    }
-    turn["projection"] = normalized["projection"].clone();
+    let actor = turn["actor"].as_str().unwrap_or("assistant");
+    let status = turn["status"].as_str().unwrap_or("completed");
+    let prepared = stable_segments_prepare(&turn["projection"], actor, status, false);
+    turn["projection"] = match prepared["action"].as_str() {
+        Some("done") => prepared["projection"].clone(),
+        Some("assemble") if !matches!(status, "pending" | "running") => {
+            assemble_legacy_projection(&prepared, actor, status)
+        }
+        _ => return false,
+    };
     true
+}
+
+fn assemble_legacy_projection(prepared: &Value, actor: &str, status: &str) -> Value {
+    let projection = &prepared["projection"];
+    let rounds = projection["toolRounds"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let text = |field| {
+        projection
+            .get(field)
+            .filter(|value| py_truthy(value))
+            .map(py_str)
+            .unwrap_or_default()
+    };
+    let segments = assemble_archived_rounds_and_tail(rounds, &text("content"), &text("thinking"));
+    let segments = restore_saved_notes(
+        segments,
+        prepared["preservedNotes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    let reserved_ids = prepared["reservedIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    stable_segments_finalize(
+        projection,
+        &Value::Array(segments),
+        actor,
+        status,
+        &reserved_ids,
+        true,
+    )
+}
+
+fn restore_saved_notes(segments: Vec<Value>, saved: &[Value]) -> Vec<Value> {
+    if saved.is_empty() {
+        return segments;
+    }
+    let by_block_id: HashMap<_, _> = saved
+        .iter()
+        .filter_map(|note| {
+            let id = note["blockId"].as_str().filter(|id| !id.is_empty())?;
+            Some((id, note))
+        })
+        .collect();
+    let notes: Vec<_> = saved
+        .iter()
+        .map(|note| {
+            let mut entry = note.clone();
+            entry["kind"] = note["noteKind"].clone();
+            entry
+        })
+        .collect();
+    // Preparation has already normalized note kinds and actions.
+    let vocabulary = |field| {
+        notes
+            .iter()
+            .filter_map(|note| note[field].as_str())
+            .map(str::to_owned)
+            .collect::<HashSet<_>>()
+    };
+    let mut merged = merge_injected_note_segments(
+        segments,
+        &notes,
+        &vocabulary("kind"),
+        &vocabulary("action"),
+        TURN_SYSTEM_NOTE_REASON_MAX_CHARS,
+    );
+    for segment in &mut merged {
+        if segment["type"] == SEG_SYSTEM_NOTE {
+            if let Some(saved) = segment["blockId"]
+                .as_str()
+                .and_then(|id| by_block_id.get(id))
+            {
+                *segment = (**saved).clone();
+            }
+        }
+    }
+    merged
 }
 
 pub(super) fn apply(

@@ -643,6 +643,16 @@ fn verify_paid_headless_tools(
 ) {
     const HOLD: i64 = 16384;
     const CALLBACK: &str = "Handoff accepted by its owner.";
+    const OTHER_TENANT: &str = "tofu_live_headless_paid_another_tenant";
+    let use_tofudb = client.backend() == tofu_storage_client::StorageBackend::TofuDb;
+    if use_tofudb {
+        seed("credential.create", json!({
+            "owner_user_id":owner,"tenant_id":"another-tenant","credential_id":"headless-other-tenant",
+            "account_user_id":wallet,"name":"Another tenant credential","prefix":"tofu_live_",
+            "secret_hash":format!("{:x}",Sha256::digest(OTHER_TENANT)),
+            "scopes":["tasks","agents:run"],"created_at":100.0,
+        }), "headless-other-tenant-credential");
+    }
     let topup = 50000;
     seed("billing.wallet.apply", json!({
         "user_id":wallet,"kind":"topup","amount_micro":topup,"ref_type":"deposit",
@@ -671,7 +681,7 @@ fn verify_paid_headless_tools(
         "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
     ).unwrap()["balance_micro"].as_i64().unwrap();
     let provider = Arc::new(provider);
-    let respond = |round: u32, held_balance: i64, include_usage: bool| {
+    let respond = |round: u32, held_balance: i64, include_usage: bool, metered: bool| {
         let listener = Arc::clone(&provider);
         let client = Arc::clone(&client);
         let wallet = wallet.to_owned();
@@ -700,7 +710,7 @@ fn verify_paid_headless_tools(
             let before_send = balance(&client, &wallet);
             assert_eq!(
                 (body["stream_options"]["include_usage"].as_bool(), before_send),
-                (Some(true), held_balance),
+                (metered.then_some(true), held_balance),
                 "model request did not carry both the metering option and the prior wallet hold",
             );
             assert_eq!(body["tools"][0]["function"]["name"], "custom__handoff");
@@ -743,7 +753,7 @@ fn verify_paid_headless_tools(
     let mut server = start();
     let mut initial = topup;
     for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
-        let first = respond(1, initial - HOLD, true);
+        let first = respond(1, initial - HOLD, true, true);
         let (left, right) = thread::scope(|threads| {
             let left = threads.spawn(|| send(server.address, key, &request));
             let right = send(server.address, key, &request);
@@ -757,9 +767,18 @@ fn verify_paid_headless_tools(
         let task = admitted["data"]["task_id"].as_str().unwrap();
         let call = wait_event(server.address, task, "custom_tool_call");
         assert_eq!(balance(&client, wallet), initial - 800);
-        let second = respond(2, initial - 800 - HOLD, known);
+        let second = respond(2, initial - 800 - HOLD, known, true);
         let callback = format!("/api/v4/tasks/{task}/tool_result");
         let reply = json!({"call_id":call["callId"],"content":CALLBACK,"is_error":false}).to_string();
+        if use_tofudb {
+            let events = format!("/api/v4/tasks/{task}/events");
+            json_response(&request_with_token(server.address, "GET", &events, Some(OTHER_TENANT)), 404);
+            json_response(&request_with_body(server.address, "POST", &callback, Some(OTHER_TENANT), &reply), 404);
+            let row = client.query("task_results.replay_get", json!({
+                "key":task,"user_id":owner,"include_metadata":true,
+            }).as_object(), None, None).unwrap();
+            assert_eq!(row["metadata"]["_headlessStorageTenant"], json!(client.tenant_id()));
+        }
         json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 200);
         json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 404);
         let terminal_kind = if known { "done" } else { "error" };
@@ -790,14 +809,38 @@ fn verify_paid_headless_tools(
     routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
     seed("model_routing.commit", json!({
         "owner_user_id":owner,"tenant_id":"","expected_revision":1,
-        "document":routing,"updated_at":12.0,
+        "document":routing.clone(),"updated_at":12.0,
     }), "paid-headless-catalog-now-free");
     let replay = send(server.address, "paid-agent-complete", &request);
     assert!(replay.contains("idempotency-replay: true"), "{replay}");
     json_response(&replay, 202);
+    let first = respond(1, initial, false, false);
+    let admitted = json_response(&send(server.address, "wallet-enabled-free-agent", &request), 202);
+    let task = admitted["data"]["task_id"].as_str().unwrap();
+    let call = wait_event(server.address, task, "custom_tool_call");
+    first.join().unwrap();
+    let second = respond(2, initial, false, false);
+    let callback = format!("/api/v4/tasks/{task}/tool_result");
+    let reply = json!({"call_id":call["callId"],"content":CALLBACK,"is_error":false}).to_string();
+    json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 200);
+    assert_eq!(wait_event(server.address, task, "done")["content"], "Handoff complete.");
+    second.join().unwrap();
+    assert_eq!(balance(&client, wallet), initial);
+
+    if use_tofudb {
+        routing["revision"] = json!(3);
+        routing["offerings"][0]["actual_pricing"]["input"] = json!(1);
+        routing["connections"][0]["protocol"] = json!("anthropic");
+        seed("model_routing.commit", json!({
+            "owner_user_id":owner,"tenant_id":"","expected_revision":2,
+            "document":routing,"updated_at":13.0,
+        }), "headless-wallet-unsupported-anthropic");
+        let refused = send(server.address, "unsupported-paid-agent", &request);
+        assert_eq!(json_response(&refused, 503)["code"], "headless_wallet_route_unavailable");
+        assert_eq!(balance(&client, wallet), initial);
+    }
     provider.set_nonblocking(true).unwrap();
     assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
-    assert_eq!(balance(&client, wallet), initial);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

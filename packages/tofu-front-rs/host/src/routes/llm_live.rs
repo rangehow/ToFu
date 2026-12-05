@@ -167,7 +167,9 @@ pub(crate) fn build_upstream_chat_request(
         if !target.api_key.is_empty() {
             hdrs.push(("x-api-key".to_owned(), target.api_key.clone()));
         }
-        hdrs.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
+        if !hdrs.iter().any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version")) {
+            hdrs.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
+        }
         let mut sys_parts: Vec<String> = Vec::new();
         if let Some(sp) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
             sys_parts.push(sp.to_owned());
@@ -601,13 +603,12 @@ async fn handle_chat_completions(
     let tools = obj.get("tools");
 
     let tenant = tenant_id_str(Some(ctx));
-    let target = match resolve_owner_provider_target(
+    let target = match super::http_client::resolve_owner_chat_target(
         routes,
         owner_id,
         &tenant,
         requested_model,
         preferred_provider,
-        "chat",
     )
     .await
     {

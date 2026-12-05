@@ -743,6 +743,8 @@ pub(crate) async fn stream_post_lines(
     .map_err(|e| OutboundError::network(format!("Stream worker join failed: {e}")))?
 }
 
+mod canonical_chat;
+
 /// Resolved provider target for live LLM / image / audio / embedding calls.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedProviderTarget {
@@ -810,6 +812,32 @@ pub(crate) async fn resolve_owner_provider_target(
     preferred_provider: Option<&str>,
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, requested_model, preferred_provider, capability, false,
+    ).await
+}
+
+pub(crate) async fn resolve_owner_chat_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, requested_model, preferred_provider, "chat", true,
+    ).await
+}
+
+async fn resolve_provider_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    capability: &str,
+    canonical_chat: bool,
+) -> Result<ResolvedProviderTarget, String> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
@@ -826,6 +854,12 @@ pub(crate) async fn resolve_owner_provider_target(
             "No {capability} model configured in owner model routing"
         ));
     };
+
+    if canonical_chat && doc.contains_key("contract_version") {
+        return canonical_chat::resolve(
+            routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider,
+        ).await;
+    }
 
     let providers = doc
         .get("providers")

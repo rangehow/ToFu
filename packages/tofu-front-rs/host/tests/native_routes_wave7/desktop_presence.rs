@@ -41,6 +41,21 @@ fn credential(id: &str) -> Value {
     json!({"id":id,"name":id,"created_at":1,"scopes":["agents:bridge"],"secret":"fixture-private"})
 }
 
+pub(super) fn with_bridge_credentials(
+    parent: Arc<Wave7MockStore>,
+    owner: i64,
+    tenant: &str,
+    ids: &[&str],
+) -> Arc<dyn ApiStoragePort> {
+    Arc::new(PresenceStore {
+        parent,
+        credentials: Mutex::new(HashMap::from([(
+            (owner, tenant.into()),
+            ids.iter().map(|id| credential(id)).collect(),
+        )])),
+    })
+}
+
 impl PresenceStore {
     fn bind(&self, owner: i64, tenant: &str, credential_id: &str) {
         self.credentials

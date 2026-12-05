@@ -2403,9 +2403,11 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
         return fail("database_not_found", "Turn not found");
     };
     let answer = get(payload, "human_guidance_answer");
-    let coordinator_live = get(payload, tofu_contracts::live_guidance::SQLITE_COORDINATOR_SCOPE) == &Value::Bool(true);
-    if coordinator_live && (session.sqlite_connection().is_none() || answer.is_null()) {
-        return fail("database_protocol_error", "Coordinator guidance requires a scoped SQLite answer");
+    let managed_live = get(payload, tofu_contracts::live_guidance::SQLITE_MANAGED_SCOPE) == &Value::Bool(true);
+    let sqlite_live = managed_live
+        || get(payload, tofu_contracts::live_guidance::SQLITE_COORDINATOR_SCOPE) == &Value::Bool(true);
+    if sqlite_live && (session.sqlite_connection().is_none() || answer.is_null()) {
+        return fail("database_protocol_error", "Live guidance requires a scoped SQLite answer");
     }
     let retirement = get(payload, "background_command_retirement");
     if !retirement.is_null() && !answer.is_null() {
@@ -2435,13 +2437,20 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
         if scope.is_some_and(|(attempt, _)| row.text("current_attempt_id") != attempt) {
             return fail("turn_projection_stale", "The active guidance Attempt changed.");
         }
-        if coordinator_live {
+        if sqlite_live {
+            let unavailable = || fail("database_not_found", "Live guidance Attempt not found");
             let Some((attempt_id, _)) = scope.filter(|(_, revision)| *revision == expected) else {
-                return fail("database_invalid_payload", "Coordinator guidance requires the current Attempt fence");
+                return fail("database_invalid_payload", "Live guidance requires the current Attempt fence");
             };
             let Some(attempt) = fetch_attempt(session, &SqlValue::Text(attempt_id.into()))? else {
-                return fail("database_not_found", "Coordinator guidance Attempt not found");
+                return unavailable();
             };
+            if row.text("lane_id") != "main" || attempt.text("conversation_id") != conv_id
+                || attempt.text("turn_id") != turn_id || attempt.text("status") != "running"
+                || attempt.text("task_id") != format!("conversation-attempt:{attempt_id}")
+            {
+                return unavailable();
+            }
             let config = load(attempt.get("config_json"))?;
             let owner = u64::try_from(user_id).unwrap_or(0);
             let identity = &config["_conversationExecutionIdentity"];
@@ -2451,14 +2460,15 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
                 && identity["principal"].get("tenant_id") == Some(&Value::Null);
             let saved = tofu_contracts::coordinator_report::successor_scope(
                 Some(&config), &config, owner, &conv_id, &row.text("lane_id"), owner_only,
-            ).ok().flatten();
-            let Some(saved) = saved.filter(|_| attempt.text("conversation_id") == conv_id
-                && attempt.text("turn_id") == turn_id && attempt.text("status") == "running"
-                && attempt.text("task_id") == format!("conversation-attempt:{attempt_id}")) else {
-                return fail("database_not_found", "Coordinator guidance Attempt not found");
-            };
-            if !super::coordinator_report::scope_is_current(session, &saved)? {
-                return fail("database_conflict", "Coordinator guidance binding changed.");
+            ).map_err(|_| crate::error::StorageError::new("database_not_found", "Live guidance Attempt not found"))?;
+            if let Some(saved) = saved {
+                if !super::coordinator_report::scope_is_current(session, &saved)? {
+                    return fail("database_conflict", "Coordinator guidance binding changed.");
+                }
+            } else if !managed_live || !config.as_object().is_some_and(|config| {
+                tofu_contracts::live_guidance::managed_source(config, owner, &conv_id)
+            }) {
+                return unavailable();
             }
         }
         let previous = projection_map(session, &row)?;

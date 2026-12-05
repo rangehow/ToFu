@@ -1120,15 +1120,18 @@ or an edit. Older inaccessible references appear as unavailable text in later
 model context. Regeneration can replace or clear references through the same
 revision-bound input edit.
 
-The browser can regenerate an ordinary text reply at the end of its lane
+The browser can regenerate an ordinary reply at the end of its lane
 through `POST /api/v4/conversations/{id}/turns/{turnId}/attempts`. The
 existing Turn keeps its identity. The storage authority checks both the
 observed conversation revision and the supplied projection revision, applies
 the Stop fence, and atomically binds the new Attempt to a durable worker job.
 The worker rebuilds the prompt from the original input Turn. An ordinary
-text `inputUpdate` may edit that same submitted Turn when its supplied
-`expectedInputProjectionRevision` still matches. The edit and worker job
-commit together. Inputs shared by another lane remain protected. For a settled
+`inputUpdate` may edit that same submitted Turn when its supplied
+`expectedInputProjectionRevision` still matches. If `inputUpdate.images` is
+present, its ordered list of owned image references replaces the image list.
+An empty list removes all images. Omission keeps the retained images. The
+storage authority resolves the attachment IDs and commits the edit and worker
+job together. Inputs shared by another lane remain protected. For a settled
 suffix in the same lane, the browser shows the authority's 409 LaterTurnsRefusal
 before asking the owner to discard the listed Turns. The confirmed command sends
 the exact `discardLaterTurnIds` and echoes `laterTurnsReviewRevision` as

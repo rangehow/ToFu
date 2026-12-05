@@ -733,7 +733,7 @@ async function _submitComposerDraft() {
       try {
         if (!selectedInjectMode && !ownedImagePayload && draft.images.length) {
           const images = await Promise.all(draft.images.map((image) =>
-            _ensureComposerImageAttachment(image, sendStart.signal)));
+            _ensureOwnedImageAttachment(image, sendStart.signal)));
           ownedImagePayload = { ...msgPayload, images };
         }
         /* Every repeat sends the same frozen request and command identity,

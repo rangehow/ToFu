@@ -417,6 +417,40 @@ fn supported_kind(
     }
 }
 
+fn ordinary_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool {
+    let (Some(config), Some(principal)) = (payload.get("config"), payload.get("dispatch_principal")) else {
+        return false;
+    };
+    let identity = &config["_conversationExecutionIdentity"];
+    let workspace = &config["_conversationWorkspace"];
+    let Some(path) = workspace["path"].as_str().filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    let Some(conversation) = payload.get("conversation_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && payload.get("dispatch_mode").and_then(Value::as_str) == Some("conversation_executor")
+        && payload.get("resume_anchor").is_some_and(Value::is_object)
+        && identity["version"] == 1
+        && identity["attended"] == true
+        && identity["principal"] == *principal
+        && principal["kind"] == "user"
+        && principal["owner_user_id"].as_u64() == Some(owner)
+        && principal["tenant_id"].is_null()
+        && *workspace == json!({
+            "version":1, "kind":"managed", "ownerUserId":owner, "conversationId":conversation, "path":path,
+        })
+        && config["projectPath"] == path
+        && config["projectPaths"] == json!([path])
+        && config["readOnlyPaths"] == json!([])
+        && [
+            coordinator_report::ATTEMPT_SCOPE, "_projectDispatchAdmission", "tools",
+            "_explicitToolSchemas", "providerRoute", "externalRuntime", "workspace",
+            "workingDir", "working_dir",
+        ].iter().all(|key| config.get(*key).is_none())
+}
+
 fn background_receipt_kind(
     owner: u64, operation: &str, payload: &Map<String, Value>, command_id: Option<&str>,
 ) -> Option<&'static str> {
@@ -1652,7 +1686,8 @@ impl SessionTransport for SqlSession {
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
             && match payload.get("operation").and_then(Value::as_str) {
                 Some("regenerate") => true,
-                Some("continue" | "checkpoint_resume") => payload.get("config")
+                Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
+                    || payload.get("config")
                     .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
                     .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
                     .is_some_and(|scope| {

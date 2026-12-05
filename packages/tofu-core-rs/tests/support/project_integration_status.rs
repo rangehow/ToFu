@@ -95,13 +95,53 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         canonical["workId"] = json!("canonical");
         canonical["workspacePath"] = json!(checkout);
         http.request(register, register_path, token, Some(canonical), 400);
-        seed(
-            "integration.workspace.save_checkpoint",
-            "record-frozen-checkpoint",
-            json!({
-                "user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one",
-                "base_sha":head,"checkpoint_sha":candidate,"now":now,
-            }),
+        let status_key = json!({"user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one"});
+        let previous = client
+            .query(
+                "integration.workspace.get",
+                status_key.as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let checkpoint_path = "/api/v4/project/integration/checkpoint";
+        let checkpoint_body = json!({"path":checkout,"workId":"work-one"});
+        let captured = http.request(
+            "POST",
+            checkpoint_path,
+            token,
+            Some(checkpoint_body.clone()),
+            200,
+        );
+        let checkpoint = captured["data"]["checkpointSha"].as_str().unwrap();
+        assert_ne!(checkpoint, head);
+        assert_ne!(checkpoint, candidate);
+        assert_eq!(captured["data"]["baseSha"], head);
+        let mut stale = status_key.as_object().unwrap().clone();
+        stale.extend(json!({"base_sha":head,"checkpoint_sha":candidate,"workspace_witness":previous,"now":now})
+            .as_object().unwrap().clone());
+        let changed = client
+            .command(
+                "integration.workspace.save_checkpoint",
+                Some(&stale),
+                Some("stale-checkpoint"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(changed.code, "database_conflict");
+        assert_eq!(
+            http.request("POST", checkpoint_path, token, Some(checkpoint_body), 200)["data"],
+            captured["data"]
+        );
+        let marker = format!("{checkpoint}:writer-note.txt");
+        assert_eq!(git(&["show", &marker]), "untracked writer work");
+        assert_eq!(
+            git(&["-C", writer.to_str().unwrap(), "rev-parse", "HEAD"]),
+            head
+        );
+        assert_eq!(
+            git(&["-C", writer.to_str().unwrap(), "ls-files", "--stage"]),
+            ""
         );
         let forbidden = client
             .query(
@@ -142,6 +182,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         assert_eq!(view["refs"]["candidateAheadStable"], 1);
         assert_eq!(view["counts"]["checkpointed"], 1);
         assert_eq!(view["workspaces"][0]["workId"], "work-one");
+        assert_eq!(view["workspaces"][0]["checkpointSha"], checkpoint);
         assert_eq!(view["workspaces"][0]["dirty"]["untracked"], 1);
         assert_eq!(view["workspaces"][0]["diffstat"]["totalFiles"], 1);
         let discard_path = "/api/v4/project/integration/discard";

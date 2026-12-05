@@ -366,6 +366,7 @@ fn supported_kind(
         | "research.workspace.put"
         | "integration.workspace.register"
         | "integration.workspace.discard"
+        | "integration.workspace.save_checkpoint"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,

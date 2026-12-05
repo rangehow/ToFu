@@ -506,6 +506,11 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    if let Some(witness) = payload.get("workspace_witness") {
+        if witness != &row_document(&row)? {
+            return Err(conflict("Integration workspace changed during the operation"));
+        }
+    }
     let state = row.text("state");
     if matches!(state.as_str(), "ready" | "integrating") {
         return Err(conflict("The submitted checkpoint is immutable while it is in the integration queue"));
@@ -849,6 +854,11 @@ fn discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    if let Some(witness) = payload.get("workspace_witness") {
+        if witness != &row_document(&row)? && row.text("state") != "discarded" {
+            return Err(conflict("Integration workspace changed during the operation"));
+        }
+    }
     match row.text("state").as_str() {
         "integrating" => return Err(conflict("Cannot discard while the checkpoint is integrating")),
         "merged" => return Err(conflict("A merged integration record is terminal and cannot be discarded")),

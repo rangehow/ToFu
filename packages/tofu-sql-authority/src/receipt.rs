@@ -76,7 +76,7 @@ pub fn decode_command_receipt_lookup(rows: &[Row]) -> Result<Option<Value>, Stor
 pub fn encode_receipt_response(operation: &str, response: &Value) -> Vec<u8> {
     // Coordinator publication emits an immediate conversation hint on the
     // committing call. Its durable receipt carries just the semantic result.
-    let response = if operation == tofu_contracts::coordinator_report::PUBLISH_OPERATION {
+    let response = if matches!(operation, tofu_contracts::coordinator_report::PUBLISH_OPERATION | tofu_contracts::router_report_notice::DELIVER_OPERATION) {
         response.get("value").unwrap_or(response)
     } else {
         response

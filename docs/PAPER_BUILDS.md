@@ -17,10 +17,14 @@ a second fails with `source_changed`. Only the exclusively owned incomplete
 copy is reclaimed. Accepted snapshots are made read-only before compilation.
 
 `POST /api/v4/paper/builds` admits a durable task and returns its `task_id`
-immediately; the build owner writes queued/running/done/error records under the
+after its queued record commits. The build owner writes task records under the
 `paper.build.task.v1` namespace. `GET
 /api/v4/paper/builds/tasks/{task_id}` reports the retained receipt, while
-detach/renew update the subscriber record. A task whose owning route instance
+detach/renew update the subscriber record by compare-and-set so build settlement
+preserves concurrent subscription changes. An unknown task or subscriber returns
+the corresponding `detached: false` or `renewed: false` response. Renewal requires
+an attached subscriber and an active build in the current server instance.
+A task whose owning route instance
 changed is reported as `interrupted by restart` instead of staying queued
 forever.
 

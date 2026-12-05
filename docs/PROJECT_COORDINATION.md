@@ -4630,6 +4630,12 @@ these reached a browser as a push:
   lead only as the fallback for a server that does not publish that coverage.
   A question's card reads its own Turn on demand.
 
+The Rust Office snapshot can read the authenticated owner's Coordinator report
+pointers, including the current read state. It uses the same binding and
+report witness checks as the project directory. Until the Rust Office watch
+and the other report sources are available, the browser keeps its existing
+reads under the snapshot's `unsupported` coverage.
+
 The only change signal that crosses processes is the conversation commit watch.
 
 Decision: one owner-scoped, read-only feed in the API host,

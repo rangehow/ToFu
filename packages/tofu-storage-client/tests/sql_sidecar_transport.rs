@@ -672,3 +672,29 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     );
     assert_eq!(read_events(&tenant_task), json!([]));
 }
+
+#[test]
+fn paper_build_task_checkpoints_are_owner_scoped_and_compare_and_set() {
+    use tofu_storage_client::contract::PAPER_BUILD_TASK_NAMESPACE;
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let other = sidecar.client("sqlite", TOKEN, 12);
+    let key = json!({"namespace":PAPER_BUILD_TASK_NAMESPACE,"key":"11:pb-1"});
+    let mut write = key.clone();
+    write["expected_version"] = json!(0);
+    write["value"] = json!({"owner_user_id":11,"task_id":"pb-1","status":"queued"});
+    let invalid = other.query("record.get", key.as_object(), None, None).unwrap_err();
+    assert_eq!(invalid.code, "database_forbidden");
+    let invalid = other.command("record.put", write.as_object(), Some("cross-owner-paper"), None).unwrap_err();
+    assert_eq!(invalid.code, "database_forbidden");
+
+    let mut mismatched = write.clone();
+    mismatched["value"]["task_id"] = json!("pb-2");
+    let invalid = owner.command("record.put", mismatched.as_object(), Some("mismatched-paper"), None).unwrap_err();
+    assert_eq!(invalid.code, "database_forbidden");
+    assert!(query(&owner, "record.get", key.clone()).is_null());
+    assert_eq!(command(&owner, "record.put", "paper-initial", write.clone())["version"], 1);
+    let stale = owner.command("record.put", write.as_object(), Some("paper-stale"), None).unwrap_err();
+    assert_eq!(stale.code, "database_conflict");
+    assert_eq!(query(&owner, "record.get", key)["value"], write["value"]);
+}

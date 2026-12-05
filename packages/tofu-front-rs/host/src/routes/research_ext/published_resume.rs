@@ -119,7 +119,13 @@ pub(super) async fn resume(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     let active = matches!(record["status"].as_str(), Some("pending" | "running"));
-    if active != budgeted || (budgeted && !record["checkpoint"]["stages"]["publish"].is_null()) {
+    let publish = &record["checkpoint"]["stages"]["publish"];
+    // Legacy discovery could checkpoint an acknowledged publication before
+    // its final record write. Only that completed checkpoint permits an
+    // active, non-budgeted record to enter deterministic recovery.
+    if (budgeted && (!active || !publish.is_null()))
+        || (active && !budgeted && publish["ok"] != true)
+    {
         return unsupported(method, path, request_id);
     }
     if budgeted && record["checkpoint"]["stages"]["evaluate"].is_null() {
@@ -321,9 +327,9 @@ pub(super) async fn resume(
     let protocol = if budgeted {
         tofu_contracts::research_discovery::publication_protocol()
     } else if publishes_artifacts {
-        "research-published-resume/v2"
+        tofu_contracts::research_discovery::legacy_publication_protocol()
     } else {
-        "research-published-resume/v1"
+        tofu_contracts::research_discovery::acknowledged_publication_protocol()
     };
     let payload = publication_write(
         record,

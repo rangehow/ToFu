@@ -1071,7 +1071,19 @@ fn start_passive_loop(
         return Err(RequiresResidentExecutor);
     }
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
-    walk_passive_segment(&graph, proof.start_id, proof.loop_id, None)?;
+    let entry_end = proof
+        .entry_fork
+        .as_ref()
+        .map_or(proof.loop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.start_id, entry_end, None)?;
+    let initial_context = start["context"].as_str().unwrap_or_default();
+    let mut events = Vec::new();
+    let entry_context = proof
+        .entry_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.loop_id, initial_context, &mut events))
+        .transpose()?;
+    let context = entry_context.as_deref().unwrap_or(initial_context);
     let init = init_loop_state(
         proof.loop_id,
         None,
@@ -1081,7 +1093,7 @@ fn start_passive_loop(
     )
     .map_err(|_| RequiresResidentExecutor)?;
     let mut state = init["state"].clone();
-    let mut events = vec![init["start_event"].clone()];
+    events.push(init["start_event"].clone());
     for iteration in 1..=proof.iterations {
         state["iteration"] = json!(iteration);
         state["completed_iterations"] = json!(iteration);
@@ -1111,18 +1123,11 @@ fn start_passive_loop(
         .as_ref()
         .map_or(proof.stop_id, |fork| fork.fork_id);
     walk_passive_segment(&graph, proof.exit_id, exit_end, None)?;
-    let context = start["context"].as_str().unwrap_or_default();
-    let merged = if let Some(fork) = &proof.exit_fork {
-        verify_parallel_join(&graph, fork)?;
-        for entry in &fork.branches {
-            walk_passive_segment(&graph, entry, fork.join_id, None)?;
-        }
-        walk_passive_segment(&graph, fork.join_id, proof.stop_id, None)?;
-        events.push(fork.event());
-        Some(fork.merge_context(context))
-    } else {
-        None
-    };
+    let merged = proof
+        .exit_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.stop_id, context, &mut events))
+        .transpose()?;
     let receipt = json!({
         "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
     });
@@ -1135,6 +1140,22 @@ fn start_passive_loop(
         events,
         &[receipt],
     ))
+}
+
+fn walk_passive_fork(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    end: &str,
+    context: &str,
+    events: &mut Vec<Value>,
+) -> Result<String, ControlFlowRunError> {
+    verify_parallel_join(graph, fork)?;
+    for entry in &fork.branches {
+        walk_passive_segment(graph, entry, fork.join_id, None)?;
+    }
+    walk_passive_segment(graph, fork.join_id, end, None)?;
+    events.push(fork.event());
+    Ok(fork.merge_context(context))
 }
 
 fn walk_passive_segment<'a>(

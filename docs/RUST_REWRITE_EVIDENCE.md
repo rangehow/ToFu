@@ -14,6 +14,14 @@ responses and four HTTP 503 responses. A valid error response satisfies the
 routing assertion. Operation-specific tests verify persistence, authorization,
 execution and recovery. The v4 index entries were identical on `7e19ce6b9`.
 
+On 2026-12-06, the route inventory on `d1da100d7` counted 753 native v4
+operations (311 reads and 442 writes). The Router fixture uses the same ordered
+array and cursor shape as the production authorities for project coordination
+bindings. Both Router project and Office reads return HTTP 200 with this
+fixture. The audit group passed all five tests. The mocked requests returned
+16 HTTP 500 and four HTTP 503 responses. The storage-backed HTTP suite
+verifies the paths that require durable data and a resident process.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

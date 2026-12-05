@@ -1,18 +1,110 @@
 //! Resolve an owner-scoped workspace address against the live resource binding
-//! and serve read-only filesystem requests through the authorized transport.
+//! and serve filesystem requests through the authorized transport.
 
-use super::{build_inventory, load_config, now_millis, NativeRoutes};
+use super::{build_inventory, load_config, now_millis, workspace_lease, NativeRoutes};
 use crate::routes::{desktop_workspace, devices::registered_resource_node_link};
+use rustix::fs::FlockOperation;
 use std::{io, path::Path};
 use tofu_resource_fabric::{
-    migration::SshWorkspaceReader,
+    capability::{WORKSPACE_READ, WORKSPACE_WRITE},
+    migration::{mutate_file, SshWorkspaceReader},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, LIST, READ},
-    workspace::resolve_workspace_uri_for,
+    registered::config_list,
+    workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
+    workspace_mutation::{FileMutation, WorkspaceMutationRequest},
     AccessKind,
 };
 
 impl NativeRoutes {
+    pub(crate) async fn mutate_home_workspace(
+        &self,
+        owner: i64,
+        request: WorkspaceMutationRequest,
+    ) -> io::Result<String> {
+        if owner <= 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (workspace, alias, relative) =
+            parse_workspace_uri(&request.uri).map_err(io::Error::other)?;
+        if relative.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "A workspace file path is required.",
+            ));
+        }
+        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let workspaces: Vec<DistributedWorkspace> =
+            config_list(&config, "workspaces").map_err(io::Error::other)?;
+        if !workspaces.iter().any(|entry| {
+            entry.id == workspace && entry.binding_for_alias(&alias).is_some()
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "The workspace binding is not registered.",
+            ));
+        }
+        let data = self.data_dir();
+        let lease = tokio::task::spawn_blocking(move || {
+            workspace_lease::acquire(
+                &data,
+                owner as u64,
+                &workspace,
+                &alias,
+                FlockOperation::NonBlockingLockShared,
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(error.kind(), "This workspace binding has a migration in progress.")
+            } else {
+                error
+            }
+        })?;
+        // Resolve after taking the same lease as migration cutover.
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let inventory = build_inventory(self, owner, &config)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(io::Error::other)?;
+        let now = now_millis() as f64 / 1000.0;
+        let path = resolve_workspace_uri_for(
+            &inventory,
+            &request.uri,
+            WORKSPACE_WRITE,
+            now,
+        )
+        .map_err(io::Error::other)?;
+        if matches!(&request.operation, FileMutation::Edit { .. }) {
+            // Matching user-supplied anchors exposes facts about the file.
+            resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_READ, now)
+                .map_err(io::Error::other)?;
+        }
+        if path.read_only {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
+        }
+        if path.node_id != inventory.home.node_id
+            || !path.access.iter().any(|access| access.kind == AccessKind::Local)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "File modifications at a logical address currently require a Home-backed workspace.",
+            ));
+        }
+        let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
+        let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            let receipt = mutate_file(Path::new(&root), &path.relative, request.operation)?;
+            Ok(format!("{receipt} to {}", request.uri))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     pub(crate) async fn read_workspace(
         &self,
         owner: i64,

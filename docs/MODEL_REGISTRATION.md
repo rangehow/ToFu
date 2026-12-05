@@ -21,6 +21,9 @@ rejected: guessing the creator default, and copying the supplier's controls into
 the creator Model. Specifications: `tests/model_routing/test_undocumented_effort.py`.
 
 Runtime execution Slots carry the effective Model/Offering `context_window`.
+The native provider resolver carries the capacity from each authorized Offering
+under the same routing revision as its endpoint and credentials. An Offering
+without a valid capacity resolves without a capacity value.
 Managed Codex Offerings keep `catalog_context_window` as their last admitted
 subscription-directory baseline. Refresh updates the window only while its
 value still matches that baseline; differing owner overrides and unmarked

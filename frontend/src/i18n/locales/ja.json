@@ -7150,6 +7150,7 @@
   "devicesPage.change.workspaceTarget": "移行先リソース",
   "devicesPage.change.workspaceBytes": "検証済みデータサイズ",
   "devicesPage.change.workspaceMoveId": "移行の記録",
+  "devicesPage.change.workspaceMoveRegisterDestination": "関連付けの切り替えと同時に、移行先ディレクトリが読み書き可能な状態で登録されます。",
   "devicesPage.change.workspaceMoveReview": "コピーを検証してからワークスペースの関連付けを切り替えます。移行元のファイルは保持されます。",
   "devicesPage.change.workspaceRollbackReview": "両方のコピーが移行記録と一致する場合に元の関連付けを復元します。",
   "devicesPage.change.shareHttpService": "HTTP サービスを共有",

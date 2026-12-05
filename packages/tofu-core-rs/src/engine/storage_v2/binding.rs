@@ -80,6 +80,7 @@ pub struct StorageV2DurableStore {
     requeue: Arc<dyn SteerRequeue>,
     worker_claim: Option<Value>,
     flow_root_attempt_id: Option<String>,
+    model_continuation: Mutex<Option<Value>>,
     // A failed command may have committed: keep its exact prepared payload
     // until acknowledgement, rather than re-projecting changed live state.
     pending: Mutex<HashMap<String, Value>>,
@@ -763,6 +764,7 @@ impl StorageV2DurableStore {
             requeue,
             worker_claim: None,
             flow_root_attempt_id: None,
+            model_continuation: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -872,6 +874,10 @@ impl StorageV2DurableStore {
         )
     }
 
+    pub(crate) fn stage_model_continuation(&self, candidate: Value) {
+        *self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()) = Some(candidate);
+    }
+
     fn prepare_record(&self, event: &Value, terminal: Option<&Value>) -> Result<Value, StoreError> {
         admit(event.clone()).map_err(|_| refused("Invalid contracted engine event"))?;
         for (key, expected) in [
@@ -930,6 +936,11 @@ impl StorageV2DurableStore {
         }
         if let Some(root) = &self.flow_root_attempt_id {
             payload["flow_root_attempt_id"] = json!(root);
+        }
+        if terminal.is_some() && prepared.status == "completed" {
+            if let Some(candidate) = self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                payload["model_continuation"] = candidate.clone();
+            }
         }
         Ok(payload)
     }

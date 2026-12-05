@@ -170,10 +170,13 @@ pub(crate) fn authorize_working_facts(
         crate::ops::turns::require_owner_publication_claim(
             session, &admission.attempt_id, &task, owner, &admission.worker_claim,
         )?;
-        if crate::ops::turns::current_main_attempt(
+        let attempt = crate::ops::turns::current_main_attempt(
             session, owner, conversation, &admission.turn_id, &admission.attempt_id, &task,
-        )?.is_none() {
-            return fail("database_conflict", "Working facts require the current running attempt");
+        )?;
+        let tenant = attempt.as_ref().and_then(|(config, _, _)| config.as_object())
+            .and_then(|config| working_facts_records::attempt_tenant(config, owner as u64, conversation));
+        if tenant != Some(None) {
+            return fail("database_conflict", "Working facts require the current scope of the running attempt");
         }
     }
     Ok(())

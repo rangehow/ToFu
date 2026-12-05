@@ -50,6 +50,7 @@ pub mod research_review_dispatch;
 pub mod research_survey_map;
 pub mod scheduler_owner_control;
 pub mod scheduler_run_history;
+pub mod swarm_native_dispatch;
 pub mod timer_management;
 pub mod utc;
 pub mod wire;

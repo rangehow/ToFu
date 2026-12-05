@@ -1144,6 +1144,7 @@ pub enum TransactionIrStep {
     },
     WorkingFactWorkerGuard {
         conversation: String,
+        api_tenant: Option<String>,
         admission: tofu_contracts::working_facts_records::WorkerAdmission,
     },
     EntityPut {
@@ -3532,7 +3533,7 @@ impl TransactionIr {
                         return Err(invalid_input("Invalid Discovery publication guard"));
                     }
                 }
-                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission, .. } => {
                     if self.operation != "record.put"
                         || conversation.is_empty()
                         || conversation.chars().count() > 128
@@ -5769,8 +5770,10 @@ impl TransactionIr {
                 TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                     task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
                 }
-                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
-                    conversation.len() + serde_json::to_vec(admission).map_err(io::Error::other)?.len()
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
+                    conversation.len()
+                        + api_tenant.as_ref().map_or(0, String::len)
+                        + serde_json::to_vec(admission).map_err(io::Error::other)?.len()
                 }
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
@@ -6708,6 +6711,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnAttemptClaim { .. }
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
+                | TransactionIrStep::WorkingFactWorkerGuard { .. }
                 | TransactionIrStep::ProjectModelSettlement { .. }
                 | TransactionIrStep::ProjectFileGrantEffect { .. }
                 | TransactionIrStep::TurnEventsList { .. }
@@ -8861,19 +8865,25 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                 crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;
             }
-            TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
+            TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
                 let task = admission.task_id();
                 let claim = crate::worker_job::PublicationClaim::parse(Some(&admission.worker_claim))?;
                 crate::worker_job::require_conversation_publication_claim(
                     database, &mut transaction, &admission.attempt_id, &task,
                     claim.as_ref(), false, false,
                 )?;
-                if crate::turn::current_main_attempt_config(
+                let config = crate::turn::current_main_attempt_config(
                     database, &mut transaction, conversation, &admission.turn_id,
                     &admission.attempt_id, &task, None,
-                )?.is_none() {
+                )?;
+                let tenant = config.as_ref().and_then(Value::as_object).and_then(|config| {
+                    tofu_contracts::working_facts_records::attempt_tenant(
+                        config, transaction.owner_user_id(), conversation,
+                    )
+                });
+                if tenant != Some(api_tenant.as_deref()) {
                     return Err(crate::semantic_executor::conflict_fence(
-                        "Working facts require the current running attempt",
+                        "Working facts require the current scope of the running attempt",
                     ));
                 }
             }

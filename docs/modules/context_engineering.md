@@ -156,6 +156,8 @@ invocation policy, required tools and homepage. Merging flat sources retains
 their shared policy and any source's sensitive marking. An unconfigured source
 can merge with a configured one. Different explicit policies and unrecognized
 nested fields return a conflict before any source is changed.
+Source retirement checks the revision captured during the merge read. A source
+observed changing before removal stays in place and appears in `failed_ids`.
 When workspace binding records `canonicalProjectPath` / `canonicalProjectPaths`, prefetch, search,
 CRUD and merge use those roots; file execution stays in the isolated checkout. Legacy configs
 without the canonical mapping retain their `projectPath` / `projectPaths` behavior. Existing

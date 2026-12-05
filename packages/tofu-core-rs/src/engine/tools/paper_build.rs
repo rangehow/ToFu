@@ -94,6 +94,39 @@ fn verdict(outcome: &Value) -> (String, bool) {
     )
 }
 
+/// Execute one owner-scoped Overleaf build through the resident MCP host and
+/// storage authority. The tool handler and the resident control method share
+/// this exact composition.
+pub(crate) fn run_for_owner(
+    mcp: &McpHostClient,
+    storage: &StorageV2Client,
+    owner: u64,
+    conversation: &str,
+    task: &str,
+    project_id: &str,
+    mcp_server: &str,
+    main_file: &str,
+    cancel: &CancelToken,
+) -> Result<Value, String> {
+    let request = OverleafPaperBuildRequest {
+        owner_user_id: owner,
+        conversation_id: conversation.to_owned(),
+        project_id: project_id.to_owned(),
+        mcp_server: mcp_server.to_owned(),
+        main_file: main_file.to_owned(),
+        label: main_file.to_owned(),
+        build_id: build_id(owner, conversation, task),
+        now_ms: now_ms(),
+    };
+    let mcp = HostMcp {
+        client: mcp,
+        owner,
+        cancel,
+    };
+    let store = StorageStore { client: storage };
+    run_overleaf_paper_build(&mcp, &store, &request).map_err(|error| error.message.clone())
+}
+
 impl ProductionToolPort {
     pub(super) fn run_paper_build(
         &self,
@@ -151,29 +184,23 @@ impl ProductionToolPort {
                 reason: "paper_build needs the selected Overleaf project_id, mcp_server and main_file; select the project or pass them explicitly.".into(),
             };
         }
-        let request = OverleafPaperBuildRequest {
-            owner_user_id: self.owner_user_id,
-            conversation_id: self.conversation_id.clone(),
-            project_id: project_id.to_owned(),
-            mcp_server: mcp_server.to_owned(),
-            main_file: requested_main.to_owned(),
-            label: requested_main.to_owned(),
-            build_id: build_id(self.owner_user_id, &self.conversation_id, &self.task_id),
-            now_ms: now_ms(),
-        };
-        let mcp = HostMcp {
-            client: mcp,
-            owner: self.owner_user_id,
+        match run_for_owner(
+            mcp,
+            storage,
+            self.owner_user_id,
+            &self.conversation_id,
+            &self.task_id,
+            project_id,
+            mcp_server,
+            requested_main,
             cancel,
-        };
-        let store = StorageStore { client: storage };
-        match run_overleaf_paper_build(&mcp, &store, &request) {
+        ) {
             Ok(outcome) => {
                 let (output, is_error) = verdict(&outcome);
                 ToolRun::Finished { output, is_error }
             }
             Err(error) => ToolRun::Finished {
-                output: format!("Overleaf build failed: {}", error.message),
+                output: format!("Overleaf build failed: {error}"),
                 is_error: true,
             },
         }

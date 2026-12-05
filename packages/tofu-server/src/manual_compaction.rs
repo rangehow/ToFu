@@ -133,10 +133,7 @@ impl CompactionRoute {
             .ok_or_else(settlement_unavailable)?;
         let pricing = &offering["actual_pricing"];
         let price = DirectModelPrice::from_offering(pricing).ok_or_else(settlement_unavailable)?;
-        let context_window = offering["context_window"]
-            .as_u64()
-            .filter(|window| *window > 0)
-            .ok_or_else(settlement_unavailable)?;
+        let context_window = route.context_window.ok_or_else(settlement_unavailable)?;
         Ok(Self {
             route,
             context_window,

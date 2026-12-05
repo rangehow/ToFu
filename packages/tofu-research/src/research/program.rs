@@ -288,6 +288,35 @@ pub fn normalize_receipt_page_reference(value: &Value) -> ResearchResult<Value> 
     Ok(value.clone())
 }
 
+/// Prove the immutable head of a scoped receipt chain before serving its run.
+pub fn validate_receipt_page(row: &Value, reference: &Value) -> ResearchResult<()> {
+    // Historical receipt-page format.
+    const PAGE_BYTES: usize = 128 * 1024;
+    const PAGE_RECEIPTS: usize = 32;
+    let invalid = || ResearchError::value_error("Research receipt page is missing or invalid");
+    let reference = normalize_receipt_page_reference(reference)?;
+    let page = &row["value"];
+    let receipts = page["receipts"].as_array().ok_or_else(invalid)?;
+    let count = page["count"].as_u64().ok_or_else(invalid)?;
+    let previous = normalize_receipt_page_reference(&page["previous"])?;
+    if row["version"].as_i64() != Some(1)
+        || page.as_object().is_none_or(|value| value.len() != 3)
+        || reference["count"].as_u64() != Some(count)
+        || !(1..=PAGE_RECEIPTS).contains(&receipts.len())
+        || previous["count"].as_u64().and_then(|value| value.checked_add(receipts.len() as u64)) != Some(count)
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(page);
+    if encoded.len() > PAGE_BYTES
+        || reference["head"] != crate::json_util::sha256_hex(encoded.as_bytes())
+        || normalize_tool_receipts(&page["receipts"])? != *receipts
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 // ── Protocol, bindings, receipts, runs, claims, manuscript, visuals ─────────
 
 pub fn normalize_protocol(value: &Value) -> ResearchResult<Value> {
@@ -994,6 +1023,45 @@ pub fn empty_history(program: &Value) -> ResearchResult<Value> {
         "audit_failures": Value::Object(audit_failures),
         "artifact_count": 0,
     }))
+}
+
+/// Validate a retained archive page before following or exposing its lineage.
+/// The caller supplies the exact hash/count from the committed workspace head.
+pub fn validate_observation_page<'a>(
+    row: &'a Value,
+    head: &str,
+    count: u64,
+) -> ResearchResult<&'a Value> {
+    // Historical archive format: at most sixteen canonical completed runs.
+    const PAGE_RUNS: usize = 16;
+    let invalid = || ResearchError::value_error("Research history page is missing or invalid");
+    let value = &row["value"];
+    let page = value.as_object().ok_or_else(invalid)?;
+    let previous = page.get("previous").and_then(Value::as_str).ok_or_else(invalid)?;
+    let previous_count = page.get("previous_count").and_then(Value::as_u64).ok_or_else(invalid)?;
+    let runs = page.get("runs").and_then(Value::as_array).ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || !is_hex64(head)
+        || count == 0
+        || page.len() != 4
+        || page.get("count").and_then(Value::as_u64) != Some(count)
+        || !(1..=PAGE_RUNS).contains(&runs.len())
+        || count.checked_sub(previous_count) != Some(runs.len() as u64)
+        || previous.is_empty() != (previous_count == 0)
+        || (!previous.is_empty() && !is_hex64(previous))
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(value);
+    if encoded.len() > MAX_PROGRAM_BYTES || crate::json_util::sha256_hex(encoded.as_bytes()) != head {
+        return Err(invalid());
+    }
+    if normalize_run_evidence(&page["runs"])? != *runs
+        || runs.iter().any(|run| run["execution_status"] != "completed")
+    {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 pub fn normalize_history(value: &Value) -> ResearchResult<Value> {

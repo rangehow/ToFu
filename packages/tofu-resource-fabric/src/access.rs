@@ -176,7 +176,6 @@ pub(crate) fn default_connect_timeout_s() -> u32 {
 }
 
 impl SshAccess {
-
     pub fn validate(&self) -> Result<()> {
         validate_host(&self.host)?;
         validate_user(&self.user)?;

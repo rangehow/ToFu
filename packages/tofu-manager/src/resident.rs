@@ -269,8 +269,12 @@ fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
 fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
     let name = "tofu-sql-authority";
     let local = [
-        project.join("packages/tofu-sql-authority/target/release").join(name),
-        project.join("packages/tofu-sql-authority/target/debug").join(name),
+        project
+            .join("packages/tofu-sql-authority/target/release")
+            .join(name),
+        project
+            .join("packages/tofu-sql-authority/target/debug")
+            .join(name),
     ];
     let sibling = std::env::current_exe()
         .ok()
@@ -559,7 +563,11 @@ fn storage_arguments(binary: &Path, plan: &Value) -> Result<Vec<String>, Service
             return Ok(args);
         }
         "tofudb" => {}
-        _ => return Err(ServiceError::Failed("Unknown managed storage backend".into())),
+        _ => {
+            return Err(ServiceError::Failed(
+                "Unknown managed storage backend".into(),
+            ))
+        }
     }
     let owner = plan["ownerId"].as_u64().unwrap_or(1);
     args.extend([
@@ -1464,10 +1472,12 @@ impl ResidentService {
                 };
                 *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
                 let publish_ready = || {
-                    let ready =
-                        await_storage_ready(&log, backend, NATIVE_SERVICE_PREPARATION_SECONDS, || {
-                            Ok(self.try_reap_status())
-                        })?;
+                    let ready = await_storage_ready(
+                        &log,
+                        backend,
+                        NATIVE_SERVICE_PREPARATION_SECONDS,
+                        || Ok(self.try_reap_status()),
+                    )?;
                     let document = storage_connection_document(
                         &self.project,
                         plan,
@@ -1842,7 +1852,10 @@ impl ResidentService {
         );
     }
 
-    fn acquire_released_lease(&self, deadline: Option<Deadline>) -> Result<FlockLease, ServiceError> {
+    fn acquire_released_lease(
+        &self,
+        deadline: Option<Deadline>,
+    ) -> Result<FlockLease, ServiceError> {
         loop {
             match acquire_service_lock(&self.lock_path) {
                 Ok(file) => return Ok(FlockLease::from_owned(file.into())),
@@ -2401,9 +2414,12 @@ else:
             "ownerId": 1,
             "tenantId": null,
         });
-        let ready = StorageReady::from_record(&json!({
-            "protocol": 2, "backend": "tofudb", "port": 41234,
-        }), "tofudb")
+        let ready = StorageReady::from_record(
+            &json!({
+                "protocol": 2, "backend": "tofudb", "port": 41234,
+            }),
+            "tofudb",
+        )
         .unwrap();
         let pid = std::process::id() as i64;
         let document = storage_connection_document(
@@ -2443,18 +2459,35 @@ else:
         assert_eq!(plan["backend"], "sqlite");
         assert_eq!(plan["dataDirectory"], json!(data));
         let args = storage_arguments(&binary, &plan).unwrap();
-        assert_eq!(args[1..], [
-            "serve", "--root", data.parent().unwrap().to_str().unwrap(), "--backend", "sqlite",
-        ]);
+        assert_eq!(
+            args[1..],
+            [
+                "serve",
+                "--root",
+                data.parent().unwrap().to_str().unwrap(),
+                "--backend",
+                "sqlite",
+            ]
+        );
         assert!(StorageReady::from_record(
-            &json!({"protocol":2,"backend":"sqlite","port":40000}), "sqlite"
-        ).is_err());
+            &json!({"protocol":2,"backend":"sqlite","port":40000}),
+            "sqlite"
+        )
+        .is_err());
         let ready = StorageReady::from_record(
-            &json!({"protocol":"storage.v1","backend":"sqlite","port":40000}), "sqlite"
-        ).unwrap();
+            &json!({"protocol":"storage.v1","backend":"sqlite","port":40000}),
+            "sqlite",
+        )
+        .unwrap();
         let connection = storage_connection_document(
-            &project, &plan, &ready, &"b".repeat(64), i64::from(std::process::id()), "test",
-        ).unwrap();
+            &project,
+            &plan,
+            &ready,
+            &"b".repeat(64),
+            i64::from(std::process::id()),
+            "test",
+        )
+        .unwrap();
         assert_eq!(connection["protocol"], "storage.v1");
         assert_eq!(connection["backend"], "sqlite");
         assert_eq!(connection["dataDirectory"], json!(data));
@@ -2538,20 +2571,36 @@ exec -a "$0" /bin/bash -c '
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
             let service = &reloaded;
             threads.spawn(move || {
-                completed_tx.send(service.stop(NATIVE_SERVICE_STOP_SECONDS, false)).unwrap();
+                completed_tx
+                    .send(service.stop(NATIVE_SERVICE_STOP_SECONDS, false))
+                    .unwrap();
             });
             let deadline = Deadline::after(NATIVE_SERVICE_STOP_SECONDS);
             while reloaded.record().str_of("state") != "stopped" && !deadline.expired() {
                 sleep(0.02);
             }
             let stopped = reloaded.record().str_of("state") == "stopped";
-            let inherited = matches!(acquire_service_lock(&reloaded.lock_path), Err(ServiceError::Draining(_)));
+            let inherited = matches!(
+                acquire_service_lock(&reloaded.lock_path),
+                Err(ServiceError::Draining(_))
+            );
             let before_release = completed_rx.recv_timeout(std::time::Duration::from_millis(100));
             std::fs::write(release, []).unwrap();
-            assert!(stopped, "native process exit must be published before lease cleanup");
-            assert!(inherited, "the fixture must retain the native process lease");
-            assert!(matches!(before_release, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-                "native stop completed while the old lease was still held: {before_release:?}");
+            assert!(
+                stopped,
+                "native process exit must be published before lease cleanup"
+            );
+            assert!(
+                inherited,
+                "the fixture must retain the native process lease"
+            );
+            assert!(
+                matches!(
+                    before_release,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "native stop completed while the old lease was still held: {before_release:?}"
+            );
             assert_eq!(completed_rx.recv().unwrap().unwrap(), "");
         });
         assert!(reloaded.record().is_empty());
@@ -2563,8 +2612,10 @@ exec -a "$0" /bin/bash -c '
         assert!(duplicate >= 0);
         let _fork_copy = RawFdGuard(duplicate);
         drop(cleanup);
-        assert!(acquire_service_lock(&reloaded.lock_path).is_ok(),
-            "a fork copy kept the completed cleanup lease locked");
+        assert!(
+            acquire_service_lock(&reloaded.lock_path).is_ok(),
+            "a fork copy kept the completed cleanup lease locked"
+        );
         let _ = std::fs::remove_dir_all(project);
     }
     #[test]

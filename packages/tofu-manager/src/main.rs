@@ -59,7 +59,10 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "source-fingerprint" {
-        println!("{}", tofu_manager::fingerprint::installed_source_fingerprint());
+        println!(
+            "{}",
+            tofu_manager::fingerprint::installed_source_fingerprint()
+        );
         return;
     }
     if args.get(1).map(String::as_str) == Some("probe-library") {

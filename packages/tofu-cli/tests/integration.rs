@@ -1143,7 +1143,10 @@ fn version_json_reports_root_version_and_inventory() {
     assert_eq!(payload["binary"], json!("tofu"));
     assert_eq!(payload["crate"], json!("tofu-cli"));
     assert_eq!(payload["version"], json!(expected_version));
-    assert_eq!(payload["supervisorProtocolVersion"], json!(tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION));
+    assert_eq!(
+        payload["supervisorProtocolVersion"],
+        json!(tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION)
+    );
     assert!(payload["binariesTotal"].as_u64().unwrap() >= 10);
     assert!(payload["binariesFound"].as_u64().unwrap() >= 1);
 }
@@ -1207,7 +1210,10 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
         .output()
         .unwrap();
     assert!(prepared.status.success(), "{:?}", prepared.stderr);
-    assert_eq!(prepared.stdout, b"exec-ok:prepare-folder folder with spaces\n");
+    assert_eq!(
+        prepared.stdout,
+        b"exec-ok:prepare-folder folder with spaces\n"
+    );
 }
 
 #[test]
@@ -1430,11 +1436,15 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
     let proj_srv = project_str.clone();
     let fp_srv = expected_fp.clone();
     let version_one_fingerprint = "1".repeat(64);
-    let stale_mgr =
-        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+    let stale_mgr = MockHttpServer::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
                 let installed = reloaded_srv.load(Ordering::SeqCst);
-                let fp = if installed { fp_srv.as_str() } else { &version_one_fingerprint };
+                let fp = if installed {
+                    fp_srv.as_str()
+                } else {
+                    &version_one_fingerprint
+                };
                 (
                     200,
                     json!({
@@ -1449,13 +1459,17 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
             }
             ("POST", "/reload") => {
                 if req.body["expectedFingerprint"] != version_one_fingerprint {
-                    return (409, json!({"ok":false,"error":"The old manager requires its own disk fingerprint"}));
+                    return (
+                        409,
+                        json!({"ok":false,"error":"The old manager requires its own disk fingerprint"}),
+                    );
                 }
                 reloaded_srv.store(true, Ordering::SeqCst);
                 (202, json!({"ok": true, "reloading": true}))
             }
             _ => (404, json!({"ok": false})),
-        });
+        }
+    });
     let out = Command::new(tofu_bin())
         .args([
             "ctl",
@@ -2539,7 +2553,10 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
     let api = format!("http://127.0.0.1:{}", server.port);
 
     // The documented top-level alias and the `tofu ctl` form share one owner.
-    for argv in [vec!["inspect-conversation"], vec!["ctl", "inspect-conversation"]] {
+    for argv in [
+        vec!["inspect-conversation"],
+        vec!["ctl", "inspect-conversation"],
+    ] {
         let mut command = Command::new(tofu_bin());
         command.args(&argv);
         command.args([
@@ -2560,8 +2577,14 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         );
         let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(payload["source"], json!("authenticated-application-api"));
-        assert_eq!(payload["conversation"]["data"]["metadata"]["title"], json!("Owned inspection"));
-        assert_eq!(payload["compactions"]["data"]["archives"][0]["id"], json!("archive-1"));
+        assert_eq!(
+            payload["conversation"]["data"]["metadata"]["title"],
+            json!("Owned inspection")
+        );
+        assert_eq!(
+            payload["compactions"]["data"]["archives"][0]["id"],
+            json!("archive-1")
+        );
         let logs = payload["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2, "{logs:?}");
         assert!(logs.iter().all(|row| row["file"] == json!("app.log")));
@@ -2582,5 +2605,8 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
-    assert!(server.requests().iter().all(|request| request.path.starts_with("/api/v4/conversations/")));
+    assert!(server
+        .requests()
+        .iter()
+        .all(|request| request.path.starts_with("/api/v4/conversations/")));
 }

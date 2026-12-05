@@ -38,7 +38,9 @@ pub fn observation_page_query(namespace: &str, owner: i64, after_key: &str) -> M
 impl NativeObservation {
     /// Retrieve evidence only for this node's current nonempty pairing credential.
     pub fn manifest_for(&self, node: &str, credential: &str) -> Option<&NodeManifest> {
-        (!credential.is_empty() && self.credential_id == credential && self.manifest.node.id.as_str() == node)
+        (!credential.is_empty()
+            && self.credential_id == credential
+            && self.manifest.node.id.as_str() == node)
             .then_some(&self.manifest)
     }
 }

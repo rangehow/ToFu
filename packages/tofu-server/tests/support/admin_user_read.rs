@@ -372,6 +372,41 @@ fn verify(root: PathBuf, connection: Value) {
     assert_eq!(json_response(&get(&created_path, Some(ADMIN_TOKEN)), 200)["data"], *account);
     let duplicate = json_response(&create(Some(ADMIN_TOKEN)), 400);
     assert_eq!(duplicate["detail"], "email already registered");
+
+    let create_key = |token| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/keys",
+            token,
+            r#"{"name":"Operator fixture key","scopes":["conversations"],"metadata":{"source":"fixture"}}"#,
+        )
+    };
+    json_response(&create_key(None), 401);
+    json_response(&create_key(Some(USER_TOKEN)), 403);
+    let minted = json_response(&create_key(Some(ADMIN_TOKEN)), 201);
+    let key = &minted["data"]["key"];
+    let token = minted["data"]["token"].as_str().unwrap();
+    let path = format!("/api/v4/keys/{}", key["id"].as_str().unwrap());
+    assert_eq!(key["owner_user_id"], OWNER);
+    assert_eq!(key["account_user_id"], ACCOUNT);
+    assert!(key.get("secret_hash").is_none());
+    let identity = json_response(&get("/api/v4/keys/whoami", Some(token)), 200);
+    assert_eq!(identity["data"]["authenticated"], true);
+    assert_eq!(identity["data"]["scopes"], json!(["conversations"]));
+    let updated = json_response(&request_with_body(
+        server.address,
+        "PATCH",
+        &path,
+        Some(ADMIN_TOKEN),
+        r#"{"name":"Updated operator fixture key","rate_limit_rpm":120}"#,
+    ), 200);
+    assert_eq!(updated["data"]["key"]["name"], "Updated operator fixture key");
+    assert_eq!(updated["data"]["key"]["rate_limit_rpm"], 120);
+    assert_eq!(updated["data"]["key"]["metadata"], json!({"source":"fixture"}));
+    assert_eq!(json_response(&get(&path, Some(ADMIN_TOKEN)), 200)["data"]["key"], updated["data"]["key"]);
+    json_response(&request_with_token(server.address, "DELETE", &path, Some(ADMIN_TOKEN)), 200);
+    json_response(&get("/api/v4/keys/whoami", Some(token)), 401);
 }
 
 fn verify_authority_receipts(client: &StorageV2Client) {

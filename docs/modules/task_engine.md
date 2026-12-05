@@ -504,14 +504,16 @@ background command continues under its original ownership. Conversation-
 latched callers can use `check_background_command`. `poll` also reads
 snapshots of the current Swarm in the originating conversation. The same
 storage authority supplies member status, the exact current run ID and
-terminal results. Positive waits bind to that run when its pending members
-are registered with the current resident. The existing Worker emits the
-wake after its outcome commits. Stopping the waiting parent Turn leaves the
-Swarm member running so its result can still be read in the same conversation.
-Other-resident members and members awaiting local registration return an
-immediate snapshot. Earlier run archives
-through `poll`, other handle families and cross-process project-mailbox
-interruption remain migration work.
+terminal results. Positive waits bind to that run. Local Workers wake their
+resident after the outcome commits. SQLite and TofuDB publish an exact
+Swarm result notice from the same commit that archives the native outcome,
+so another resident can wait for the same run and reread the owned roster.
+The watch carries the owner, conversation and run. TofuDB also binds the
+watch to the authenticated tenant. Cursor gaps trigger a fresh roster read,
+and an unavailable watch leaves the current snapshot visible. Stopping the
+waiting parent Turn leaves the member running. Earlier run archives through
+`poll`, other handle families and cross-process project-mailbox interruption
+remain migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

@@ -1367,6 +1367,35 @@ impl StorageV2Client {
         )
     }
 
+    /// Observe committed outcomes in one owned native Swarm run.
+    pub fn swarm_result_watch(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: &Cancellation,
+    ) -> StorageResult<Value> {
+        use tofu_db::swarm_result_watch::{Scope, FORMAT, OPERATION};
+
+        let scope = Scope::new(self.owner_id, conversation_id, run_id).ok_or_else(|| {
+            StorageError::new("database_protocol_error", "Invalid native Swarm watch scope")
+        })?;
+        let remaining = deadline_unix_ms as f64 / 1000.0 - now_seconds();
+        if remaining <= 0.0 {
+            return Err(StorageError::new("database_timeout", "Swarm watch deadline elapsed"));
+        }
+        let body = serde_json::json!({"cursor":cursor,"scope":scope});
+        let reply = self.request_once(OPERATION, body.as_object().unwrap(),
+            Duration::from_secs_f64(remaining), None, deadline_unix_ms, Some(cancellation))?;
+        if reply["format"] != FORMAT || !reply["cursor"].is_object()
+            || !reply.get("results").is_some_and(|result| result.is_null() || result.is_array())
+        {
+            return Err(StorageError::new("database_protocol_error", "Invalid native Swarm watch receipt"));
+        }
+        Ok(reply)
+    }
+
     /// Wake the owned timer scan on a committed mutation. Only the cursor
     /// crosses this port; worker cancellation identifiers stay internal.
     pub fn timer_schedule_watch(

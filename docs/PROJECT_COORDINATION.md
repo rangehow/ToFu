@@ -8316,6 +8316,10 @@ and tenant checks before reading any Turn.
 Batch command receipts resolve the original scoped command identity and verify
 every child against its immutable manifest before returning their views. A
 receipt lookup does not dispatch work or create another grant.
+Scope-change history switches from its frozen v1 rows to the published
+segmented order index. Exact command lookups keep the same identity across
+cutover. The response includes confirmation evidence from the recipient's
+owned mailbox when the original notification can be verified.
 
 Batch dispatch validates the whole immutable manifest and every child owner
 before any child can enter the queue. It reports each child independently.

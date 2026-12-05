@@ -1785,13 +1785,84 @@ fn fenced_code_block(raw: &str) -> String {
 }
 
 fn render_table_md(dom: &Dom, table: usize) -> String {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for tr in dom.find_all_named(table, "tr") {
-        let cells: Vec<String> = dom.nodes[tr]
+    // Markdown has no row or column spans. Preserve the source cell geometry
+    // in sanitized table markup when flattening would move text to another column.
+    let rows: Vec<_> = dom
+        .find_all_named(table, "tr")
+        .into_iter()
+        .filter(|&row| {
+            let mut ancestor = dom.nodes[row].parent;
+            while let Some(id) = ancestor {
+                if dom.name(id) == Some("table") {
+                    return id == table;
+                }
+                ancestor = dom.nodes[id].parent;
+            }
+            false
+        })
+        .collect();
+    let cells = |row: usize| {
+        dom.nodes[row]
             .children
             .iter()
             .copied()
-            .filter(|&c| matches!(dom.name(c), Some("th") | Some("td")))
+            .filter(|&cell| matches!(dom.name(cell), Some("th") | Some("td")))
+    };
+    let spans = |cell| {
+        ["rowspan", "colspan"].into_iter().filter_map(move |name| {
+            let value = dom.attr_str(cell, name)?.trim().parse::<u32>().ok()?;
+            (value > 1 || (name == "rowspan" && value == 0)).then_some((name, value))
+        })
+    };
+    if rows
+        .iter()
+        .copied()
+        .flat_map(cells)
+        .any(|cell| spans(cell).next().is_some())
+    {
+        use std::fmt::Write as _;
+        let mut markup = String::from("<table>\n");
+        let mut group = None;
+        for row in rows {
+            let parent = dom.nodes[row].parent.and_then(|id| {
+                dom.name(id)
+                    .filter(|&name| matches!(name, "thead" | "tbody" | "tfoot"))
+                    .map(|name| (id, name))
+            });
+            if group != parent {
+                if let Some((_, name)) = group {
+                    let _ = writeln!(markup, "</{name}>");
+                }
+                if let Some((_, name)) = parent {
+                    let _ = writeln!(markup, "<{name}>");
+                }
+                group = parent;
+            }
+            markup.push_str("<tr>");
+            for cell in cells(row) {
+                let tag = dom.name(cell).unwrap_or("td");
+                let _ = write!(markup, "<{tag}");
+                for (name, value) in spans(cell) {
+                    let _ = write!(markup, " {name}=\"{value}\"");
+                }
+                let text = collapse_runs(&dom.get_text(cell, " ", true))
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                let _ = write!(markup, ">{text}</{tag}>");
+            }
+            markup.push_str("</tr>\n");
+        }
+        if let Some((_, name)) = group {
+            let _ = writeln!(markup, "</{name}>");
+        }
+        markup.push_str("</table>");
+        return markup;
+    }
+    let table_rows = rows;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for tr in table_rows {
+        let cells: Vec<String> = cells(tr)
             .map(|cell| collapse_runs(&dom.get_text(cell, " ", true)).replace('|', "\\|"))
             .collect();
         if !cells.is_empty() {
@@ -2129,6 +2200,53 @@ fn make_serp_row(title: &str, snippet: &str, url: &str, source: &str) -> EngineR
 }
 
 /// Pure-Rust port of `search/engines/bing.py:parse_bing_html_text`.
+pub fn parse_yahoo_japan_html(html: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
+    let dom = parse(html);
+    let web = dom
+        .descendants(ROOT)
+        .into_iter()
+        .find(|&node| dom.attr_str(node, "id").as_deref() == Some("web"))
+        .ok_or("Yahoo Japan response lacks the web results section")?;
+    let Some(list) = dom.find_named(web, "ol") else {
+        return Ok(Vec::new());
+    };
+    Ok(dom.nodes[list]
+        .children
+        .iter()
+        .copied()
+        .filter(|&row| dom.name(row) == Some("li"))
+        .filter_map(|row| {
+            let anchor = dom.find_named(row, "a")?;
+            let href = dom.attr_str(anchor, "href")?;
+            let url = crate::pyurl::urlsplit(&href, "").ok()?;
+            if !matches!(url.scheme.as_str(), "http" | "https")
+                || crate::pyurl::hostname(&url.netloc).is_none()
+                || url.netloc.contains('@')
+            {
+                return None;
+            }
+            let title = collapse_runs(&dom.get_text(anchor, " ", true));
+            if title.is_empty() {
+                return None;
+            }
+            let snippet = dom.nodes[row]
+                .children
+                .iter()
+                .find(|&&node| dom.name(node) == Some("div"))
+                .map(|&node| collapse_runs(&dom.get_text(node, " ", true)))
+                .unwrap_or_default();
+            Some(EngineRow {
+                title,
+                snippet,
+                url: href,
+                source: "Yahoo Japan".into(),
+                ..Default::default()
+            })
+        })
+        .take(max_results)
+        .collect())
+}
+
 pub fn parse_bing_html(html: &str, max_results: usize, source: &str) -> Vec<EngineRow> {
     if html.is_empty() || max_results == 0 {
         return Vec::new();
@@ -2391,6 +2509,30 @@ mod tests {
     }
 
     #[test]
+    fn readability_keeps_merged_cells_in_their_original_row_groups() {
+        let html = r#"<main><h1>震度階級</h1>
+            <table>
+            <thead><tr><th colspan="3">Observation</th></tr></thead>
+            <tbody><tr><th>６強</th><td rowspan="2">立っていられない &amp; &lt; Caution</td><td>室内</td></tr>
+            <tr><th>７</th><td>家具が移動する</td></tr></tbody>
+            </table></main>"#;
+        let doc = extract_readable_document(html, "https://jma.example.test/table", None, false);
+        let text = doc.text.unwrap();
+        assert!(
+            text.contains("<th colspan=\"3\">Observation</th>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<td rowspan=\"2\">立っていられない &amp; &lt; Caution</td>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<tr><th>７</th><td>家具が移動する</td></tr>"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn parses_bing_ddg_and_brave_serps() {
         let bing = r#"<html><body><ol><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90b2tpby5ycy8">Tokio Runtime</a></h2><p>Async runtime for Rust</p></li></ol></body></html>"#;
         let b_rows = parse_bing_html(bing, 5, "Bing");
@@ -2408,6 +2550,22 @@ mod tests {
         assert_eq!(br_rows.len(), 1);
         assert_eq!(br_rows[0].url, "https://serde.rs/");
         assert_eq!(br_rows[0].snippet, "Fast Rust serialization");
+    }
+
+    #[test]
+    fn yahoo_japan_uses_only_the_organic_web_list() {
+        let html = r#"<a href="https://unrelated.example/">Navigation</a>
+            <div id="web"><h2>ウェブ</h2><ol>
+            <li><a href="javascript:alert(1)">Bad result</a></li>
+            <li><a href="https://www.jma.go.jp/jma/kishou/know/shindo/kaisetsu.html" ping="/tracking"><b>気象庁震度階級関連解説表</b></a>
+                <div>地震動について</div><em>Display URL</em></li>
+            </ol></div>"#;
+        let rows = parse_yahoo_japan_html(html, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "気象庁震度階級関連解説表");
+        assert_eq!(rows[0].snippet, "地震動について");
+        assert!(rows[0].url.ends_with("/shindo/kaisetsu.html"));
+        assert!(parse_yahoo_japan_html("<h1>Verify you are human</h1>", 5).is_err());
     }
 
     #[test]

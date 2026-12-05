@@ -247,6 +247,7 @@ pub enum ModelTransportAction {
     CancelUnstarted,
     Observe,
     RecoverObservation,
+    SettleObservation,
 }
 
 /// Complete stop response and the original Chat usage counters. Incomplete
@@ -295,6 +296,12 @@ pub struct ModelTransportRequest {
     pub observation: Option<TimerModelObservation>,
 }
 
+pub struct ModelTransportHold {
+    pub held_micro: i64,
+    pub gated: bool,
+    pub terms: Option<crate::direct_model_pricing::DirectModelPriceTerms>,
+}
+
 impl ModelTransportRequest {
     pub fn valid(&self, owner: u64, timer: &str) -> bool {
         self.evaluation.valid()
@@ -338,8 +345,14 @@ impl ModelCheckPayer {
             && self.request_id == format!("{MODEL_CHECK_REQUEST_PREFIX}{owner}:{poll_count}:{timer}")
     }
 
-    pub fn wallet_entries(&self, claim: &EvaluationClaim, held: i64, at_seconds: u64) -> Option<[Value; 2]> {
+    pub fn wallet_entries(
+        &self,
+        claim: &EvaluationClaim,
+        terms: &crate::direct_model_pricing::DirectModelPriceTerms,
+        at_seconds: u64,
+    ) -> Option<[Value; 2]> {
         let price = self.price.as_ref()?;
+        let held = terms.held_micro;
         if held <= 0 || self.wallet.chars().count() > 200 {
             return None;
         }
@@ -356,13 +369,14 @@ impl ModelCheckPayer {
             &crate::direct_model_pricing::single_request_note(&price.model, &price.provider, &claim),
         ).ok()?;
         admission["timer_transport_gate"] = json!(1);
+        admission["timer_price"] = json!({"witness":price,"terms":terms});
         Some([
             entry("reserve", -held, "Direct request wallet hold", "hold"),
             entry("request_admission", 0, &admission.to_string(), "admit"),
         ])
     }
 
-    pub fn transport_hold(&self, claim: &EvaluationClaim, reserve: &Value, admission: &Value) -> Option<(i64, bool)> {
+    pub fn transport_hold(&self, claim: &EvaluationClaim, reserve: &Value, admission: &Value) -> Option<ModelTransportHold> {
         let price = self.price.as_ref()?;
         let amount = reserve["amount_micro"].as_i64()?.checked_neg().filter(|amount| *amount > 0)?;
         let note: Value = serde_json::from_str(admission["note"].as_str()?).ok()?;
@@ -373,17 +387,63 @@ impl ModelCheckPayer {
         {
             return None;
         }
-        [reserve, admission].into_iter().all(|row| {
+        if ![reserve, admission].into_iter().all(|row| {
             row["user_id"] == self.wallet && row["ref_type"] == "reserve" && row["ref_id"] == self.request_id
-        }).then_some((amount, note["timer_transport_gate"] == 1))
+        }) {
+            return None;
+        }
+        let terms = if let Some(snapshot) = note.get("timer_price") {
+            let terms: crate::direct_model_pricing::DirectModelPriceTerms =
+                serde_json::from_value(snapshot["terms"].clone()).ok()?;
+            if snapshot["witness"] != json!(price)
+                || terms.held_micro != amount
+                || crate::direct_model_pricing::hold_micro(
+                    terms.rates, terms.context_tokens, price.output_tokens, price.margin,
+                ) != Some(amount)
+            {
+                return None;
+            }
+            Some(terms)
+        } else {
+            None
+        };
+        Some(ModelTransportHold { held_micro: amount, gated: note["timer_transport_gate"] == 1, terms })
     }
 
-    pub fn zero_invoice(&self, owner: u64, held: i64) -> Value {
-        json!({
+    pub fn invoice(&self, owner: u64, held: i64, quote: Option<Value>) -> Option<Value> {
+        let cost = match &quote {
+            Some(quote) => quote["cost_micro"].as_i64()?,
+            None => 0,
+        };
+        Some(json!({
             "version":1,"wallet_user_id":self.wallet,"owner_user_id":owner,
             "request_id":self.request_id,"reserved_micro":held,"prepared_attempt_count":1,
-            "quotes":[],"cost_micro":0,
-        })
+            "quotes":quote.into_iter().collect::<Vec<_>>(),"cost_micro":cost,
+        }))
+    }
+
+    pub fn observed_quote(&self, hold: &ModelTransportHold, observation: &Value) -> Option<Value> {
+        let price = self.price.as_ref()?;
+        let terms = hold.terms.as_ref().filter(|_| hold.gated)?;
+        let observation: TimerModelObservation = serde_json::from_value(observation.clone()).ok()?;
+        if !observation.valid() {
+            return None;
+        }
+        let input = observation.usage["prompt_tokens"].as_i64()?;
+        let output = observation.usage["completion_tokens"].as_i64()?;
+        if input as u64 > terms.context_tokens || output as u64 > price.output_tokens {
+            return None;
+        }
+        let cache = observation.usage["prompt_tokens_details"]["cached_tokens"].as_i64().unwrap_or(0);
+        let quote = crate::direct_model_pricing::direct_request_quote(
+            terms.rates,
+            &price.model,
+            &price.provider,
+            price.margin,
+            [input - cache, output, cache, 0],
+            observation.usage,
+        )?;
+        (quote["cost_micro"].as_i64()? <= hold.held_micro).then_some(quote)
     }
 }
 

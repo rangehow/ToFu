@@ -2274,6 +2274,7 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-utils",
  "tofu-db",
+ "tofu-knowledge-studio",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-project",
@@ -2337,6 +2338,31 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tofu-knowledge-studio"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "fancy-regex",
+ "flate2",
+ "hex",
+ "indexmap",
+ "memchr",
+ "percent-encoding",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "unicode-normalization",
+ "url",
+ "uuid",
 ]
 
 [[package]]

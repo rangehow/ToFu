@@ -3,7 +3,60 @@
 use serde_json::{json, Map, Value};
 
 use crate::error::BrowserError;
+use crate::network_evidence::redact_json_with_snapshot_elements;
 use crate::url_util::val_to_str;
+
+const SNAPSHOT_TOOL_TEXT_CHARS: usize = 60_000;
+
+/// Sanitize a verified document receipt and describe the entries the tool
+/// actually returns, including any losses to the tool's output budget.
+pub fn snapshot_tool_output(mut snapshot: Value, max_elements: usize) -> Value {
+    let compact = snapshot["format"] == "compact";
+    let observed_count = if compact {
+        match snapshot.get_mut("text") {
+            Some(Value::String(text)) => {
+                let count = text.lines().count();
+                if let Some((offset, character)) = text.char_indices().nth(SNAPSHOT_TOOL_TEXT_CHARS)
+                {
+                    let last_line_end = if character == '\n' {
+                        offset
+                    } else {
+                        text[..offset].rfind('\n').unwrap_or(0)
+                    };
+                    text.truncate(last_line_end);
+                }
+                Some(count)
+            }
+            _ => None,
+        }
+    } else {
+        snapshot["elements"].as_array().map(Vec::len)
+    };
+
+    let mut output = redact_json_with_snapshot_elements(
+        &snapshot,
+        SNAPSHOT_TOOL_TEXT_CHARS,
+        (!compact).then_some(max_elements),
+    );
+    if let Some(observed_count) = observed_count {
+        let returned_count = if compact {
+            output["text"]
+                .as_str()
+                .map_or(0, |text| text.lines().count())
+        } else {
+            output["elements"].as_array().map_or(0, Vec::len)
+        };
+        output["count"] = json!(returned_count);
+        output["truncated"] = json!(
+            snapshot["truncated"] == true
+                || observed_count > returned_count
+                || snapshot["count"]
+                    .as_u64()
+                    .is_some_and(|reported| reported > returned_count as u64)
+        );
+    }
+    output
+}
 
 fn is_truthy(v: Option<&Value>) -> bool {
     match v {
@@ -448,6 +501,76 @@ pub fn validate_created_tab(result: &Value, fallback_url: &str) -> Result<Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_tool_output_keeps_detailed_controls_through_redaction() {
+        let elements: Vec<_> = (0..140)
+            .map(|index| json!({"ref":format!("item-{index}"), "text":"token=private-value"}))
+            .collect();
+        let receipt = json!({"elements":elements, "count":140, "truncated":false,
+            "documentIdentity":{"tabId":7,"frameId":0,"documentId":"document-1"},
+            "extra":{"elements":vec!["nested"; 140]}});
+
+        let output = snapshot_tool_output(receipt.clone(), 250);
+        let elements = output["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 140);
+        assert_eq!(elements.last().unwrap()["ref"], "item-139");
+        assert_eq!(elements.last().unwrap()["text"], "token=[redacted]");
+        assert_eq!(output["count"], 140);
+        assert_eq!(output["truncated"], false);
+        assert_eq!(output["documentIdentity"], receipt["documentIdentity"]);
+        assert_eq!(output["extra"]["elements"].as_array().unwrap().len(), 100);
+
+        let bounded = snapshot_tool_output(receipt, 125);
+        assert_eq!(bounded["elements"].as_array().unwrap().len(), 125);
+        assert_eq!(bounded["count"], 125);
+        assert_eq!(bounded["truncated"], true);
+    }
+
+    #[test]
+    fn snapshot_tool_output_keeps_headers_and_complete_rows_at_the_redaction_budget() {
+        let element = json!({
+            "ref":"a1","tag":"button","role":"","text":"Open","type":"","href":"","name":"",
+            "disabled":false,"rect":{"x":0,"y":0,"width":16,"height":16},
+        });
+        let receipt = json!({
+            "elements": vec![element.clone(); 1000],
+            "count": 1000, "truncated": false, "url": "https://example.test/",
+            "title": "Test controls",
+        });
+        let output = snapshot_tool_output(receipt, 1000);
+        let elements = output["elements"].as_array().unwrap();
+        assert!(elements.len() > 100 && elements.len() < 1000);
+        assert!(elements.iter().all(|row| row == &element));
+        assert_eq!(output["count"], elements.len());
+        assert_eq!(output["truncated"], true);
+        assert_eq!(output["url"], "https://example.test/");
+        assert_eq!(output["title"], "Test controls");
+    }
+
+    #[test]
+    fn snapshot_tool_output_reports_complete_compact_lines_and_extension_truncation() {
+        let label = "雪".repeat(300);
+        let lines: Vec<_> = (0..220)
+            .map(|index| format!(r#"t{index} [button] "{label}""#))
+            .collect();
+        let output = snapshot_tool_output(
+            json!({"format":"compact","text":lines.join("\n"),"count":220,"truncated":false}),
+            250,
+        );
+        let kept: Vec<_> = output["text"].as_str().unwrap().lines().collect();
+        assert!(!kept.is_empty() && kept.len() < lines.len());
+        assert_eq!(kept, &lines[..kept.len()]);
+        assert_eq!(output["count"], kept.len());
+        assert_eq!(output["truncated"], true);
+
+        let output = snapshot_tool_output(
+            json!({"format":"compact","text":"[heading] Test","count":1,"truncated":true}),
+            1,
+        );
+        assert_eq!(output["count"], 1);
+        assert_eq!(output["truncated"], true);
+    }
 
     #[test]
     fn test_validate_frame_state() {

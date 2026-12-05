@@ -73,6 +73,22 @@ pub(super) fn execute(
         .filter(|_| request.valid(owner, timer_id))
         .ok_or_else(|| invalid_input("Invalid timer model transport request"))?;
     let (observation_key, observation) = read_observation(database, tx, request, payer)?;
+    let claim = &evaluation.worker_claim;
+    if request.action == ModelTransportAction::SettleObservation {
+        let result = match observation {
+            None => json!({"outcome":"pending_usage"}),
+            Some(receipt) => {
+                let hold = crate::billing::timer_model_transport_hold(database, tx, payer, claim)?;
+                let invoice = payer
+                    .observed_quote(&hold, &receipt["observation"])
+                    .and_then(|quote| payer.invoice(owner, hold.held_micro, Some(quote)))
+                    .ok_or_else(|| conflict("Timer observation has no exact admitted price"))?;
+                crate::billing::settle_model_check(database, tx, payer, &invoice, at_ms / 1000)?;
+                json!({"outcome":"settled","cost_micro":invoice["cost_micro"]})
+            }
+        };
+        return Ok(Some(serde_json::to_vec(&result)?));
+    }
     let timer = read_document(database, tx, timer_id)?
         .map(Value::Object)
         .ok_or_else(|| conflict("Timer model transport target is missing"))?;
@@ -87,7 +103,6 @@ pub(super) fn execute(
     if !valid_status {
         return Err(conflict("Timer model transport frontier changed"));
     }
-    let claim = &evaluation.worker_claim;
     if worker_job::timer_model_transport_cursor(
         database,
         tx,
@@ -98,7 +113,7 @@ pub(super) fn execute(
     {
         return Err(conflict("Worker did not admit this paid model evaluation"));
     }
-    let (held, gated) = crate::billing::timer_model_transport_hold(database, tx, payer, claim)?;
+    let hold = crate::billing::timer_model_transport_hold(database, tx, payer, claim)?;
     let key = owner_key(tx, MODEL_TRANSPORT_NAMESPACE, payer.request_id.as_bytes())?;
     let previous: Option<Value> = database
         .entity_get(tx, &key)?
@@ -109,7 +124,7 @@ pub(super) fn execute(
         return Err(conflict("Timer transport was already closed"));
     }
     let outcome = if observing {
-        if previous.is_none() || !gated {
+        if previous.is_none() || !hold.gated {
             return Err(conflict("Timer model transport was never entered"));
         }
         let record = request.observation_record(payer);
@@ -124,10 +139,13 @@ pub(super) fn execute(
     } else if cancelled_lease {
         let outcome = if observation.is_some() {
             "usage_recorded"
-        } else if previous.is_some() || !gated {
+        } else if previous.is_some() || !hold.gated {
             "pending_usage"
         } else {
-            crate::billing::settle_unstarted_model_check(database, tx, payer, held, at_ms / 1000)?;
+            let invoice = payer
+                .invoice(owner, hold.held_micro, None)
+                .ok_or_else(|| invalid_data("Cannot encode unstarted timer invoice"))?;
+            crate::billing::settle_model_check(database, tx, payer, &invoice, at_ms / 1000)?;
             "cancelled_unstarted"
         };
         let task_id = evaluation_job_id(owner, timer_id, evaluation.poll_count);
@@ -156,7 +174,7 @@ pub(super) fn execute(
             serde_json::to_vec(&request.record(payer, outcome))?,
         )?;
         outcome
-    } else if !gated {
+    } else if !hold.gated {
         return Err(conflict("Timer payment predates the provider entry gate"));
     } else if previous.is_some() {
         "already_entered"

@@ -613,6 +613,17 @@ fn exercise(sqlite: bool) {
                 DirectRequestRecovery::PendingUsage
             );
             assert_eq!(balance(), after_hold);
+            if !valid_usage {
+                assert_eq!(
+                    transport("settle_observation", "settle-missing-usage", None).unwrap(),
+                    json!({"outcome":"pending_usage"}),
+                );
+                assert_eq!(
+                    billing.recover().unwrap(),
+                    DirectRequestRecovery::PendingUsage
+                );
+                assert_eq!(balance(), after_hold);
+            }
         } else {
             assert_eq!(settled["outcome"], "cancelled_unstarted");
             assert_eq!(
@@ -633,11 +644,77 @@ fn exercise(sqlite: bool) {
             0
         );
         if valid_usage {
+            let mut replacement = catalog.clone();
+            replacement["revision"] = json!(2);
+            replacement["offerings"][0]["actual_pricing"]["input"] = json!(100);
+            let changed = seed(
+                "model_routing.commit",
+                json!({
+                    "owner_user_id":owner,"tenant_id":"","expected_revision":1,"document":replacement,
+                    "updated_at":12.0,
+                }),
+                "change-priced-timer-offer-after-entry",
+            );
+            assert_eq!(changed["revision"], 2);
             drop(server);
             server = start_api();
             assert_eq!(
                 recover(&evaluation).unwrap(),
                 json!({"outcome":"observed","observation":response}),
+            );
+            let mut different_worker = evaluation.clone();
+            different_worker["worker_claim"]["worker_id"] = json!("different-worker");
+            assert!(command(
+                "timer.update",
+                operation("settle_observation", None, &different_worker),
+                "settle-wrong-worker",
+            )
+            .is_err());
+            assert_eq!(balance(), after_hold);
+            let cost = json!({"outcome":"settled","cost_micro":12});
+            assert_eq!(
+                transport("settle_observation", "settle-complete", None).unwrap(),
+                cost
+            );
+            assert_eq!(
+                transport("settle_observation", "settle-complete", None).unwrap(),
+                cost
+            );
+            assert_eq!(
+                transport("settle_observation", "settle-replay", None).unwrap(),
+                cost
+            );
+            let invoice = query(
+                "billing.ledger.find",
+                json!({
+                    "user_id":wallet,"kind":"request_invoice","ref_type":"reserve","ref_id":request,
+                }),
+            );
+            let invoice: Value = serde_json::from_str(invoice["note"].as_str().unwrap()).unwrap();
+            assert_eq!(invoice["quotes"][0]["snapshot"]["rates"]["input"], 1.0);
+            assert_eq!(
+                invoice["quotes"][0]["usage"],
+                response.as_ref().unwrap()["usage"]
+            );
+            assert_eq!(balance(), after_hold + held - 12);
+            assert_eq!(
+                billing.recover().unwrap(),
+                DirectRequestRecovery::Settled { cost_micro: 12 }
+            );
+            let timer_state = query("timer.get", json!({"timer_id":timer,"user_id":owner}));
+            assert_eq!(timer_state["status"], "cancelled");
+            assert_eq!(timer_state["poll_count"], 0);
+            assert!(timer_state["execution_task_id"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty());
+            assert_eq!(
+                query("worker_job.get", json!({"task_id":task,"user_id":owner}))["status"],
+                "cancelled"
+            );
+            assert_eq!(
+                provider_listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
             );
             let cancelled = request_with_body(
                 server.address,

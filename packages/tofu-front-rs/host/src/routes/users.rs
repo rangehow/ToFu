@@ -28,37 +28,12 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
-
-const UI_LANGUAGES_JSON: &str = include_str!("../../../../../frontend/src/i18n/languages.json");
-const UI_LANGUAGE_NAMESPACE: &str = "ui.language.mirror.v1";
+use tofu_contracts::ui_language::{ui_languages, UI_LANGUAGE_NAMESPACE};
 
 const USER_ROLES: [&str; 2] = ["user", "admin"];
 const USER_STATUSES: [&str; 3] = ["active", "suspended", "deleted"];
 const RESERVED_USER_SEGMENTS: [&str; 4] = ["me", "login", "logout", "signup"];
 
-fn ui_languages() -> &'static BTreeSet<String> {
-    static LANGUAGES: OnceLock<BTreeSet<String>> = OnceLock::new();
-    LANGUAGES.get_or_init(|| {
-        let document: Value = serde_json::from_str(UI_LANGUAGES_JSON)
-            .expect("frontend/src/i18n/languages.json must be valid JSON");
-        let mut codes = BTreeSet::new();
-        if let Some(entries) = document.get("languages").and_then(Value::as_array) {
-            for entry in entries {
-                if let Some(code) = entry.get("code").and_then(Value::as_str) {
-                    if !code.is_empty() {
-                        codes.insert(code.to_owned());
-                    }
-                }
-            }
-        }
-        assert!(
-            !codes.is_empty(),
-            "frontend/src/i18n/languages.json must declare at least one language code"
-        );
-        codes
-    })
-}
 
 fn match_user_id_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v4/users/")?;

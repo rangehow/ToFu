@@ -174,9 +174,19 @@ pub fn secret_shape_findings(text: &str) -> Vec<(String, usize)> {
 }
 
 pub fn redact_json(value: &Value, max_string_chars: usize) -> Value {
+    redact_json_with_snapshot_elements(value, max_string_chars, None)
+}
+
+/// A detailed snapshot's root element array has its own command limit. Apply
+/// the ordinary shared budget to it after the other receipt fields.
+pub(crate) fn redact_json_with_snapshot_elements(
+    value: &Value,
+    max_string_chars: usize,
+    element_limit: Option<usize>,
+) -> Value {
     let clamped = max_string_chars.clamp(1, 80_000);
     let mut budget = [12_000_i64, 1_048_576_i64];
-    redact_json_inner(value, 0, &mut budget, clamped)
+    redact_json_inner(value, 0, &mut budget, clamped, element_limit)
 }
 
 fn redact_json_inner(
@@ -184,6 +194,7 @@ fn redact_json_inner(
     depth: usize,
     budget: &mut [i64; 2],
     max_string_chars: usize,
+    snapshot_limit: Option<usize>,
 ) -> Value {
     if depth >= MAX_JSON_DEPTH || budget[0] <= 0 {
         return Value::String("[depth or node limit]".to_owned());
@@ -192,7 +203,16 @@ fn redact_json_inner(
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
-            for (k, v) in map.iter().take(80) {
+            let snapshot_elements = snapshot_limit.and_then(|limit| {
+                map.get("elements")
+                    .filter(|value| value.is_array())
+                    .map(|value| (value, limit))
+            });
+            for (k, v) in map
+                .iter()
+                .filter(|(key, _)| snapshot_elements.is_none() || *key != "elements")
+                .take(80)
+            {
                 if budget[0] <= 0 {
                     break;
                 }
@@ -200,19 +220,31 @@ fn redact_json_inner(
                 let child = if is_sensitive_key(k) {
                     Value::String("[redacted]".to_owned())
                 } else {
-                    redact_json_inner(v, depth + 1, budget, max_string_chars)
+                    redact_json_inner(v, depth + 1, budget, max_string_chars, None)
                 };
                 out.insert(key, child);
+            }
+            if let Some((elements, limit)) = snapshot_elements {
+                let elements = if budget[0] > 0 {
+                    redact_json_inner(elements, depth + 1, budget, max_string_chars, Some(limit))
+                } else {
+                    Value::Array(Vec::new())
+                };
+                out.insert("elements".into(), elements);
             }
             Value::Object(out)
         }
         Value::Array(arr) => {
             let mut out = Vec::new();
-            for item in arr.iter().take(100) {
+            for item in arr.iter().take(snapshot_limit.unwrap_or(100)) {
                 if budget[0] <= 0 {
                     break;
                 }
-                out.push(redact_json_inner(item, depth + 1, budget, max_string_chars));
+                let redacted = redact_json_inner(item, depth + 1, budget, max_string_chars, None);
+                if snapshot_limit.is_some() && (budget[0] <= 0 || budget[1] == 0) {
+                    break;
+                }
+                out.push(redacted);
             }
             Value::Array(out)
         }

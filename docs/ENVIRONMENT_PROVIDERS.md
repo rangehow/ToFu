@@ -42,6 +42,13 @@ The connection exposes the configured environment and compute tool families.
 Writes require the binding's exact-argument approval callback. Connection
 shutdown drains any provider calls already in progress before cleanup.
 
+The standalone Linux `tofu-environments-mcp BINDING.json` executable binds
+Docker to an authenticated manager connection and explicit project. The
+operator approval command invokes the same tool dispatcher, with one approval
+for the supplied plan hash. The stdio transport uses the durable repository
+for planning and inspection. Its external writes still require an embedding
+with a gateway approval callback. See the [native Docker deployment](../packages/tofu-environments/README.md#native-docker-deployment).
+
 The Linux reference `docker::DockerProvider` drives the configured local
 daemon through the shared process worker. It creates the Dockerfile beside
 the verified context so the generated recipe does not change the approved

@@ -121,6 +121,8 @@ pub(super) async fn antigravity_runtime_catalog(
         "label": "Antigravity (CLI)",
         "brand": "antigravity",
         "connected": true,
+        // Native Turn admission currently declines external runtime requests.
+        "availability": "no_route",
         "refreshing": models.is_empty(),
         "models": models,
     }))

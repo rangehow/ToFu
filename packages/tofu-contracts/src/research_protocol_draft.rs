@@ -1,20 +1,43 @@
-//! Storage identity for paid Research protocol draft recovery records.
+//! Storage and metered identity for paid Research protocol draft receipts.
+
+use serde::{Deserialize, Serialize};
 
 pub const NAMESPACE: &str = "research.protocol_draft.v1";
+pub const MAX_OUTPUT_TOKENS: u64 = 4_000;
 const REQUEST_PREFIX: &str = "research-draft-";
 
-pub fn request_id(attempt: &str) -> Option<String> {
-    if attempt.len() != 64
-        || !attempt
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftScope {
+    pub owner: u64,
+    pub tenant: String,
+    pub wallet: Option<String>,
+    pub retry_digest: String,
+    pub source_task_id: String,
+    pub source_version: u64,
+    pub idea_id: String,
+    pub model: String,
+    pub prompt_digest: String,
+}
+
+pub fn digest_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    Some(format!("{REQUEST_PREFIX}{attempt}"))
+}
+
+pub fn request_id(attempt: &str) -> Option<String> {
+    digest_hex(attempt).then(|| format!("{REQUEST_PREFIX}{attempt}"))
+}
+
+pub fn request_digest(request: &str) -> Option<&str> {
+    request
+        .strip_prefix(REQUEST_PREFIX)
+        .filter(|digest| digest_hex(digest))
 }
 
 pub fn owned_key(owner: u64, key: &str) -> bool {
-    key.strip_prefix(&format!("{owner}:{REQUEST_PREFIX}"))
-        .is_some_and(|attempt| request_id(attempt).is_some())
+    key.strip_prefix(&format!("{owner}:"))
+        .and_then(request_digest)
+        .is_some()
 }

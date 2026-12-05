@@ -1032,6 +1032,10 @@ impl SessionTransport for SqlSession {
         if role_operation.is_some() && operation == "task_results.checkpoint" {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
         }
+        if draft_record {
+            body.insert("_nativeManualCompaction".into(), Value::Bool(true));
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
         if wallet || manual_record || operation == "turn.compact" {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));
             body.insert("owner_user_id".into(), json!(self.owner));

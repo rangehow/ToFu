@@ -12,6 +12,7 @@ use std::time::SystemTime;
 use http::StatusCode;
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
+pub use tofu_contracts::direct_model_pricing;
 pub use tofu_contracts::research_protocol_draft as research_draft_contract;
 
 /// A typed refusal from the composed execution owner.
@@ -69,11 +70,13 @@ pub struct CompactionBilling {
     pub margin: f64,
 }
 
+pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
+    tofu_research::json_util::canonical_digest(&Value::Array(messages.to_vec()))
+}
+
 pub struct ResearchDraftRequest {
-    pub tenant: String,
-    pub model: String,
     pub messages: Vec<Value>,
-    pub attempt: String,
+    pub scope: research_draft_contract::DraftScope,
     pub billing: Option<CompactionBilling>,
 }
 

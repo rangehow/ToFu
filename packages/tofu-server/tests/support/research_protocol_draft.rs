@@ -189,6 +189,60 @@ fn verify(sqlite: bool) {
         402,
     );
     assert_eq!(denied["code"], "insufficient_funds");
+    if sqlite {
+        let receipt = authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(operation, packet)| {
+                operation == "record.put" && packet["namespace"] == "research.protocol_draft.v1"
+            })
+            .unwrap()
+            .1
+            .clone();
+        let key = receipt["key"].as_str().unwrap();
+        let request = key.split_once(':').unwrap().1;
+        let foreign = json!({"namespace":receipt["namespace"],"key":format!("7:{request}")});
+        let error = client
+            .query("record.get", foreign.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+
+        let mut mismatched = receipt["value"].clone();
+        mismatched["scope"]["prompt_digest"] = json!("0".repeat(64));
+        mismatched["response"] = json!({"quote":null,"text":null});
+        let forged_input = json!({"namespace":receipt["namespace"],"key":key,
+            "expected_version":1,"value":mismatched});
+        let error = client
+            .command(
+                "record.put",
+                forged_input.as_object(),
+                Some("forged-protocol-input"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+
+        let forged_hold = json!({"user_id":wallet,"kind":"reserve","ref_type":"reserve",
+            "ref_id":request,"amount_micro":-1,"allow_negative":false,"ledger_id":"forged-draft-hold"});
+        let error = client
+            .command(
+                "billing.wallet.apply",
+                forged_hold.as_object(),
+                Some("forged-protocol-hold"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+        let wrong_record_scope = json!({
+            "namespace":"conversation.manual_compaction.response.v1","key":request,
+        });
+        let error = client
+            .query("record.get", wrong_record_scope.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
     assert!(
         matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
@@ -300,6 +354,15 @@ fn verify(sqlite: bool) {
     };
     assert_eq!(wallet_balance(), 50000 - 960 - 19661);
     drop(server);
+    let mut revoked = routing;
+    revoked["revision"] = json!(2);
+    revoked["offerings"][0]["enabled"] = json!(false);
+    seed(
+        "model_routing.commit",
+        json!({"owner_user_id":owner,"tenant_id":"",
+        "expected_revision":1,"document":revoked,"updated_at":12.0}),
+        "remove-protocol-provider",
+    );
     server = start_server_at_connection(directory, connection, configure);
     let replay = json_response(
         &draft(server.address, "history", "Exact direction", "success"),

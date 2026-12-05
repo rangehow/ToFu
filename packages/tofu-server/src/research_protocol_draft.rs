@@ -4,6 +4,7 @@ use crate::direct_model_price::DirectModelPrice;
 use http::{StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
@@ -18,17 +19,20 @@ use tofu_core_rs::engine::{
 use tofu_execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
-use tofu_front_host::routes::execution::research_draft_contract::{request_id, NAMESPACE};
-use tofu_front_host::routes::execution::{ResearchDraftRequest, TaskExecutionFailure};
+use tofu_front_host::routes::execution::research_draft_contract::{
+    request_id, DraftScope, MAX_OUTPUT_TOKENS, NAMESPACE,
+};
+use tofu_front_host::routes::execution::{
+    research_draft_prompt_digest, ResearchDraftRequest, TaskExecutionFailure,
+};
 use tofu_storage_client::StorageV2Client;
-
-// Historical Research protocol draft output limit.
-const DRAFT_MAX_OUTPUT_TOKENS: u64 = 4_000;
 
 #[derive(Serialize, Deserialize)]
 struct PaidDraft {
     owner: u64,
     wallet: String,
+    scope: DraftScope,
+    margin: f64,
     held_micro: i64,
     routing: Value,
     response: Option<ObservedResponse>,
@@ -157,11 +161,24 @@ pub(crate) fn execute(
         .filter(|owner| *owner > 0)
         .ok_or_else(unavailable)?;
     let (client, config_dir) = storage.ok_or_else(unavailable)?;
-    let identity = request_id(&request.attempt).ok_or_else(unavailable)?;
+    if request.scope.owner != owner
+        || request.scope.prompt_digest != research_draft_prompt_digest(&request.messages)
+        || request.scope.wallet.as_deref()
+            != request
+                .billing
+                .as_ref()
+                .map(|account| account.wallet.as_str())
+    {
+        return Err(unavailable());
+    }
+    let encoded_scope = serde_json::to_vec(&request.scope).map_err(|_| unavailable())?;
+    let identity =
+        request_id(&format!("{:x}", Sha256::digest(encoded_scope))).ok_or_else(unavailable)?;
     let key = format!("{owner}:{identity}");
     let saved = read_draft(client, &key)?;
     if let Some((_, draft)) = saved.as_ref() {
         if draft.owner != owner
+            || draft.scope != request.scope
             || request
                 .billing
                 .as_ref()
@@ -184,8 +201,8 @@ pub(crate) fn execute(
         saved => saved,
     };
 
-    let mut lookup = RouteLookup::for_model(owner, &request.model);
-    lookup.tenant_id = request.tenant;
+    let mut lookup = RouteLookup::for_model(owner, &request.scope.model);
+    lookup.tenant_id = request.scope.tenant.clone();
     let authority = client
         .get_authority(owner, &lookup.tenant_id)
         .ok()
@@ -231,8 +248,8 @@ pub(crate) fn execute(
         .ok_or_else(unavailable)?;
     let output = route
         .max_output_tokens
-        .unwrap_or(DRAFT_MAX_OUTPUT_TOKENS)
-        .min(DRAFT_MAX_OUTPUT_TOKENS);
+        .unwrap_or(MAX_OUTPUT_TOKENS)
+        .min(MAX_OUTPUT_TOKENS);
     let prompt = request
         .messages
         .iter()
@@ -264,7 +281,8 @@ pub(crate) fn execute(
     let dialect = route.dialect;
     let redactor = route.credential_redactor();
     let routing = json!({"revision":route.revision,"provider":provider_id,
-        "offering":route.offering_id,"deployment":route.deployment_id,"model":model});
+        "offering":route.offering_id,"deployment":route.deployment_id,"model":model,
+        "output_tokens":output,"context_window":context_window,"pricing":offering["actual_pricing"]});
     let billing = if !price.is_free() || saved.is_some() {
         let account = request.billing.as_ref().ok_or_else(|| {
             failure(
@@ -277,7 +295,11 @@ pub(crate) fn execute(
             .reserve(context_window, output, account.margin)
             .ok_or_else(unavailable)?;
         let (version, draft) = match saved {
-            Some((version, draft)) if draft.routing == routing && draft.held_micro == held => {
+            Some((version, draft))
+                if draft.routing == routing
+                    && draft.held_micro == held
+                    && draft.margin == account.margin =>
+            {
                 (version, draft)
             }
             Some(_) => return Err(pending(&identity, true)),
@@ -285,6 +307,8 @@ pub(crate) fn execute(
                 let draft = PaidDraft {
                     owner,
                     wallet: account.wallet.clone(),
+                    scope: request.scope,
+                    margin: account.margin,
                     held_micro: held,
                     routing,
                     response: None,

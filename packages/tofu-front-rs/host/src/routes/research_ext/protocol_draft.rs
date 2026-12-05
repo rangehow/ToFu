@@ -3,14 +3,17 @@
 use super::{valid_task_id, RUNS_NAMESPACE};
 use crate::auth::AuthContext;
 use crate::routes::{
-    execution::{CompactionBilling, ResearchDraftRequest},
+    execution::{
+        research_draft_contract::DraftScope, research_draft_prompt_digest, CompactionBilling,
+        ResearchDraftRequest,
+    },
     tenant_id_str, v4_bad_request, v4_json_response, v4_not_found, v4_problem,
     v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use tofu_research::{json_util::canonical_digest, research::protocol_draft::ProtocolSource};
+use tofu_research::{json_util::sha256_hex, research::protocol_draft::ProtocolSource};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn draft(
@@ -154,16 +157,20 @@ pub(super) async fn draft(
             wallet: principal.account_user_id.clone(),
             margin: super::super::billing::read_default_margin(&routes.data_dir()),
         });
-    let attempt = canonical_digest(&json!({
-        "owner":owner,"tenant":tenant,"wallet":billing.as_ref().map(|account| account.wallet.as_str()),
-        "retry_key":retry_key,"source_task_id":source_task_id,"source_version":source_version,
-        "idea_id":idea_id,"model":model,"messages":messages,
-    }));
-    let request = ResearchDraftRequest {
+    let scope = DraftScope {
+        owner: owner as u64,
         tenant,
+        wallet: billing.as_ref().map(|account| account.wallet.clone()),
+        retry_digest: sha256_hex(retry_key.as_bytes()),
+        source_task_id: source_task_id.clone(),
+        source_version,
+        idea_id: idea_id.to_owned(),
         model,
+        prompt_digest: research_draft_prompt_digest(&messages),
+    };
+    let request = ResearchDraftRequest {
         messages,
-        attempt,
+        scope,
         billing,
     };
     match tokio::task::spawn_blocking(move || execution.draft_research_protocol(owner, request))

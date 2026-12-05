@@ -1888,11 +1888,31 @@ async fn handle_task_events(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let requested_cursor = safe_replay_cursor(query);
+    if !durable_only {
+        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+            match current_attempt::read(routes, owner, task_id, attempt).await {
+                Ok(current_attempt::Read::Current(snapshot)) => {
+                    return read_task_event_page(
+                        routes, method, path, headers, request_id, requested_cursor, snapshot,
+                    )
+                    .await;
+                }
+                Ok(current_attempt::Read::Missing) => {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                }
+                Ok(current_attempt::Read::Fallback) => {}
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            }
+        }
+    }
+
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;
     }
 
-    let requested_cursor = safe_replay_cursor(query);
     let owned = match owned_task_replay_record(routes, task_id, owner, false, false).await {
         Ok(res) => res,
         Err(_) => {
@@ -1943,6 +1963,22 @@ async fn handle_task_events(
         }
     }
 
+    read_task_event_page(
+        routes, method, path, headers, request_id, requested_cursor, snapshot,
+    )
+    .await
+}
+
+async fn read_task_event_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+    requested_cursor: i64,
+    snapshot: DurableSnapshot,
+) -> Option<Response<BoxBody>> {
+    let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
     let boundary = snapshot.next_cursor;
     let effective = requested_cursor.min(boundary).max(base_cursor);
@@ -2052,6 +2088,8 @@ async fn handle_task_events(
     {
         let retired_conv =
             snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
+        let owner = snapshot.user_id;
+        let bounds = (snapshot.retained_count, base_cursor, boundary);
         let full_owned =
             match owned_task_replay_record(routes, task_id, owner, true, retired_conv).await {
                 Ok(Some(res)) => res,

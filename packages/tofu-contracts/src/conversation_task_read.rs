@@ -1,6 +1,7 @@
-//! Identity and scoped SQL read marker for a native Conversation Attempt.
+//! Identity and scoped SQL read markers for a native Conversation Attempt.
 
 pub const NATIVE_BOUNDS_SCOPE: &str = "_nativeConversationAttemptBounds";
+pub const NATIVE_EVENTS_SCOPE: &str = "_nativeConversationAttemptEvents";
 
 pub fn attempt_id(task_id: &str) -> Option<&str> {
     task_id

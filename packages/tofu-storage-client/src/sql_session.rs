@@ -88,6 +88,7 @@ impl SessionConnector for SqlConnector {
             worker_owner_scope: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
+            conversation_attempt_events: false,
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
@@ -139,6 +140,8 @@ impl SessionConnector for SqlConnector {
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.conversation_attempt_bounds = self.backend == "sqlite"
             && health["ownerScopedConversationAttemptBounds"] == 1;
+        session.conversation_attempt_events = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptEvents"] == 1;
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
@@ -184,6 +187,7 @@ struct SqlSession {
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
+    conversation_attempt_events: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
@@ -575,6 +579,11 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        let timer_watch = self.worker_owner_scope
+            && operation == crate::contract::contract().worker_watch_operation
+            && command_id.is_none()
+            && payload.len() == 2 && payload.contains_key("cursor")
+            && payload.get("timer_schedule") == Some(&Value::Bool(true));
         let is_chain_id = |id: &Value| {
             id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
         };
@@ -823,15 +832,27 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let conversation_attempt_bounds = self.conversation_attempt_bounds
-            && operation == "event.bounds"
-            && payload
-                .get("task_id")
-                .and_then(Value::as_str)
-                .and_then(tofu_db::conversation_task_read::attempt_id)
-                .is_some()
-            && payload.keys().all(|key| matches!(key.as_str(), "task_id" | "user_id"));
-        let kind = if conversation_attempt_bounds {
+        use tofu_db::conversation_task_read::{attempt_id, NATIVE_BOUNDS_SCOPE, NATIVE_EVENTS_SCOPE};
+        let conversation_attempt_scope = match operation {
+            "event.bounds"
+                if self.conversation_attempt_bounds
+                    && payload.keys().all(|key| matches!(key.as_str(), "task_id" | "user_id")) =>
+            {
+                Some(NATIVE_BOUNDS_SCOPE)
+            }
+            "event.list"
+                if self.conversation_attempt_events
+                    && payload.keys().all(|key| matches!(
+                        key.as_str(),
+                        "task_id" | "user_id" | "after_sequence" | "limit"
+                    )) =>
+            {
+                Some(NATIVE_EVENTS_SCOPE)
+            }
+            _ => None,
+        }
+        .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
+        let kind = if timer_watch || conversation_attempt_scope.is_some() {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -995,11 +1016,11 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if conversation_attempt_bounds {
-            body.insert(
-                tofu_db::conversation_task_read::NATIVE_BOUNDS_SCOPE.into(),
-                Value::Bool(true),
-            );
+        if timer_watch {
+            body.remove("timer_schedule");
+        }
+        if let Some(scope) = conversation_attempt_scope {
+            body.insert(scope.into(), Value::Bool(true));
         }
         if device_wait_kind.is_some() || desktop_observation {
             body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
@@ -1028,7 +1049,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !wallet
+        if !timer_watch && !wallet
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1080,6 +1101,9 @@ impl SessionTransport for SqlSession {
                 payload: Vec::new(),
                 payload_value: Some({
                     let mut value = response["result"].clone();
+                    if timer_watch {
+                        value = json!({"cursor":value["cursor"]});
+                    }
                     // The existing schema marker only describes durable
                     // staging. Advertise dispatch after the authenticated
                     // SQLite handshake also verifies the resident path.

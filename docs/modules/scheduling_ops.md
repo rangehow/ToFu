@@ -72,12 +72,12 @@ replay returns the original receipt without changing
 the timestamp or touching another owner's timer.
 
 In an enabled owner conversation, the resident `timer_create` tool can save an
-exact `true` or `false` code predicate and a continuation for on-demand checking.
+exact `true` or `false` code predicate and a continuation for automatic checks.
 Storage authorizes creation against the current running main-lane Attempt and
 its Worker fence. The timer binds to that Attempt's conversation, and retrying
-the tool call uses the same timer and receipt. The result directs the owner to
-Check. Automatic polling and other types of newly created readiness conditions
-remain unavailable.
+the tool call uses the same timer and receipt. Check can still evaluate the
+timer before its next deadline. Other types of newly created readiness
+conditions remain unavailable.
 
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
@@ -383,7 +383,9 @@ Timer Watchers register every accepted live watcher without process/owner count 
 
 Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_create` (single-shot continuation, no cron). Schemas remain within 600/450/1000 combined tokens. Timer creation is resident/direct-call under routed exposure, Tool Search and programmatic compaction; other scheduler tools remain searchable. SQL/native admission accepts predicate-only watchers, and native `max_polls=0` preserves unlimited checks. Human-only restart/redeploy waits remain forbidden. A continuation or `current` agent job targets only a conversation whose turn the creating task owns (`completion_conversation_id`): child invocations, conversation-less tasks and headless requests are not offered `timer_create` and are refused both with a typed error (task engine, "Background command delivery owner").
 
-Rust server startup recovers already recorded `ready` verdicts for the selected storage owner on SQLite and native TofuDB. It pages the owner's active timers and shares the manual check's configuration and atomic continuation delivery. An occupied conversation leaves its timer active for a later check or restart. Fresh readiness evaluation and continuous watcher registration still require a resident watcher.
+The Rust server recovers recorded `ready` verdicts and checks due literal timers for its selected storage owner on SQLite and native TofuDB. It pages the durable active index and derives each deadline from the last actual poll, or from creation before the first poll, plus the existing poll interval. The storage transaction rechecks both the deadline and poll frontier. Committed changes wake the same owner scan, and restart uses the persisted deadline without spending skipped polls. A busy conversation retains its ready verdict and retries delivery. Nonliteral evaluators remain unavailable.
+
+A manual check that has observed a committed ready verdict can return the same owned delivery receipt when the background scheduler submits the continuation first. A later check that starts after delivery still reports an inactive timer.
 
 The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. The native literal checker uses these same Worker and poll transitions inside its authority transaction. Other evaluators still require a resident owner to claim the matching Worker before executing a process or calling a model.
 

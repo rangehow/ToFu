@@ -98,6 +98,8 @@ mod timer_recovery;
 mod timer_evaluation;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
+#[path = "support/timer_due.rs"]
+mod timer_due;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

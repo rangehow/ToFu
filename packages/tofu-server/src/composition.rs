@@ -231,24 +231,15 @@ pub fn compose_with_resident(
 }
 
 impl Composition {
-    pub(crate) async fn recover_saved_ready_timers(
+    pub(crate) async fn run_timer_schedule(
         &self,
         logger: &crate::logging::Logger,
-        is_stopping: impl Fn() -> bool,
+        stop: Arc<crate::timer_schedule::Stop>,
     ) {
-        let Some(owner) = self.storage_owner_id.filter(|_| self._storage.client.is_some()) else {
+        let (Some(owner), Some(storage)) = (self.storage_owner_id, &self._storage.client) else {
             return;
         };
-        let report_error = |code: &str| {
-            logger.warn("server.timer_recovery", &[("code", code.to_owned())]);
-        };
-        match tofu_front_host::routes::scheduler::recover_saved_ready_timers(
-            &self.timer_routes, owner, &is_stopping, report_error,
-        ).await {
-            Ok(()) if !is_stopping() => logger.info("server.timer_recovery.completed", &[]),
-            Ok(()) => {}
-            Err(error) => report_error(&error.code),
-        }
+        crate::timer_schedule::run(&self.timer_routes, owner, storage, stop, logger).await;
     }
 
     pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {

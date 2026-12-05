@@ -1026,13 +1026,14 @@ async fn handle_timer_delivery(
             &format!("Timer is not active (status={status})"), path, request_id,
         );
     }
+    let mut observed_count = timer["poll_count"].as_u64();
     if only_if_ready && timer["last_poll_decision"] != "ready" {
-        let checked = match timer_check::check_literal(routes, owner, timer_id, &timer).await {
+        let checked = match timer_check::check_literal(routes, owner, timer_id, &timer, false).await {
             Ok(value) => value,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
         match checked["outcome"].as_str() {
-            Some("ready") => {}
+            Some("ready") => observed_count = checked["poll_count"].as_u64(),
             Some("wait") => return v4_json_response(
                 method, StatusCode::OK,
                 &json!({"ready":false,"decision":"wait","reason":checked["reason"]}), request_id,
@@ -1053,7 +1054,19 @@ async fn handle_timer_delivery(
             _ => return timer_readiness_unavailable(method, path, request_id),
         }
     }
-    match deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await {
+    let delivery = deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await;
+    if only_if_ready && delivery.as_ref().is_ok_and(|value| {
+        value["outcome"] == "inactive" && value["status"] == "triggered"
+    }) {
+        if let (Some(count), Some(conversation)) = (observed_count, timer["conv_id"].as_str()) {
+            match timer_check::recover_observed_delivery(routes, owner, timer_id, conversation, count).await {
+                Ok(Some(receipt)) => return v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                Ok(None) => {}
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
+    }
+    match delivery {
         Ok(value) => match value["outcome"].as_str() {
             Some("started") => {
                 let mut response = json!({"execution_task_id":value["execution_task_id"]});
@@ -1154,13 +1167,18 @@ async fn deliver_timer(
         .map_err(TimerDeliveryError::Commit)
 }
 
-/// Recover already recorded readiness for the selected storage owner at service startup.
-pub async fn recover_saved_ready_timers(
+/// Recover ready timers and advance due literal checks for the selected owner.
+/// The returned horizon is derived from durable state for the next wait.
+pub async fn advance_due_timers(
     routes: &NativeRoutes,
     owner: u64,
     is_stopping: impl Fn() -> bool,
     mut report_error: impl FnMut(&str),
-) -> Result<(), RouteStorageError> {
+) -> Result<Option<u64>, RouteStorageError> {
+    let mut next_due = None;
+    let mut note_due = |due: u64| {
+        next_due = Some(next_due.map_or(due, |current: u64| current.min(due)));
+    };
     let mut payload = Map::from_iter([
         ("user_id".into(), json!(owner)),
         ("recovery_page".into(), json!(true)),
@@ -1175,9 +1193,26 @@ pub async fn recover_saved_ready_timers(
         };
         for timer in timers {
             if is_stopping() {
-                return Ok(());
+                return Ok(next_due);
             }
-            if timer["last_poll_decision"] == "ready" {
+            let now = super::now_millis() as u64;
+            let due = timer["due_at_ms"].as_u64();
+            let saved_ready = timer["last_poll_decision"] == "ready";
+            if !saved_ready {
+                let Some(due) = due else {
+                    continue;
+                };
+                if due > now {
+                    note_due(due);
+                    continue;
+                }
+            }
+            let mut retry = || {
+                if let Some(interval) = timer["interval_ms"].as_u64() {
+                    note_due(now.saturating_add(interval));
+                }
+            };
+            {
                 let Some(id) = timer["id"].as_str() else {
                     report_error("invalid_timer_page");
                     continue;
@@ -1186,29 +1221,55 @@ pub async fn recover_saved_ready_timers(
                     Ok(current) => current,
                     Err(error) => {
                         report_error(&error.code);
+                        retry();
                         continue;
                     }
                 };
-                if current["status"] != "active" || current["last_poll_decision"] != "ready" {
+                if current["status"] != "active" {
                     continue;
                 }
+                if current["last_poll_decision"] != "ready" {
+                    match timer_check::check_literal(routes, owner, id, &current, true).await {
+                        Ok(check) if check["outcome"] == "ready" => {}
+                        Ok(check) => {
+                            if matches!(check["outcome"].as_str(), Some("wait" | "not_due" | "stale_poll")) {
+                                retry();
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            report_error(&error.code);
+                            retry();
+                            continue;
+                        }
+                    }
+                }
+                if is_stopping() {
+                    return Ok(next_due);
+                }
                 match deliver_timer(routes, owner, id, &current, true).await {
+                    Ok(value) if value["outcome"] == "busy" => retry(),
                     Ok(value) if matches!(
                         value["outcome"].as_str(),
-                        Some("started" | "inactive" | "not_ready" | "missing" | "busy")
+                        Some("started" | "inactive" | "not_ready" | "missing")
                     ) => {},
-                    Ok(_) => report_error("timer_delivery_unavailable"),
+                    Ok(_) => {
+                        report_error("timer_delivery_unavailable");
+                        retry();
+                    }
                     Err(TimerDeliveryError::Read(error) | TimerDeliveryError::Commit(error)) => {
                         report_error(&error.code);
+                        retry();
                     }
                     Err(TimerDeliveryError::Identity) => {
                         report_error("timer_delivery_identity_unavailable");
+                        retry();
                     }
                 }
             }
         }
         if timers.len() < TIMER_LIST_PAGE_SIZE {
-            return Ok(());
+            return Ok(next_due);
         }
         let last = &timers[TIMER_LIST_PAGE_SIZE - 1];
         let before = json!({"timer_id":last["id"], "created_at":last["created_at"]});
@@ -1219,7 +1280,7 @@ pub async fn recover_saved_ready_timers(
         }
         payload.insert("before".into(), before);
     }
-    Ok(())
+    Ok(next_due)
 }
 
 fn scheduled_config(

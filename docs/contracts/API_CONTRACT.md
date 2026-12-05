@@ -1264,7 +1264,10 @@ For an owned native conversation Attempt, the default `GET /api/v4/tasks/{id}`
 and `view=current` expose the committed partial Turn content while the Attempt
 is pending or running. The response reports `readSource: "durable"` and the
 same Attempt's retained event window. SQLite and TofuDB both verify the exact
-task-to-Attempt identity before returning the current Turn projection.
+task-to-Attempt identity before returning the current Turn projection. The
+default `GET /api/v4/tasks/{id}/events` and `view=current` page through the
+same committed event window while the Attempt is pending or running. Use
+the response's `next_cursor` to continue reading as new events commit.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident

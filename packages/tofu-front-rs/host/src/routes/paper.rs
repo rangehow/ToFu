@@ -1271,6 +1271,41 @@ fn basename_str(raw: &str) -> String {
         .to_owned()
 }
 
+#[derive(PartialEq, Eq)]
+enum PaperFileState {
+    Present,
+    Missing,
+    InvalidStub,
+    Unavailable,
+}
+
+fn paper_file_state(path: &Path) -> PaperFileState {
+    let on_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PaperFileState::Missing
+        } else {
+            PaperFileState::Unavailable
+        }
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => PaperFileState::Missing,
+        Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => PaperFileState::Present,
+        Ok(_) => {
+            let mut bytes = Vec::new();
+            let result = std::fs::File::open(path).and_then(|file| {
+                file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes)
+            });
+            match result {
+                Ok(_) if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
+                    || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) => PaperFileState::Present,
+                Ok(_) => PaperFileState::InvalidStub,
+                Err(err) => on_error(err),
+            }
+        }
+        Err(err) => on_error(err),
+    }
+}
+
 /// Classify one shelf row while keeping short valid PDFs visible.
 fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> bool {
     let fn_raw = paper
@@ -1290,23 +1325,10 @@ fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> bool {
     if filename.is_empty() {
         return true;
     }
-    let full_path = paper_root.join(&filename);
-    match std::fs::metadata(&full_path) {
-        Ok(meta) if !meta.is_file() => true,
-        Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => false,
-        Ok(_) => {
-            let mut bytes = Vec::new();
-            let result = std::fs::File::open(&full_path).and_then(|file| {
-                file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes)
-            });
-            match result {
-                Ok(_) => bytes.len() < GHOST_PDF_MAX_STUB_BYTES as usize
-                    && !tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes),
-                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-            }
-        }
-        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-    }
+    matches!(
+        paper_file_state(&paper_root.join(filename)),
+        PaperFileState::Missing | PaperFileState::InvalidStub
+    )
 }
 
 fn project_library_row(row: &Map<String, Value>, summary: bool) -> Map<String, Value> {
@@ -1488,6 +1510,11 @@ fn value_as_py_text(value: Option<&Value>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paper_library_receipt(action: &str, owner_id: i64) -> Result<String, String> {
+    let suffix = random_hex(16)?;
+    Ok(format!("paper-library-{action}:{owner_id}:{suffix}"))
+}
+
 async fn handle_library_put(
     routes: &NativeRoutes,
     raw_paper_id: &str,
@@ -1699,13 +1726,11 @@ async fn handle_library_put(
     put_payload.insert("created_at".to_owned(), Value::from(created_at));
     put_payload.insert("updated_at".to_owned(), Value::from(now));
 
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{now}"));
+    let Ok(receipt) = paper_library_receipt("put", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let saved = match routes
-        .command(
-            "paper.library.put",
-            put_payload,
-            Some(format!("paper-library-put:{owner_id}:{paper_id}:{suffix}")),
-        )
+        .command("paper.library.put", put_payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("saved").and_then(Value::as_bool) == Some(true),
@@ -1746,15 +1771,11 @@ async fn handle_library_delete(
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("id".to_owned(), Value::String(paper_id.to_owned()));
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let Ok(receipt) = paper_library_receipt("delete", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let deleted = match routes
-        .command(
-            "paper.library.delete",
-            payload,
-            Some(format!(
-                "paper-library-delete:{owner_id}:{paper_id}:{suffix}"
-            )),
-        )
+        .command("paper.library.delete", payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("deleted").and_then(Value::as_bool) == Some(true),
@@ -2580,41 +2601,48 @@ async fn handle_library_prune_broken(
         Ok(_) => Vec::new(),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let paper_dir = routes.uploads_dir().join("papers");
-    let has_small_stub = tokio::task::spawn_blocking(move || {
-        for row in rows {
-            let fn_raw = row
-                .get("pdf_filename")
-                .or_else(|| row.get("pdfFilename"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if fn_raw.is_empty() {
-                continue;
+    let root = paper_dir(routes);
+    let observed = tokio::task::spawn_blocking(move || {
+        rows.into_iter().filter_map(|row| {
+            let id = row["id"].as_str()?.to_owned();
+            let pdf_filename = row["pdfFilename"].as_str()?;
+            let basename = Path::new(pdf_filename.trim()).file_name()?;
+            if paper_file_state(&root.join(basename)) != PaperFileState::InvalidStub {
+                return None;
             }
-            let Some(base) = Path::new(fn_raw).file_name() else {
-                continue;
+            let expected = tofu_contracts::paper_library::PaperReference {
+                pdf_filename: pdf_filename.to_owned(),
+                paper_hash: row["paperHash"].as_str()?.to_owned(),
+                updated_at: row["updatedAt"].as_u64()?,
             };
-            let full = paper_dir.join(base);
-            if let Ok(meta) = std::fs::metadata(&full) {
-                if meta.is_file() && meta.len() < GHOST_PDF_MAX_STUB_BYTES {
-                    return true;
-                }
-            }
-        }
-        false
+            Some((id, expected))
+        }).collect::<Vec<_>>()
     })
-    .await
-    .unwrap_or(true);
-
-    if has_small_stub {
-        // Delegate to Python for `validate_pdf_bytes` inspection & stub pruning.
-        return None;
+    .await;
+    let Ok(observed) = observed else {
+        return Some(v4_internal_error(method, "Paper library check failed", path, request_id));
+    };
+    let mut ids = Vec::new();
+    for (id, expected) in observed {
+        let payload = Map::from_iter([
+            ("user_id".to_owned(), Value::from(owner_id)),
+            ("id".to_owned(), Value::String(id.clone())),
+            ("expected_reference".to_owned(), json!(expected)),
+        ]);
+        let Ok(receipt) = paper_library_receipt("prune", owner_id) else {
+            return Some(v4_internal_error(method, "Paper cleanup receipt unavailable", path, request_id));
+        };
+        match routes.command("paper.library.delete", payload, Some(receipt)).await {
+            Ok(result) if result["deleted"] == true => ids.push(id),
+            Ok(result) if result["deleted"] == false => {}
+            Ok(_) => return Some(v4_internal_error(method, "Invalid paper cleanup result", path, request_id)),
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
     }
     Some(v4_json_response(
         method,
         StatusCode::OK,
-        &json!({"pruned": 0, "ids": []}),
+        &json!({"pruned": ids.len(), "ids": ids}),
         request_id,
     ))
 }

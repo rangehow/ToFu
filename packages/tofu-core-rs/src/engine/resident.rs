@@ -1649,8 +1649,10 @@ impl SwarmSessionRegistry {
     ) -> bool {
         let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
         let key = (owner, key.to_owned());
+        // A whole-run abort stops admission, but registered Workers still
+        // own publication until their terminal outcomes commit.
         active.sessions.get(&key).is_some_and(|session| {
-            session.swarm_run_id == run && session.active && !session.terminated
+            session.swarm_run_id == run
                 && active.native_members.get(&key).is_some_and(|members| {
                     agents.iter().all(|id| members.contains(*id))
                 })
@@ -3507,6 +3509,37 @@ mod tests {
         assert!(registry.stop_agent_owned(7, "run-1", "first").is_none());
         assert!(registry.stop_agent_owned(7, "native-swarm", "first").is_none());
         assert!(!next_cancel.is_cancelled());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swarm_abort_keeps_the_local_completion_owner_until_worker_settlement() {
+        let registry = SwarmSessionRegistry::new();
+        let member_cancel = CancelToken::new();
+        registry.register_native_member(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "swarm".into(),
+            swarm_run_id: "run".into(),
+            task_aliases: Vec::new(),
+            active: true,
+            terminated: false,
+            awaiting_continue: false,
+            cancel: CancelToken::new(),
+            agents: vec![SwarmAgentState {
+                agent_id: "member".into(),
+                role: "researcher".into(),
+                status: "running".into(),
+                cancel: member_cancel.clone(),
+            }],
+        }, "member");
+        assert!(registry.observes_native_members(7, "swarm", "run", &["member"]));
+
+        assert_eq!(registry.abort_owned(7, "swarm").unwrap()["aborted"], true);
+        assert_eq!(member_cancel.reason().as_deref(), Some("swarm_abort"));
+        assert!(registry.observes_native_members(7, "swarm", "run", &["member"]));
+
+        assert!(registry.unregister_run(7, "swarm", "run"));
+        assert!(!registry.observes_native_members(7, "swarm", "run", &["member"]));
     }
 
     fn register_turn(

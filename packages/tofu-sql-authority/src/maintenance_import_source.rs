@@ -303,9 +303,88 @@ fn conversation_witness(db: &Connection, id: &str, owner_user_id: i64) -> Result
     }))
 }
 
+fn turn_witness(db: &Connection, id: &str, owner_user_id: i64) -> Result<Value, StorageError> {
+    if id.is_empty() || id.chars().count() > 128 || owner_user_id <= 0 {
+        return Err(StorageError::new(
+            "database_invalid_payload",
+            "turn witness requires a valid id and positive owner",
+        ));
+    }
+    let row_bound = IMPORT_CONTRACT["offlineMigration"]["maximumSourceWideRowBytes"]
+        .as_i64()
+        .expect("migration wide source row bound");
+    // The v29 row count charges eight bytes for integers and nulls.
+    let variable_bound = row_bound - 6 * std::mem::size_of::<i64>() as i64;
+    let selected = db
+        .query_row(
+            "SELECT turn_id, conversation_id, user_id, presentation_id, lane_id, parent_turn_id,
+                ordinal, actor, kind, run_id, status, current_attempt_id,
+                CAST(projection_json AS BLOB) AS projection_bytes, projection_revision,
+                model_context_display_offset, CAST(settlement_json AS BLOB) AS settlement_bytes,
+                created_at, updated_at
+           FROM storage_conversation_turns
+          WHERE turn_id = ?1 AND user_id = ?2
+            AND typeof(projection_json) IN ('text', 'blob')
+            AND typeof(settlement_json) IN ('text', 'blob')
+            AND length(CAST(turn_id AS BLOB)) + length(CAST(conversation_id AS BLOB))
+                + length(CAST(presentation_id AS BLOB)) + length(CAST(lane_id AS BLOB))
+                + COALESCE(length(CAST(parent_turn_id AS BLOB)), 8)
+                + length(CAST(actor AS BLOB)) + length(CAST(kind AS BLOB))
+                + length(CAST(run_id AS BLOB)) + length(CAST(status AS BLOB))
+                + COALESCE(length(CAST(current_attempt_id AS BLOB)), 8)
+                + length(CAST(projection_json AS BLOB)) + length(CAST(settlement_json AS BLOB)) <= ?3",
+            params![id, owner_user_id, variable_bound],
+            |row| {
+                Ok((
+                    json!({
+                        "turn_id": row.get::<_, String>("turn_id")?,
+                        "conversation_id": row.get::<_, String>("conversation_id")?,
+                        "user_id": row.get::<_, i64>("user_id")?,
+                        "presentation_id": row.get::<_, String>("presentation_id")?,
+                        "lane_id": row.get::<_, String>("lane_id")?,
+                        "parent_turn_id": row.get::<_, Option<String>>("parent_turn_id")?,
+                        "ordinal": row.get::<_, i64>("ordinal")?,
+                        "actor": row.get::<_, String>("actor")?,
+                        "kind": row.get::<_, String>("kind")?,
+                        "run_id": row.get::<_, String>("run_id")?,
+                        "status": row.get::<_, String>("status")?,
+                        "current_attempt_id": row.get::<_, Option<String>>("current_attempt_id")?,
+                        "projection_revision": row.get::<_, i64>("projection_revision")?,
+                        "model_context_display_offset": row.get::<_, i64>("model_context_display_offset")?,
+                        "created_at": row.get::<_, i64>("created_at")?,
+                        "updated_at": row.get::<_, i64>("updated_at")?,
+                    }),
+                    row.get::<_, Vec<u8>>("projection_bytes")?,
+                    row.get::<_, Vec<u8>>("settlement_bytes")?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite)?;
+    let Some((mut document, projection, settlement)) = selected else {
+        let owned = db
+            .prepare("SELECT 1 FROM storage_conversation_turns WHERE turn_id = ?1 AND user_id = ?2")
+            .map_err(sqlite)?
+            .exists(params![id, owner_user_id])
+            .map_err(sqlite)?;
+        return Err(if owned {
+            incompatible("SQLite migration turn JSON storage or row size is invalid")
+        } else {
+            StorageError::new("database_not_found", "migration source turn was not found for that owner")
+        });
+    };
+    for (field, bytes) in [("projection_json", projection), ("settlement_json", settlement)] {
+        document[field] = Value::String(
+            String::from_utf8(bytes).map_err(|_| incompatible("SQLite migration turn JSON is not UTF-8"))?,
+        );
+    }
+    Ok(document)
+}
+
 enum SourcePoint<'a> {
     Record { namespace: &'a str, key: &'a str },
     Conversation { id: &'a str, owner_user_id: i64 },
+    Turn { id: &'a str, owner_user_id: i64 },
 }
 
 /// Read a closed, checkpointed SQLite copy and identify it for subsequent import work.
@@ -323,6 +402,11 @@ pub fn preflight_import_record(path: &Path, namespace: &str, key: &str) -> Resul
 /// Read the seven v29 conversation header columns under the admitted source snapshot.
 pub fn preflight_import_conversation(path: &Path, id: &str, owner_user_id: i64) -> Result<Value, StorageError> {
     preflight(path, Some(SourcePoint::Conversation { id, owner_user_id }))
+}
+
+/// Read one active Turn's stored v29 replay row under the admitted source snapshot.
+pub fn preflight_import_turn(path: &Path, id: &str, owner_user_id: i64) -> Result<Value, StorageError> {
+    preflight(path, Some(SourcePoint::Turn { id, owner_user_id }))
 }
 
 fn preflight(path: &Path, point: Option<SourcePoint<'_>>) -> Result<Value, StorageError> {
@@ -419,6 +503,7 @@ fn preflight(path: &Path, point: Option<SourcePoint<'_>>) -> Result<Value, Stora
         Some(SourcePoint::Conversation { id, owner_user_id }) => {
             Some(("conversation", conversation_witness(&db, id, owner_user_id)?))
         }
+        Some(SourcePoint::Turn { id, owner_user_id }) => Some(("turn", turn_witness(&db, id, owner_user_id)?)),
         None => None,
     };
     drop(db);

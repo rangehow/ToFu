@@ -59,7 +59,7 @@ test-execution-host: ## Run the native task owner suite
 	$(RUST_TEST) --manifest-path packages/tofu-execution-host/Cargo.toml
 
 test-engine: ## Run the resident Rust engine suite
-	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST)
+	RUST_TEST_THREADS=8 $(RUST_TEST) --manifest-path $(ENGINE_MANIFEST)
 
 test-storage: test-tofudb test-sql-authority ## Run both storage authority suites
 

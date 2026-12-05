@@ -420,15 +420,15 @@ mod tests {
     }
 
     #[test]
-    fn a_quiescent_engine_incarnation_is_reclaimed() {
+    fn a_recycled_engine_incarnation_is_reclaimed() {
         let root = temp_root("stale-engine");
         let scratch = ScratchRoot::open_at(root.clone()).unwrap();
-        let live = scratch.identity().clone();
-        let stale_dir = root.join("engine-999999-1");
+        let mut stale = scratch.identity().clone();
+        let pid = stale["pid"].as_u64().unwrap();
+        let start = stale["start_ticks"].as_u64().unwrap().checked_add(1).unwrap();
+        stale["start_ticks"] = json!(start);
+        let stale_dir = root.join(format!("engine-{pid}-{start}"));
         create_private_dir(&stale_dir).unwrap();
-        let mut stale = live.clone();
-        stale["pid"] = json!(999_999_999u64);
-        stale["start_ticks"] = json!(1u64);
         write_private_json(
             &stale_dir.join(ENGINE_MARKER),
             &json!({"kind": "engine", "identity": stale}),
@@ -436,6 +436,7 @@ mod tests {
         .unwrap();
         scratch.sweep_engines();
         assert!(!stale_dir.exists());
+        assert!(scratch.engine_dir().is_dir());
         let _ = fs::remove_dir_all(root);
     }
 }

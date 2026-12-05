@@ -73,6 +73,28 @@ fn tofudb_office_push_observes_native_report_publication_and_read() {
     verify(false, ReportExercise::OfficeLive);
 }
 
+#[test]
+fn sqlite_coordinator_commits_board_updates_and_history() {
+    verify(true, ReportExercise::BoardWriter);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_commits_board_updates_and_history() {
+    verify(false, ReportExercise::BoardWriter);
+}
+
+#[test]
+fn sqlite_office_emits_a_committed_coordinator_board_update() {
+    verify(true, ReportExercise::OfficeBoard);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_office_emits_a_committed_coordinator_board_update() {
+    verify(false, ReportExercise::OfficeBoard);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
@@ -80,13 +102,22 @@ enum ReportExercise {
     TaskLinks,
     Files,
     OfficeLive,
+    BoardWriter,
+    OfficeBoard,
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
     let publish = exercise != ReportExercise::Completion;
     let task_links = exercise == ReportExercise::TaskLinks;
     let report_files = exercise == ReportExercise::Files;
-    let office_live = exercise == ReportExercise::OfficeLive;
+    let office_board = exercise == ReportExercise::OfficeBoard;
+    let office_live = exercise == ReportExercise::OfficeLive || office_board;
+    let board_writer = exercise == ReportExercise::BoardWriter;
+    let instruction = if board_writer || office_board {
+        "Update the project task board."
+    } else {
+        "Publish the verified checkpoint."
+    };
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| {
@@ -233,7 +264,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     assert!(forged.starts_with("HTTP/1.1 403 "), "{forged}");
     let submitted = json_response(&request_with_body(
         initial.address, "POST", &path, None,
-        &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
+        &json!({"commandId":"report-coordinator-turn","message":instruction,
             "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
     ), 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
@@ -282,6 +313,8 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
     ));
     let (offer, observed) = mpsc::channel();
+    let (ready_to_replace_binding, replace_binding) = mpsc::channel();
+    let (binding_replaced, wait_for_binding) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
             let (socket, _) = provider.accept().unwrap();
@@ -300,10 +333,63 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .iter()
                 .any(|message| {
                     message["role"] == "user"
-                        && message["content"] == "Publish the verified checkpoint."
+                        && message["content"] == instruction
                 }),
             "{request}"
         );
+        if office_board {
+            let tools = request["tools"].as_array().unwrap();
+            let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
+            let arguments = json!({"summary":"Prototype verified",
+                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+            let id = "commit-office-board-fixture";
+            send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,
+                "type":"function","function":{"name":"update_task_progress",
+                    "arguments":arguments.to_string()}}]}), "tool_calls");
+            let (mut wire, followup) = receive();
+            let receipt = followup["messages"].as_array().unwrap().iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                .and_then(|row| row["content"].as_str()).expect("Office board tool receipt");
+            let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+            send(&mut wire, json!({"content":"Board update checked.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(json!({"offered":offered,"tool":receipt}))).unwrap();
+            return;
+        }
+        if board_writer {
+            let tools = request["tools"].as_array().unwrap();
+            let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
+            let report = tools.iter().any(|tool| tool["function"]["name"] == "report_to_user");
+            let update = |mut wire: BufReader<_>, id: &str, arguments: Value| {
+                send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":"update_task_progress","arguments":arguments.to_string()}}]}), "tool_calls");
+                let (wire, followup) = receive();
+                let receipt = followup["messages"].as_array().unwrap().iter()
+                    .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                    .and_then(|row| row["content"].as_str()).expect("board tool receipt");
+                let receipt = serde_json::from_str::<Value>(receipt).unwrap_or_else(|_| json!(receipt));
+                (wire, receipt)
+            };
+            let arguments = json!({"summary":"Prototype verified",
+                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+            let (wire, first) = update(wire, "commit-board-fixture", arguments.clone());
+            let (wire, noop) = update(wire, "same-board-fixture", arguments);
+            let (wire, patch) = update(wire, "patch-board-fixture", json!({
+                "changes":[{"title":"Deliver prototype","progress":"Verified in storage"}],
+            }));
+            let (wire, read) = update(wire, "read-board-fixture", json!({"read":{}}));
+            let (wire, replacement) = update(wire, "remove-task-fixture",
+                json!({"summary":"Prototype delivered","tasks":[],"remove_titles":["Deliver prototype"]}));
+            ready_to_replace_binding.send(json!({
+                "offered":offered,"reportOffered":report,"first":first,"noop":noop,
+                "patch":patch,"read":read,"replacement":replacement,
+            })).unwrap();
+            wait_for_binding.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+            let (mut wire, stale) = update(wire, "stale-coordinator-fixture",
+                json!({"summary":"Stale Coordinator board","changes":[]}));
+            send(&mut wire, json!({"content":"Board update checked.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(stale)).unwrap();
+            return;
+        }
         if !publish {
             send(
                 &mut wire,
@@ -376,6 +462,95 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "stop",
         );
     });
+    if board_writer {
+        let receipts = replace_binding.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
+        let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let progress = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        assert!(receipts["reportOffered"] == true && receipts["offered"] == true,
+            "native Coordinator board tool missing: {receipts}");
+        assert_eq!(receipts["first"]["changed"], true, "{receipts}");
+        assert_eq!(receipts["noop"]["changed"], false, "{receipts}");
+        assert_eq!(receipts["patch"]["changed"], true, "{receipts}");
+        assert_eq!(receipts["read"]["tasks"][0]["title"], "Deliver prototype", "{receipts}");
+        assert_eq!(receipts["read"]["tasks"][0]["progress"], "Verified in storage", "{receipts}");
+        assert!(!receipts["read"].as_object().unwrap().contains_key("revision"));
+        assert_eq!(receipts["replacement"]["changed"], true, "{receipts}");
+        assert_eq!(progress["data"]["board"]["revision"], 3, "{progress}");
+        assert_eq!(progress["data"]["board"]["tasks"], json!([]), "{progress}");
+        let history = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress/history?path={encoded}")), 200);
+        assert!(history["data"]["tasks"].as_array().unwrap().iter().any(|record| {
+            record["title"] == "Deliver prototype" && record["onBoard"] == false
+                && record["progress"] == "Verified in storage"
+                && record["key"] == receipts["read"]["taskKeys"][0]
+        }), "{history}");
+        let head_request = json!({
+            "namespace":"project.coordinator.progress.v1", "user_id":1,
+            "key":format!("1:{}", tofu_project::dispatch_repo_ext::seg_key(&json!(project).to_string())),
+        });
+        let head = client.query("record.get", head_request.as_object(), None, None).unwrap();
+        let task = format!("conversation-attempt:{attempt}");
+        let worker_payload = json!({"user_id":1,"task_id":task});
+        let worker = client.query("worker_job.get", worker_payload.as_object(), None, None).unwrap();
+        let turn = submitted["data"]["turn"]["turnId"].as_str().expect("submitted Turn");
+        let mut next_head = head["value"].clone();
+        next_head["board"]["summary"] = json!("Verified the durable receipt");
+        next_head["board"]["revision"] = json!(4);
+        next_head["board"]["updatedAt"] = json!(next_head["board"]["updatedAt"].as_u64().unwrap() + 1);
+        next_head["historyDelta"] = json!([]);
+        let command = json!({
+            "namespace":head_request["namespace"], "user_id":1, "key":head_request["key"],
+            "expected_version":3,
+            "coordinator_board_write":{
+                "scope":next_head["scope"],"turn_id":turn,"attempt_id":attempt,"task_id":task,
+                "worker_claim":{"worker_id":worker["claimOwner"],"fencing_token":worker["fencingToken"]},
+                "expected_version":3,"head":next_head,
+            },
+        });
+        let commit = |payload: &Value, id| {
+            client.command("record.put", payload.as_object(), Some(id), None)
+        };
+        let commit_id = "board-fixture-replay";
+        let accepted = commit(&command, commit_id).expect("real fenced board mutation");
+        assert_eq!(accepted["version"], 4, "{accepted}");
+        assert_eq!(commit(&command, commit_id).unwrap(), accepted);
+        let stale_version = commit(&command, "board-fixture-stale-version").unwrap_err();
+        assert_eq!(stale_version.code, "database_conflict", "{stale_version:?}");
+        let mut next_command = command.clone();
+        next_command["expected_version"] = json!(4);
+        next_command["coordinator_board_write"]["expected_version"] = json!(4);
+        next_command["coordinator_board_write"]["head"]["board"]["revision"] = json!(5);
+        next_command["coordinator_board_write"]["head"]["board"]["updatedAt"] =
+            json!(next_head["board"]["updatedAt"].as_u64().unwrap() + 1);
+        let mut forged_lease = next_command.clone();
+        forged_lease["coordinator_board_write"]["worker_claim"]["fencing_token"] =
+            json!(worker["fencingToken"].as_u64().unwrap() + 1);
+        assert!(commit(&forged_lease, "board-fixture-forged-lease").is_err());
+
+        seed("record.put", json!({
+            "namespace":"project.coordination.binding.v1", "key":format!("1:{binding}"),
+            "user_id":1, "expected_version":1, "value":{
+                "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+            },
+        }), "advance-board-coordinator-binding");
+        assert!(commit(&next_command, "board-fixture-stale-binding").is_err());
+        assert_eq!(commit(&command, commit_id).unwrap(), accepted);
+        binding_replaced.send(()).unwrap();
+        let refusal = observed.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap().unwrap();
+        assert!(refusal.to_string().contains("board or binding changed"), "{refusal}");
+        wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+        responder.join().unwrap();
+        let head = client.query("record.get", head_request.as_object(), None, None).unwrap();
+        assert_eq!(head["version"], 4, "{head}");
+        assert_eq!(head["value"]["scope"]["bindingRevision"], 1, "{head}");
+        let visible = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        assert!(visible["data"]["board"].is_null(), "{visible}");
+
+        return;
+    }
     let receipt = observed
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
@@ -388,6 +563,39 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
         })
     );
+    if office_board {
+        let mut probe = office.expect("Office subscription");
+        let receipt = receipt.unwrap();
+        assert!(receipt["offered"] == true && receipt["tool"]["changed"] == true, "{receipt}");
+        let frame = office_receive(&mut probe.owner).expect("committed board delta");
+        assert_eq!(frame["type"], "office.fact");
+        assert_eq!(frame["fact"], "board");
+        assert_eq!(frame["source"], "task_board");
+        assert_eq!(frame["state"], "set");
+        assert_eq!(frame["userId"], 1);
+        assert_eq!(frame["streamId"], probe.baseline["streamId"]);
+        assert_eq!(frame["seq"], probe.baseline["seq"].as_u64().unwrap() + 1);
+        assert_eq!(frame["key"], format!("board:{project}"));
+        assert_eq!(frame["revision"], 1);
+        assert_eq!(frame["conversationId"], CONVERSATION);
+        assert!(!frame.to_string().contains("Deliver prototype"));
+        office_barrier(&mut probe.other, 2);
+        office_barrier(&mut probe.owner, 2);
+        let current = json_response(&get(api.address, "/api/v4/router/office"), 200);
+        assert_eq!(current["data"]["seq"], frame["seq"]);
+        assert_eq!(current["data"]["facts"][0]["key"], frame["key"]);
+        assert_eq!(current["data"]["coverage"]["boards"], "complete");
+        assert_eq!(current["data"]["coverage"]["reports"], "unsupported");
+        drop(probe);
+        drop(api);
+        let restarted = launch_server(&root, &connection, true);
+        let cold = json_response(&get(restarted.address, "/api/v4/router/office"), 200);
+        assert_ne!(cold["data"]["streamId"], current["data"]["streamId"]);
+        assert_eq!(cold["data"]["seq"], 0);
+        assert_eq!(cold["data"]["facts"], current["data"]["facts"]);
+        responder.join().unwrap();
+        return;
+    }
     if !publish {
         responder.join().unwrap();
         let conversation_query =

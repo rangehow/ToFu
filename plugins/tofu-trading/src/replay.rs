@@ -13,6 +13,9 @@ use crate::market::MarketHistory;
 use crate::risk::{Breach, RiskBasis, RiskPolicy};
 use crate::SimulationError;
 
+mod checkpoint;
+pub use checkpoint::ReplayCheckpoint;
+
 // The original simulator reserves five percent of remaining cash and declines
 // orders below 100 after applying portfolio limits.
 const HISTORICAL_SPENDABLE_CASH: f64 = 0.95;
@@ -71,7 +74,7 @@ pub enum DecisionOutcome {
     Rejected { reason: Rejection },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
     Decision,
@@ -112,7 +115,8 @@ pub enum ExecutionOutcome {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Holding {
     pub shares: f64,
     pub buy_price: f64,
@@ -131,7 +135,8 @@ impl Holding {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PendingOrder {
     decided_on: NaiveDate,
     symbol: String,
@@ -153,6 +158,7 @@ pub enum ReplayError {
     InvalidConfig,
     NoTradingDates,
     BeforeLastDay,
+    InvalidCheckpoint,
     Accounting(SimulationError),
 }
 
@@ -169,6 +175,9 @@ impl fmt::Display for ReplayError {
             Self::NoTradingDates => write!(output, "Historical replay window contains no bars"),
             Self::BeforeLastDay => {
                 write!(output, "Liquidation requires the last day of the replay")
+            }
+            Self::InvalidCheckpoint => {
+                write!(output, "Replay checkpoint is invalid for these inputs")
             }
             Self::Accounting(error) => error.fmt(output),
         }
@@ -208,6 +217,10 @@ pub struct StagedDay<'run, 'market> {
 }
 
 impl<'market> Replay<'market> {
+    pub fn next_trading_date(&self) -> Option<NaiveDate> {
+        self.next_date
+    }
+
     pub fn new(market: &'market MarketHistory, config: ReplayConfig) -> Result<Self, ReplayError> {
         if config.start_date > config.end_date
             || !percent(config.max_position_pct)

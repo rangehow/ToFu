@@ -617,6 +617,12 @@ Specs: the `send_many` cases of `tests/tofudb/test_tofudb_v2_client.py`,
 - a read-only refusal or empty lease claim is not receipt-cached;
 - maintenance commands use the low-priority writer lane and bounded batches.
 
+Each resident startup uses a fresh prefix for Worker claim command IDs, even
+when successive processes use the same configured worker ID. A successful
+claim retains its receipt on both SQLite and TofuDB. Network retries carry
+the same command ID and payload and receive the committed job and fencing
+token. Execution validates that fence at its existing authority boundaries.
+
 `turn.event.record` requires a command receipt when its typed `terminal` field
 is `true`. The operation-domain declaration `receipt_when_true='terminal'`
 projects to `receiptWhenTrue` in the JSON catalog and the native metadata;
@@ -683,6 +689,12 @@ An ordinary Worker event that replaces the Turn projection and omits its
 steer lane preserves the committed records on both authorities. The event
 keeps their existing block identities and delivery states, so a progress
 update cannot discard pending input.
+The resident attaches an internal consumption receipt to the successful
+provider's `round_end` event. Its exact current main-lane Attempt and Worker
+lease guard the same transaction that stores the event and marks the named
+committed blocks delivered. The runtime proves the original carrier was in
+the accepted provider request. An input that arrived after dispatch or never
+reached a successful round retains its pending state.
 
 RPC accepts named operations and JSON-compatible payloads only. SQL, paths,
 connections, and transaction handles have no wire representation.

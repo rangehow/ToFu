@@ -2,7 +2,7 @@
 //! The existing tool receipt carries the resulting task references.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tofu_contracts::coordinator_report::ReportScope;
@@ -15,15 +15,7 @@ use tofu_turn_lifecycle::task_history::{
 use super::super::cancel::CancelToken;
 use super::storage_tools::StorageToolContext;
 
-pub(super) fn project_contract() -> &'static Value {
-    static CONTRACT: OnceLock<Value> = OnceLock::new();
-    CONTRACT.get_or_init(|| {
-        serde_json::from_str(include_str!(
-            "../../../../../contracts/project_coordination_v1.schema.json",
-        ))
-        .expect("project coordination contract")
-    })
-}
+pub(super) use tofu_contracts::coordinator_board::contract as project_contract;
 
 pub(super) fn enrich_receipt(
     ctx: &StorageToolContext<'_>,
@@ -100,52 +92,18 @@ fn read_owned_board(
     }) else {
         return Ok(Vec::new());
     };
-    let mut indexed = BTreeMap::new();
-    if head.get("taskKeys").is_some_and(Value::is_array) {
-        let expected_scope = json!(scope);
-        let prefix = scope_prefix(&expected_scope);
-        let mut after = String::new();
-        loop {
-            let mut history_request = json!({
-                "namespace":policy["historyNamespace"], "prefix":prefix,
-                "user_id":scope.owner, "limit":HISTORY_RECORD_PAGE_SIZE,
-            });
-            if !after.is_empty() {
-                history_request["after_key"] = json!(after);
-            }
-            let page = ctx.client.query_with_wait(
-                "record.list",
-                history_request.as_object(),
-                None,
-                Some(cancellation),
-                false,
-            )?;
-            let rows = page.as_array().ok_or_else(invalid_history)?;
-            for row in rows {
-                let key = row["key"]
-                    .as_str()
-                    .filter(|key| *key > after.as_str())
-                    .ok_or_else(invalid_history)?;
-                let task_key = key.strip_prefix(&prefix).ok_or_else(invalid_history)?;
-                let record = &row["value"];
-                if record["key"] != task_key || record["scope"] != expected_scope {
-                    return Err(invalid_history());
-                }
-                after.clear();
-                after.push_str(key);
-                indexed.insert(task_key.to_owned(), record.clone());
-            }
-            if rows.len() < HISTORY_RECORD_PAGE_SIZE {
-                break;
-            }
-        }
+    let indexed = if head.get("taskKeys").is_some_and(Value::is_array) {
+        let indexed = read_index(ctx, scope, cancellation)?;
         if read_head()? != original {
             return Err(StorageError::new(
                 "database_conflict",
                 "Coordinator task board changed",
             ));
         }
-    }
+        indexed
+    } else {
+        BTreeMap::new()
+    };
     Ok(committed_history_records(head, indexed, None)
         .into_iter()
         .filter_map(|(record, task)| {
@@ -166,4 +124,49 @@ fn read_owned_board(
             }))
         })
         .collect())
+}
+
+pub(super) fn read_index(
+    ctx: &StorageToolContext<'_>,
+    scope: &ReportScope,
+    cancellation: &Cancellation,
+) -> StorageResult<BTreeMap<String, Value>> {
+    let mut indexed = BTreeMap::new();
+    let expected_scope = json!(scope);
+    let prefix = scope_prefix(&expected_scope);
+    let mut after = String::new();
+    loop {
+        let mut history_request = json!({
+            "namespace":project_contract()["taskProgress"]["historyNamespace"], "prefix":prefix,
+            "user_id":scope.owner, "limit":HISTORY_RECORD_PAGE_SIZE,
+        });
+        if !after.is_empty() {
+            history_request["after_key"] = json!(after);
+        }
+        let page = ctx.client.query_with_wait(
+            "record.list",
+            history_request.as_object(),
+            None,
+            Some(cancellation),
+            false,
+        )?;
+        let rows = page.as_array().ok_or_else(invalid_history)?;
+        for row in rows {
+            let key = row["key"]
+                .as_str()
+                .filter(|key| *key > after.as_str())
+                .ok_or_else(invalid_history)?;
+            let task_key = key.strip_prefix(&prefix).ok_or_else(invalid_history)?;
+            let record = &row["value"];
+            if record["key"] != task_key || record["scope"] != expected_scope {
+                return Err(invalid_history());
+            }
+            after.clear();
+            after.push_str(key);
+            indexed.insert(task_key.to_owned(), record.clone());
+        }
+        if rows.len() < HISTORY_RECORD_PAGE_SIZE {
+            return Ok(indexed);
+        }
+    }
 }

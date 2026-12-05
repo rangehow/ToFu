@@ -273,6 +273,7 @@ pub(super) fn base_request(
 ) -> EventRecordRequest {
     EventRecordRequest {
         worker_claim: None,
+        steer_delivery: None,
         model_continuation: Value::Null,
         attempt_id: ATTEMPT.into(),
         task_id: TASK.into(),

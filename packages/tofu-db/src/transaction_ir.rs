@@ -1321,6 +1321,11 @@ pub enum TransactionIrStep {
         request: crate::timer::Request,
         slot: usize,
     },
+    CoordinatorBoard {
+        write: tofu_contracts::coordinator_board::Write,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     CoordinatorReport {
         report: tofu_contracts::coordinator_report::Publication,
         updated_at_ms: u64,
@@ -2748,6 +2753,16 @@ impl TransactionIr {
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
                         })?;
+                }
+                TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
+                    if !write.valid() || write.scope.owner != self.owner_user_id
+                        || *updated_at_ms == 0 || *initialized_slots.get_or_insert(*slot)
+                    {
+                        return Err(invalid_input("Invalid Coordinator board Transaction IR"));
+                    }
+                    *initialized_slots.get_or_insert(*slot) = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(write)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
                     if !report.valid() || report.scope.owner != self.owner_user_id
@@ -6133,7 +6148,7 @@ impl TransactionIr {
                         || matches!(step, TransactionIrStep::Swarm { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Scheduler { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Timer { request, .. } if request.mutates_state())
-                        || matches!(step, TransactionIrStep::CoordinatorReport { .. })
+                        || matches!(step, TransactionIrStep::CoordinatorReport { .. } | TransactionIrStep::CoordinatorBoard { .. })
                         || matches!(step, TransactionIrStep::RouterReportNotice { .. })
                         || matches!(step, TransactionIrStep::Paper { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::PaperLibrary { request, .. } if request.mutates_state())
@@ -6788,6 +6803,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::Scheduler { .. }
                 | TransactionIrStep::Timer { .. }
                 | TransactionIrStep::CoordinatorReport { .. }
+                | TransactionIrStep::CoordinatorBoard { .. }
                 | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::Optimizer { .. }
                 | TransactionIrStep::PaperPodcast { .. }
@@ -6997,6 +7013,11 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::Timer { request, slot } => {
                 slots[*slot] = Some(crate::timer::execute(database, &mut transaction, request)?);
+            }
+            TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::coordinator_board::commit(
+                    database, &mut transaction, write, *updated_at_ms,
+                )?));
             }
             TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::coordinator_report_publication::publish(
@@ -7320,6 +7341,7 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
+                        (tofu_contracts::coordinator_board::CAPABILITY): 1,
                         (tofu_contracts::router_report_notice::CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,

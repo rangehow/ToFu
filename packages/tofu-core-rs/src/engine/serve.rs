@@ -1455,6 +1455,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    coordinator_board_available: bool,
     coordinator_report_files_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
@@ -2860,6 +2861,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
             .map(|scope| super::tools::coordinator_report::Binding {
                 accepts_files: false,
+                accepts_board_updates: ctx.coordinator_board_available,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -2874,6 +2876,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert(super::tools::coordinator_report::NAME.to_owned());
+        builtins.insert(super::tools::coordinator_board::NAME.to_owned());
         builtins.insert("produce_research".to_owned());
         builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::tools::swarm_archive::NAME.to_owned());
@@ -2899,7 +2902,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
 
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| spec["function"]["name"] != super::tools::coordinator_report::NAME);
+        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
+            Some(super::tools::coordinator_report::NAME | super::tools::coordinator_board::NAME)));
     }
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
@@ -2993,6 +2997,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         binding.accepts_files = ctx.coordinator_report_files_available && response_publication.is_some();
         if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
             specs.push(super::tools::coordinator_report::specification(binding.accepts_files).clone());
+            if binding.accepts_board_updates {
+                specs.push(super::tools::coordinator_board::specification().clone());
+            }
         }
     }
     if response_publication.is_some() {
@@ -4229,6 +4236,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         native_swarm,
         automation_execution,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
+        coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
         coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
@@ -4269,6 +4277,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         Arc::clone(&registry),
     );
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
+    let claim_incarnation = random_hex(16);
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
 
@@ -4314,7 +4323,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let cmd_id = format!("claim:{worker_id}:{claim_seq}");
+                let cmd_id = format!("claim:{claim_incarnation}:{claim_seq}");
                 claim_seq += 1;
                 match claim_next_worker_job(
                     &authority.client,

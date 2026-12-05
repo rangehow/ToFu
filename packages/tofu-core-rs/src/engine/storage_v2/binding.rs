@@ -2,11 +2,12 @@
 //! turn_lifecycle.py and tasks_pkg/persistence_store.py; application projection
 //! and scheduled-turn admission remain explicit borrowed host authorities.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::turn_steer::{committed_record, Delivery as SteerDelivery};
 use tofu_storage_client::{StorageBackend, StorageError, StorageV2Client};
 
 use super::super::events::admit;
@@ -81,6 +82,7 @@ pub struct StorageV2DurableStore {
     worker_claim: Option<Value>,
     flow_root_attempt_id: Option<String>,
     model_continuation: Mutex<Option<Value>>,
+    steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
     // A failed command may have committed: keep its exact prepared payload
     // until acknowledgement, rather than re-projecting changed live state.
     pending: Mutex<HashMap<String, Value>>,
@@ -619,6 +621,7 @@ pub fn claim_next_worker_job(
         "task_kinds": task_kinds,
         "now_ms": now_ms,
         "lease_ms": lease_ms,
+        "retain_claim": true,
     });
     client
         .command(
@@ -766,6 +769,7 @@ impl StorageV2DurableStore {
             worker_claim: None,
             flow_root_attempt_id: None,
             model_continuation: Mutex::new(None),
+            steer_deliveries: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
         })
     }
@@ -938,6 +942,17 @@ impl StorageV2DurableStore {
         if let Some(root) = &self.flow_root_attempt_id {
             payload["flow_root_attempt_id"] = json!(root);
         }
+        if event["type"] == "round_end" {
+            if let Some(round) = event["roundNum"].as_u64().and_then(|round| u32::try_from(round).ok()) {
+                let deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(blocks) = deliveries.get(&round) {
+                    let delivery = json!(SteerDelivery { round, blocks: blocks.clone() });
+                    if SteerDelivery::from_event(Some(&delivery), event).is_ok() {
+                        payload["steer_delivery"] = delivery;
+                    }
+                }
+            }
+        }
         if terminal.is_some() && prepared.status == "completed" {
             if let Some(candidate) = self.model_continuation.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 payload["model_continuation"] = candidate.clone();
@@ -1008,19 +1023,32 @@ impl StorageV2DurableStore {
             pending.insert(id.clone(), payload);
         }
         let result = self.command(operation, &pending[&id], &id)?;
-        let exact_ack = |result: &Value| {
+        let exact_ack = |result: &Value, entry: &Value| {
             result.get("applied") == Some(&Value::Bool(true))
                 && result.get("task_event_count").and_then(Value::as_u64) == Some(1)
+                && entry.get("steer_delivery")
+                    .is_none_or(|delivery| result.get("steer_delivery") == Some(delivery))
         };
+        let entries = pending[&id]["entries"].as_array()
+            .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
         let applied = if events.len() == 1 {
-            exact_ack(&result)
+            exact_ack(&result, &entries[0])
         } else {
             result.as_array().is_some_and(|results| {
-                results.len() == events.len() && results.iter().all(exact_ack)
+                results.len() == entries.len()
+                    && results.iter().zip(entries).all(|(result, entry)| exact_ack(result, entry))
             })
         };
         if !applied {
             return Err(acknowledgement("Storage did not apply every engine event"));
+        }
+        {
+            let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+            for entry in entries {
+                if let Some(round) = entry["steer_delivery"]["round"].as_u64().and_then(|round| u32::try_from(round).ok()) {
+                    deliveries.remove(&round);
+                }
+            }
         }
         let payload = pending.remove(&id).expect("acknowledged prepared event payload");
         if !include_sequences {
@@ -1208,7 +1236,35 @@ impl DurableStore for StorageV2DurableStore {
     }
 
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
-        self.requeue.confirm(&self.identity, steers)
+        self.requeue.confirm(&self.identity, steers)?;
+        if self.worker_claim.is_none()
+            || self.flow_root_attempt_id.is_some()
+            || self.identity.task_id != format!("conversation-attempt:{}", self.identity.attempt_id)
+        {
+            return Ok(());
+        }
+        let turn = self.read_turn()?;
+        if turn["currentAttemptId"] != self.identity.attempt_id || turn["status"] != "running"
+            || turn["laneId"] != "main"
+        {
+            return Ok(());
+        }
+        let committed = turn["projection"]["_userSteerInjects"].as_array()
+            .map(Vec::as_slice).unwrap_or_default();
+        let mut deliveries = self.steer_deliveries.lock().unwrap_or_else(|p| p.into_inner());
+        for steer in steers {
+            let round = steer["round"].as_u64().and_then(|round| u32::try_from(round).ok())
+                .filter(|round| *round > 0)
+                .ok_or_else(|| refused("Confirmed steer has no provider round"))?;
+            let block = committed_record(steer)
+                .ok_or_else(|| refused("Confirmed steer has no block identity"))?;
+            if committed.iter().any(|record| record["deliveryState"] == "pending"
+                && committed_record(record) == Some(block))
+            {
+                deliveries.entry(round).or_default().insert(block.into());
+            }
+        }
+        Ok(())
     }
 
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {

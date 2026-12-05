@@ -1,10 +1,12 @@
 //! Validated historical bars indexed by symbol and exchange trading day.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included};
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +53,7 @@ pub(crate) struct Quote {
 pub struct MarketHistory {
     by_symbol: BTreeMap<String, BTreeMap<NaiveDate, Quote>>,
     dates: BTreeSet<NaiveDate>,
+    digest: OnceLock<[u8; 32]>,
 }
 
 impl MarketHistory {
@@ -58,6 +61,7 @@ impl MarketHistory {
         let mut history = Self {
             by_symbol: BTreeMap::new(),
             dates: BTreeSet::new(),
+            digest: OnceLock::new(),
         };
         for Bar {
             symbol,
@@ -87,6 +91,34 @@ impl MarketHistory {
 
     pub(crate) fn first_date(&self, start: NaiveDate, end: NaiveDate) -> Option<NaiveDate> {
         self.dates.range(start..=end).next().copied()
+    }
+
+    pub(crate) fn days_through(&self, start: NaiveDate, through: NaiveDate) -> Option<usize> {
+        if through < start || !self.dates.contains(&through) {
+            return None;
+        }
+        Some(self.dates.range(start..=through).count())
+    }
+
+    pub(crate) fn digest(&self) -> &[u8; 32] {
+        self.digest.get_or_init(|| {
+            let mut digest = Sha256::new();
+            digest.update(b"tofu.trading.market-history/v1\0");
+            for (symbol, bars) in &self.by_symbol {
+                digest.update((symbol.len() as u64).to_be_bytes());
+                digest.update(symbol.as_bytes());
+                digest.update((bars.len() as u64).to_be_bytes());
+                for (date, mark) in bars {
+                    digest.update(date.num_days_from_ce().to_be_bytes());
+                    for price in [mark.open, mark.close] {
+                        // All admitted prices are finite, so the all-ones
+                        // NaN representation can stand for a missing quote.
+                        digest.update(price.map_or(u64::MAX, f64::to_bits).to_be_bytes());
+                    }
+                }
+            }
+            digest.finalize().into()
+        })
     }
 
     pub(crate) fn next_date(&self, after: NaiveDate, end: NaiveDate) -> Option<NaiveDate> {

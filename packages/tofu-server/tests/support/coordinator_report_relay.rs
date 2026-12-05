@@ -73,12 +73,29 @@ fn tofudb_long_report_reaches_the_router_without_clipping() {
     verify(false, Probe::PublishedLongReport);
 }
 
+#[test]
+#[ignore = "requires TOFU_LEGACY_ROUTER_RESIDENT_BIN to name the previous resident fixture"]
+fn sqlite_legacy_resident_leaves_a_long_report_pending() {
+    if std::env::var_os("TOFU_LEGACY_ROUTER_RESIDENT_BIN").is_some() {
+        verify(true, Probe::LegacyResident);
+    }
+}
+
+#[test]
+#[ignore = "requires TOFU_LEGACY_ROUTER_RESIDENT_BIN and TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_legacy_resident_leaves_a_long_report_pending() {
+    if std::env::var_os("TOFU_LEGACY_ROUTER_RESIDENT_BIN").is_some() {
+        verify(false, Probe::LegacyResident);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Passive,
     CommittedSteer,
     PublishedReport,
     PublishedLongReport,
+    LegacyResident,
 }
 
 fn verify(sqlite: bool, probe: Probe) {
@@ -306,8 +323,13 @@ fn verify(sqlite: bool, probe: Probe) {
     drop(server);
     let state = root.join("data/execution-service.json");
     let log = root.join("router-relay-resident.stderr");
+    let resident_binary = if probe == Probe::LegacyResident {
+        std::env::var_os("TOFU_LEGACY_ROUTER_RESIDENT_BIN").unwrap().into()
+    } else {
+        std::env::current_exe().unwrap()
+    };
     let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
+        child: Command::new(resident_binary)
             .args([
                 "--ignored",
                 "--exact",
@@ -331,12 +353,12 @@ fn verify(sqlite: bool, probe: Probe) {
         verify_live_consumption(&client, &seed, &turn, &provider, &mut resident, &log, |commit, resident| {
             if probe == Probe::CommittedSteer {
                 let peer = "[Peer notice fixture] This payload came from the owned project.";
-                return (peer.to_owned(), commit("fixture-committed-peer", peer));
+                return (peer.to_owned(), commit("fixture-committed-peer", peer), true);
             }
             let mut fresh = report.clone();
             fresh.request.idempotency_key = "published-during-router-round".into();
             fresh.request.message = match probe {
-                Probe::PublishedLongReport => format!(
+                Probe::PublishedLongReport | Probe::LegacyResident => format!(
                     "{} Exact suffix past the stored display preview.",
                     "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS),
                 ),
@@ -355,9 +377,16 @@ fn verify(sqlite: bool, probe: Probe) {
             assert_eq!(notice["projection"]["origin"]["sourceConversationId"], SOURCE);
             let text = notice["projection"]["content"].as_str().unwrap();
             assert!(text.contains(&fresh.request.message));
-            (text.to_owned(), json!({
-                "turnId": turn["attempt"]["turnId"], "blockId": format!("injection:user-steer:{task}"),
-            }))
+            let prefix = if matches!(probe, Probe::PublishedLongReport | Probe::LegacyResident) {
+                "injection:router-report:"
+            } else {
+                "injection:user-steer:"
+            };
+            (
+                text.to_owned(),
+                json!({"turnId": turn["attempt"]["turnId"], "blockId": format!("{prefix}{task}")}),
+                probe != Probe::LegacyResident,
+            )
         });
         return;
     }
@@ -494,7 +523,7 @@ fn verify_live_consumption(
     provider: &TcpListener,
     resident: &mut RunningServer,
     log: &Path,
-    prepare_peer: impl FnOnce(&dyn Fn(&str, &str) -> Value, &mut RunningServer) -> (String, Value),
+    prepare_peer: impl FnOnce(&dyn Fn(&str, &str) -> Value, &mut RunningServer) -> (String, Value, bool),
 ) {
     let attempt = turn["attempt"]["attemptId"].as_str().unwrap();
     let mut first = receive_round(provider, resident, log);
@@ -517,7 +546,7 @@ fn verify_live_consumption(
         assert_eq!(receipt["steered"], true, "{receipt}");
         receipt
     };
-    let (peer, receipt) = prepare_peer(&commit, resident);
+    let (peer, receipt, expect_delivery) = prepare_peer(&commit, resident);
     send(
         &mut first,
         json!({"tool_calls":[{"index":0,"id":"fixture-tool","type":"function",
@@ -539,9 +568,17 @@ fn verify_live_consumption(
             .iter()
             .filter(|message| message["role"] == "user" && message["content"] == peer)
             .count(),
-        1,
+        usize::from(expect_delivery),
         "{history:?}"
     );
+    if !expect_delivery {
+        assert!(history.iter().all(|message| {
+            message["content"].as_str().is_none_or(|text| {
+                !text.contains("[Project report relay: nonhuman notice")
+                    && !text.contains(tofu_core_rs::engine::steer::PARTIAL_NOTE)
+            })
+        }), "An older resident carried a truncated report: {history:?}");
+    }
     let read_steer = |receipt: &Value| {
         let turn = client
             .query(
@@ -574,7 +611,7 @@ fn verify_live_consumption(
         assert_eq!(delivered["_routerReportNotice"]["sourceConversationId"], SOURCE);
         assert_eq!(delivered["_routerReportNotice"]["textSha256"], digest(&peer));
     }
-    if receipt["blockId"].as_str().is_some_and(|id| id.starts_with("injection:user-steer:router-relay:")) {
+    if delivered["commandId"].as_str().is_some_and(|id| id.starts_with("router-relay:")) {
         eprintln!("Live Router report steer stored {} JSON bytes",
             serde_json::to_vec(&delivered).unwrap().len());
     }
@@ -590,8 +627,10 @@ fn verify_live_consumption(
     drop(second);
     wait_for_resident_attempt(client, attempt, resident, log);
     let mut expected = delivered;
-    expected["deliveryState"] = json!("delivered");
-    expected["round"] = json!(2);
+    if expect_delivery {
+        expected["deliveryState"] = json!("delivered");
+        expected["round"] = json!(2);
+    }
     assert_eq!(read_steer(&receipt), expected);
     assert_eq!(read_steer(&late)["deliveryState"], "pending");
     let task = turn["attempt"]["taskId"].as_str().unwrap();

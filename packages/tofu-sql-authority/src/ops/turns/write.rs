@@ -1003,7 +1003,12 @@ pub(super) fn turn_steer_commit_with_report(
         Some(Value::Array(items)) => items.clone(),
         _ => vec![],
     };
-    let block_id = format!("injection:user-steer:{command_id}");
+    let block_prefix = if report.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{command_id}");
     let exists = records.iter().any(
         |item| matches!(item, Value::Object(record) if record.get("blockId") == Some(&Value::String(block_id.clone()))),
     );

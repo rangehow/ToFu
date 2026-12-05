@@ -468,10 +468,12 @@ lease, the same transaction commits a nonhuman steer. The running Attempt
 can include it in its next provider request. For a long report, the steer
 stores the preview and a digest of the exact notice. The resident loads the
 full body from the same conversation only when its source, identity, preview
-and digest match. Missing or changed evidence leaves the steer pending. The
+and digest match. The dedicated report block keeps older residents from
+consuming a preview. Missing or changed evidence leaves the steer pending. The
 accepted provider round is the authority for consumption. The steer adds one
-bounded entry to the existing Turn projection under the same retention policy
-(942 JSON bytes for the short report in each backend fixture). Idle model wake,
+bounded entry to the existing Turn projection under the same retention policy.
+Both backend fixtures used about 1 KiB for the short report and 3.1 KB for the
+long report with a multibyte preview. Idle model wake,
 attachments and question relays remain separate capabilities.
 
 **Historical delivery.** `CoordinatorReports._deliver` called `relay_project_report`

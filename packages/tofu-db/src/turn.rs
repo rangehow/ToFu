@@ -6798,7 +6798,12 @@ pub(crate) fn steer_commit(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let block_id = format!("injection:user-steer:{}", request.command_id);
+    let block_prefix = if request.router_report_notice.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{}", request.command_id);
     if !records
         .iter()
         .any(|record| record.get("blockId").and_then(Value::as_str) == Some(block_id.as_str()))
@@ -6810,6 +6815,7 @@ pub(crate) fn steer_commit(
             request.author.as_ref(),
         );
         if let Some(witness) = &request.router_report_notice {
+            record["blockId"] = json!(&block_id);
             record[tofu_contracts::router_report_notice::STEER_WITNESS_FIELD] = serde_json::to_value(witness)?;
         }
         records.push(record);

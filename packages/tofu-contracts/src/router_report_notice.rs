@@ -35,14 +35,15 @@ pub struct Delivery {
 impl Delivery {
     pub fn valid(&self) -> bool {
         self.user_id > 0
-            && self
-                .task_id
-                .strip_prefix(RELAY_PREFIX)
-                .is_some_and(is_digest)
+            && is_relay_task_id(&self.task_id)
             && !self.worker_claim.worker_id.trim().is_empty()
             && self.worker_claim.worker_id.chars().count() <= 256
             && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
     }
+}
+
+pub fn is_relay_task_id(task: &str) -> bool {
+    task.strip_prefix(RELAY_PREFIX).is_some_and(is_digest)
 }
 
 fn is_digest(value: &str) -> bool {
@@ -154,7 +155,7 @@ impl SteerWitness {
         preview: &str,
         digest: impl FnOnce(&str) -> String,
     ) -> Option<&'a str> {
-        if !command.strip_prefix(RELAY_PREFIX).is_some_and(is_digest)
+        if !is_relay_task_id(command)
             || !is_digest(&self.text_sha256)
             || self.source_conversation_id.is_empty()
             || self.source_conversation_id == conversation

@@ -11,7 +11,7 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 #[test]
 #[cfg(target_os = "linux")]
-fn sqlite_swarm_status_reads_the_exact_resident_session() {
+fn sqlite_swarm_status_preserves_exact_resident_and_terminal_reads() {
     verify_swarm_status(true);
 }
 
@@ -131,65 +131,115 @@ fn verify_swarm_status(sqlite: bool) {
         assert!(malformed.starts_with("HTTP/1.1 400 "), "{malformed}");
     }
 
-    if native.is_some() {
-        let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
-        let client = StorageV2Client::new(config).unwrap();
-        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-        let record = json!({
-            "namespace":"swarm.run_results.v1",
-            "key":format!("1:{:x}:{:x}",Sha256::digest(b"run-old"),Sha256::digest(b"shared-agent")),
-            "user_id":1,"expected_version":0,
-            "value":{
-                "format":"tofu.swarm-run-result/v1","ownerId":1,"conversationId":"parent-worker",
-                "swarmRunId":"run-old","agentId":"shared-agent","role":"researcher",
-                "status":"completed","result":{"status":"completed","summary":"old run evidence"},
-            }
-        });
-        client
-            .command(
-                "record.put",
-                record.as_object(),
-                Some("swarm-status-old-evidence"),
-                None,
-            )
-            .unwrap();
-        for prefix in ["/api/v4/swarm/status", "/api/v4/agents/swarm/status"] {
-            let old = json_response(
-                &get(
-                    server.address,
-                    &format!("{prefix}/parent-worker?run=run-old&agent=shared-agent&agent=absent"),
-                ),
-                200,
-            );
-            assert_eq!(old["data"]["source"], "run_record");
-            assert_eq!(old["data"]["swarm_run_id"], "run-old");
-            assert_eq!(old["data"]["terminated"], true);
-            assert_eq!(old["data"]["agents"].as_array().unwrap().len(), 1);
-            assert_eq!(old["data"]["agents"][0]["status"], "completed");
-            let unrelated = json_response(
-                &get(
-                    server.address,
-                    &format!("{prefix}/different-conversation?run=run-old&agent=shared-agent"),
-                ),
-                200,
-            );
-            assert_eq!(unrelated["data"]["known"], false);
+    let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
+    let client = StorageV2Client::new(config).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let seed = |op, value: Value, command| {
+        if let Some(sql) = &sql {
+            sql.seed(op, value, command)
+        } else {
+            client
+                .command(op, value.as_object(), Some(command), None)
+                .unwrap()
         }
-        let terminal = json!({"swarm_key":"cold-swarm","conv_id":"cold-swarm","task_id":"ended-run",
-            "status":"terminated","now_ms":1,"specs":[],"config":{"user_id":1}});
-        client
-            .command(
-                "swarm.session.save",
-                terminal.as_object(),
-                Some("swarm-status-terminated"),
-                None,
-            )
-            .unwrap();
-        let ended = json_response(&get(server.address, "/api/v4/swarm/status/cold-swarm"), 200);
-        assert_eq!(ended["data"]["source"], "persisted");
-        assert_eq!(ended["data"]["swarm_run_id"], "ended-run");
-        assert_eq!(ended["data"]["terminated"], true);
+    };
+    let record = json!({
+        "namespace":"swarm.run_results.v1",
+        "key":format!("1:{:x}:{:x}",Sha256::digest(b"run-old"),Sha256::digest(b"shared-agent")),
+        "user_id":1,"expected_version":0,
+        "value":{
+            "format":"tofu.swarm-run-result/v1","ownerId":1,"conversationId":"parent-worker",
+            "swarmRunId":"run-old","agentId":"shared-agent","role":"researcher",
+            "status":"completed","result":{"status":"completed","summary":"old run evidence"},
+        }
+    });
+    seed("record.put", record, "swarm-status-old-evidence");
+    for prefix in ["/api/v4/swarm/status", "/api/v4/agents/swarm/status"] {
+        let old = json_response(
+            &get(
+                server.address,
+                &format!("{prefix}/parent-worker?run=run-old&agent=shared-agent&agent=absent"),
+            ),
+            200,
+        );
+        assert_eq!(old["data"]["source"], "run_record");
+        assert_eq!(old["data"]["swarm_run_id"], "run-old");
+        assert_eq!(old["data"]["terminated"], true);
+        assert_eq!(old["data"]["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(old["data"]["agents"][0]["status"], "completed");
+        let unrelated = json_response(
+            &get(
+                server.address,
+                &format!("{prefix}/different-conversation?run=run-old&agent=shared-agent"),
+            ),
+            200,
+        );
+        assert_eq!(unrelated["data"]["known"], false);
     }
+    let terminal = |key, user_id: Value| {
+        json!({
+            "swarm_key":key,"conv_id":key,"task_id":"ended-run",
+            "status":"terminated","now_ms":1,"specs":[],"config":{"user_id":user_id}
+        })
+    };
+    seed(
+        "swarm.session.save",
+        terminal("cold-swarm", json!(1)),
+        "swarm-status-terminated",
+    );
+    seed(
+        "swarm.agent.save",
+        json!({
+            "swarm_key":"cold-swarm","agent_id":"terminal-member","role":"coder","status":"completed",
+            "objective":"Recovered saved assignment","messages":[],"result":{"status":"completed"},"now_ms":1,
+        }),
+        "swarm-status-terminated-agent",
+    );
+    if sql.is_some() {
+        seed(
+            "swarm.session.save",
+            terminal("foreign-cold-swarm", json!(2)),
+            "swarm-status-foreign-terminated",
+        );
+        for op in ["swarm.session.get", "swarm.agents.page"] {
+            let foreign_request =
+                json!({"swarm_key":"foreign-cold-swarm","user_id":2,"include_agents":false});
+            let error = client
+                .query(op, foreign_request.as_object(), None, None)
+                .unwrap_err();
+            assert_eq!(error.code, "database_forbidden");
+            let owned_request =
+                json!({"swarm_key":"foreign-cold-swarm","user_id":1,"include_agents":false});
+            let value = client
+                .query(op, owned_request.as_object(), None, None)
+                .unwrap();
+            assert!(value.is_null() || value["agents"].as_array().is_some_and(Vec::is_empty));
+        }
+        let cross_tenant = json!({"swarm_key":"cold-swarm","user_id":1,"tenant_id":"other","include_agents":false});
+        assert_eq!(
+            client
+                .query("swarm.session.get", cross_tenant.as_object(), None, None)
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+        let foreign_record = json!({
+            "namespace":"swarm.run_results.v1","user_id":1,
+            "key":format!("2:{:x}:{:x}",Sha256::digest(b"run-old"),Sha256::digest(b"shared-agent"))
+        });
+        assert_eq!(
+            client
+                .query("record.get", foreign_record.as_object(), None, None)
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+    }
+    let ended = json_response(&get(server.address, "/api/v4/swarm/status/cold-swarm"), 200);
+    assert_eq!(ended["data"]["source"], "persisted");
+    assert_eq!(ended["data"]["swarm_run_id"], "ended-run");
+    assert_eq!(ended["data"]["terminated"], true);
+    assert_eq!(ended["data"]["agents"][0]["id"], "terminal-member");
 
     drop(control);
     let failed = json_response(

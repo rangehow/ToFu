@@ -245,12 +245,13 @@ fn is_hex_64(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-async fn load_session(routes: &NativeRoutes, swarm_key: &str) -> Option<Map<String, Value>> {
+async fn load_session(routes: &NativeRoutes, swarm_key: &str, owner: i64) -> Option<Map<String, Value>> {
     if swarm_key.is_empty() {
         return None;
     }
     let mut get_payload = Map::new();
     get_payload.insert("swarm_key".to_owned(), Value::String(swarm_key.to_owned()));
+    get_payload.insert("user_id".to_owned(), Value::from(owner));
     get_payload.insert("include_agents".to_owned(), Value::Bool(false));
 
     let row_val = routes
@@ -259,16 +260,18 @@ async fn load_session(routes: &NativeRoutes, swarm_key: &str) -> Option<Map<Stri
         .ok()?;
     let row = row_val.as_object()?.clone();
 
-    let exact_cut = row.contains_key("checkpoint_writer_epoch");
+    let stored_owner = row.get("config").and_then(Value::as_object)
+        .and_then(|config| parse_positive_i64(config.get("user_id")));
+    if stored_owner != Some(owner) {
+        return None;
+    }
+
+    let exact_cut = row.contains_key("checkpoint_writer_epoch")
+        || routes.route_store().bound_sqlite_owner().is_some();
     let mut cut = Map::new();
     cut.insert("swarm_key".to_owned(), Value::String(swarm_key.to_owned()));
+    cut.insert("user_id".to_owned(), Value::from(owner));
     if exact_cut {
-        let owner_id = parse_positive_i64(
-            row.get("config")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("user_id")),
-        )?;
-        cut.insert("user_id".to_owned(), Value::from(owner_id));
         if let Some(task_id) = row.get("task_id") {
             cut.insert("expected_task_id".to_owned(), task_id.clone());
         }
@@ -671,129 +674,87 @@ async fn handle_status(
         }
     }
 
-    let session = load_session(routes, task_id).await;
+    let session = load_session(routes, task_id, owner).await;
     let mut persisted_status_val: Option<Value> = None;
 
     if let Some(row) = session {
-        let owner_matches = row
-            .get("config")
-            .and_then(Value::as_object)
-            .and_then(|c| parse_positive_i64(c.get("user_id")))
-            == Some(owner);
-        if owner_matches {
-            let mut agents = Vec::new();
-            if let Some(raw_agents) = row.get("agents").and_then(Value::as_array) {
-                for a in raw_agents {
-                    let Some(a_obj) = a.as_object() else {
-                        continue;
-                    };
-                    let error = a_obj
-                        .get("result")
-                        .and_then(Value::as_object)
-                        .and_then(|r| r.get("error_message"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let mut st = a_obj
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("pending")
-                        .to_owned();
-                    if st == "completed" && !error.is_empty() {
-                        st = "failed".to_owned();
-                    }
-                    let objective: String = a_obj
-                        .get("objective")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    agents.push(json!({
-                        "id": a_obj.get("agent_id").cloned().unwrap_or(Value::Null),
-                        "role": a_obj.get("role").and_then(Value::as_str).unwrap_or(""),
-                        "objective": objective,
-                        "status": st,
-                        "error": error,
-                    }));
+        let mut agents = Vec::new();
+        if let Some(raw_agents) = row.get("agents").and_then(Value::as_array) {
+            for a in raw_agents {
+                let Some(a_obj) = a.as_object() else {
+                    continue;
+                };
+                let error = a_obj
+                    .get("result")
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("error_message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut st = a_obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("pending")
+                    .to_owned();
+                if st == "completed" && !error.is_empty() {
+                    st = "failed".to_owned();
                 }
+                let objective: String = a_obj
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect();
+                agents.push(json!({
+                    "id": a_obj.get("agent_id").cloned().unwrap_or(Value::Null),
+                    "role": a_obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                    "objective": objective,
+                    "status": st,
+                    "error": error,
+                }));
             }
-            let row_status = row.get("status").and_then(Value::as_str).unwrap_or("");
-            let row_run_id = row
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let created_at = row.get("created_at").cloned().unwrap_or_else(|| json!(0));
+        }
+        let row_status = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let row_run_id = row
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let created_at = row.get("created_at").cloned().unwrap_or_else(|| json!(0));
 
-            if row_status == "running" {
-                if restart_source_attempt_interrupted(routes, &row, owner).await {
-                    for agent in &mut agents {
-                        if let Some(obj) = agent.as_object_mut() {
-                            if matches!(
-                                obj.get("status").and_then(Value::as_str),
-                                Some("pending" | "running" | "retrying")
-                            ) {
-                                obj.insert(
-                                    "status".to_owned(),
-                                    Value::String("interrupted".to_owned()),
-                                );
-                            }
+        if row_status == "running" {
+            if restart_source_attempt_interrupted(routes, &row, owner).await {
+                for agent in &mut agents {
+                    if let Some(obj) = agent.as_object_mut() {
+                        if matches!(
+                            obj.get("status").and_then(Value::as_str),
+                            Some("pending" | "running" | "retrying")
+                        ) {
+                            obj.insert(
+                                "status".to_owned(),
+                                Value::String("interrupted".to_owned()),
+                            );
                         }
                     }
-                    let (running, pending, completed) = agent_status_counts(&agents);
-                    persisted_status_val = Some(json!({
-                        "active": false,
-                        "known": true,
-                        "terminated": false,
-                        "awaitingContinue": true,
-                        "recoveryReason": "server_restart",
-                        "source": "persisted",
-                        "task_id": task_id,
-                        "swarm_key": task_id,
-                        "swarm_run_id": row_run_id,
-                        "agents": agents,
-                        "agent_count": agents.len(),
-                        "created_at": created_at,
-                        "running": running,
-                        "pending": pending,
-                        "completed": completed,
-                    }));
-                } else {
-                    // Check if a live execution worker holds this swarm; if so,
-                    // proxy to Python for live in-memory progress.
-                    let conv_id = row.get("conv_id").and_then(Value::as_str).unwrap_or("");
-                    let mut live_ids = vec![task_id];
-                    if !row_run_id.is_empty() {
-                        live_ids.push(row_run_id.as_str());
-                    }
-                    if !conv_id.is_empty() {
-                        live_ids.push(conv_id);
-                    }
-                    if has_live_worker_job(routes, owner, &live_ids).await {
-                        return None;
-                    }
-                    persisted_status_val = Some(json!({
-                        "active": Value::Null,
-                        "known": false,
-                        "persisted_status": row.get("status").cloned().unwrap_or(Value::Null),
-                        "task_id": task_id,
-                        "swarm_run_id": row_run_id,
-                        "agents": agents,
-                        "agent_count": agents.len(),
-                    }));
                 }
-            } else if TERMINAL_SESSION_STATUSES.contains(&row_status) {
+                let (running, pending, completed) = agent_status_counts(&agents);
                 persisted_status_val = Some(json!({
                     "active": false,
                     "known": true,
-                    "terminated": true,
+                    "terminated": false,
+                    "awaitingContinue": true,
+                    "recoveryReason": "server_restart",
                     "source": "persisted",
                     "task_id": task_id,
+                    "swarm_key": task_id,
                     "swarm_run_id": row_run_id,
                     "agents": agents,
                     "agent_count": agents.len(),
                     "created_at": created_at,
+                    "running": running,
+                    "pending": pending,
+                    "completed": completed,
                 }));
             } else {
                 persisted_status_val = Some(json!({
@@ -806,6 +767,28 @@ async fn handle_status(
                     "agent_count": agents.len(),
                 }));
             }
+        } else if TERMINAL_SESSION_STATUSES.contains(&row_status) {
+            persisted_status_val = Some(json!({
+                "active": false,
+                "known": true,
+                "terminated": true,
+                "source": "persisted",
+                "task_id": task_id,
+                "swarm_run_id": row_run_id,
+                "agents": agents,
+                "agent_count": agents.len(),
+                "created_at": created_at,
+            }));
+        } else {
+            persisted_status_val = Some(json!({
+                "active": Value::Null,
+                "known": false,
+                "persisted_status": row.get("status").cloned().unwrap_or(Value::Null),
+                "task_id": task_id,
+                "swarm_run_id": row_run_id,
+                "agents": agents,
+                "agent_count": agents.len(),
+            }));
         }
     }
 

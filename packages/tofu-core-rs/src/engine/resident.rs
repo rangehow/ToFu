@@ -439,6 +439,7 @@ fn wait_for_handoff_stop(
             };
         let _ = reply.send(signalled);
         if signalled {
+            drop(requests);
             thread::sleep(Duration::from_millis(REAP_GRACE_MS));
             // SAFETY: the same direct Child remains unreaped and reserves the
             // process group identity, even if the leader exited on TERM.

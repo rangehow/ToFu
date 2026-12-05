@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PENDING_GUIDANCE_KEY: &str = "pendingHumanGuidance";
+pub const SQLITE_MANAGED_LATE_CAPABILITY: &str = "ownerScopedManagedLateGuidance";
+pub const SQLITE_MANAGED_LATE_SCOPE: &str = "_nativeManagedLateGuidance";
 pub const SOURCE_EVENT_TYPES: &[&str] = &[
     "round_start",
     "round_usage",

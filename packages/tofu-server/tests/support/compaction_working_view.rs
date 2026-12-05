@@ -7,6 +7,7 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
+const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 16_000;
 
 enum ModelQuote {
     AutomaticRestart,
@@ -204,7 +205,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let registered_capacity = if tool_schema_floor {
         8000
     } else if ordinary_automatic || matches!(model_quote, ModelQuote::AutomaticRestart) {
-        16000
+        AUTOMATIC_FIXTURE_CONTEXT_WINDOW
     } else {
         24000
     };

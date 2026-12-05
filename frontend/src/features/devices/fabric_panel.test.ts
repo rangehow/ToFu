@@ -137,6 +137,42 @@ function sampleFabric(): FabricSnapshot {
   };
 }
 
+it('opens exact discovery reviews and keeps real endpoint ambiguity in chat', () => {
+  const center = sampleFabric().resource_center!;
+  center.discovered = {
+    workspaces: [{ name: 'Logs', node_id: 'gpu-01', directory_id: 'logs' }],
+    services: [
+      { id: 'queue', address: 'tofu://service/queue', reviewable: true,
+        providers: [{ node_id: 'gpu-01', protocol: 'tcp' }] },
+      { id: 'catalog', address: 'tofu://service/catalog', providers: [
+        { node_id: 'gpu-01', protocol: 'https', reviewable: true },
+        { node_id: 'archive', protocol: 'http', reviewable: true },
+      ] },
+      { id: 'multiple', address: 'tofu://service/multiple',
+        providers: [{ node_id: 'gpu-01', protocol: 'https' }] },
+    ],
+  };
+  const ask = vi.fn();
+  const prepare = vi.fn();
+  const element = renderResourceCatalog(center, { query: '', expanded: new Set() }, ask, prepare);
+  const action = (key: string) => element.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!;
+  const workspaceKey = 'review-resource:offered-workspace/gpu-01/logs';
+  const serviceKey = 'review-resource:network/service/queue';
+  const providerKey = 'review-resource:network/service/catalog:gpu-01:https';
+  action(workspaceKey).click();
+  action(serviceKey).click();
+  action(providerKey).click();
+  expect(prepare.mock.calls).toEqual([
+    [{ operation: 'register_workspace', paired_workspace: { node: 'gpu-01', directory_id: 'logs' } }, workspaceKey],
+    [{ operation: 'share_named_service', service_id: 'tofu://service/queue' }, serviceKey],
+    [{ operation: 'share_named_service', service_id: 'tofu://service/catalog',
+      offer: { node_id: 'gpu-01', protocol: 'https' } }, providerKey],
+  ]);
+  expect(action('ask-resource:network/service/catalog')).toBeNull();
+  action('ask-resource:network/service/multiple').click();
+  expect(ask).toHaveBeenCalledWith(expect.objectContaining({ address: 'tofu://service/multiple' }));
+});
+
 afterEach(() => { document.body.replaceChildren(); });
 
 describe('Resource Center 2.0 panel', () => {

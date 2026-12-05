@@ -206,21 +206,21 @@ fn verify(sqlite: bool, publish: bool) {
         assert!(
             messages.iter().any(|message| message["role"] == "user"
                 && message["content"] == "Check the next project step."),
-            "{fresh}"
+            "{messages:?}"
         );
         assert!(
             messages.iter().any(|message| message["role"] == "assistant"
                 && message["content"]
                     .as_str()
                     .is_some_and(|text| text.contains("Project checkpoint recorded."))),
-            "{fresh}"
+            "{messages:?}"
         );
         assert!(
             !messages.iter().any(|message| message["role"] == "assistant"
                 && message["content"]
                     .as_str()
                     .is_some_and(|text| text.contains(MESSAGE))),
-            "{fresh}"
+            "{messages:?}"
         );
         send(
             &mut wire,

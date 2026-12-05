@@ -89,9 +89,31 @@ fn archive_location(
     ))
 }
 
-fn archive_path(data_root: &Path, directory: &str) -> Result<PathBuf, CallError> {
+fn archive_path(data_root: &Path, directory: &str, owner: u64) -> Result<PathBuf, CallError> {
     let invalid = || CallError::Invalid("Invalid owned skill archive staging directory".into());
-    let serial = directory
+    let mut parts = directory.split('/');
+    let (Some(engine), Some(lease), Some(transfer), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let kernel_identity = engine
+        .strip_prefix("engine-")
+        .and_then(|part| part.split_once('-'));
+    let positive = |part: &str| part.parse::<u64>().is_ok_and(|value| value > 0);
+    if !kernel_identity.is_some_and(|(pid, start)| positive(pid) && positive(start)) {
+        return Err(invalid());
+    }
+    let (hash, suffix) = lease
+        .split_once('-')
+        .map_or((lease, None), |(hash, suffix)| (hash, Some(suffix)));
+    if hash.len() != 12
+        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || suffix.is_some_and(|suffix| !positive(suffix))
+    {
+        return Err(invalid());
+    }
+    let serial = transfer
         .strip_prefix("skill-source-")
         .filter(|value| value.len() == 6)
         .ok_or_else(invalid)?;
@@ -100,12 +122,33 @@ fn archive_path(data_root: &Path, directory: &str) -> Result<PathBuf, CallError>
     }
     let uid = fs::metadata("/proc/self").map_err(|_| invalid())?.uid();
     let root = data_root.join("automation-skill-transfers");
-    let stage = root.join(directory);
-    for directory in [&root, &stage] {
-        let metadata = fs::symlink_metadata(directory).map_err(|_| invalid())?;
+    let engine = root.join(engine);
+    let lease = engine.join(lease);
+    let stage = lease.join(transfer);
+    for path in [&root, &engine, &lease, &stage] {
+        let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
         if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
             return Err(invalid());
         }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lease.join(".tofu-scratch.json"))
+        .map_err(|_| invalid())?;
+    if !file.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+    }) {
+        return Err(invalid());
+    }
+    let marker: Value = serde_json::from_reader(file).map_err(|_| invalid())?;
+    if marker["kind"] != "task"
+        || marker["owner_user_id"] != owner
+        || !marker["task_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("automation-run:"))
+    {
+        return Err(invalid());
     }
     Ok(stage.join("archive.zip"))
 }
@@ -113,6 +156,7 @@ fn archive_path(data_root: &Path, directory: &str) -> Result<PathBuf, CallError>
 pub(crate) async fn download(
     network: &NetworkClient,
     data_root: &Path,
+    owner: u64,
     request: &Value,
     cancel: &CancellationToken,
 ) -> Result<Value, CallError> {
@@ -122,7 +166,7 @@ pub(crate) async fn download(
             .ok_or_else(|| CallError::Invalid("Invalid managed skill archive request".into()))
     };
     let (url, sso) = archive_location(string("environment")?, string("source_id")?)?;
-    let destination = archive_path(data_root, string("stage")?)?;
+    let destination = archive_path(data_root, string("stage")?, owner)?;
     let token = string("credential")?;
     let maximum_token_bytes = policy()["metadata"]["maximumCredentialCharacters"]
         .as_u64()
@@ -282,16 +326,30 @@ mod tests {
         let serial = getrandom::u64().unwrap();
         let root = std::env::temp_dir().join(format!("tofu-skill-archive-{serial:016x}"));
         let transfers = root.join("automation-skill-transfers");
-        let stage = transfers.join("skill-source-a3AbCd");
+        let lease = transfers.join("engine-7-9/012345abcdef");
+        let stage = lease.join("skill-source-a3AbCd");
         fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
             .create(&stage)
             .unwrap();
-        symlink(&stage, transfers.join("skill-source-ZZ1234")).unwrap();
-        assert!(archive_path(&root, "skill-source-ZZ1234").is_err());
-        assert!(archive_path(&root, "../skill-source-a3AbCd").is_err());
-        let archive = archive_path(&root, "skill-source-a3AbCd").unwrap();
+        let mut marker = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(lease.join(".tofu-scratch.json"))
+            .unwrap();
+        serde_json::to_writer(
+            &mut marker,
+            &json!({"kind":"task","task_id":"automation-run:fixture","owner_user_id":7}),
+        )
+        .unwrap();
+        symlink(&stage, lease.join("skill-source-ZZ1234")).unwrap();
+        assert!(archive_path(&root, "engine-7-9/012345abcdef/skill-source-ZZ1234", 7).is_err());
+        assert!(archive_path(&root, "engine-7-9/../skill-source-a3AbCd", 7).is_err());
+        let relative = "engine-7-9/012345abcdef/skill-source-a3AbCd";
+        assert!(archive_path(&root, relative, 8).is_err());
+        let archive = archive_path(&root, relative, 7).unwrap();
         let exact = b"complete fixture archive";
         let live = CancellationToken::new();
         let deadline = Instant::now() + Duration::from_secs(60);

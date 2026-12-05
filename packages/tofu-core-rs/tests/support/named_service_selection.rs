@@ -46,18 +46,19 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
     let port = ProductionToolPort::new(root.clone(), OWNER_ID, "share-task", None, None)
         .with_storage(client.clone(), "share-conversation")
         .with_resource_tools();
-    let run = |call: &str, paired_nodes: bool| {
+    let run = |call: &str, paired_nodes: bool, protocol: &str| {
         port.run(
             &ToolCall {
                 id: call.into(),
                 name: "resource_change".into(),
-                arguments: json!({"operation":"share_named_service","service_id":"reports","paired_nodes":paired_nodes}).to_string(),
+                arguments: json!({"operation":"share_named_service","service_id":"reports","paired_nodes":paired_nodes,
+                    "offer":{"node_id":"archive","protocol":protocol}}).to_string(),
             },
             &CancelToken::new(),
         )
     };
     assert!(matches!(
-        run("first", false),
+        run("first", false, "http"),
         ToolRun::Finished { is_error: true, .. }
     ));
 
@@ -89,11 +90,12 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
     assert_eq!(
         found["discovered"]["services"],
         json!([{
-            "id":"reports", "address":"tofu://service/reports", "providers":[{"node_id":"archive","protocol":"http"}]
+            "id":"reports", "address":"tofu://service/reports", "reviewable":true,
+            "providers":[{"node_id":"archive","protocol":"http"}]
         }])
     );
     assert!(!found.to_string().contains("archive.test"));
-    let original = result(run("first", false));
+    let original = result(run("first", false, "http"));
     let preview = &original["preview"];
     assert_eq!(preview["address"], "tofu://service/reports");
     assert_eq!(preview["intent"]["operation"], "share_http_service");
@@ -106,12 +108,13 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
         "tcp",
         2,
     );
-    assert_eq!(result(run("first", false)), original);
+    assert_eq!(result(run("first", false, "http")), original);
     assert!(matches!(
-        run("first", true),
+        run("first", true, "http"),
         ToolRun::Finished { is_error: true, .. }
     ));
-    let fresh = result(run("second", true));
+    assert!(matches!(run("first", false, "tcp"), ToolRun::Finished { is_error: true, .. }));
+    let fresh = result(run("second", true, "tcp"));
     assert_eq!(fresh["preview"]["intent"]["operation"], "share_tcp_service");
     assert_eq!(
         fresh["preview"]["intent"]["endpoint"],
@@ -136,8 +139,8 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
         .query("record.get", query.as_object(), None, None)
         .unwrap();
     assert_eq!(
-        record["value"]["named_service_request"].to_string().len(),
-        24
+        record["value"]["named_service_request"],
+        json!({"service_id":"reports","offer":{"node_id":"archive","protocol":"http"}})
     );
 
     let service = changes::parse_tcp_service(

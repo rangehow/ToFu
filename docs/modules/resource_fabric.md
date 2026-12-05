@@ -838,16 +838,39 @@ another exact binding URI passes that binding to chat.
 The same catalog includes recent paired-node directory and named service
 declarations in `resource_center.discovered`. These are displayed as
 discovered until the owner approves access. Other offers for an approved
-service appear under its existing address. The browser passes the directory
-ID and node ID or the named service address into the normal conversation
-for registration. The directory selector `directory_id` disambiguates
-identical labels without putting a filesystem path into the conversation.
-The review still shows the exact destination and current permissions.
+service appear under its existing address. The directory selector
+`directory_id` disambiguates identical labels without putting a filesystem
+path into the conversation. The review still shows the exact destination
+and current permissions.
 `resource_query` with `discoveries: true` uses the same compact projection
 and can filter by resource, node or protocol. It makes no probes or grants.
 The directory and service declarations contain no physical paths, endpoints
 or credentials. Showing all declared endpoints in the default query was
 rejected because selecting one for approval only needs its logical identity.
+
+**Problem.** A catalog selection sent the discovered identity through a
+conversation before it could open the owner review. Several endpoints
+behind one name also required copying a physical address to disambiguate.
+
+**Decision.** The catalog can open the existing owner review for an exact
+directory, with read-only access as the default. A named service shows one
+review action when its declarations agree on the canonical endpoint. If
+there are different endpoints, the owner can choose a node and protocol
+that identify one endpoint. Chat can pass that same selector as `offer`
+with the stable service address. When even that pair is ambiguous, the
+owner can select the exact endpoint in chat. The server resolves the
+selector again, shows the endpoint and requested Home access in the
+review, and confirms with the existing revision and grant checks. Grouping
+the same endpoint across nodes preserves the normal provider eligibility.
+
+**Alternatives considered.** Building a separate catalog editor would
+duplicate confirmation and revision handling. Opening a draft by guessing
+among competing declarations could review the wrong endpoint. The
+discovery projection only adds an optional `reviewable` marker for a
+selection that identifies one endpoint. It persists no new records. A
+prepared service draft with an explicit selector retains that selector in
+the existing draft record for replay. The HTTP review fixture adds 54
+compact JSON bytes to the saved request when it selects a node and protocol.
 
 `resource_query` uses the same registration projection and omits live route
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations

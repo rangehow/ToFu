@@ -872,6 +872,16 @@ fn change_schema() -> Value {
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
             "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move. share_named_service also accepts its tofu://service address."},
+            "offer":{
+                "type":"object",
+                "description":"In share_named_service, select a node and protocol from discoveries when one service name has several destinations. If that node and protocol still have several endpoints, include the exact selected endpoint.",
+                "properties":{
+                    "node_id":{"type":"string","description":"The paired node ID reported by discoveries."},
+                    "protocol":{"type":"string","enum":["http","https","tcp"]}
+                },
+                "required":["node_id","protocol"],
+                "additionalProperties":false
+            },
             "deployment_id":{"type":"string","description":"The model or its deployment ID. Use a deployment ID when a model has several."},
             "target_connection_id":{"type":"string","description":"The registered destination model connection in the same provider access."},
             "catalog_endpoint":{"type":"string","description":"Optional OpenAI-compatible model list URL on the target connection origin."},

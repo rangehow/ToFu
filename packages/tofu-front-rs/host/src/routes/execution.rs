@@ -385,6 +385,10 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    fn hint_scheduled_compaction(&self, _owner: i64, _tenant: &str, _conversation: &str, _request: &str) -> bool {
+        false
+    }
+
     fn start_headless_client_task(&self, _owner: i64, _request: &Value) -> Result<(), TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::NOT_IMPLEMENTED,

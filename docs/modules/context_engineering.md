@@ -161,6 +161,9 @@ observed changing before removal stays in place and appears in `failed_ids`.
 Creation and merge publish new Markdown without overwriting an occupied file.
 If another writer claims the selected name first, publication retries with an
 available numbered ID and returns the ID it actually published.
+Updates, toggles and deletes recheck the Markdown revision before changing the
+file. A concurrent change detected by that check returns HTTP 409, and any
+staged write is discarded.
 When workspace binding records `canonicalProjectPath` / `canonicalProjectPaths`, prefetch, search,
 CRUD and merge use those roots; file execution stays in the isolated checkout. Legacy configs
 without the canonical mapping retain their `projectPath` / `projectPaths` behavior. Existing

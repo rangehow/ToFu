@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
 use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
+use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use super::goal::goal_event_append;
 use super::text_role;
@@ -144,19 +145,13 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         let Some(final_text) = completed["final"].as_str() else {
             return protocol("completed control flow requires a final result");
         };
-        let Some(events) = completed["events"].as_array().filter(|events| {
-            events.iter().map(|event| event["type"].as_str()).eq([
-                Some("execution_journal_start"),
-                Some("execution_journal_ready"),
-                Some("flow_start"),
-                Some("flow_complete"),
-            ])
-        }) else {
+        let Some(events) = completed_control_events(definition, &completed["events"]) else {
             return protocol("completed control flow requires its ordered events");
         };
+        let finish = events.last().expect("validated control flow has a finish");
         if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY
-            || events[3]["lifecycle_status"] != "done"
-            || events[3]["ok"] != true
+            || finish["lifecycle_status"] != "done"
+            || finish["ok"] != true
         {
             return protocol("invalid completed control flow outcome");
         }

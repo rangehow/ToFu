@@ -156,6 +156,43 @@ impl Cursor {
     }
 }
 
+/// Validate the ordered terminal journal before either authority writes it.
+/// A branch pick must be the first authored edge of the effect-free path.
+pub fn completed_control_events<'a>(
+    definition: &Map<String, Value>,
+    events: &'a Value,
+) -> Option<&'a [Value]> {
+    let events = events.as_array()?.as_slice();
+    let [journal_start, journal_ready, start, middle @ .., finish] = events else {
+        return None;
+    };
+    if journal_start["type"] != "execution_journal_start"
+        || journal_ready["type"] != "execution_journal_ready"
+        || start["type"] != "flow_start"
+        || finish["type"] != "flow_complete"
+    {
+        return None;
+    }
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return middle.is_empty().then_some(events);
+    };
+    if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
+        return Some(events);
+    }
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let cursor = selected_roles(definition, true, false)?;
+    if !cursor.node_ids.is_empty()
+        || cursor.branch_picks.is_empty()
+        || !cursor.branch_events(0).eq(middle.iter().cloned())
+        || finish["agents_run"] != 0
+    {
+        return None;
+    }
+    Some(events)
+}
+
 /// Verify the role order from the saved edges at the storage boundary.
 /// The public planner also validates invocation policies and typed inputs.
 fn selected_roles(

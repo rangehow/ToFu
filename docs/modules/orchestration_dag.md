@@ -58,10 +58,17 @@ durable-start identity. The owner-scoped `orchestration.run.create` command
 commits the terminal header, execution journal and replay events together in
 both TofuDB and the SQL authority. The completed-control-flow payload nests its
 definition, so an older authority rejects it before creating a pending run.
-The ephemeral `POST /api/v4/orchestrations/run` runs the same linear subset
+The ephemeral `POST /api/v4/orchestrations/run` runs the same control subset
 and returns an ephemeral start identity. Its owner-scoped cursor replay and
 terminal outcome stay in the API process for the original one-hour replay
 window. The existing orchestration push channel carries completion events.
+Both starts also follow the first authored edge at a top-level control branch
+without a classifier, or its sole edge when only one is declared. A replay records
+each actual `branch_pick` between flow start and completion. An effect on
+the unselected path is left untouched. Effects, loops, parallel controls and
+multi-exit classifiers on the selected path still require dedicated execution.
+Durable completion verifies the first-edge path before committing its journal.
+Embedded subflows use the linear control path described above.
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an
 empty tool list. The ordinary headless execution owner uses the authenticated

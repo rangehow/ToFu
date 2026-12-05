@@ -54,9 +54,11 @@ pub(super) async fn read(
     if attempt["attemptId"] != attempt_id || attempt["taskId"] != task_id {
         return Err(invalid_projection());
     }
-    let completed = match (text(&attempt, "status")?, view) {
-        ("completed", View::Durable | View::CurrentOrDurable) => true,
-        ("pending" | "running", View::CurrentOrDurable) => false,
+    let attempt_status = text(&attempt, "status")?;
+    let terminal_status = match (attempt_status, view) {
+        ("completed", View::Durable | View::CurrentOrDurable) => Some("done"),
+        ("interrupted", View::Durable | View::CurrentOrDurable) => Some("interrupted"),
+        ("pending" | "running", View::CurrentOrDurable) => None,
         _ => return Ok(Read::Fallback),
     };
     let conversation = text(&attempt, "conversationId")?;
@@ -80,9 +82,10 @@ pub(super) async fn read(
     if turn["currentAttemptId"] != attempt_id {
         return Ok(Read::Fallback);
     }
-    let status = match (text(&turn, "status")?, completed) {
-        ("completed", true) => "done",
-        (status @ ("pending" | "running"), false) => status,
+    let turn_status = text(&turn, "status")?;
+    let status = match terminal_status {
+        Some(status) if turn_status == attempt_status => status,
+        None if matches!(turn_status, "pending" | "running") => turn_status,
         _ => return Ok(Read::Fallback),
     };
     let projection = &turn["projection"];

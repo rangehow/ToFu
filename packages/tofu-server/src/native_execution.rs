@@ -593,7 +593,7 @@ impl NativeExecution {
 
 impl NativeExecution {
     fn supports_orchestration_jobs(&self, owner: i64, expected: &str, capability: Option<&str>) -> bool {
-        self.orchestration_job_availability(owner, expected, capability) == DurableJobAvailability::Available
+        self.orchestration_job_availability(owner, expected, capability, DurableJobAvailability::ProbeUnavailable) == DurableJobAvailability::Available
     }
 
     fn orchestration_job_availability(
@@ -601,6 +601,7 @@ impl NativeExecution {
         owner: i64,
         expected: &str,
         capability: Option<&str>,
+        gone: DurableJobAvailability,
     ) -> DurableJobAvailability {
         use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
         use tofu_storage_client::StorageBackend;
@@ -617,8 +618,10 @@ impl NativeExecution {
             (StorageBackend::Sqlite, capability) => capability.or(Some("ownerScopedOrchestrationRoleExecution")),
             (StorageBackend::Postgres, _) => return Unsupported,
         };
-        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
-            return ProbeUnavailable;
+        let endpoint = match ControlEndpoint::probe_current_service_state(path) {
+            Ok(Some(endpoint)) => endpoint,
+            Ok(None) => return gone,
+            Err(_) => return ProbeUnavailable,
         };
         if let Some(capability) = capability {
             let health = client.health(None);
@@ -746,7 +749,7 @@ impl TaskExecutionPort for NativeExecution {
                 Some("ownerScopedOrchestrationFirstEdgeChecklist")
             }
         };
-        self.orchestration_job_availability(owner, role.worker_kind(), capability)
+        self.orchestration_job_availability(owner, role.worker_kind(), capability, DurableJobAvailability::ProbeUnavailable)
     }
 
     fn draft_research_protocol(&self, owner: i64, request: tofu_front_host::routes::execution::ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
@@ -764,7 +767,7 @@ impl TaskExecutionPort for NativeExecution {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
-        self.orchestration_job_availability(owner, job_kind, capability)
+        self.orchestration_job_availability(owner, job_kind, capability, DurableJobAvailability::Unsupported)
     }
 
     fn compact_idle_conversation(

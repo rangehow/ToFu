@@ -211,18 +211,19 @@ pub(super) fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let close_paren = stat.rfind(')')?;
-        stat[close_paren + 1..]
-            .split_whitespace()
-            .nth(19)?
-            .parse::<u64>()
-            .ok()
+        proc_start_ticks(&stat)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn proc_start_ticks(stat: &str) -> Option<u64> {
+    let close_paren = stat.rfind(')')?;
+    stat[close_paren + 1..].split_whitespace().nth(19)?.parse().ok()
 }
 
 fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {

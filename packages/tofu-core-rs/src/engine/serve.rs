@@ -1456,6 +1456,7 @@ struct ServeContext {
     automation_execution: bool,
     coordinator_report_available: bool,
     coordinator_board_available: bool,
+    coordinator_deadline_available: bool,
     coordinator_report_files_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
@@ -2393,6 +2394,25 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         assignment_delivery::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::coordinator_deadline::JOB_KIND {
+        let delivery = tofu_contracts::coordinator_deadline::Delivery {
+            user_id: ctx.owner_user_id,
+            task_id: task_id.to_owned(),
+            worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                worker_id: claim.worker_id.clone(), fencing_token: claim.fencing_token,
+            },
+        };
+        let payload = json!({
+            "user_id":ctx.owner_user_id, "key":task_id,
+            "namespace":tofu_contracts::coordinator_board::namespace(),
+            (tofu_contracts::coordinator_deadline::DELIVERY):delivery,
+        });
+        let command = format!("{task_id}:deadline:{}", claim.fencing_token);
+        if let Err(error) = ctx.client.command("record.put", payload.as_object(), Some(&command), None) {
+            eprintln!("tofu-engine serve: Coordinator deadline delivery failed: {}", error.code);
+        }
+        return;
+    }
     if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
         let quiet_until_ms = match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
             Ok(value) => value,
@@ -2601,6 +2621,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
+    let deadline_notice = tofu_contracts::coordinator_deadline::is_resident_notice(
+        &job["payload"]["principal"], ctx.owner_user_id,
+    );
     let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
     let staged_automation_agent =
         attempt["config"][tofu_contracts::automation_agent::ATTEMPT_FIELD].is_object();
@@ -2844,7 +2867,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !restricted_project
+    let conversation_input_allowed = !restricted_project && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
@@ -2862,6 +2885,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             .map(|scope| super::tools::coordinator_report::Binding {
                 accepts_files: false,
                 accepts_board_updates: ctx.coordinator_board_available,
+                accepts_board_deadlines: ctx.coordinator_deadline_available,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -3281,11 +3305,14 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id)
             .with_managed_owner_guidance(managed_owner_guidance);
     }
+    if deadline_notice {
+        attempt_config.insert("tools".into(), json!([]));
+    }
     let no_tools = project_consultation::NoTools;
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
-        (None, None) if consultation.is_some() || staged_automation_agent => &no_tools,
+        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
         (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
@@ -3995,6 +4022,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
         kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
     }
+    if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
+    }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
         kinds.push(orchestration_text_role::CHAIN_KIND);
@@ -4237,6 +4267,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         automation_execution,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
         coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
+        coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,
         coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,

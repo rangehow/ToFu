@@ -13,6 +13,7 @@ mod background;
 mod branch;
 mod context;
 pub(crate) mod coordinator_board;
+pub(crate) mod coordinator_deadline;
 pub(crate) mod coordinator_report;
 mod router_report_notice;
 mod core;

@@ -3130,9 +3130,15 @@ the board and task history together, including the previous binding's last
 committed history delta if a rebind replaces the head. A repeated command
 receipt and a verified no-op create no new board revision.
 
-The Rust writer keeps previously recorded commitments. Creating or rescheduling
-an open deadline requires the deadline wake owner, and a new assignment blocker
-requires the assignment evidence reader. A retained board without indexed task
+A native board write atomically arms its earliest unwoken deadline on the owned
+scheduler row and the durable Worker calendar. The resident verifies the live
+binding and current commitment before creating a proactive virtual-user Turn
+for the same owner. The Turn and its wake receipt commit together. The notice
+uses an owner-bound system identity with no tools or delegation rights. A busy
+lane defers this delivery to the next scheduler minute. Busy steers, open
+request continuation and startup recovery of retained rows still await native
+delivery support. A new assignment blocker requires the assignment evidence
+reader. A retained board without indexed task
 identities stays readable and awaits transcript-based history restoration before
 editing. Coordinator `todo_write` and the tool-round checklist projection still
 use their existing Rust runtime paths.

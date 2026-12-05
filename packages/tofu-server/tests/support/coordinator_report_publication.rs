@@ -354,7 +354,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         if commitment_due {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             // Give the real Worker time to settle before the scheduler's next due minute.
-            let due = (now + 12).div_ceil(60) * 60;
+            let due = (now + HTTP_RESPONSE_TIMEOUT.as_secs() * 2).div_ceil(60) * 60;
             let text = tofu_contracts::utc::format_utc_iso8601(due as i64);
             let arguments = json!({"summary":"A deadline the Coordinator promised",
                 "tasks":[{"title":"Deliver the verified findings","status":"in_progress","due":text}]});
@@ -633,6 +633,19 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         assert_eq!(commitment["wake"]["disposition"], "started", "{saved}");
         assert_eq!(commitment["wake"]["via"], "notice", "{saved}");
         assert!(commitment["wake"]["commandId"].as_str().is_some_and(|id| id.starts_with("commitment-due:")), "{saved}");
+        let settled = client.query("scheduler.task.list", owner_tasks.as_object(), None, None).unwrap();
+        let rows: Vec<_> = settled.as_array().unwrap().iter().filter(|task| {
+            task["task_type"] == "coordinator_commitment_due" && task["target_conv_id"] == CONVERSATION
+        }).collect();
+        assert_eq!(rows.len(), 1, "{settled}");
+        let row = rows[0];
+        assert!(row["enabled"] == false || row["enabled"] == 0, "{row}");
+        assert_eq!(row["last_result"], "started", "{row}");
+        let claim = json!({"user_id":1,"task_id":row["last_execution_task_id"]});
+        let task = client.query("worker_job.get", claim.as_object(), None, None).unwrap();
+        assert_eq!(task["payload"]["principal"]["kind"], "system", "{task}");
+        assert_eq!(task["payload"]["principal"]["owner_user_id"], 1, "{task}");
+        assert_eq!(task["payload"]["principal"]["scopes"], json!([]), "{task}");
         responder.join().unwrap();
         return;
     }

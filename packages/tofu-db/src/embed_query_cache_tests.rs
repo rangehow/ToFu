@@ -19,6 +19,27 @@ fn execute(runtime: &EmbeddedRuntime, operation: &str, payload: Value) -> Value 
         })
         .unwrap()
 }
+
+#[test]
+fn embedded_fixtures_publish_backups_inside_their_own_directories() {
+    let (first_directory, first) = open();
+    let (second_directory, second) = open();
+    for (directory, runtime) in [(first_directory, first), (second_directory, second)] {
+        let response = runtime
+            .execute_json(&EmbeddedRequest {
+                operation: "system.backup".into(),
+                payload: &json!({}),
+                command_id: None,
+                deadline_unix_ms: now_unix_ms() + 30_000,
+            })
+            .unwrap();
+        assert_eq!(response["status"], 0, "{response}");
+        let backup = std::path::Path::new(response["payload"]["backup"].as_str().unwrap());
+        assert!(backup.starts_with(directory.path()), "{backup:?}");
+        assert!(backup.is_dir(), "{backup:?}");
+        runtime.close().unwrap();
+    }
+}
 fn key() -> Value {
     json!({"namespace":"cache-test","key":"one","user_id":11})
 }

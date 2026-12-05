@@ -51,6 +51,7 @@ fn verify_artifacts_through_sqlite(browser: Option<&Path>) {
         "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
     );
     persist_response_text_fixture(&owner_storage);
+    persist_response_attachment_fixture(&owner_storage);
     verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
     // The historical producer supplied a task ID but left msg_id empty. Its
@@ -117,6 +118,7 @@ fn verify_artifacts_through_tofu_db(browser: Option<&Path>) {
         assert_eq!(result["artifact"]["id"], id);
     }
     persist_response_text_fixture(&owner_storage);
+    persist_response_attachment_fixture(&owner_storage);
     verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
 }
@@ -173,6 +175,42 @@ fn verify_response_snapshot(owner: &StorageV2Client, foreign: &StorageV2Client) 
 }
 
 const RESPONSE_TEXT: &str = "发布产物原文\nplain text from the persisted snapshot\n";
+
+const RESPONSE_ATTACHMENT: &[u8] = include_bytes!("../fixtures/composer-document.docx");
+
+fn persist_response_attachment_fixture(storage: &StorageV2Client) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let (format, mut info) =
+        tofu_core_utils::artifacts::response_file_info(RESPONSE_ATTACHMENT, "retained.docx")
+            .unwrap();
+    assert_eq!(format, "file");
+    info.insert("ownerUserId".into(), json!(1));
+    let envelope = tofu_core_utils::artifacts::dispatch(
+        &mut tofu_core_utils::rpc::RpcState,
+        "art_response_file_envelope",
+        &json!({"data_b64":STANDARD.encode(RESPONSE_ATTACHMENT)}),
+    )
+    .unwrap();
+    let mut corrupted = info.clone();
+    corrupted.insert("sha256".into(), json!("0".repeat(64)));
+    for (id, origin, receipt) in [
+        ("issued-binary-file", "owner-unrelated-conversation", info),
+        ("corrupt-binary-file", "owner-conversation", corrupted),
+    ] {
+        let request = json!({
+            "user_id":1, "artifact_id":id, "conv_id":origin,
+            "task_id":"file-publication", "source":"response_file",
+            "format":"markdown", "title":"Published attachment", "content":envelope,
+            "created_at":26, "meta":{"responseFile":receipt},
+        });
+        let response = storage
+            .command("artifact.create", request.as_object(), Some(id), None)
+            .unwrap();
+        assert_eq!(response["artifact"]["id"], id);
+        assert_eq!(response["artifact"]["format"], "markdown");
+    }
+}
 
 fn persist_response_text_fixture(storage: &StorageV2Client) {
     use sha2::{Digest, Sha256};
@@ -670,6 +708,51 @@ fn verify_reads(
             &request_with_token(other.address, "GET", &path, Some(OTHER_KEY)),
             404,
         );
+    }
+    let binary = "/api/artifacts/issued-binary-file";
+    let binary_origin =
+        "/api/response-assets/artifacts/issued-binary-file?conversationId=owner-unrelated-conversation";
+    for path in [
+        format!("{binary}/download"),
+        format!("{binary_origin}&download=1"),
+    ] {
+        for method in ["GET", "HEAD"] {
+            let response = request_with_body_bytes(server.address, method, &path, None, "");
+            let end = response
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&response[..end]).unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+            assert!(headers.contains("content-type: application/vnd.openxmlformats-officedocument.wordprocessingml.document"));
+            assert!(headers.contains("content-disposition: attachment; filename=\"retained.docx\""));
+            assert!(headers.contains("cache-control: private, no-store"));
+            assert!(headers.contains("x-content-type-options: nosniff"));
+            assert!(headers.contains(&format!("content-length: {}", RESPONSE_ATTACHMENT.len())));
+            assert_eq!(
+                &response[end + 4..],
+                if method == "GET" {
+                    RESPONSE_ATTACHMENT
+                } else {
+                    &[]
+                }
+            );
+        }
+        json_response(
+            &request_with_token(other.address, "GET", &path, Some(OTHER_KEY)),
+            404,
+        );
+    }
+    assert_eq!(
+        json_response(&get(server.address, binary_origin), 200),
+        json!({"artifactId":"issued-binary-file"}),
+    );
+    for path in [
+        format!("{binary}/raw"), format!("{binary}/view"), format!("{binary}/export"),
+        "/api/artifacts/corrupt-binary-file/download".into(),
+        "/api/response-assets/artifacts/issued-binary-file?conversationId=owner-conversation&download=1".into(),
+    ] {
+        json_response(&get(server.address, &path), 404);
     }
     let markdown = get(
         server.address,

@@ -22,6 +22,7 @@ enum PollProbe {
     Wait,
     Stop,
     CrossResident,
+    CrossResidentStop,
 }
 
 #[test]
@@ -77,6 +78,17 @@ fn sqlite_swarm_poll_waits_for_a_member_on_another_resident() {
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_waits_for_a_member_on_another_resident() {
     verify_swarm_poll(false, PollProbe::CrossResident);
+}
+
+#[test]
+fn sqlite_swarm_poll_stop_interrupts_the_remote_wait() {
+    verify_swarm_poll(true, PollProbe::CrossResidentStop);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_poll_stop_interrupts_the_remote_wait() {
+    verify_swarm_poll(false, PollProbe::CrossResidentStop);
 }
 
 fn verify_swarm_poll(sqlite: bool, probe: PollProbe) {
@@ -435,6 +447,23 @@ fn wait_for_poll_start(client: &StorageV2Client, task: &str) {
     }
 }
 
+fn stop_waiting_parent(api: &RunningServer, client: &StorageV2Client, attempt: &str, resident: &mut RunningServer) {
+    let stopped = json_response(&request_with_body(
+        api.address, "POST", &format!("/api/v4/attempts/{attempt}/abort"), None, "",
+    ), 200);
+    assert_eq!(stopped["status"], "abort_signaled", "{stopped}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = read_attempt(client, client.owner_id(), attempt, false).unwrap();
+        if state["status"] == "interrupted" {
+            return;
+        }
+        assert!(Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "Stop did not interrupt the waiting parent: {state}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn run_roster_with_poll(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, members: &[MemberFixture], probe: PollProbe,
@@ -498,7 +527,7 @@ fn run_roster_with_poll(
         let poll_requests = match probe {
             PollProbe::Disabled => 0,
             PollProbe::Stop => 6,
-            PollProbe::Immediate | PollProbe::Wait => 7,
+            PollProbe::Immediate | PollProbe::Wait | PollProbe::CrossResidentStop => 7,
             PollProbe::CrossResident => 8,
         };
         for _ in 0..offered.len() + 2 + poll_requests {
@@ -651,13 +680,13 @@ fn run_roster_with_poll(
         allow_poll.send(()).unwrap();
     }
     let mut remote_poll = None;
-    if probe == PollProbe::CrossResident {
+    if matches!(probe, PollProbe::CrossResident | PollProbe::CrossResidentStop) {
         wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
         let remote_root = root.join("poll-resident");
         std::fs::create_dir(&remote_root).unwrap();
         let _ = connect_authority(&remote_root, connection);
         let remote_log = remote_root.join("stderr");
-        let remote = start_swarm_resident(&remote_root, &remote_log, address, "swarm-poll-resident");
+        let mut remote = start_swarm_resident(&remote_root, &remote_log, address, "swarm-poll-resident");
         assert_ne!(resident.child.id(), remote.child.id());
 
         let worker_job = |task: &str| client.query("worker_job.get", json!({
@@ -687,7 +716,13 @@ fn run_roster_with_poll(
         let early = received.recv_timeout(Duration::from_secs(2));
         assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "Swarm poll returned while the actual remote member was still held: {early:?}");
-        remote_poll = Some((remote, remote_log, remote_attempt));
+        if probe == PollProbe::CrossResidentStop {
+            stop_waiting_parent(&api, client, &remote_attempt, &mut remote);
+            let still_running = json_response(&get(api.address, &status), 200);
+            assert_eq!(member_status(&still_running["data"], members[0].id), Some("running"));
+        } else {
+            remote_poll = Some((remote, remote_log, remote_attempt));
+        }
     }
     if probe_wait {
         wait_for_poll_start(client, task);
@@ -695,20 +730,7 @@ fn run_roster_with_poll(
         assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "Swarm poll returned while the actual member was still held: {early:?}");
         if probe == PollProbe::Stop {
-            let stopped = json_response(&request_with_body(
-                api.address, "POST", &format!("/api/v4/attempts/{attempt}/abort"), None, "",
-            ), 200);
-            assert_eq!(stopped["status"], "abort_signaled", "{stopped}");
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                let state = read_attempt(client, client.owner_id(), attempt, false).unwrap();
-                if state["status"] == "interrupted" {
-                    break;
-                }
-                assert!(Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
-                    "Stop did not interrupt the waiting parent: {state}");
-                thread::sleep(Duration::from_millis(25));
-            }
+            stop_waiting_parent(&api, client, attempt, &mut resident);
             let still_running = json_response(&get(api.address, &status), 200);
             assert_eq!(member_status(&still_running["data"], members[0].id), Some("running"));
         }

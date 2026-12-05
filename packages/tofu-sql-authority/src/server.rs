@@ -430,7 +430,7 @@ impl Server {
                 return Err(StorageError::protocol("Invalid Swarm watch scope"));
             }
             return self.backend.worker_control().swarms.watch_filtered(
-                &json!({"cursor":watch.cursor}), deadline, Some(crate::control::Hint::Swarm(watch.scope)),
+                &json!({"cursor":watch.cursor}), deadline, Some(crate::control::Hint::Swarm(watch.scope)), None,
             );
         }
         if operation == WORKER_WATCH_OPERATION || operation == CONVERSATION_WATCH_OPERATION {
@@ -440,6 +440,15 @@ impl Server {
             let control = self.backend.worker_control();
             let channel =
                 if operation == CONVERSATION_WATCH_OPERATION { &control.conversations } else { &control.workers };
+            if operation == WORKER_WATCH_OPERATION && payload_value.get("user_id").is_some() {
+                let owner = payload_value["user_id"].as_i64().filter(|owner| *owner > 0);
+                let Some(owner) = owner.filter(|_| payload_value.as_object().is_some_and(|body| {
+                    body.len() == 2 && body.contains_key("cursor")
+                })) else {
+                    return Err(StorageError::protocol("Invalid owner-scoped worker watch request"));
+                };
+                return channel.watch_filtered(&json!({"cursor":payload_value["cursor"]}), deadline, None, Some(owner));
+            }
             return channel.watch(&payload_value, deadline);
         }
         if operation.starts_with("native_checkpoint.") {

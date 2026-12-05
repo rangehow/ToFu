@@ -18,7 +18,7 @@ pub const CONVERSATION_WATCH_OPERATION: &str = "conversation_control.watch";
 /// A waiter-observed hint: a cancelled task id or an (owner, conversation).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Hint {
-    Task(String),
+    Task(i64, String),
     Conversation(i64, String),
     Swarm(swarm_result_watch::Scope),
 }
@@ -44,12 +44,14 @@ pub struct CommitWatch {
     hint_generation: &'static str,
 }
 
-fn encode_hints(hints: &BTreeSet<Hint>) -> Value {
+fn encode_hints(hints: &BTreeSet<Hint>, worker_owner: Option<i64>) -> Value {
     Value::Array(
         hints
             .iter()
+            .filter(|hint| !matches!(hint, Hint::Task(owner, _)
+                if worker_owner.is_some_and(|requested| requested != *owner)))
             .map(|hint| match hint {
-                Hint::Task(task) => Value::String(task.clone()),
+                Hint::Task(_, task) => Value::String(task.clone()),
                 Hint::Conversation(owner, conversation) => {
                     let mut entry = Map::new();
                     entry.insert("userId".into(), Value::from(*owner));
@@ -132,10 +134,12 @@ impl CommitWatch {
     }
 
     pub fn watch(&self, payload: &Value, deadline: Instant) -> Result<Value, StorageError> {
-        self.watch_filtered(payload, deadline, None)
+        self.watch_filtered(payload, deadline, None, None)
     }
 
-    pub fn watch_filtered(&self, payload: &Value, deadline: Instant, scope: Option<Hint>) -> Result<Value, StorageError> {
+    pub fn watch_filtered(
+        &self, payload: &Value, deadline: Instant, scope: Option<Hint>, worker_owner: Option<i64>,
+    ) -> Result<Value, StorageError> {
         let invalid_request = || StorageError::protocol("Invalid commit watch request");
         let Value::Object(payload) = payload else { return Err(invalid_request()) };
         if payload.len() != 1 || !payload.contains_key("cursor") {
@@ -171,7 +175,7 @@ impl CommitWatch {
             }
             let hints = state.waiters.remove(&waiter).expect("admitted commit watch").observed;
             if cursor["epoch"].as_str() == Some(state.epoch.as_str()) {
-                observed = Some(encode_hints(&hints));
+                observed = Some(encode_hints(&hints, worker_owner));
             }
         } else if !cursor.is_null()
             && cursor["epoch"] == current["epoch"]
@@ -208,7 +212,7 @@ impl Default for WorkerControl {
 }
 
 impl WorkerControl {
-    pub fn publish(&self, queue_changed: bool, cancelled: &BTreeSet<String>, conversations: &BTreeSet<(i64, String)>) {
+    pub fn publish(&self, queue_changed: bool, cancelled: &BTreeSet<(i64, String)>, conversations: &BTreeSet<(i64, String)>) {
         let mut changed = Vec::new();
         if queue_changed {
             changed.push("queue");
@@ -216,7 +220,7 @@ impl WorkerControl {
         if !cancelled.is_empty() {
             changed.push("cancel");
         }
-        let task_hints = cancelled.iter().cloned().map(Hint::Task).collect();
+        let task_hints = cancelled.iter().cloned().map(|(owner, task)| Hint::Task(owner, task)).collect();
         self.workers.publish_changes(&changed, &task_hints);
         let conversation_hints: BTreeSet<Hint> =
             conversations.iter().map(|(owner, id)| Hint::Conversation(*owner, id.clone())).collect();
@@ -284,7 +288,7 @@ mod tests {
         std::thread::scope(|threads| {
             let waiting = threads.spawn(|| control.swarms.watch_filtered(
                 &json!({"cursor":first["cursor"]}), Instant::now() + Duration::from_secs(5),
-                Some(Hint::Swarm(scope.clone())),
+                Some(Hint::Swarm(scope.clone())), None,
             ).unwrap());
             let deadline = Instant::now() + Duration::from_secs(2);
             while control.swarms.state.lock().unwrap().waiters.is_empty() {

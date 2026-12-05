@@ -291,7 +291,7 @@ impl Row {
 #[derive(Default, Debug)]
 pub struct WorkerHints {
     pub queue_changed: bool,
-    pub cancelled_tasks: BTreeSet<String>,
+    pub cancelled_tasks: BTreeSet<(i64, String)>,
     pub conversation_changes: BTreeSet<(i64, String)>,
     pub swarm_result_changes: BTreeSet<tofu_contracts::swarm_result_watch::Scope>,
 }
@@ -848,8 +848,8 @@ impl<'c> Session<'c> {
     }
 
     /// `session.worker_hints.cancelled_tasks.add(task_id)`.
-    pub fn hint_cancelled_task(&self, task_id: &str) {
-        self.worker_hints.borrow_mut().cancelled_tasks.insert(task_id.to_owned());
+    pub fn hint_cancelled_task(&self, owner: i64, task_id: &str) {
+        self.worker_hints.borrow_mut().cancelled_tasks.insert((owner, task_id.to_owned()));
     }
 
     /// `session.worker_hints.conversation_changes.add((owner, conversation))`.

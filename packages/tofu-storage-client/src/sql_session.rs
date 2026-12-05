@@ -1027,6 +1027,9 @@ impl SessionTransport for SqlSession {
             && command_id.is_none()
             && payload.len() == 1
             && payload.contains_key("cursor");
+        let worker_watch = self.worker_owner_scope
+            && operation == crate::contract::contract().worker_watch_operation
+            && command_id.is_none() && payload.len() == 1 && payload.contains_key("cursor");
         let swarm_watch = operation == tofu_db::swarm_result_watch::OPERATION;
         if swarm_watch && (!self.worker_owner_scope || command_id.is_some() || payload.len() != 2
             || !payload.contains_key("cursor")
@@ -1605,7 +1608,7 @@ impl SessionTransport for SqlSession {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() || report_read_update || report_link_create {
             Some("command")
-        } else if scoped_read || timer_watch || conversation_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
+        } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
             Some("query")
         } else if device_wait_kind.is_some() {

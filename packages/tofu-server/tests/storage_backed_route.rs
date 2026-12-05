@@ -95,6 +95,8 @@ mod myday_linked;
 
 #[path = "support/document_attachments.rs"]
 mod document_attachments;
+#[path = "support/usage_recovery_read.rs"]
+mod usage_recovery_read;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]

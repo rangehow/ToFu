@@ -58,12 +58,34 @@ fn check_download(sqlite: bool) {
             .unwrap();
         json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
     };
+    let resident = (cfg!(target_os = "linux") && !sqlite).then(|| {
+        use tofu_core_rs::engine::resident::{
+            ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
+        };
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
+        handler.bind_browser(tofu_browser::bridge::BrowserBridge::new(data_dir.join("config")));
+        let control = CommandControlServer::start("fixture-auth-source-browser", handler, None).unwrap();
+        let endpoint = control.endpoint();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let ticks = stat.rsplit_once(')').unwrap().1.split_whitespace()
+            .nth(19).unwrap().parse::<u64>().unwrap();
+        std::fs::write(data_dir.join("execution-service.json"), json!({
+            "format":"tofu.execution-service/v1","state":"ready","serviceId":endpoint.service_id,
+            "commandControl":endpoint.to_json(),"pid":std::process::id(),"processStartTime":ticks,
+        }).to_string()).unwrap();
+        control
+    });
     let server = start_server_at_connection(root.clone(), connection, |workdir, command| {
         command
             .current_dir(workdir)
             .env("TOFU_PROJECT_PATH", workdir)
             .env("TOFU_AUTH_MODE", "private")
             .env_remove("TOFU_PROCESS_ROLE");
+        if resident.is_some() {
+            command.env("TOFU_PROCESS_ROLE", "api");
+        }
     });
     let request =
         |method, path, key| request_with_body_bytes(server.address, method, path, key, "");
@@ -148,7 +170,7 @@ fn check_download(sqlite: bool) {
     assert_eq!(rows[0]["scopes"], json!(["agents:bridge"]));
     assert!(rows[0]["secret_hash"] == format!("{:x}", Sha256::digest(secret)));
 
-    let poll = first_bridge_poll(server.address, secret);
+    let poll = bridge_poll(server.address, secret, json!([]));
     if !response_parts(&poll).0.starts_with("HTTP/1.1 200 ") {
         let problem: Value = serde_json::from_slice(response_parts(&poll).1).unwrap_or_default();
         panic!(
@@ -163,12 +185,54 @@ fn check_download(sqlite: bool) {
     );
     assert_status(&request("GET", PATH, Some(secret)), 403);
     assert_eq!(provisioned().len(), 1);
+
+    let config = server.data_dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("auth_sources.json"), json!({
+        "version":1,"sources":[{"domain":"fixture.invalid","fields":[
+            {"name":"sid","importance":"required"},
+            {"name":"missing","importance":"required"},
+            {"name":"recommendation","importance":"recommended"}
+        ]}]
+    }).to_string()).unwrap();
+    std::fs::write(config.join("browser_access.json"), json!({
+        "users":{"1":{"read_denied_domains":["blocked.fixture.invalid"],"write_grants":[]}}
+    }).to_string()).unwrap();
+    let live_path = "/api/v4/auth-sources/fixture.invalid/live-session?clientId=downloaded-extension&refresh=1";
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| request("GET", live_path, Some(USER_KEY)));
+        let poll = bridge_poll(server.address, secret, json!([]));
+        assert_status(&poll, 200);
+        let envelope: Value = serde_json::from_slice(response_parts(&poll).1).unwrap();
+        let command = &envelope["commands"][0];
+        assert_eq!(command["type"], "cookie_presence");
+        assert_eq!(command["params"], json!({
+            "domain":"fixture.invalid","names":["sid","missing","recommendation"]
+        }));
+        let result = json!([{
+            "id":command["id"],"error":null,"result":[
+                {"domain":"www.fixture.invalid","name":"sid"},
+                {"domain":"elsewhere.invalid","name":"missing"},
+                {"domain":"blocked.fixture.invalid","name":"recommendation"}
+            ]
+        }]);
+        let address = server.address;
+        let receipt = scope.spawn(move || bridge_poll(address, secret, result));
+        let reply = pending.join().unwrap();
+        assert_status(&reply, 200);
+        let live: Value = serde_json::from_slice(response_parts(&reply).1).unwrap();
+        assert_eq!(live["data"], json!({
+            "extension":true,"live_session":true,"matched":["sid"],"missing_required":["missing"]
+        }));
+        assert_status(&receipt.join().unwrap(), 200);
+    });
 }
 
-fn first_bridge_poll(address: SocketAddr, secret: &str) -> Vec<u8> {
+fn bridge_poll(address: SocketAddr, secret: &str, results: Value) -> Vec<u8> {
     let body = json!({
         "protocolVersion":tofu_browser::protocol::PROTOCOL_VERSION,
-        "clientId":"downloaded-extension", "profile":"test", "results":[], "capabilities":[],
+        "clientId":"downloaded-extension", "profile":"test",
+        "results":results, "capabilities":["cookie_presence"],
     })
     .to_string();
     let mut stream = TcpStream::connect_timeout(&address, HTTP_RESPONSE_TIMEOUT).unwrap();

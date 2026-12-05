@@ -281,6 +281,7 @@ impl SitePacingState {
 
 const PASSIVE_COMMANDS: &[&str] = &[
     "close_tab",
+    "cookie_presence",
     "get_bookmarks",
     "get_cookies",
     "get_history",

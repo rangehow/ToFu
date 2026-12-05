@@ -1,9 +1,9 @@
 //! Browser HTTP routes relay to the existing authenticated execution control
 //! listener in managed deployments. A failed relay never creates a local queue.
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use serde_json::{json, Value};
-use tofu_browser::bridge::{BridgePort, PollError};
+use tofu_browser::bridge::{BridgePort, CookiePresence, CookiePresenceRequest, PollError};
 use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
 
 pub(crate) struct ResidentBrowserBridge(pub PathBuf);
@@ -24,6 +24,15 @@ impl ResidentBrowserBridge {
 }
 
 impl BridgePort for ResidentBrowserBridge {
+    fn cookie_presence(
+        self: Arc<Self>,
+        owner: u64,
+        request: CookiePresenceRequest,
+    ) -> Result<CookiePresence, PollError> {
+        let result = self.call(owner, "browser_cookie_presence", request.to_wire())?;
+        CookiePresence::from_wire(&result).ok_or(PollError::Unavailable)
+    }
+
     fn poll(&self, owner: u64, body: &Value) -> Result<Value, PollError> {
         self.call(owner, "browser_poll", body.clone())
     }

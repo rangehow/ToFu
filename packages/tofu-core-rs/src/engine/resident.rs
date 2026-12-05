@@ -58,7 +58,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 27] = [
+pub const METHODS: [&str; 28] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -85,10 +85,11 @@ pub const METHODS: [&str; 27] = [
     "channel_github_account_probe",
     "browser_poll",
     "browser_status",
+    "browser_cookie_presence",
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 16] = [
+pub const OWNER_METHODS: [&str; 17] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -105,6 +106,7 @@ pub const OWNER_METHODS: [&str; 16] = [
     "channel_github_account_probe",
     "browser_poll",
     "browser_status",
+    "browser_cookie_presence",
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
@@ -2277,6 +2279,15 @@ impl ControlHandler for ResidentControlHandler {
                 };
                 result.map_err(|error| error.code().to_owned())
             }
+            "browser_cookie_presence" => {
+                use tofu_browser::bridge::{BridgePort, CookiePresenceRequest};
+                let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
+                let params = CookiePresenceRequest::from_wire(&request.params)
+                    .ok_or("invalid_browser_poll")?;
+                let presence = browser.clone().cookie_presence(request.owner_id, params)
+                    .map_err(|error| error.code().to_owned())?;
+                Ok(presence.to_wire())
+            }
             "client_tool_result" => Ok(if self.registry.resolve_client_tool(
                 request.owner_id, &request.task_id, &request.params,
             ) {
@@ -2603,6 +2614,7 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .is_some_and(|id| !id.is_empty())
         }
         "browser_status" => params.is_empty(),
+        "browser_cookie_presence" => tofu_browser::bridge::CookiePresenceRequest::from_wire(params).is_some(),
         "browser_poll" => true,
         "client_tool_result" => client_tool_handoff::valid_callback(task_id, params),
         "stdin_response" => {
@@ -3094,7 +3106,7 @@ impl std::error::Error for ControlClientError {}
 
 fn reply_work_budget(method: &str) -> Duration {
     match method {
-        "browser_poll" => tofu_browser::bridge::POLL_WAIT,
+        "browser_poll" | "browser_cookie_presence" => tofu_browser::bridge::POLL_WAIT,
         "mcp_connect_configured" | "mcp_disconnect_configured" | "mcp_replace_tool_filter"
         | "mcp_remove_configured" => {
             let contract: Value = serde_json::from_str(include_str!(

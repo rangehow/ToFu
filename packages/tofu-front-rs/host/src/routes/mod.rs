@@ -1583,7 +1583,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            auth_sources::handle(self, method, path, headers, &body, principal, request_id).await
+            auth_sources::handle(self, method, path, query, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

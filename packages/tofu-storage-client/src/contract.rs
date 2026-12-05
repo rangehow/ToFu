@@ -33,6 +33,14 @@ pub(crate) fn automation_namespaces() -> &'static Value {
     })["x-namespaces"]
 }
 
+pub(crate) fn router_namespaces() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!("../../../contracts/router_v1.schema.json"))
+            .expect("Router storage contract")
+    })["namespaces"]
+}
+
 pub(crate) fn research_budget() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     CONTRACT.get_or_init(|| {

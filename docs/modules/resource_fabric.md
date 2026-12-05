@@ -502,6 +502,13 @@ tofu://home/workspace/<resource>/<relative>
   control bytes are refused before lookup.
 - Identical absolute paths on unrelated nodes are distinct files unless both
   bindings declare the same `filesystem_id` (shared NFS/DolphinFS mount).
+- **Problem.** The implicit `node:path` storage ID can exceed the 128-byte
+  identity limit even for a valid project directory.
+- **Decision.** The inventory uses `node:path` within that limit and a
+  `path-sha256:` ID of the full node and path beyond it. Explicit storage
+  IDs retain their declared identity. The fallback adds no durable records.
+- **Alternatives considered.** Truncating the path can merge distinct roots
+  that share a long prefix and can invalidate version and migration checks.
 - **Problem.** A chat tool can retain a physical path after the workspace has
   moved, and it may have no filesystem access to the new host.
 - **Decision.** In ordinary owner chat on a Linux Home, `resource_query`

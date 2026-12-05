@@ -1534,3 +1534,94 @@ fn public_headless_chat_stop_is_durable_sqlite() {
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn public_sqlite_free_agent_text_uses_owned_catalog_and_durable_journal() {
+    const OUTPUT: &str = "A deliverable from the free owner model";
+    let root = unique_test_dir("sqlite-free-agent-text");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let client = sidecar.client(&storage);
+    sqlite_fixture_command(&sidecar.backend, "credential.create", "free-agent-text", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"free-agent-text",
+        "name":"Headless agent","prefix":"tofu_live_","scopes":["agents:run","tasks"],
+        "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,
+    }));
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert_eq!(request["stream"], false);
+        assert_eq!(request["messages"][0]["content"], "Make a deliverable.");
+        observed.fetch_add(1, Ordering::SeqCst);
+        let wire = json!({
+            "choices":[{"message":{"content":OUTPUT},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11},
+        }).to_string();
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{wire}",wire.len()).unwrap();
+    });
+    let mut catalog = fixture_model_routing(&provider.base_url(), "");
+    catalog["credentials"][0]["kind"] = json!("local_identity");
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "model_routing.commit",
+        "free-agent-catalog",
+        json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 0,
+            "updated_at": 11.0, "document": catalog,
+        }),
+    );
+    let change_price = |input, key| {
+        let scope = json!({"owner_user_id":OWNER_ID,"tenant_id":""});
+        let current = client.query("model_routing.get", scope.as_object(), None,None).unwrap();
+        let mut document = current["document"].clone();
+        document["revision"] = json!(current["revision"].as_u64().unwrap() + 1);
+        document["offerings"][0]["actual_pricing"] = json!({
+            "currency":"USD","unit":"per_million_tokens","input":input,"output":0,"cache_read":0,"cache_write":0,
+        });
+        sqlite_fixture_command(&sidecar.backend,"model_routing.commit",key,json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":current["revision"],"updated_at":12.0,"document":document,
+        }));
+    };
+    let request = json!({
+        "model":{"creator_id":"openai","model_id":"gpt-4.1"},"max_tokens":64,
+        "messages":[{"role":"user","content":"Make a deliverable."}],
+    });
+    let app = ComposedHttp::start(&root, &storage);
+    app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 503);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    change_price(0, "free-agent-text-pricing");
+    let result = app.request("POST", "/api/v4/agent/run", TOKEN, Some(request.clone()), 200);
+    assert_eq!(result["data"]["status"], "done");
+    assert_eq!(result["data"]["output"], OUTPUT);
+    assert_eq!(result["data"]["provider_id"], "local_mock");
+    let task_id = result["data"]["task_id"].as_str().unwrap();
+    assert!(task_id.starts_with("agent_"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    change_price(1, "paid-agent-text-pricing");
+    app.request("POST", "/api/v4/agent/run", TOKEN, Some(request), 503);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(app);
+
+    let reopened = ComposedHttp::start(&root, &storage);
+    let events = reopened.request("GET", &format!("/api/v4/tasks/{task_id}/events"), TOKEN, None, 200);
+    assert_eq!(events["data"]["events"][1]["type"], "done");
+    assert_eq!(events["data"]["events"][1]["content"], OUTPUT);
+    let proof = reopened.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), TOKEN, None, 200);
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(
+        serde_json::to_vec(&json!({"content":OUTPUT,"thinking":""})).unwrap()
+    ));
+    assert_eq!(proof["data"]["proof"]["subject"]["contentDigest"], digest);
+    let foreign = foreign_task_reader(&root, &storage, &|id, body| {
+        sqlite_fixture_command(&sidecar.backend,"credential.create",id,body);
+    });
+    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), FOREIGN_TOKEN, None, 404);
+    drop(foreign);
+    drop(reopened);
+    drop(client);
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}

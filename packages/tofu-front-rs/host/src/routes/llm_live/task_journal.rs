@@ -11,6 +11,7 @@ use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
 pub(super) enum SqliteChatMode {
     Blocking,
     Streaming,
+    FreeAgent,
 }
 
 pub(crate) struct TaskJournal {
@@ -47,8 +48,14 @@ impl TaskJournal {
 
     pub(super) fn scope_sqlite_completion(&mut self, mode: SqliteChatMode) {
         self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
-        if matches!(mode, SqliteChatMode::Streaming) {
-            self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
+        match mode {
+            SqliteChatMode::Blocking => {}
+            SqliteChatMode::Streaming => {
+                self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
+            }
+            SqliteChatMode::FreeAgent => {
+                self.record[headless_completion_sqlite::FREE_AGENT_RECORD_SCOPE] = json!(true);
+            }
         }
     }
 

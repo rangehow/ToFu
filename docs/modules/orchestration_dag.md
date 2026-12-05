@@ -72,17 +72,17 @@ first-edge path before committing the journal. Branches inside an inline
 child keep the authored exit order, including edges that splice through the
 child's stop. Their replay uses the scoped node IDs from expansion.
 
-Both starts accept sequential, disjoint top-level parallel regions whose
-passive paths converge at explicit common barriers. Each region stops before
-the next fork or the graph stop. This keeps an arm from entering another fork
-before reaching its own join. Replay includes one `parallel_start` per region
-with its authored branch count. Each passive branch returns its region’s input
-context, and the existing merge appends those outputs in graph order. The
-merged context becomes the next region’s input. Both authorities verify the
-exact ordered fork events and final bytes before committing a durable run.
-Repeated merges are checked against the existing Run state byte envelope.
-Parallel graphs with effects, nested forks, subflows or implicit joins require
-their dedicated executor.
+Both starts accept disjoint top-level parallel regions with explicit common
+barriers. A single inner passive fork may run wholly inside one outer arm
+and must join at a distinct barrier before that arm reaches the outer join.
+The outer `parallel_start` precedes the inner event. The inner result is
+one branch output at the outer merge, while every other passive arm returns
+its input context. Sequential regions use the previous region’s merged
+context. Both authorities verify the exact event order, authored branch counts
+and final bytes before committing a durable completion. Repeated merges are
+checked against the existing Run state byte envelope.
+Overlapping regions, deeper nesting, multiple inner forks in a region, effects,
+subflows and implicit joins require their dedicated executor.
 
 Both starts can also run one bounded, top-level loop explicitly authored
 with no verifier. Passive barrier paths return to the loop, and the body

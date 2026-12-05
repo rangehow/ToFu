@@ -89,7 +89,11 @@ mod headless_owner_config_tests;
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;
-const WATCHDOG: Duration = Duration::from_secs(60);
+// Resident fixtures may configure an automation run's own `maxRuntimeSeconds`
+// (120s in `support/automation_agent.rs`). A 60s deadline expired before the
+// product contract the fixture declares, so leave startup and teardown margin
+// above it. This bounds a hung fixture; it is not a product latency budget.
+const WATCHDOG: Duration = Duration::from_secs(180);
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()

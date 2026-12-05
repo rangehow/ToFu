@@ -36,18 +36,11 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use tofu_contracts::scheduler_owner_control::{has_project_grant, OwnerControl, OWNER_CONTROL};
 
 mod manual_trigger;
 
-const PROJECT_WAKE_TYPE: &str = "project_wake";
-const CREATOR_GRANT_KEY: &str = "creatorGrant";
-const OWNER_PAUSE_KEY: &str = "ownerPaused";
-const GRANT_VERSION: i64 = 1;
-const SERVICE_TASK_TYPES: [&str; 2] = ["router_watchdog_review", "coordinator_commitment_due"];
 const TIMER_LIST_PAGE_SIZE: usize = 50;
-const SCHEDULABLE_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
-const ROLE_CREATE_TASK_TYPES: [&str; 4] = [PROJECT_WAKE_TYPE, "prompt", "command", "python"];
-const CREATOR_ROLES: [&str; 3] = ["worker", "coordinator", "router"];
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 enum SchedulerRoute {
@@ -456,84 +449,6 @@ fn wire_task(mut row: Map<String, Value>) -> Map<String, Value> {
     row
 }
 
-fn parse_tools_config_map(row: &Map<String, Value>) -> Map<String, Value> {
-    match row.get("tools_config") {
-        Some(Value::Object(map)) => map.clone(),
-        Some(Value::String(text)) => {
-            serde_json::from_str::<Value>(if text.is_empty() { "{}" } else { text })
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default()
-        }
-        _ => Map::new(),
-    }
-}
-
-fn has_project_grant(row: &Map<String, Value>) -> bool {
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
-    let grant_val = if task_type == PROJECT_WAKE_TYPE {
-        row.get("command")
-            .and_then(Value::as_str)
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    } else if ROLE_CREATE_TASK_TYPES.contains(&task_type) {
-        parse_tools_config_map(row).get(CREATOR_GRANT_KEY).cloned()
-    } else {
-        return false;
-    };
-    let Some(grant) = grant_val.as_ref().and_then(Value::as_object) else {
-        return false;
-    };
-    let Some(creator) = grant.get("creator").and_then(Value::as_object) else {
-        return false;
-    };
-    let role = creator.get("role").and_then(Value::as_str).unwrap_or("");
-    if grant.get("version").and_then(Value::as_i64) != Some(GRANT_VERSION)
-        || grant.get("scope").and_then(Value::as_str) != Some("project")
-        || !CREATOR_ROLES.contains(&role)
-    {
-        return false;
-    }
-    let non_empty_str = |key: &str| {
-        grant
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    };
-    if !non_empty_str("projectPath")
-        || !non_empty_str("coordinatorId")
-        || !grant.get("reason").is_some_and(Value::is_string)
-    {
-        return false;
-    }
-    if role == "worker"
-        && !creator
-            .get("assignmentId")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    {
-        return false;
-    }
-    true
-}
-
-fn row_scope(row: &Map<String, Value>) -> &'static str {
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
-    if task_type == PROJECT_WAKE_TYPE {
-        return "project";
-    }
-    if SERVICE_TASK_TYPES.contains(&task_type) {
-        return "service";
-    }
-    if SCHEDULABLE_TASK_TYPES.contains(&task_type) {
-        return if has_project_grant(row) {
-            "project"
-        } else {
-            "owner"
-        };
-    }
-    "system"
-}
-
 fn is_truthy_enabled(row: &Map<String, Value>) -> bool {
     match row.get("enabled") {
         Some(Value::Bool(b)) => *b,
@@ -764,18 +679,6 @@ async fn handle_control_task(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => return v4_not_found(method, "Task not found", path, request_id),
-        Ok(Value::Object(map)) => wire_task(map),
-        Ok(_) => return v4_not_found(method, "Task not found", path, request_id),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-
-    let scope = row_scope(&row);
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
     let suffix = match random_hex(16) {
         Ok(hex) => hex,
         Err(msg) => {
@@ -784,20 +687,11 @@ async fn handle_control_task(
         }
     };
 
-    let mut updates = Map::new();
-    updates.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    updates.insert("user_id".to_owned(), Value::from(owner_id));
-    updates.insert("enabled".to_owned(), Value::Bool(enable));
-    updates.insert("updated_at".to_owned(), Value::String(local_iso_now()));
-    if scope == "project" && task_type != PROJECT_WAKE_TYPE {
-        let mut config = parse_tools_config_map(&row);
-        if enable {
-            config.remove(OWNER_PAUSE_KEY);
-        } else {
-            config.insert(OWNER_PAUSE_KEY.to_owned(), Value::Bool(true));
-        }
-        updates.insert("tools_config".to_owned(), Value::Object(config));
-    }
+    let updates = Map::from_iter([
+        ("task_id".into(), json!(task_id)),
+        ("user_id".into(), json!(owner_id)),
+        (OWNER_CONTROL.into(), json!(OwnerControl { enabled: enable, updated_at: local_iso_now() })),
+    ]);
 
     match routes
         .command(

@@ -26,6 +26,38 @@ fn tofudb_swarm_isolates_sibling_failure_and_preserves_both_archives() {
     verify_independent_swarm_roster(false);
 }
 
+#[test]
+fn sqlite_poll_reads_only_the_current_conversations_swarm() {
+    verify_swarm_poll(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_poll_reads_only_the_current_conversations_swarm() {
+    verify_swarm_poll(false);
+}
+
+fn verify_swarm_poll(sqlite: bool) {
+    let root = scratch("swarm-poll-proof");
+    let sql = sqlite.then(|| super::manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let connection = json!({
+            "host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        });
+        let client = connect_authority(&root, &connection);
+        (connection, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let member = MemberFixture {
+        id:"native-agent", role:"researcher", objective:OBJECTIVE,
+        outcome:MemberOutcome::Answer(CHILD_RESULT),
+    };
+    run_roster_with_poll(&root, &connection, &client, 1, &[member], true);
+}
+
 fn verify_independent_swarm_roster(sqlite: bool) {
     let root = scratch("multi-swarm-dispatch");
     let start_sql = || super::manual_compaction_sql::Sidecar::start(&root);
@@ -276,6 +308,13 @@ fn run_roster(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, members: &[MemberFixture],
 ) -> String {
+    run_roster_with_poll(root, connection, client, revision, members, false)
+}
+
+fn run_roster_with_poll(
+    root: &Path, connection: &Value, client: &StorageV2Client,
+    revision: u64, members: &[MemberFixture], probe_poll: bool,
+) -> String {
     let call_id = format!("spawn-{revision}");
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -336,6 +375,7 @@ fn run_roster(
     wait_for_resident_ready(&mut resident, &state, &log_path);
     let api = launch_server(root, connection, true);
     let (publish, received) = mpsc::channel();
+    let (allow_poll, poll_allowed) = mpsc::channel();
     let mut requests = BTreeMap::new();
     let mut resumes = BTreeMap::new();
     for member in members {
@@ -346,7 +386,8 @@ fn run_roster(
     let offered = members.to_vec();
     let provider_thread = thread::spawn(move || {
         let mut handlers = Vec::new();
-        for _ in 0..offered.len() + 2 {
+        let mut poll_allowed = Some(poll_allowed);
+        for _ in 0..offered.len() + 2 + if probe_poll { 5 } else { 0 } {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -364,6 +405,17 @@ fn run_roster(
                 .map(|text| {
                     serde_json::from_str::<Value>(text)
                         .unwrap_or_else(|error| panic!("Invalid Swarm tool reply {text:?}: {error}"))
+                });
+            let history = request["messages"].as_array().unwrap();
+            let poll_reply = history.iter().rev().find(|message| {
+                message["role"] == "tool" && message["tool_call_id"].as_str()
+                    .is_some_and(|id| id.starts_with("swarm-poll-"))
+            });
+            let followup = history.last().and_then(|message| message["content"].as_str())
+                .and_then(|text| match text {
+                    "Poll the finished fixture member." => Some("swarm-poll-completed"),
+                    "Poll the foreign fixture member." => Some("swarm-poll-foreign"),
+                    _ => None,
                 });
             if let Some(child) = child {
                 assert!(request["tools"].is_null() || request["tools"] == json!([]));
@@ -386,13 +438,36 @@ fn run_roster(
                         }
                     }
                 }));
+            } else if let Some(result) = poll_reply {
+                let label = match result["tool_call_id"].as_str().unwrap() {
+                    "swarm-poll-live" => "poll-live",
+                    "swarm-poll-completed" => "poll-completed",
+                    "swarm-poll-foreign" => "poll-foreign",
+                    id => panic!("unexpected poll response {id}"),
+                };
+                publish.send((label, result["content"].clone())).unwrap();
+                send(&mut wire, json!({"content":"Swarm observation checked.\n[END_TURN: done]"}), "stop");
+            } else if let Some(id) = followup {
+                let arguments = json!({"agent_id":offered[0].id}).to_string();
+                send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":"poll","arguments":arguments}}]}), "tool_calls");
             } else if let Some(receipt) = receipt {
                 publish.send(("receipt", receipt)).unwrap();
-                send(
-                    &mut wire,
-                    json!({"content":"Child accepted.\n[END_TURN: done]"}),
-                    "stop",
-                );
+                if probe_poll {
+                    let permit = poll_allowed.take().unwrap();
+                    let arguments = json!({"ids":[offered[0].id,offered[0].id]}).to_string();
+                    handlers.push(thread::spawn(move || {
+                        permit.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                        send(&mut wire, json!({"tool_calls":[{"index":0,"id":"swarm-poll-live","type":"function",
+                            "function":{"name":"poll","arguments":arguments}}]}), "tool_calls");
+                    }));
+                } else {
+                    send(
+                        &mut wire,
+                        json!({"content":"Child accepted.\n[END_TURN: done]"}),
+                        "stop",
+                    );
+                }
             } else {
                 assert!(request["tools"].as_array().is_some_and(|tools| tools.iter()
                     .any(|t| t["function"]["name"] == "spawn_agents")),
@@ -445,6 +520,16 @@ fn run_roster(
     for member in members {
         assert_eq!(member_status(&live["data"], member.id), Some("running"), "{live}");
     }
+    if probe_poll {
+        allow_poll.send(()).unwrap();
+        let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+        assert_eq!(event, "poll-live");
+        let output = output.as_str().unwrap();
+        assert!(output.contains("\"agent_status\":\"running\""), "{output}");
+        assert!(output.contains(&format!("\"swarm_run_id\":\"{run}\"")), "{output}");
+        assert_eq!(output.matches("(swarm agent)").count(), 1, "{output}");
+        assert!(!output.contains(CHILD_RESULT), "{output}");
+    }
     let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     for (index, member) in members.iter().enumerate() {
         if matches!(member.outcome, MemberOutcome::Stop) {
@@ -478,6 +563,30 @@ fn run_roster(
                 "Swarm member failed to finish: {result}\n{}", std::fs::read_to_string(&log_path).unwrap()
             );
             thread::sleep(Duration::from_millis(25));
+        }
+    }
+    if probe_poll {
+        wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+        for (conversation, prompt, expected) in [
+            (CONVERSATION, "Poll the finished fixture member.", "poll-completed"),
+            ("other-swarm-poll-conversation", "Poll the foreign fixture member.", "poll-foreign"),
+        ] {
+            let submitted = json_response(&request_with_body(
+                api.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"),
+                None, &json!({"commandId":format!("{expected}-{revision}"),"message":prompt,
+                    "conversation":{"allowCreate":true},"config":{"model":MODEL}}).to_string(),
+            ), 200);
+            let followup = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+            let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+            assert_eq!(event, expected);
+            let output = output.as_str().unwrap();
+            if expected == "poll-completed" {
+                assert!(output.contains("\"agent_status\":\"completed\"") && output.contains(CHILD_RESULT), "{output}");
+                assert!(output.contains(&format!("\"swarm_run_id\":\"{run}\"")), "{output}");
+            } else {
+                assert!(output.contains("unavailable in this conversation") && !output.contains(CHILD_RESULT), "{output}");
+            }
+            wait_for_resident_attempt(client, followup, &mut resident, &log_path);
         }
     }
     provider_thread.join().unwrap();

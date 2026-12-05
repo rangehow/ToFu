@@ -39,6 +39,8 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+#[cfg(target_os = "linux")]
+mod swarm_current;
 pub(crate) mod paper_build;
 pub mod tool_role_policy;
 mod resource_tools;

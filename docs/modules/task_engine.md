@@ -491,8 +491,12 @@ completion arrives, or the Turn stops. Multiple handles support `any`
 and `all`. The same reaper and recovery watcher notify waiters after
 publishing their observations. Stop settles the waiting Turn and the
 background command continues under its original ownership. Conversation-
-latched callers can use `check_background_command`. Other handle families
-and cross-process project-mailbox interruption remain migration work.
+latched callers can use `check_background_command`. `poll` also reads
+immediate snapshots of the current Swarm in the originating conversation.
+The same storage authority supplies member status, the exact current run ID
+and available terminal results. Swarm waits, earlier run archives through
+`poll`, other handle families and cross-process project-mailbox interruption
+remain migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

@@ -717,6 +717,34 @@ it('does not start an underlying coordination read for an already-aborted caller
   finish('ok'); await expect(active).resolves.toBe('ok');
 });
 
+it('shares and releases the abort listener across every read in a surface scope', async () => {
+  const join = createSameTaskReadJoin();
+  const scope = new AbortController();
+  const add = vi.spyOn(scope.signal, 'addEventListener');
+  const remove = vi.spyOn(scope.signal, 'removeEventListener');
+  const results = await Promise.all(Array.from({ length: 12 }, (_, index) =>
+    join(['binding', index], scope.signal, async () => index),
+  ));
+  expect(results).toHaveLength(12);
+  expect(add).toHaveBeenCalledOnce();
+  expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0][1]);
+
+  const activeSignals: AbortSignal[] = [];
+  const read = (signal: AbortSignal) => {
+    activeSignals.push(signal);
+    return new Promise<string>(resolve => {
+      signal.addEventListener('abort', () => resolve('released'), { once: true });
+    });
+  };
+  const active = Promise.allSettled([
+    join(['board', 'first'], scope.signal, read),
+    join(['board', 'second'], scope.signal, read),
+  ]);
+  scope.abort();
+  expect(await active).toEqual(Array(2).fill({ status: 'rejected', reason: scope.signal.reason }));
+  expect(activeSignals.every(signal => signal.aborted)).toBe(true);
+});
+
 
 it('does not let a synchronous second reconnect reuse the first reconnect read generation', async () => {
   const reads = coordinatorReads();

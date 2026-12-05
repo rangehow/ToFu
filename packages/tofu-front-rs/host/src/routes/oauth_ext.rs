@@ -124,11 +124,12 @@ async fn update_antigravity_binding(
     let stored = routes.query("model_routing.get", boundary.clone()).await?;
     use super::oauth::AntigravityCliOperation;
 
+    let clear_missing_cli = matches!(operation, AntigravityCliOperation::Probe);
     let mut result = super::oauth::run_antigravity_cli(routes, operation).await;
     let ready = match result["state"].as_str() {
         Some("ready") => true,
         Some("login_required") => false,
-        Some("missing_cli") if matches!(operation, AntigravityCliOperation::Probe) => false,
+        Some("missing_cli") if clear_missing_cli => false,
         _ => return Ok(result),
     };
 
@@ -544,7 +545,21 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                super::oauth::run_antigravity_cli(
+                    routes,
+                    super::oauth::AntigravityCliOperation::Prompt(prompt.to_owned()),
+                )
+                .await
+            } else {
+                json!({"state":"unsupported"})
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &result,
+                request_id,
+            ))
         }
         OAuthExtRoute::AntigravityVerify
         | OAuthExtRoute::AntigravityLogout

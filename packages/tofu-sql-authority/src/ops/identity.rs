@@ -17,7 +17,6 @@ pub fn register(registry: &mut Registry) {
     add(registry, "tenant.user.get", OperationSpec::query(tenant_user_get));
     add(registry, "tenant.user.list", OperationSpec::query(tenant_user_list));
     add(registry, tofu_contracts::account_patch::ADMIN_USER_PATCH, OperationSpec::command(true, tenant_user_patch));
-    add(registry, tofu_contracts::account_patch::ADMIN_USER_KEY_MINT, OperationSpec::command(true, tenant_user_key_mint));
     add(registry, "tenant.user.set_status", OperationSpec::command(true, tenant_user_set_status));
     add(registry, "tenant.user.set_role", OperationSpec::command(true, tenant_user_set_role));
     add(registry, "tenant.user.authentication", OperationSpec::query(tenant_user_authentication));
@@ -351,7 +350,7 @@ AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
         && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?))
 }
 
-fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use tofu_contracts::account_patch::AdminUserKeyMint;
     let request: AdminUserKeyMint = serde_json::from_value(Value::Object(payload.clone()))
         .map_err(|_| StorageError::protocol("Invalid administrator user key request"))?;

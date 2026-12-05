@@ -583,7 +583,9 @@ impl Server {
         };
         let account_proof_field = match operation.as_str() {
             ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
-            ADMIN_USER_KEY_MINT => Some(ADMIN_USER_KEY_MINT_PROOF_FIELD),
+            ADMIN_USER_KEY_MINT if payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) => {
+                Some(ADMIN_USER_KEY_MINT_PROOF_FIELD)
+            }
             _ => None,
         };
         let admin_account_body = if let Some(proof_field) = account_proof_field {
@@ -708,6 +710,8 @@ impl Server {
                 crate::ops::desktop_device_waits::observe(session, payload)?
             } else if device_wait {
                 crate::ops::desktop_device_waits::execute(session, &operation, payload)?
+            } else if account_proof_field == Some(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
+                crate::ops::identity::tenant_user_key_mint(session, payload)?
             } else {
                 (spec.handler)(session, payload)?
             };

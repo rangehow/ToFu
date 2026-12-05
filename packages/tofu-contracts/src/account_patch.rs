@@ -83,7 +83,7 @@ fn nonempty_text(value: &str, maximum: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= maximum
 }
 
-pub const ADMIN_USER_KEY_MINT: &str = "tenant.user.key.mint";
+pub const ADMIN_USER_KEY_MINT: &str = "credential.create";
 pub const ADMIN_USER_KEY_MINT_HEALTH_FIELD: &str = "ownerScopedAdminUserKeyMint";
 pub const ADMIN_USER_KEY_MINT_PROOF_FIELD: &str = "_nativeAdminUserKeyMintProof";
 

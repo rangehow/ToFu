@@ -42,7 +42,6 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
         assert_eq!(issued[0]["user_id"], OWNER);
         assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
-        assert!(!dispatched.iter().any(|(operation, _)| operation == "credential.create"));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),

@@ -1114,7 +1114,7 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT {
+        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") {
             if !self.admin_user_key_mint {
                 return Ok(refusal("database_unsupported", "SQL Sidecar administrator user key issuance is unavailable"));
             }
@@ -1387,12 +1387,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         };
         if owned_credential_operation.is_some()
+            && admin_user_key_mint.is_none()
             && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
         }
         if operation == "credential.create"
+            && admin_user_key_mint.is_none()
             && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
                 || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
         {

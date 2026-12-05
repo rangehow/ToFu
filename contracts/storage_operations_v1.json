@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 397,
-  "operationsSha256": "642027448436d283ec932af451a4fbd647dc4c6b707051be46358b167ff8e0f6",
+  "operationCount": 396,
+  "operationsSha256": "f7f8cb6dcca904fbd0a42684bef44107189512605f50c4de228a585a52f33547",
   "operations": [
     {
       "name": "artifact.create",
@@ -2573,14 +2573,6 @@
       "domain": "identity",
       "kind": "query",
       "receiptRequired": false,
-      "transactionTimeoutSeconds": null,
-      "ownerScope": "handler-enforced"
-    },
-    {
-      "name": "tenant.user.key.mint",
-      "domain": "identity",
-      "kind": "command",
-      "receiptRequired": true,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

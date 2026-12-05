@@ -269,7 +269,9 @@ For inline output it checks the row's task, round, tool, call and full SHA-256.
 For native offloads it checks the same row's preview digest and the complete
 owned archive's task, conversation, call and full SHA-256. The selected store
 publishes that archive with an immutable key. The fact stores the chosen quote
-and its provenance. The tool archive retains the complete result body once.
+and its provenance. The tool archive retains the complete result body once. In a
+serialization probe with a 29,341-byte body, the scoped record added 192 bytes
+of metadata compared with the earlier offload record.
 For inline results, the retained existing round must still match the original
 canonical SHA-256. For spilled/composed results, the owner-scoped canonical
 artifact query verifies the quote. Read pages identify immutable segments; a

@@ -1209,6 +1209,12 @@ print(resp.choices[0].message.content)
   upstream response. An invalid JSON body, an upstream error object, or a
   missing completion reason returns HTTP 502 in the endpoint's native error
   format. Complete same-protocol replies retain the provider's response body.
+* Streaming compatibility waits for both the provider's protocol completion
+  frame and a successful upstream transport before releasing success. On
+  refusal or truncation, OpenAI clients receive an error object followed by
+  the `[DONE]` delimiter. Anthropic clients receive `event: error` and the
+  stream closes without `message_stop`. Same-protocol tool events keep their
+  original payloads and event names.
 * Streaming returns standard `chat.completion.chunk` SSE frames.
 * Task-backed responses (no `tools`) report in `model` the model that
   answered, as OpenAI defines it, not the requested one. The source is the

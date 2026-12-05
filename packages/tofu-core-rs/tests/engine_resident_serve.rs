@@ -2676,13 +2676,35 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
+    exercise_resident_local_background(false);
+}
+
+#[test]
+fn sqlite_resident_starts_a_local_background_command_and_persists_its_real_completion() {
+    exercise_resident_local_background(true);
+}
+
+fn exercise_resident_local_background(sqlite: bool) {
+    struct ReleaseGate(PathBuf);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            if self.0.parent().is_some_and(Path::is_dir) {
+                let _ = fs::write(&self.0, []);
+            }
+        }
+    }
     let root = unique_test_dir("explicit-background");
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
-    let db = IsolatedTofuDb::open_or_init(root.join("db"));
-    let client = db.client();
     let storage = root.join("storage.json");
-    db.write_storage_config(&storage);
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
     let control = root.join("control.json");
     let (resumed_tx, resumed_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
@@ -2707,6 +2729,7 @@ fn resident_starts_a_local_background_command_and_persists_its_real_completion()
     let child = ResidentChild::spawn(
         &storage, &data, &control, &provider.base_url(), "explicit-background", root.join("engine.stderr"),
     );
+    let gate = ReleaseGate(data.join("background-release"));
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "conv-explicit-background";
     let (turn, _, _) = enqueue_turn(
@@ -2726,13 +2749,21 @@ fn resident_starts_a_local_background_command_and_persists_its_real_completion()
         let document = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
         (document["status"] == "completed").then_some(())
     });
+    let activity = |owner| {
+        CommandControlClient::call(&endpoint, "background_activity", "", owner, json!({}), None).unwrap()
+    };
+    let launches = activity(OWNER_ID)["backgroundCommands"].as_array().unwrap().clone();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["command_id"], command_id);
+    assert_eq!(launches[0]["conv_id"], conversation);
+    assert_eq!(activity(OWNER_ID + 1)["backgroundCommands"], json!([]));
     let list = |client: &StorageV2Client| {
         let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
         client.query("queue.list", scope.as_object(), None, None).unwrap()
     };
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
-    fs::write(data.join("background-release"), []).unwrap();
+    fs::write(&gate.0, []).unwrap();
     let queued = wait_until("actual background command output", || {
         let result = list(&client);
         result["items"].as_array()?.first().cloned()
@@ -2744,12 +2775,34 @@ fn resident_starts_a_local_background_command_and_persists_its_real_completion()
     let result = completion["resultPreview"].as_str().unwrap();
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
+    if sqlite {
+        let foreign = json!({"user_id":OWNER_ID + 1,"conv_id":conversation,"mode":"background_page"});
+        assert_eq!(
+            client.query("queue.list", foreign.as_object(), None, None).unwrap_err().code,
+            "database_forbidden",
+        );
+        let mismatched = json!({
+            "user_id":OWNER_ID,"conv_id":conversation,"kind":"background_receipt",
+            "queue_id":format!("background:{command_id}"),
+            "message":{"_backgroundCommand":"bg_000000000000","_backgroundCommandCompletion":completion},
+            "config":{},
+        });
+        assert_eq!(
+            client.command("queue.enqueue", mismatched.as_object(), mismatched["queue_id"].as_str(), None).unwrap_err().code,
+            "database_forbidden",
+        );
+    }
 
     child.terminate_and_expect_clean_exit();
     drop(client);
-    let db = IsolatedTofuDb::open_or_init(db.shutdown());
-    assert_eq!(list(&db.client())["items"], json!([queued]));
-    drop(db);
+    if let Some(db) = db {
+        let db = IsolatedTofuDb::open_or_init(db.shutdown());
+        assert_eq!(list(&db.client())["items"], json!([queued]));
+    } else {
+        drop(sidecar);
+        let reopened = SqlSidecar::start(&root, &storage);
+        assert_eq!(list(&reopened.client(&storage))["items"], json!([queued]));
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

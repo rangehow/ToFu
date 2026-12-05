@@ -1075,6 +1075,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_background_without_saved_turn_is_refused_before_entry() {
+        let run = tool_run_command(
+            Path::new("/"), 7, "request", "call", None, None, None, None,
+            Duration::from_secs(1),
+            &json!({"command":"exit 7","background":true}),
+            &CancelToken::new(),
+        );
+        let ToolRun::RefusedBeforeEntry { reason } = run else {
+            panic!("background command entered without a completion destination: {run:?}");
+        };
+        let refusal: Value = serde_json::from_str(&reason).unwrap();
+        assert_eq!(refusal["error"], "no_saved_conversation");
+        assert!(refusal["nextAction"].is_string());
+    }
+
+    #[test]
     fn expired_handoff_wait_cannot_detach_a_command() {
         let handoff = CommandHandoff::default();
         let deadline = Instant::now() + Duration::from_millis(20);

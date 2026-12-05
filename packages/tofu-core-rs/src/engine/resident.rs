@@ -398,7 +398,7 @@ impl BackgroundCommandHandle {
         services: Option<super::tools::command_services::CommandServiceLease>,
     ) -> Arc<Self> {
         Self::spawn_tracker_with_completion(
-            owner_user_id, task_id, command_id, command, pid, child, stdout_handle, stderr_handle,
+            owner_user_id, task_id, conversation_id, command_id, command, pid, child, stdout_handle, stderr_handle,
             services, None,
         )
     }
@@ -407,6 +407,7 @@ impl BackgroundCommandHandle {
     pub(super) fn spawn_tracker_with_completion(
         owner_user_id: u64,
         task_id: String,
+        conversation_id: String,
         command_id: String,
         command: String,
         pid: u32,

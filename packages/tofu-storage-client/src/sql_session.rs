@@ -404,6 +404,39 @@ fn supported_kind(
     }
 }
 
+fn background_receipt_kind(
+    owner: u64, operation: &str, payload: &Map<String, Value>, command_id: Option<&str>,
+) -> Option<&'static str> {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+        || !payload.get("conv_id").and_then(Value::as_str)
+            .is_some_and(|conversation| !conversation.trim().is_empty())
+    {
+        return None;
+    }
+    match operation {
+        "queue.list" if payload.get("mode").and_then(Value::as_str) == Some("background_page") => {
+            Some("query")
+        }
+        "queue.enqueue" => {
+            let queue_id = payload.get("queue_id")?.as_str()?;
+            let background_id = queue_id.strip_prefix("background:")?;
+            let suffix = background_id.strip_prefix("bg_")?;
+            let message = payload.get("message")?.as_object()?;
+            let completion = message.get("_backgroundCommandCompletion")?.as_object()?;
+            (command_id == Some(queue_id)
+                && suffix.len() == 12
+                && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && payload.get("kind").and_then(Value::as_str) == Some("background_receipt")
+                && message.get("_backgroundCommand").and_then(Value::as_str) == Some(background_id)
+                && completion.get("commandId").and_then(Value::as_str) == Some(background_id)
+                && completion.get("status").and_then(Value::as_str) == Some("completed"))
+                .then_some("command")
+        }
+        _ => None,
+    }
+}
+
 const PROJECT_MAILBOX_NAMESPACE: &str = "project.conversation_messages.v1";
 
 fn project_mailbox_transport(
@@ -1449,7 +1482,17 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let kind = if automation_kind.is_some() {
+        let background_receipt = if matches!(operation, "queue.list" | "queue.enqueue") {
+            let Some(kind) = background_receipt_kind(self.owner, operation, payload, command_id) else {
+                return Ok(refusal("database_forbidden", "Background command receipt escaped the configured owner or queue scope"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
+        let kind = if background_receipt.is_some() {
+            background_receipt
+        } else if automation_kind.is_some() {
             automation_kind
         } else if scheduled_compaction.is_some() {
             scheduled_compaction

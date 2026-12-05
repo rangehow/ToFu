@@ -30,22 +30,12 @@ impl NamedServiceRequest {
         manifests: impl IntoIterator<Item = &'a NodeManifest>,
         now: f64,
     ) -> Result<ChangeIntent, String> {
-        let name = self.service_id.trim();
-        let id = if name.starts_with(http_service::ADDRESS_PREFIX) {
-            http_service::parse_address(name)
-        } else {
-            ServiceId::parse(name).ok()
-        }
-        .ok_or("Use an advertised service ID or tofu://service address.")?;
-        validate_named_service_id(&id)?;
+        let id = service_id(&self.service_id)?;
         let requested_endpoint = self
             .endpoint
             .as_deref()
             .map(|endpoint| {
-                let endpoint = endpoint.trim();
-                HttpService::parse(&id, endpoint)
-                    .map(ServiceOffer::Http)
-                    .or_else(|| TcpService::parse(&id, endpoint).map(ServiceOffer::Tcp))
+                ServiceOffer::parse(&id, endpoint)
                     .ok_or("Use the exact advertised HTTP(S) or TCP endpoint.")
             })
             .transpose()?;
@@ -99,7 +89,19 @@ impl NamedServiceRequest {
     }
 }
 
-fn declared_offers(
+pub(super) fn service_id(reference: &str) -> Result<ServiceId, String> {
+    let name = reference.trim();
+    let id = if name.starts_with(http_service::ADDRESS_PREFIX) {
+        http_service::parse_address(name)
+    } else {
+        ServiceId::parse(name).ok()
+    }
+    .ok_or("Use an advertised service ID or tofu://service address.")?;
+    validate_named_service_id(&id)?;
+    Ok(id)
+}
+
+pub(super) fn declared_offers(
     manifest: &NodeManifest,
 ) -> impl Iterator<Item = &crate::discovery::ExportedServiceDecl> {
     manifest
@@ -109,13 +111,20 @@ fn declared_offers(
 }
 
 #[derive(PartialEq, Eq)]
-enum ServiceOffer {
+pub(super) enum ServiceOffer {
     Http(HttpService),
     Tcp(TcpService),
 }
 
 impl ServiceOffer {
-    fn endpoint(&self) -> &str {
+    pub(super) fn parse(id: &ServiceId, endpoint: &str) -> Option<Self> {
+        let endpoint = endpoint.trim();
+        HttpService::parse(id, endpoint)
+            .map(Self::Http)
+            .or_else(|| TcpService::parse(id, endpoint).map(Self::Tcp))
+    }
+
+    pub(super) fn endpoint(&self) -> &str {
         match self {
             Self::Http(service) => service.endpoint(),
             Self::Tcp(service) => service.endpoint(),
@@ -123,7 +132,7 @@ impl ServiceOffer {
     }
 }
 
-fn parse_offer(offer: &crate::discovery::ExportedServiceDecl) -> Option<ServiceOffer> {
+pub(super) fn parse_offer(offer: &crate::discovery::ExportedServiceDecl) -> Option<ServiceOffer> {
     if offer.bridge_kind != BridgeKind::ServiceRelay {
         return None;
     }

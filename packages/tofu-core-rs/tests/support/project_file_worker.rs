@@ -6,7 +6,12 @@ use tofu_contracts::project_dispatch::result_revision;
 #[test]
 fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
     for sqlite in [true, false] {
-        for setup in [ProjectSetup::Ordinary, ProjectSetup::Plain, ProjectSetup::Managed] {
+        for setup in [
+            ProjectSetup::Ordinary,
+            ProjectSetup::Plain,
+            ProjectSetup::Unborn,
+            ProjectSetup::Managed,
+        ] {
             exercise_file_grant(sqlite, setup);
         }
     }
@@ -15,6 +20,7 @@ fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
 enum ProjectSetup {
     Ordinary,
     Plain,
+    Unborn,
     Managed,
 }
 
@@ -68,6 +74,10 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
         git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
         git(&["add", "--", "readme.txt"]);
         git(&["commit", "-m", "Base"]);
+    }
+    if matches!(setup, ProjectSetup::Unborn) {
+        git(&["init", "-b", "personal"]);
+        git(&["config", "--local", "user.name", "Fixture Owner"]);
     }
     if already_managed {
         use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};

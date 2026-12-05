@@ -25,11 +25,13 @@ use sha2::{Digest, Sha256};
 
 mod draft;
 mod named_service;
+mod named_service_move;
 mod paired_workspace;
 
 pub use draft::DraftRequest;
 pub use named_service::{named_service_offers, NamedServiceRequest};
-pub use paired_workspace::{PairedWorkspaceRequest, PairedWorkspaceReview};
+pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
+pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
 
 const REGISTERED_WORKSPACE_ALIAS: &str = "files";
 
@@ -91,6 +93,7 @@ pub enum ChangeIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         health_endpoint: Option<String>,
     },
+    MoveNamedService { plan: NamedServiceMove },
     RollbackService {
         change_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,7 +425,7 @@ impl ChangeIntent {
             Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. } => {
                 Err("A model endpoint cutover uses the model routing authority.".into())
             }
-            Self::MoveService { .. } | Self::RollbackService { .. } => {
+            Self::MoveService { .. } | Self::MoveNamedService { .. } | Self::RollbackService { .. } => {
                 Err("A service cutover uses the readiness and config authority.".into())
             }
             Self::RegisterSsh {
@@ -513,6 +516,9 @@ impl ChangeIntent {
     /// The eventual commit is reconstructed from the preview's original revision.
     /// The browser displays the returned intent so approval can cover the exact request.
     pub fn preview(&self) -> Result<Value, String> {
+        if let Self::MoveNamedService { plan } = self {
+            return Ok(plan.preview());
+        }
         // Only represent the default trust file here. The Home resolves its
         // actual path when preparing the authorized commit.
         if let Self::PrepareColab { requirements } = self {
@@ -684,6 +690,7 @@ impl ChangeIntent {
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
+            | Self::MoveNamedService { .. }
             | Self::RollbackService { .. }
             | Self::MoveModelEndpoint { .. }
             | Self::RollbackModelEndpoint { .. }

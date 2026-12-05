@@ -51,6 +51,27 @@ does not participate in the file fingerprint and is left untouched. Eligibility
 here covers the offline source only. Namespace and row mapping, target parity,
 and migration approval remain separate requirements.
 
+The native import target can bind a tenant to the admitted snapshot before any
+operator reads or writes. Open the target's private `tofu-db migration-session`
+with `--execute` and explicit tenant and owner IDs. Use the session's target
+UUID in the request envelope and issue `migration.source.bind` with this payload:
+
+| Field | Source |
+| --- | --- |
+| `sourceAuthorityUuid` | Preflight `authorityUuid` |
+| `sourceSchemaVersion` | Preflight `schemaVersion` |
+| `sourceSha256`, `sourceBytes` | Exact SQLite file fingerprint from preflight |
+| `planId` | Preflight `legacyPlanId`, checked against the native plan ID |
+| `planSha256` | Canonical digest from native `migration.plan.build` |
+
+The target commits the receipt before accepting other requests. After an
+interruption, rerun source preflight on the offline copy, rebuild the plan and
+submit that same tuple before resuming any target operation. The exact tuple
+replays the original receipt. A different snapshot or plan conflicts with the
+receipt. Owners within the same target tenant share the binding. The receipt
+establishes provenance for subsequent verification and contains no row coverage
+or completion evidence.
+
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 

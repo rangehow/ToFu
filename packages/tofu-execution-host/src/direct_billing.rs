@@ -10,7 +10,7 @@ use tofu_business_domains::billing::{
     },
     native_ops::{request_invoice_decode_op, request_invoice_encode_op},
 };
-use tofu_db::direct_model_pricing::{single_request_note, SINGLE_REQUEST_FORMAT};
+use tofu_core_rs::engine::provider_routing::{single_request_note, SINGLE_REQUEST_FORMAT};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
 
 const ADMISSION_KIND: &str = "request_admission";

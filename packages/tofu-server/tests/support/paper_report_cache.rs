@@ -6,7 +6,7 @@ use tofu_storage_client::{
 };
 
 const CACHE: &str = "/api/v4/paper/report/cache";
-const HASH: &str = "b0feefd65b2f047442d150a3b25219f73d";
+const HASH: &str = "b0feefd65b2f047442d150a3b25219f7";
 const FIGURE: &str = "fig_01_p1.png";
 const OTHER_FIGURE: &str = "fig_02_p1.png";
 const FOREIGN_HASH: &str = "b83a626b680b4c358b5b9908a1577ee2";

@@ -192,6 +192,17 @@ pub(super) fn compile(
                     slot: 0,
                 });
             }
+            "project.dispatch.commit" if payload.contains_key(tofu_contracts::project_file_grant::FIELD) => {
+                let effect: tofu_contracts::project_file_grant::FileGrantEffect = serde_json::from_value(
+                    payload[tofu_contracts::project_file_grant::FIELD].clone(),
+                ).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                if payload.len() != 3 || !effect.valid() {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                steps.push(TransactionIrStep::ProjectFileGrantEffect {
+                    project: project.to_owned(), effect, committed_at_ms: now, slot: 0,
+                });
+            }
             "project.dispatch.commit" if payload.contains_key(tofu_contracts::project_model_settlement::FIELD) => {
                 let value = &payload[tofu_contracts::project_model_settlement::FIELD];
                 let settlement: tofu_contracts::project_model_settlement::ModelSettlement = serde_json::from_value(value.clone())

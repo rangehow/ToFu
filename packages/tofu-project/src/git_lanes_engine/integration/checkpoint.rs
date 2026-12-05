@@ -146,7 +146,6 @@ pub fn prepare_integration_checkpoint(
             "diff",
             "--name-only",
             "--no-renames",
-            "--diff-filter=ACMRT",
             "-z",
             base,
             tree,

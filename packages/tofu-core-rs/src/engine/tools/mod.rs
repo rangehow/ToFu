@@ -24,6 +24,8 @@ pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
 pub mod domain_cli;
 pub mod fs_ops;
+#[cfg(unix)]
+pub(crate) mod project_files;
 mod human_guidance;
 pub mod mcp;
 pub mod pyhost;
@@ -993,7 +995,7 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    fn temp_workspace(label: &str) -> PathBuf {
+    pub(super) fn temp_workspace(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
             "tofu-tools-{label}-{}-{}",

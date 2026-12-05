@@ -8,7 +8,9 @@ use crate::workspace_file::{validate_limit, FilePrefix, FileRead, HARD_READ_MAX_
 
 mod stream;
 mod mutation;
-pub use mutation::{mutate_file, upload_file};
+mod scoped;
+pub use mutation::{mutate_file, upload_file, FileDurabilityError};
+pub use scoped::{FileAccess, ScopedFilesystem};
 use rustix::fs::{
     fchmod, fstat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, AtFlags, Dir,
     FileType, Mode, OFlags,
@@ -148,20 +150,28 @@ pub fn read_file_prefix(root: &Path, request: &FileRead) -> io::Result<FilePrefi
     }
     let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
     let directory = open_relative_directory(root, parent)?;
+    let file = open_regular_file(&directory, filename)?;
+    read_open_file_prefix(&file, request.max_bytes)
+}
+
+fn open_regular_file(directory: &OwnedFd, filename: &str) -> io::Result<File> {
     let file = File::from(openat(
-        &directory,
+        directory,
         filename,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    if !file.metadata()?.is_file() {
         return Err(invalid("The workspace path must name a regular file."));
     }
-    let total_bytes = metadata.len();
-    let size = total_bytes.min(request.max_bytes as u64) as usize;
+    Ok(file)
+}
+
+fn read_open_file_prefix(mut file: &File, max_bytes: usize) -> io::Result<FilePrefix> {
+    let total_bytes = file.metadata()?.len();
+    let size = total_bytes.min(max_bytes as u64) as usize;
     let mut bytes = vec![0; size];
-    (&file).read_exact(&mut bytes)?;
+    file.read_exact(&mut bytes)?;
     Ok(FilePrefix { total_bytes, bytes })
 }
 

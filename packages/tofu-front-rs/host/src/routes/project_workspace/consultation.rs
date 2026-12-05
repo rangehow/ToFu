@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use tofu_project::dispatch_continuation_delegation::cont_execution_status;
 use tofu_contracts::project_dispatch::{
     result_revision, rework_reference, segmented_ready, text_references, DependencyScope, DispatchDocument,
-    TextDependency, TextDependencyGraph, LINKED_REWORK_CAPABILITY, SEGMENTED_GRANTS_CAPABILITY,
+    tool_free_consultation_profile, TextDependency, TextDependencyGraph,
+    LINKED_REWORK_CAPABILITY, SEGMENTED_GRANTS_CAPABILITY,
 };
 use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_project::dispatch_repo_core::{
@@ -144,7 +145,8 @@ fn supported(row: &Value, text_dependencies: bool, linked_rework: bool) -> bool 
         .is_some_and(|references| text_dependencies || references.is_empty())
         && rework_reference(request, id).is_ok_and(|reference| linked_rework || reference.is_none())
         && request["budget"]["maxModelRequests"].as_u64() == Some(1)
-        && ["profile", "delegation", "coordinatorWake"]
+        && tool_free_consultation_profile(&request["profile"])
+        && ["delegation", "coordinatorWake"]
             .iter()
             .all(|field| request[*field].is_null())
         && ["attachments", "acceptance"]

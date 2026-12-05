@@ -49,6 +49,8 @@ mod myday_linked;
 mod document_attachments;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
+#[path = "support/owned_video.rs"]
+mod owned_video;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
 #[cfg(target_os = "linux")]
@@ -82,6 +84,8 @@ mod desktop_registry_reads;
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]
 mod billing_reads;
+#[path = "support/admin_user_read.rs"]
+mod admin_user_read;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

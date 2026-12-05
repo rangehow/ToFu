@@ -52,25 +52,7 @@ fn container_for_ext(ext: &str) -> Option<&'static str> {
         .map(|(_, c)| *c)
 }
 
-/// Magic-byte video container sniffing matching `lib/video_analysis`.
-pub(crate) fn sniff_video_container(head: &[u8]) -> Option<&'static str> {
-    if head.len() >= 12 {
-        // ISO BMFF / QuickTime: box type at offset 4..8
-        let box_type = &head[4..8];
-        if matches!(box_type, b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free") {
-            return Some("mp4");
-        }
-        // AVI: RIFF....AVI
-        if &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
-            return Some("avi");
-        }
-    }
-    if head.len() >= 4 && head[0..4] == [0x1a, 0x45, 0xdf, 0xa3] {
-        // EBML (Matroska / WebM)
-        return Some("webm");
-    }
-    None
-}
+pub(crate) use tofu_contracts::video_attachments::sniff_video_container;
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {

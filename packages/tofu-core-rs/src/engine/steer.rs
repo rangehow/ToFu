@@ -490,6 +490,7 @@ mod tests {
         let mut messages = vec![Message::text(Role::User, "task")];
         messages.push(Message {
             images: Vec::new(),
+            videos: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: vec![ToolCall {

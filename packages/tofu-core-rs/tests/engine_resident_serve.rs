@@ -6588,19 +6588,41 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
 }
 
 #[test]
-fn scheduled_automation_publishes_the_owned_clock_for_an_iana_timezone() {
+fn automation_clock_on_tofudb() {
+    exercise_automation_clock(false);
+}
+
+#[test]
+fn automation_clock_on_sqlite() {
+    exercise_automation_clock(true);
+}
+
+fn exercise_automation_clock(sqlite: bool) {
     let root = unique_test_dir("native-automation-clock-publication");
     let storage = root.join("storage.json");
-    let db = IsolatedTofuDb::open_or_init(root.join("db"));
-    db.write_storage_config(&storage);
-    let client = db.client();
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        let sidecar = sidecar.as_ref().unwrap();
+        let client = sidecar.client(&storage);
+        assert_eq!(client.health(None)["ownerScopedAutomationExecution"], 1);
+        client
+    };
     let token = "tofu_live_owned_automation_clock_fixture";
-    client.command("credential.create", json!({
+    let credential = json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"clock-owner","name":"clock-owner",
         "prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read"],
         "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
         "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-    }).as_object(), Some("clock-owner"), None).unwrap();
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "clock-owner", credential);
+    } else {
+        client.command("credential.create", credential.as_object(), Some("clock-owner"), None).unwrap();
+    }
 
     let app = ComposedHttp::start(&root, &storage);
     let endpoint = "/api/v4/automations/definitions/iana-clock";
@@ -6617,10 +6639,25 @@ fn scheduled_automation_publishes_the_owned_clock_for_an_iana_timezone() {
     let first = app.request("PUT", endpoint, token, Some(request.clone()), 200);
     assert_eq!(first["data"]["revision"], 1);
     assert_eq!(first["data"]["definition"]["trigger"]["timezone"], "America/New_York");
-    assert_eq!(app.request("PUT", endpoint, token, Some(request), 200)["data"], first["data"]);
+    assert_eq!(app.request("PUT", endpoint, token, Some(request.clone()), 200)["data"], first["data"]);
+    if let Some(sidecar) = &sidecar {
+        let tenant_token = "tofu_live_other_automation_tenant_fixture";
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "clock-other-tenant", json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"other-tenant","credential_id":"clock-other-tenant",
+            "name":"clock-other-tenant","prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read"],
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64/1000.0,
+            "secret_hash":format!("{:x}",sha2::Sha256::digest(tenant_token)),
+        }));
+        app.request("GET", endpoint, tenant_token, None, 404);
+        let mut tenant_request = request;
+        tenant_request["definition"]["name"] = json!("Other tenant inventory");
+        let own = app.request("PUT", endpoint, tenant_token, Some(tenant_request), 200);
+        assert_eq!(app.request("GET", endpoint, tenant_token, None, 200)["data"], own["data"]);
+        assert_eq!(app.request("GET", endpoint, token, None, 200)["data"], first["data"]);
+    }
     let prefix = format!("{OWNER_ID}:{}:", &format!("{:x}", sha2::Sha256::digest(b""))[..32]);
     let record = client.query("record.get", json!({
-        "user_id":OWNER_ID,"namespace":"automation.definitions.v1","key":format!("{prefix}iana-clock"),
+        "user_id":OWNER_ID,"namespace":"automation.definitions.v1","key":format!("{prefix}iana-clock"),"automation_tenant":"",
     }).as_object(), None, None).unwrap();
     let clock_id = record["value"]["triggerState"]["clockJobId"].as_str().unwrap();
     let job = read_worker_job(&client, clock_id);
@@ -6673,24 +6710,48 @@ fn scheduled_automation_publishes_the_owned_clock_for_an_iana_timezone() {
 
     drop(app);
     child.terminate_and_expect_clean_exit();
-    db.shutdown();
+    client.close();
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn task_start_presentation_reaches_the_normal_resident_and_owned_http_projection() {
+fn automation_task_start_on_tofudb() {
+    exercise_automation_task_start(false);
+}
+
+#[test]
+fn automation_task_start_on_sqlite() {
+    exercise_automation_task_start(true);
+}
+
+fn exercise_automation_task_start(sqlite: bool) {
     let root = unique_test_dir("native-automation-task-start");
     let storage = root.join("storage.json");
-    let db = IsolatedTofuDb::open_or_init(root.join("db"));
-    db.write_storage_config(&storage);
-    let client = db.client();
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        let sidecar = sidecar.as_ref().unwrap();
+        let client = sidecar.client(&storage);
+        assert_eq!(client.health(None)["ownerScopedAutomationExecution"], 1);
+        client
+    };
     let token = "tofu_live_owned_automation_presentation_fixture";
-    client.command("credential.create", json!({
+    let credential = json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"event-owner","name":"event-owner",
         "prefix":"tofu_live_","scopes":["chat","tasks","automations:read","automations:manage","automations:execute","skills:read"],
         "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
         "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-    }).as_object(), Some("event-owner"), None).unwrap();
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "event-owner", credential);
+    } else {
+        client.command("credential.create", credential.as_object(), Some("event-owner"), None).unwrap();
+    }
     let app = ComposedHttp::start(&root, &storage);
     let definition = "/api/v4/automations/definitions/show-start";
     let publication = json!({
@@ -6790,7 +6851,9 @@ fn task_start_presentation_reaches_the_normal_resident_and_owned_http_projection
 
     drop(app);
     child.terminate_and_expect_clean_exit();
-    db.shutdown();
+    client.close();
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -7040,7 +7103,12 @@ fn exercise_fenced_project_consultation(
             "request":request,
         }
     });
-    let mut changes = vec![assignment("consult", request("consult")), assignment("revoked", request("revoked"))];
+    let explicit_consult = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[],"maxToolCalls":0,"mcpServers":[]});
+    let mut consult = request("consult");
+    if sql_backend.is_none() {
+        consult["profile"] = explicit_consult.clone();
+    }
+    let mut changes = vec![assignment("consult", consult), assignment("revoked", request("revoked"))];
     let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend {
         use tofu_project::dispatch_repo_core::repo_batch_requests_derive;
 
@@ -7543,6 +7611,7 @@ fn exercise_fenced_project_consultation(
                 Some(body), &[status])
         };
         let mut requested = request("browser-grant");
+        requested["profile"] = explicit_consult;
         requested["budget"]["deadline"] = json!(now_unix_ms() as f64 / 1000.0 + 60.0);
         http.request("POST", single, SQL_PROJECT_TOKEN, Some(requested.clone()), 400);
         let mut stale = requested.clone();

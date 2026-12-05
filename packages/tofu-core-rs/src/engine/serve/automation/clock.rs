@@ -43,7 +43,7 @@ fn tick(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) -> Resul
     {
         return Err("Automation clock escaped its published authority".into());
     }
-    let query = json!({"user_id":owner,"namespace":namespace("definition"),"key":key});
+    let query = json!({"user_id":owner,"namespace":namespace("definition"),"key":key,"automation_tenant":tenant});
     let row = ctx
         .client
         .query("record.get", query.as_object(), None, None)

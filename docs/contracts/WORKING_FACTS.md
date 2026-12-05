@@ -48,8 +48,8 @@ separate request-local cache keys.
 
 Problem: changing a task requirement could not invalidate an accepted artifact
 whose evidence depended on that requirement. Decision: extend the existing
-criterion source and reuse `lib.acceptance.turns.read_requirements`, which checks
-ownership without recursively reading decisions or facts. An artifact review can
+criterion source through the native artifact and Turn requirement readers,
+which check ownership without recursively reading decisions or facts. An artifact review can
 bind the resulting fact revision; changing the requirement makes that evidence
 stale while retaining independent accepted outputs. Alternatives rejected: copying
 task requirements into artifact requirements creates two authorities; a separate

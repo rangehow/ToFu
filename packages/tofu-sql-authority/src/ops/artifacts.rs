@@ -491,7 +491,7 @@ fn select_live_by_id(session: &Session<'_>, id: &SqlValue) -> OpResult<Option<Ro
 }
 
 /// `_artifact_get`.
-fn artifact_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn artifact_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = integer(payload, "user_id", None, Some(1), None)?;
     let artifact_id = required_text(payload, "artifact_id", 256)?;
     let include_content = match payload.get("include_content") {

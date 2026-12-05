@@ -659,8 +659,10 @@ impl SessionTransport for SqlSession {
                     && payload.keys().all(|key| matches!(key.as_str(),
                         "user_id" | "provider" | "status" | "limit" | "offset" | SCOPE_FIELD))
             } else {
-                payload.keys().all(|key| matches!(key.as_str(),
-                    "batch" | "status" | "limit" | "offset" | SCOPE_FIELD))
+                // StorageV2Client adds the configured numeric owner to this query.
+                payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                    && payload.keys().all(|key| matches!(key.as_str(),
+                        "user_id" | "batch" | "status" | "limit" | "offset" | SCOPE_FIELD))
             };
             if !valid_scope || !valid_payload {
                 return Ok(refusal("database_forbidden", "Billing read escaped the configured SQLite scope"));

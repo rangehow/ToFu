@@ -5635,6 +5635,10 @@ fn compile_paper_library(
         }
         "paper.library.delete" => crate::paper_library::Request::Delete {
             paper_id: required_text(&payload, "id", 256)?.to_owned(),
+            expected_reference: payload.get("expected_reference")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?,
         },
         "paper.library.recent" => crate::paper_library::Request::Recent {
             exclude_paper_hash: optional_text("exclude_paper_hash", "", 128)?,

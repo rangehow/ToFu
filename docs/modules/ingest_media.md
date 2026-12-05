@@ -119,6 +119,10 @@ Uploading the same PDF again preserves its saved reader annotations.
 Library detail and shelf lists inspect the bounded cross-reference envelope
 of short local PDFs. Valid short files remain visible. Truncated uploads
 and missing files are filtered per entry, so other rows stay available.
+The prune action removes an invalid stub's owner-scoped shelf row only
+when the filename, hash and update time still match the inspected row.
+The action skips unavailable files. Shared source files remain under
+upload retention ownership.
 
 **Podcast admission — Problem:** the HTTP adapter coordinated report checks,
 cache selection, index registration and worker submission itself; registering

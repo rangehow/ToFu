@@ -45,7 +45,6 @@ pub(in crate::engine) fn enabled(
 ) -> bool {
     if conversation.is_empty()
         || !ProductionToolPort::permits_owner_conversation_tools(config)
-        || config.get("convDesktopEnabled") != Some(&Value::Bool(true))
         || config
             .get("planMode")
             .or_else(|| config.get("plan_mode"))

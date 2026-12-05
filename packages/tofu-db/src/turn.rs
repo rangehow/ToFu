@@ -13604,6 +13604,7 @@ pub(crate) fn timing_trace_list(
     conversation_id: &str,
     before_created_at: Option<u64>,
     limit: usize,
+    include_request_counts: bool,
 ) -> io::Result<Vec<u8>> {
     if !(1..=MAX_TIMING_TRACE_ROWS_PER_QUERY).contains(&limit) {
         return Err(invalid_input("invalid timing trace list limit"));
@@ -13648,14 +13649,26 @@ pub(crate) fn timing_trace_list(
                     "timing trace conversation index escaped its prefix",
                 ));
             }
-            Ok(json!({
+            let mut record = json!({
                 "attempt_id": indexed["attemptId"],
                 "task_id": indexed["taskId"],
                 "status": indexed["status"],
                 "turn_id": indexed["turnId"],
                 "created_at": indexed["createdAt"],
                 "settled_at": indexed.get("settledAt").cloned().unwrap_or(Value::Null),
-            }))
+            });
+            if include_request_counts {
+                if let Some(task_id) = indexed["taskId"].as_str().filter(|task_id| {
+                    indexed["attemptId"].as_str().is_some_and(|attempt_id| {
+                        tofu_contracts::conversation_task_read::attempt_id(task_id) == Some(attempt_id)
+                    })
+                }) {
+                    record["request_count"] = json!(crate::indexed_stream::model_round_count(
+                        database, transaction, task_id,
+                    )?);
+                }
+            }
+            Ok(record)
         })
         .collect::<io::Result<Vec<_>>>()?;
     encode_response(&json!({"records": records, "has_more": has_more}))

@@ -289,6 +289,23 @@ fn stored_event(raw: &SqlValue) -> OpResult<Value> {
     load(&SqlValue::Blob(decoded))
 }
 
+/// Count distinct round entries for a task whose Attempt was already owner-scoped.
+pub(crate) fn model_round_count(session: &Session<'_>, task_id: &str) -> OpResult<usize> {
+    use tofu_contracts::conversation_task_read::{round_entry_number, ROUND_ENTRY_TYPE};
+
+    let rows = session.fetch_all(
+        "SELECT event_json FROM storage_events WHERE task_id=? AND event_type=?",
+        &params![task_id, ROUND_ENTRY_TYPE],
+    )?;
+    let mut rounds = BTreeSet::new();
+    for row in rows {
+        if let Some(round) = round_entry_number(&stored_event(row.get("event_json"))?) {
+            rounds.insert(round);
+        }
+    }
+    Ok(rounds.len())
+}
+
 fn may_read_task_stream(session: &Session<'_>, payload: &Payload, task_id: &str) -> OpResult<bool> {
     use crate::ops::workflows::text_role;
     if !text_role::is_task_id(task_id) {

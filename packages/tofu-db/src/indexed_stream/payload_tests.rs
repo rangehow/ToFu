@@ -318,6 +318,44 @@ fn large_event_payload_prune_faults_keep_document_and_indexes_together() {
 }
 
 #[test]
+fn model_round_count_deduplicates_retained_entries_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+    let task_id = "conversation-attempt:observed";
+    let mut events: Vec<_> = (0..=METADATA_SCAN_PAGE_ROWS)
+        .map(|index| AppendRequest {
+            task_id: task_id.to_owned(),
+            application_sequence: index as u64,
+            event_type: "round_start".to_owned(),
+            created_at_ms: 1234,
+            payload_json: serde_json::to_vec(&json!({
+                "type": "round_start",
+                "roundNum": if index == METADATA_SCAN_PAGE_ROWS { 2 } else { 1 },
+            }))
+            .unwrap(),
+        })
+        .collect();
+    events.push(AppendRequest {
+        task_id: task_id.to_owned(),
+        application_sequence: (METADATA_SCAN_PAGE_ROWS + 1) as u64,
+        event_type: "round_usage".to_owned(),
+        created_at_ms: 1234,
+        payload_json: br#"{"type":"round_usage","roundNum":3}"#.to_vec(),
+    });
+    for page in events.chunks(256) {
+        let mut transaction = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+        append_batch(&db, &mut transaction, page).unwrap();
+        db.commit(transaction).unwrap();
+    }
+    drop(db);
+    let db = AuthorityDatabase::open(dir.path()).unwrap();
+    let mut owner = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+    assert_eq!(model_round_count(&db, &mut owner, task_id).unwrap(), 2);
+    let mut foreign = db.begin_with_identity_claim_scopes(7, 12).unwrap();
+    assert_eq!(model_round_count(&db, &mut foreign, task_id).unwrap(), 0);
+}
+
+#[test]
 fn inspector_summary_reads_all_roots_and_child_pages_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();

@@ -210,6 +210,11 @@ pub fn turn_timing_trace_get(session: &Session<'_>, payload: &Payload) -> OpResu
 /// `_turn_timing_trace_list`.
 pub fn turn_timing_trace_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
+    let include_request_counts = match payload.get("include_request_counts") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return fail("database_protocol_error", "Invalid include_request_counts"),
+    };
     let limit = integer(payload, "limit", Some(30), Some(1), Some(100))?;
     let mut args = vec![SqlValue::Text(conv_id), SqlValue::Integer(user_id)];
     let mut before_clause = "";
@@ -226,14 +231,24 @@ pub fn turn_timing_trace_list(session: &Session<'_>, payload: &Payload) -> OpRes
     let has_more = rows.len() as i64 > limit;
     let mut records = Vec::new();
     for row in rows.iter().take(limit as usize) {
-        records.push(json!({
-            "attempt_id": row.text("attempt_id"),
-            "task_id": row.text("task_id"),
+        let attempt_id = row.text("attempt_id");
+        let task_id = row.text("task_id");
+        let mut record = json!({
+            "attempt_id": attempt_id,
+            "task_id": task_id,
             "status": row.text("status"),
             "turn_id": row.text("turn_id"),
             "created_at": row.opt_int("created_at").unwrap_or(0),
             "settled_at": if row.get("settled_at").is_null() { Value::Null } else { Value::from(row.int("settled_at")?) },
-        }));
+        });
+        if include_request_counts
+            && tofu_contracts::conversation_task_read::attempt_id(&task_id) == Some(attempt_id.as_str())
+        {
+            record["request_count"] = json!(crate::ops::core::events::model_round_count(
+                session, &task_id,
+            )?);
+        }
+        records.push(record);
     }
     Ok(json!({"records": records, "has_more": has_more}))
 }

@@ -5,6 +5,7 @@
 //! module. `wire` holds the hand-written serde helpers those modules share.
 
 pub mod continuation_policy;
+pub mod conversation_task_read;
 pub mod desktop_device_waits;
 pub mod desktop_pairing;
 pub mod document_attachments;

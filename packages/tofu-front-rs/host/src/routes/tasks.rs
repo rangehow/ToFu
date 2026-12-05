@@ -13,10 +13,9 @@
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/requests/{round_num}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/raw-archives/{archive_id}/{part}`
 //!
-//! When `?view=current` (default) hits an actively running worker job in
-//! `worker_job.active.list`, or when `/trace` has live events without a settled
-//! attempt summary, or when `/requests/{round_num}` hits a huge truncated event
-//! stream or complex toolsRef delta, the handler falls through cleanly to Python.
+//! Current task detail reads the committed projection of an owned native
+//! conversation Attempt. Live trace and complex request replay have separate
+//! admission paths.
 //!
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
@@ -24,6 +23,8 @@
 //! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/proof`
 //! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
+
+mod current_attempt;
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
@@ -1617,6 +1618,28 @@ async fn handle_get_task(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+
+    if !durable_only {
+        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+            match current_attempt::read(routes, owner, task_id, attempt).await {
+                Ok(current_attempt::Read::Current(snapshot)) => {
+                    return Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &snapshot.public_task_json(),
+                        request_id,
+                    ));
+                }
+                Ok(current_attempt::Read::Missing) => {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                }
+                Ok(current_attempt::Read::Fallback) => {}
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            }
+        }
+    }
 
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;

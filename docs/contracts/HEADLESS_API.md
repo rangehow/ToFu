@@ -883,7 +883,10 @@ The response always carries `task_id` so callers can switch to
 `trajectory_format` + `trajectory` fields (no nested envelope).
 
 Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202 with
-`Location` and `X-Tofu-Task-Id` instead of waiting for the terminal result.
+`Location` and `X-Tofu-Task-Id` instead of waiting for the terminal result. The
+asynchronous direct Agent uses the same terminal evidence as blocking requests.
+An accepted task records an error event if the provider responds without a
+terminal completion.
 SDK streaming uses that handle and reconnects to the existing task stream; it
 does not resubmit the agent request after a transport loss.
 

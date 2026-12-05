@@ -451,6 +451,7 @@ impl Server {
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
+                        health["ownerScopedAutomationExecution"] = json!(1);
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);

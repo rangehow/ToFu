@@ -1394,6 +1394,7 @@ struct ServeContext {
     data_root: PathBuf,
     provider_base_url: Option<String>,
     research_harvest_available: bool,
+    automation_execution: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
     worker_id: String,
@@ -2447,7 +2448,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         &claim,
         worker_process,
         attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
-        ctx.client.backend() == StorageBackend::TofuDb,
+        ctx.automation_execution,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,
@@ -3465,7 +3466,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
-    if authority.backend == StorageBackend::TofuDb {
+    let automation_execution = authority.backend == StorageBackend::TofuDb
+        || storage_health[automation::CAPABILITY] == 1;
+    if automation_execution {
         kinds.extend([automation::CLOCK_KIND, automation::EVENT_KIND, automation::RUN_KIND]);
     }
     let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
@@ -3717,6 +3720,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
         research_harvest_available,
+        automation_execution,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),

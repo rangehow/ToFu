@@ -70,6 +70,8 @@ mod conversation_wire;
 mod database_backend;
 #[path = "support/swarm_status.rs"]
 mod swarm_status;
+#[path = "support/swarm_dispatch.rs"]
+mod swarm_dispatch;
 #[path = "support/router_reads.rs"]
 mod router_reads;
 #[path = "support/myday_sqlite.rs"]

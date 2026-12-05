@@ -38,7 +38,9 @@ their resident execution path.
 
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary
-uses the same owned task query.
+uses the same owned task query. Manual scheduled-agent delivery commits its
+Turn, worker job and execution count together through that session. A busy
+target leaves the scheduled task unchanged.
 
 The SQLite owner session exposes list, summary, status with poll history,
 cancellation, and explicit trigger through the timer authority. The session

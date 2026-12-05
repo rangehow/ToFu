@@ -354,6 +354,10 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
     let task = || sidecar.query_fixture("scheduler.task.get", json!({
         "task_id":"owned-agent","user_id":1,
     }));
+    let jobs = || sidecar.query_fixture("worker_job.active.list", json!({
+        "user_id":1, "task_kinds":["conversation-attempt"],
+    }));
+    let before_jobs = jobs();
     let before = conversation();
     let scheduled = task();
     sidecar.execute_fixture_sql(
@@ -364,6 +368,7 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
     let failure = trigger("owned-agent");
     assert!(failure.starts_with("HTTP/1.1 4") || failure.starts_with("HTTP/1.1 5"), "{failure}");
     assert_eq!(conversation(), before);
+    assert_eq!(jobs(), before_jobs);
     assert_eq!(task(), scheduled);
     sidecar.execute_fixture_sql("DROP TRIGGER abort_fixture_scheduled_delivery");
 

@@ -10,11 +10,27 @@ const SOURCE: &str = "The violet lattice was observed in 12 independent samples.
 const START: &str = "/api/v4/paper/podcast/start";
 const LOOKUP: &str = "/api/v4/paper/podcast/lookup";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Publish,
+    Stop,
+}
+
 #[test]
 fn paper_podcast_script_persists_through_sqlite() {
+    check_sqlite(Case::Publish);
+}
+
+#[test]
+fn paper_podcast_stop_cancels_owned_provider_through_sqlite() {
+    check_sqlite(Case::Stop);
+}
+
+fn check_sqlite(case: Case) {
     let root = scratch("paper-podcast-script-sqlite");
     let sql = manual_compaction_sql::Sidecar::start(&root);
     check(
+        case,
         root,
         json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
@@ -27,6 +43,15 @@ fn paper_podcast_script_persists_through_sqlite() {
 
 #[test]
 fn paper_podcast_script_persists_through_tofu_db() {
+    check_tofu_db(Case::Publish);
+}
+
+#[test]
+fn paper_podcast_stop_cancels_owned_provider_through_tofu_db() {
+    check_tofu_db(Case::Stop);
+}
+
+fn check_tofu_db(case: Case) {
     let root = scratch("paper-podcast-script-tofudb");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -46,6 +71,7 @@ fn paper_podcast_script_persists_through_tofu_db() {
         client
     });
     check(
+        case,
         root,
         json!({"host":"127.0.0.1","port":owner.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
         Some(&owner),
@@ -62,6 +88,7 @@ fn paper_podcast_script_persists_through_tofu_db() {
 }
 
 fn check(
+    case: Case,
     root: PathBuf,
     connection: Value,
     authority: Option<&FakeAuthority>,
@@ -99,6 +126,7 @@ fn check(
 
     let (called, observed) = std::sync::mpsc::channel();
     let (release, permit) = std::sync::mpsc::channel();
+    let (closed, observed_close) = std::sync::mpsc::channel();
     let request_listener = listener.try_clone().unwrap();
     thread::spawn(move || {
         if let Ok((mut stream, _)) = request_listener.accept() {
@@ -124,6 +152,16 @@ fn check(
             called
                 .send(serde_json::from_slice::<Value>(&bytes).unwrap())
                 .unwrap();
+            if case == Case::Stop {
+                let mut byte = [0; 1];
+                assert_eq!(
+                    reader.read(&mut byte).unwrap(),
+                    0,
+                    "Stop must close the provider connection"
+                );
+                let _ = closed.send(());
+                return;
+            }
             permit.recv_timeout(Duration::from_secs(10)).unwrap();
             let text = "The authors compare the lattice with a reference and then explain what the observations can establish. ";
             let segments = ["cold_open", "problem", "method", "experiments", "recap"]
@@ -168,6 +206,53 @@ fn check(
         .as_str()
         .unwrap_or_else(|| panic!("Start response {start}"));
     let request = observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        request["messages"].to_string().contains(SOURCE),
+        "{request}"
+    );
+    let stop = |id| {
+        request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/paper/podcast/abort/{id}"),
+            None,
+            "{}",
+        )
+    };
+    let poll = || {
+        json_response(
+            &get(
+                server.address,
+                &format!("/api/v4/paper/podcast/poll?task_id={id}"),
+            ),
+            200,
+        )
+    };
+    if case == Case::Stop {
+        assert_eq!(poll()["data"]["status"], "running");
+        json_response(&stop("unknown-podcast"), 404);
+        let confirmed = json_response(&stop(id), 200);
+        assert_eq!(confirmed["data"], json!({"aborted":true,"task_id":id}));
+        observed_close.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+        assert_eq!(json_response(&stop(id), 200)["data"], confirmed["data"]);
+        assert_eq!(poll()["data"]["status"], "aborted");
+        assert!(poll()["data"]["script"].is_null());
+        drop(server);
+        let cold = start_server_at_connection(root, connection, |_, _| {});
+        assert_eq!(post(&cold, LOOKUP, HASH)["found"], false);
+        let transcript =
+            format!("/api/v4/paper/podcast/script?paper_hash={HASH}&mode=short&lang=en");
+        json_response(&get(cold.address, &transcript), 404);
+        if let Some(authority) = authority {
+            assert!(!authority
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(op, _)| op == "paper.podcast.upsert"));
+        }
+        return;
+    }
     let duplicate = post(&server, START, HASH);
     let live_response = request_with_body(server.address, "POST", LOOKUP, None, &body(HASH));
     let storage = authority.map(|authority| {
@@ -198,6 +283,7 @@ fn check(
         );
         assert_eq!(awaiting_storage["data"]["status"], "running");
         assert!(awaiting_storage["data"]["script"].is_null());
+        json_response(&stop(id), 409);
         release.send(()).unwrap();
     }
     let terminal = (0..100)
@@ -218,6 +304,7 @@ fn check(
         })
         .expect("Podcast task should settle");
     assert_eq!(terminal["status"], "done", "{terminal}");
+    json_response(&stop(id), 409);
     drop(server);
     let cold = start_server_at_connection(root, connection, |_, _| {});
     let reopened = post(&cold, LOOKUP, HASH);

@@ -227,3 +227,83 @@ async fn paper_stop_arbitrates_with_native_report_completion() {
     .await;
     assert_eq!(after_stop["data"], completed);
 }
+
+#[tokio::test]
+async fn podcast_stop_requires_the_original_owner_tenant_and_task_kind() {
+    let root = new_temp_dir("paper-podcast-stop-scope");
+    let store = Wave8MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(root.0.join("data"));
+    let owner = make_principal(1, "podcast-key", &["admin"]);
+    let foreign = make_principal(2, "foreign-podcast-key", &["admin"]);
+    let mut other_tenant = owner.clone();
+    other_tenant.tenant_id = Some("other".to_owned());
+    let provider = provider().await;
+    let model = json!({"creator_id":"local","model_id":"mock-gpt"});
+    *store.model_routing_doc.lock().unwrap() = Some(json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "creators":[{"creator_id":"local","name":"Local"}],
+        "models":[{"creator_id":"local","model_id":"mock-gpt","display_name":"Fixture",
+            "capabilities":["text"],"context_window":8192}],
+        "providers":[{"provider_id":"fixture","name":"Local fixture","scope":"local"}],
+        "provider_accesses":[{"provider_access_id":"fixture","provider_id":"fixture","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"fixture","provider_access_id":"fixture",
+            "base_url":format!("http://{}",provider.address),"protocol":"openai","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"fixture","provider_access_id":"fixture","kind":"local_identity",
+            "enabled":true,"secret_reference":"","authorization":{"connection_ids":["fixture"],"models":[model]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"fixture","provider_access_id":"fixture","identity_state":"confirmed",
+            "model":model,"capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","input":0,"output":0}}],
+        "deployments":[{"deployment_id":"fixture","offering_id":"fixture","connection_id":"fixture",
+            "wire_model_id":"mock-gpt","priority":1,"max_output_tokens":4096,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[],
+    }));
+    let hash = "faa1d6e7d920217a1b5ec92e32790e9a";
+    store.records.lock().unwrap().insert(
+        ("paper-report-fixture".into(), format!("1:{hash}:en")),
+        (json!({"report":{"report":REPORT,"lang":"en","meta":{}}}), 1),
+    );
+    let (status, started) = request(
+        &routes,
+        &owner,
+        Method::POST,
+        "/api/v4/paper/podcast/start",
+        None,
+        json!({"paper_hash":hash,"mode":"short","lang":"en","voice":"alloy","model":"mock-gpt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let id = started["data"]["task_id"]
+        .as_str()
+        .expect("Podcast task ID");
+    tokio::time::timeout(Duration::from_secs(5), provider.received)
+        .await
+        .unwrap()
+        .unwrap();
+    let abort = format!("/api/v4/paper/podcast/abort/{id}");
+    for principal in [&foreign, &other_tenant] {
+        let (status, denied) =
+            request(&routes, principal, Method::POST, &abort, None, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    }
+    let (status, denied) = request(
+        &routes,
+        &owner,
+        Method::POST,
+        &format!("/api/v4/paper/report/abort/{id}"),
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    let (status, confirmed) = request(&routes, &owner, Method::POST, &abort, None, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["data"]["task_id"], id);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), provider.exit)
+            .await
+            .unwrap()
+            .unwrap(),
+        ProviderExit::ClientClosed
+    );
+    drop(provider.complete);
+}

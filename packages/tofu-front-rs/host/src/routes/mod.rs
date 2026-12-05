@@ -85,6 +85,8 @@ pub mod orchestrations_ext;
 pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
+mod trading;
+mod trading_holdings;
 mod trading_replays;
 pub mod paper_pipeline;
 pub mod pricing;
@@ -1448,6 +1450,11 @@ impl NativeRoutes {
             self, method, path, query, headers, &body, principal, request_id,
         )
         .await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_holdings::handle(self, method, path, principal, request_id).await
         {
             return Some(response);
         }

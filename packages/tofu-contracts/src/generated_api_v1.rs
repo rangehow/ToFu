@@ -12411,6 +12411,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/holdings"),
+        rule: "/api/v4/trading/holdings",
+        operation_id: Some("getTradingHoldings"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_holdings.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
         operation_id: Some("getTradingReplay"),
@@ -13279,6 +13295,34 @@ pub fn operation(method: &str, rule: &str) -> Option<&'static Operation> {
     OPERATIONS
         .iter()
         .find(|operation| operation.method == method && operation.rule == rule)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPortfolio {
+    #[serde(rename = "holdings")]
+    pub holdings: Vec<TradingHolding>,
+    #[serde(rename = "available_cash")]
+    pub available_cash: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingHolding {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "asset_name")]
+    pub asset_name: String,
+    #[serde(rename = "shares")]
+    pub shares: serde_json::Number,
+    #[serde(rename = "buy_price")]
+    pub buy_price: serde_json::Number,
+    #[serde(rename = "buy_date")]
+    pub buy_date: String,
+    #[serde(rename = "note")]
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58208,6 +58252,34 @@ pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/builds`.
 pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/holdings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingHoldingsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingPortfolio,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `401` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/holdings`.
+pub type GetTradingHoldingsResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

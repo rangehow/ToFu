@@ -36,3 +36,35 @@ it('opens an owner replay and renders its retained day from a proxied deep link'
     `/proxy/15000/api/v4/trading/replays/${run}/days/${date}`,
   ]);
 });
+
+it('loads and safely renders the owner portfolio under the app mount', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL) => {
+    expect(String(path)).toBe('/proxy/15000/api/v4/trading/holdings');
+    const data = {
+      available_cash: 503.25,
+      holdings: [{
+        id: '7', symbol: '600519', asset_name: 'Owned asset', shares: 2.5,
+        buy_price: 15, buy_date: '2024-01-08', note: '<img src=x onerror=alert(1)>',
+      }],
+    };
+    return new Response(JSON.stringify({ data, meta: { requestId: 'portfolio-test' } }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  expect(fetch).not.toHaveBeenCalled();
+  document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
+
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
+  expect(document.getElementById('tradingPortfolioCash')?.textContent).toBe('503.25');
+  const rows = document.getElementById('tradingPortfolioRows');
+  expect(Array.from(rows?.querySelectorAll('td') || [], (cell) => cell.textContent)).toEqual([
+    '600519 Owned asset', '2.5', '15', '2024-01-08', '<img src=x onerror=alert(1)>',
+  ]);
+  expect(rows?.querySelector('img')).toBeNull();
+});

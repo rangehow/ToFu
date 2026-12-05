@@ -22,6 +22,7 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
+        false,
     );
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -75,6 +76,7 @@ fn tofudb_admin_user_detail_keeps_directory_scope() {
     verify(
         root,
         json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
+        true,
     );
 }
 
@@ -107,7 +109,7 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
     }
 }
 
-fn verify(root: PathBuf, connection: Value) {
+fn verify(root: PathBuf, connection: Value, supports_account_patch: bool) {
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
@@ -130,4 +132,38 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(other["data"].get("password_hash").is_none());
     let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
     assert_eq!(me["data"]["user"]["id"], ACCOUNT);
+
+    let patch = |token, body| {
+        request_with_body(server.address, "PATCH", &neighbor, Some(token), body)
+    };
+    let rejected = json_response(
+        &patch(ADMIN_TOKEN, r#"{"role":"admin","status":"invalid-fixture-status"}"#),
+        400,
+    );
+    assert_eq!(rejected["detail"], "Invalid status: 'invalid-fixture-status'");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let valid = r#"{"role":"admin","status":"suspended"}"#;
+    let denied = json_response(&patch(USER_TOKEN, valid), 403);
+    assert_eq!(denied["detail"], "Missing required scope: admin");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let response = patch(ADMIN_TOKEN, valid);
+    let stored = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    if supports_account_patch {
+        let patched = json_response(&response, 200);
+        assert_eq!(patched["data"], stored["data"]);
+        assert_eq!(stored["data"]["role"], "admin");
+        assert_eq!(stored["data"]["status"], "suspended");
+    } else {
+        let rejected = json_response(&response, 403);
+        assert_eq!(rejected["code"], "storage_unavailable");
+        assert_eq!(stored["data"], other["data"]);
+    }
 }

@@ -33,6 +33,8 @@ pub(super) struct Delivery {
     conversation: String,
     #[cfg(target_os = "linux")]
     data_root: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 impl Delivery {
@@ -86,6 +88,8 @@ impl Delivery {
                 .as_ref()
                 .expect("admitted root")
                 .clone(),
+            #[cfg(target_os = "linux")]
+            wake: port.command_background_wake.clone(),
         })
     }
 
@@ -99,6 +103,9 @@ impl Delivery {
                 &self.conversation,
                 &command_id,
                 command,
+                self.wake
+                    .as_ref()
+                    .map(|(attempt_id, _)| attempt_id.as_str()),
             )?;
             let shell = record.shell()?;
             (record, shell)
@@ -285,6 +292,15 @@ impl Completion {
             eprintln!(
                 "background command {} completion publication failed ({error})",
                 self.command_id
+            );
+            return;
+        }
+        if let Some((_, shutdown)) = &self.delivery.wake {
+            super::command_background_records::drive_wakes(
+                &self.delivery.data_root,
+                &self.delivery.storage,
+                shutdown,
+                Some(&self.delivery.conversation),
             );
         }
     }

@@ -1,5 +1,6 @@
 //! Restart-surviving source records for explicit local background commands.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -22,6 +23,7 @@ use tofu_tasks_core::runtime_and_workspace::{
 
 const FORMAT: &str = "tofu.native-background/v1";
 const RECORD: &str = "record.json";
+const WAKE_READY: &str = "wake_ready.json";
 
 fn records_root(data_root: &Path) -> PathBuf {
     data_root.join("background_commands")
@@ -54,6 +56,8 @@ pub(super) struct Source {
     started_at_ms: u64,
     launcher: Value,
     child: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_attempt: Option<String>,
 }
 
 pub(super) struct Record {
@@ -69,6 +73,7 @@ impl Record {
         conversation: &str,
         command_id: &str,
         command: &str,
+        wake_attempt: Option<&str>,
     ) -> io::Result<Self> {
         let launcher = checkpoint_writer::capture()
             .ok_or_else(|| io::Error::other("cannot identify the background command launcher"))?;
@@ -90,6 +95,7 @@ impl Record {
                 started_at_ms: crate::engine::resident::now_unix_ms(),
                 launcher,
                 child: Value::Null,
+                wake_attempt: wake_attempt.map(str::to_owned),
             },
         })
     }
@@ -244,7 +250,21 @@ impl Record {
         }
         super::command_background::publish_receipt(storage, &payload)
             .map_err(|error| io::Error::other(error.code))?;
-        fs::remove_dir_all(&self.path)
+        if self.source.wake_attempt.is_some() {
+            replace_json_atomically(&self.path.join(WAKE_READY), &true)?;
+            File::open(&self.path)?.sync_all()?;
+            // The authority now owns the complete, redacted receipt.
+            for name in ["stdout.log", "stderr.log", "completion.json"] {
+                let _ = fs::remove_file(self.path.join(name));
+            }
+            Ok(())
+        } else {
+            fs::remove_dir_all(&self.path)
+        }
+    }
+
+    fn wake_ready(&self) -> bool {
+        self.path.join(WAKE_READY).is_file()
     }
 }
 
@@ -256,78 +276,112 @@ impl Drop for Record {
     }
 }
 
+fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !is_background_command_id(&Value::String(name.clone()))
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                return None;
+            }
+            let path = entry.path();
+            let bytes = fs::read(path.join(RECORD)).ok()?;
+            let source = serde_json::from_slice::<Source>(&bytes).ok()?;
+            (source.format == FORMAT
+                && source.backend == backend_label(storage)
+                && source.owner_user_id == storage.owner_id()
+                && source.tenant_id == storage.tenant_id()
+                && source.command_id == name
+                && !source.conversation.is_empty())
+            .then_some(Record {
+                path,
+                source,
+                armed: true,
+            })
+        })
+        .collect()
+}
+
+pub(in crate::engine) fn drive_wakes(
+    data_root: &Path,
+    storage: &StorageV2Client,
+    shutdown: &AtomicBool,
+    conversation: Option<&str>,
+) {
+    if shutdown.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut ready: BTreeMap<String, Vec<Record>> = BTreeMap::new();
+    let mut pending = BTreeSet::new();
+    for record in owned_records(&records_root(data_root), storage) {
+        if conversation.is_some_and(|conversation| conversation != record.source.conversation) {
+            continue;
+        }
+        if record.wake_ready() {
+            ready
+                .entry(record.source.conversation.clone())
+                .or_default()
+                .push(record);
+        } else {
+            pending.insert(record.source.conversation.clone());
+        }
+    }
+    for (conversation, records) in ready {
+        if shutdown.load(Ordering::SeqCst) || pending.contains(&conversation) {
+            continue;
+        }
+        let launches: BTreeMap<_, _> = records
+            .iter()
+            .filter_map(|record| {
+                let attempt = record.source.wake_attempt.as_ref()?;
+                Some((
+                    format!("background:{}", record.source.command_id),
+                    attempt.clone(),
+                ))
+            })
+            .collect();
+        if launches.is_empty() {
+            continue;
+        }
+        match super::command_background_wake::admit(storage, &conversation, &launches) {
+            Ok(true) => {
+                for record in records {
+                    let _ = fs::remove_dir_all(&record.path);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("background command batch wake failed ({})", error.code),
+        }
+    }
+}
+
 pub(in crate::engine) fn recover(
     data_root: &Path,
     storage: Arc<StorageV2Client>,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    let root = records_root(data_root);
+    let data_root = data_root.to_path_buf();
     thread::spawn(move || {
-        let Ok(entries) = fs::read_dir(root) else {
-            return;
-        };
+        drive_wakes(&data_root, &storage, &shutdown, None);
         let mut workers = Vec::new();
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !is_background_command_id(&Value::String(name.clone()))
-                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(bytes) = fs::read(path.join(RECORD)) else {
-                continue;
-            };
-            let Ok(source) = serde_json::from_slice::<Source>(&bytes) else {
-                continue;
-            };
-            if source.format != FORMAT
-                || source.backend != backend_label(&storage)
-                || source.owner_user_id != storage.owner_id()
-                || source.tenant_id != storage.tenant_id()
-                || source.command_id != name
-                || source.conversation.is_empty()
-                || checkpoint_writer::quiescent(&source.launcher) != Ok(true)
+        for record in owned_records(&records_root(&data_root), &storage) {
+            if record.wake_ready()
+                || checkpoint_writer::quiescent(&record.source.launcher) != Ok(true)
             {
                 continue;
             }
             let storage = Arc::clone(&storage);
             let shutdown = Arc::clone(&shutdown);
+            let data_root = data_root.clone();
             workers.push(thread::spawn(move || {
-                let record = Record {
-                    path,
-                    source,
-                    armed: true,
-                };
-                while !shutdown.load(Ordering::SeqCst) {
-                    if record.logged_exit().is_some()
-                        || record.path.join("completion.json").is_file()
-                    {
-                        if let Err(error) = record.publish(&storage, None, false) {
-                            eprintln!(
-                                "background command {name} recovery publication failed ({error})"
-                            );
-                        }
-                        break;
-                    }
-                    match checkpoint_writer::quiescent(&record.source.child) {
-                        Ok(false) => thread::sleep(Duration::from_millis(10)),
-                        Ok(true) => {
-                            // Recheck the sentinel after proving the shell exited.
-                            if let Err(error) = record.publish(&storage, None, false) {
-                                eprintln!(
-                                    "background command {name} recovery publication failed ({error})"
-                                );
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            eprintln!("background command {name} process identity is unavailable ({error:?})");
-                            break;
-                        }
-                    }
+                let conversation = record.source.conversation.clone();
+                if record.recover_result(&storage, &shutdown) {
+                    drive_wakes(&data_root, &storage, &shutdown, Some(&conversation));
                 }
             }));
         }
@@ -335,4 +389,39 @@ pub(in crate::engine) fn recover(
             let _ = worker.join();
         }
     })
+}
+
+impl Record {
+    fn recover_result(self, storage: &StorageV2Client, shutdown: &AtomicBool) -> bool {
+        while !shutdown.load(Ordering::SeqCst) {
+            let finished =
+                self.logged_exit().is_some() || self.path.join("completion.json").is_file();
+            if !finished {
+                match checkpoint_writer::quiescent(&self.source.child) {
+                    Ok(false) => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "background command {} process identity is unavailable ({error:?})",
+                            self.source.command_id,
+                        );
+                        return false;
+                    }
+                }
+            }
+            // Recheck the sentinel after proving the shell exited.
+            let name = self.source.command_id.clone();
+            return match self.publish(storage, None, false) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("background command {name} recovery publication failed ({error})");
+                    false
+                }
+            };
+        }
+        false
+    }
 }

@@ -3009,7 +3009,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
-        tools = tools.with_command_stdin().with_owner_command_background(&attempt_config, &ctx.data_root)
+        tools = tools.with_command_stdin().with_owner_command_background(
+            &attempt_config, &ctx.data_root, attempt_id, Arc::clone(&ctx.shutdown),
+        )
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;
@@ -3207,7 +3209,13 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 } else {
                     load_initial_messages(
                         &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
-                    )
+                    ).and_then(|mut messages| {
+                        #[cfg(target_os = "linux")]
+                        super::tools::command_background_wake::add_receipt_messages(
+                            &ctx.client, conversation_id, &attempt, &attempt_config, &mut messages,
+                        ).map_err(|error| error.message)?;
+                        Ok(messages)
+                    })
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
@@ -3315,6 +3323,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    super::tools::command_background_records::drive_wakes(
+        &ctx.data_root, &ctx.client, &ctx.shutdown, Some(conversation_id),
+    );
 }
 
 fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration: Duration) {

@@ -154,14 +154,6 @@ impl NativeRoutes {
         let mut bindings = BTreeMap::new();
         let mut native_nodes = Vec::new();
         let mut manifests = Vec::new();
-        if let Some((id, credential)) = source {
-            if let Some((observation, _)) = read_observation(self, owner, id.as_str()).await? {
-                if observation.credential_id == credential {
-                    manifests.push(observation.manifest);
-                }
-            }
-            native_nodes.push(project_live_node(id, BTreeSet::new()));
-        }
         for node_id in providers {
             let id = node_id.as_str();
             let Some((node, _)) = read_node_row(self, owner, id).await? else {
@@ -178,6 +170,20 @@ impl NativeRoutes {
                 BTreeSet::from(["egress".into()]),
             ));
             bindings.insert(node_id.clone(), (binding, credential));
+        }
+        if let Some((id, credential)) = source {
+            if let Some((_, current)) = bindings.get(id) {
+                if current != credential {
+                    return Ok(None);
+                }
+            } else {
+                if let Some((observation, _)) = read_observation(self, owner, id.as_str()).await? {
+                    if observation.credential_id == credential {
+                        manifests.push(observation.manifest);
+                    }
+                }
+                native_nodes.push(project_live_node(id, BTreeSet::new()));
+            }
         }
         if bindings.is_empty() {
             return Ok(None);

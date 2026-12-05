@@ -110,8 +110,10 @@ See [public webpage reads](modules/resource_fabric.md#shared-public-webpage-read
 and [named HTTP services](modules/resource_fabric.md#named-http-services).
 Explicitly declared TCP destinations use the provider's native TCP route.
 The paired byte plane offers two credential-bound directions per paired
-participant. For an approved command on Home, a command-lifetime loopback
-listener supplies the local side of the same relay. See
+participant. An approved command on Home or on a paired workspace node
+uses a command-lifetime loopback listener. Placement follows the stable
+service address and checks the current execution node's approved audience,
+including after workspace migration. See
 [named TCP services](modules/resource_fabric.md#named-tcp-services).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers

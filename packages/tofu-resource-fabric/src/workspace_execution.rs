@@ -1,6 +1,7 @@
 //! Foreground commands on an authorized logical workspace binding. Result
 //! text is a transport reply; the provider checkpoints only effect metadata.
 
+use crate::command_services::CommandServices;
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -11,11 +12,14 @@ pub struct WorkspaceExecRequest {
     pub uri: String,
     pub command: String,
     pub timeout_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "CommandServices::is_empty")]
+    pub services: CommandServices,
 }
 
 impl WorkspaceExecRequest {
     pub fn validate(&self) -> io::Result<()> {
-        validate_command(&self.command, self.timeout_seconds)
+        validate_command(&self.command, self.timeout_seconds)?;
+        self.services.validate()
     }
 }
 
@@ -46,6 +50,8 @@ pub struct WorkspaceExecCommand {
     pub operation: RemoteMutation,
     pub command: String,
     pub timeout_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "CommandServices::is_empty")]
+    pub services: CommandServices,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

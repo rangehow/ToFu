@@ -105,6 +105,7 @@ pub mod swarm;
 pub mod tasks;
 pub mod translate;
 pub mod translate_agents_ext;
+mod review_fact_bindings;
 pub mod turn_review;
 pub mod update;
 pub mod uploads;

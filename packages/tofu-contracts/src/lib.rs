@@ -12,6 +12,7 @@ pub mod document_attachments;
 pub mod image_attachments;
 pub mod ui_language;
 pub mod turn_attachments;
+pub mod video_attachments;
 pub mod generated_api_v1;
 pub mod generated_events_v1;
 pub mod legacy_json;

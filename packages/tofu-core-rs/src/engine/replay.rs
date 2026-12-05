@@ -428,6 +428,7 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                 .unwrap_or_default();
             Some(Message {
                 images: Vec::new(),
+                videos: Vec::new(),
                 role,
                 content: text_field(row, "content"),
                 tool_calls,

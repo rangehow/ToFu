@@ -5700,6 +5700,7 @@ pub(crate) fn create_pair(
         for (field, kind) in [
             ("attachments", TurnAttachmentKind::Document),
             ("images", TurnAttachmentKind::Image),
+            ("videos", TurnAttachmentKind::Video),
         ] {
             if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
                 let retained = crate::knowledge::retain_turn_attachments(

@@ -78,6 +78,7 @@ fn seals_canonical_history_and_selected_protocol() {
     };
     req.messages.push(Message {
         images: Vec::new(),
+        videos: Vec::new(),
         role: Role::Assistant,
         content: String::new(),
         tool_calls: vec![call.clone()],

@@ -227,6 +227,10 @@ pub fn message_json(message: &Message) -> Value {
         let references = message.images.iter().map(|image| image.reference().checkpoint_entry()).collect();
         object.insert("_ownedImageRefs".into(), Value::Array(references));
     }
+    if !message.videos.is_empty() {
+        let references = message.videos.iter().map(|video| video.reference().checkpoint_entry()).collect();
+        object.insert("_ownedVideoRefs".into(), Value::Array(references));
+    }
     if !message.tool_calls.is_empty() {
         let calls = message
             .tool_calls
@@ -451,6 +455,7 @@ mod tests {
     fn assistant_calls(ids: &[&str]) -> Message {
         Message {
             images: Vec::new(),
+            videos: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: ids.iter().map(|id| call(id)).collect(),

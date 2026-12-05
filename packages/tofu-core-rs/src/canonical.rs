@@ -120,14 +120,19 @@ fn content_has_images(content: Option<&Value>) -> bool {
     }))
 }
 
-fn strip_non_api_fields(messages: &[Value], verified_images: bool) -> Result<Vec<Msg>> {
+fn strip_non_api_fields(messages: &[Value], verified_media: bool) -> Result<Vec<Msg>> {
     let mut cleaned = Vec::with_capacity(messages.len());
     for message in messages {
         let Some(source) = message.as_object() else {
             continue;
         };
-        if content_has_images(source.get("content")) && !verified_images {
+        if content_has_images(source.get("content")) && !verified_media {
             return unsupported("image blocks (vision validation/projection)");
+        }
+        if !verified_media && source.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+            blocks.iter().any(|block| block["type"] == "video_inline")
+        }) {
+            return unsupported("unverified video blocks");
         }
         if SIDECARS.iter().any(|key| truthy(source.get(*key)))
             || truthy(source.get("reasoning_content"))
@@ -805,14 +810,14 @@ pub fn build_body(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
     build_body_inner(messages, spec, false)
 }
 
-pub(crate) fn build_body_with_verified_images(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
+pub(crate) fn build_body_with_verified_media(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
     build_body_inner(messages, spec, true)
 }
 
 fn build_body_inner(
     messages: &[Value],
     spec: &BodySpec<'_>,
-    verified_images: bool,
+    verified_media: bool,
 ) -> Result<Msg> {
     if messages.is_empty() {
         return unsupported("empty message list");
@@ -821,7 +826,7 @@ fn build_body_inner(
         return unsupported("non-ASCII model id (name-based model knowledge)");
     }
     crate::route::check_profile(spec.inference_profile)?;
-    let mut clean = strip_non_api_fields(messages, verified_images)?;
+    let mut clean = strip_non_api_fields(messages, verified_media)?;
     strip_empty_text_blocks(&mut clean);
     let clean = fix_tool_call_wire_shape(clean)?;
     let clean = fix_orphaned_tool_calls(clean);

@@ -14,7 +14,7 @@
 //! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
 //! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
 //! certificate verification and immediate `CancelToken` socket shutdown.
-//! Projects engine `Message` text, tools and owner-verified images through
+//! Projects engine `Message` text, tools and owner-verified media through
 //! the selected API-key protocol.
 //!
 //! `ProviderReport` preserves parser evidence and received bytes because engine
@@ -57,6 +57,10 @@ pub struct PreparedRequest {
     pub model: String,
     pub max_tokens: i64,
 }
+
+/// Gemini limits the full inline video request, including Base64 and text.
+/// https://ai.google.dev/gemini-api/docs/video-understanding
+pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 
 #[cfg(test)]
 mod owned_image_wire_tests {
@@ -143,6 +147,48 @@ mod owned_image_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod owned_video_wire_tests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tofu_contracts::video_attachments::VideoReference;
+
+    use super::*;
+    use crate::engine::types::{Message, MessageVideo, Role};
+
+    #[test]
+    fn owned_video_wire_sends_only_verified_bytes_and_checkpoints_only_the_reference() {
+        let reference = VideoReference::from_projection(&json!({
+            "kind":"video", "attachmentId":"owned-video",
+            "videoDigest":"431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
+        })).unwrap();
+        let video = b"\0\0\0\x18ftypisom";
+        let mut message = Message::text(Role::User, "Describe this video");
+        message.videos.push(MessageVideo::verified(reference.clone(), "video/mp4".into(), video.to_vec()));
+        let archive = crate::engine::checkpoint::message_json(&message);
+        assert_eq!(archive["_ownedVideoRefs"], json!([reference.checkpoint_entry()]));
+        assert!(!archive.to_string().contains(&STANDARD.encode(video)));
+        let restored = crate::engine::recovery::parse_checkpoint_messages(&json!([archive])).unwrap();
+        assert_eq!(restored[0].videos, vec![MessageVideo::Reference(reference)]);
+
+        let mut request = ProviderRequest { model: "fixture-model".into(), messages: vec![message], round: 1 };
+        let mut options = RequestOptions {
+            protocol: Protocol::Gemini, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+            max_tokens: 64, temperature: None, tools: None, reasoning: None,
+        };
+        let prepared = prepare(&request, &options).unwrap();
+        let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+        assert_eq!(payload["contents"][0]["parts"], json!([
+            {"text":"Describe this video"},
+            {"inlineData":{"mimeType":"video/mp4","data":STANDARD.encode(video)}},
+        ]));
+        options.protocol = Protocol::OpenAi;
+        assert!(prepare(&request, &options).is_err());
+        request.messages = restored;
+        options.protocol = Protocol::Gemini;
+        assert!(prepare(&request, &options).is_err());
+    }
+}
+
 pub fn prepare(
     request: &ProviderRequest,
     options: &RequestOptions<'_>,
@@ -150,17 +196,23 @@ pub fn prepare(
     let max_tokens = i64::try_from(options.max_tokens).map_err(|_| {
         canonical::Error::Unsupported("max_tokens exceeds stream parser i64 range".into())
     })?;
-    let has_images = request.messages.iter().any(|message| !message.images.is_empty());
+    let has_videos = request.messages.iter().any(|message| !message.videos.is_empty());
+    if has_videos && options.protocol != Protocol::Gemini {
+        return Err(canonical::Error::Unsupported(
+            "Owned video inputs require a Gemini native video route".into(),
+        ));
+    }
+    let has_media = has_videos || request.messages.iter().any(|message| !message.images.is_empty());
     let messages = request
         .messages
         .iter()
         .map(|message| -> canonical::Result<Value> {
             let mut row = json!({"role": message.role.as_str(), "content": message.content});
-            if !message.images.is_empty() {
+            if !message.images.is_empty() || !message.videos.is_empty() {
                 if message.role != super::types::Role::User {
-                    return Err(canonical::Error::Unsupported("Only user messages can have owned images".into()));
+                    return Err(canonical::Error::Unsupported("Only user messages can have owned media".into()));
                 }
-                let mut content = Vec::with_capacity(message.images.len() + 1);
+                let mut content = Vec::with_capacity(message.images.len() + message.videos.len() + 1);
                 if !message.content.is_empty() {
                     content.push(json!({"type":"text","text":message.content}));
                 }
@@ -169,6 +221,12 @@ pub fn prepare(
                         "An input image was not resolved under the current owner".into(),
                     ))?;
                     content.push(json!({"type":"image_url","image_url":{"url":uri}}));
+                }
+                for video in &message.videos {
+                    let (mime, data) = video.inline_data().ok_or_else(|| canonical::Error::Unsupported(
+                        "An input video was not resolved under the current owner".into(),
+                    ))?;
+                    content.push(json!({"type":"video_inline","mimeType":mime,"data":data}));
                 }
                 row["content"] = Value::Array(content);
             }
@@ -200,16 +258,21 @@ pub fn prepare(
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
-    let body = if has_images {
-        canonical::build_body_with_verified_images(&messages, &spec)?
+    let body = if has_media {
+        canonical::build_body_with_verified_media(&messages, &spec)?
     } else {
         canonical::build_body(&messages, &spec)?
     };
-    let sealed = if has_images {
-        wire::prepare_with_owned_images(body, options.protocol, &options.route)?
+    let sealed = if has_media {
+        wire::prepare_with_owned_media(body, options.protocol, &options.route)?
     } else {
         wire::prepare(body, options.protocol, &options.route)?
     };
+    if has_videos && sealed.payload.len() as u64 > GEMINI_INLINE_VIDEO_REQUEST_BYTES {
+        return Err(canonical::Error::Unsupported(
+            "The full Gemini inline video request exceeds the provider limit".into(),
+        ));
+    }
     Ok(PreparedRequest {
         sealed,
         protocol: options.protocol,

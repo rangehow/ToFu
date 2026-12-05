@@ -86,6 +86,7 @@ jobs:
           copy_bin packages/tofu-mcp/target/release/tofu-mcp-host packages/tofu-mcp/target/release/tofu-mcp-host
           copy_bin packages/tofu-project/target/release/tofu-project-cli packages/tofu-project/target/release/tofu-project-cli
           copy_bin packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli
+          copy_bin target/release/tofu-overleaf-mcp target/release/tofu-overleaf-mcp
           # The embedded engine library must sit beside the staged engine.
           if [[ -f packages/tofu-db/target/release/libtofu_db.so ]]; then
             cp packages/tofu-db/target/release/libtofu_db.so "${stage}/packages/tofu-db/target/release/libtofu_db.so"

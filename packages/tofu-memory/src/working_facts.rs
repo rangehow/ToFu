@@ -11,6 +11,20 @@ use sha2::{Digest, Sha256};
 
 use crate::frontmatter::py_json_dumps;
 
+pub mod commands;
+pub mod sources;
+
+fn schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/working_facts_v1.schema.json"
+        )))
+        .expect("working facts contract")
+    })
+}
+
 pub fn canonical_digest(value: &Value) -> String {
     let compact = py_json_dumps(value, true, true);
     let digest = Sha256::digest(compact.as_bytes());

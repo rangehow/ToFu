@@ -67,7 +67,8 @@ SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
 must query; there is no blind retry or exactly-once claim. The Rust HTTP handler
 checks the exact next revision on the receipt and reads the same scoped record
-once when the write acknowledgement is uncertain.
+once when the write acknowledgement is uncertain. The Rust record contract
+builds the scoped payload and owns document validation and receipt comparison.
 
 The SQLite transport recomputes the existing aggregate key and verifies the
 consumer cursor prefix from the configured owner and named conversation. The
@@ -100,6 +101,11 @@ replaying writes risks duplicate effects.
 
 Every tool result carries fact IDs/revisions; records also carry
 the producer task identity. These facts never confer execution authorization.
+
+The Rust memory domain owns proposal validation, dependency resolution, exact
+observation matching and revision construction. It reads the proposal limits
+and quoted-source bounds from the working-facts schema. The front door supplies
+its acquired source view and commits the document through the selected store.
 
 ## Context, lifecycle and bounds
 

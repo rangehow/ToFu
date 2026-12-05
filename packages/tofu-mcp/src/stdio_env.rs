@@ -185,6 +185,10 @@ pub fn apply_tool_paths(
     if std::path::Path::new(&bundled).is_dir() {
         bins.push(bundled);
     }
+    let native_bins = format!("{}/target/release", ctx.repo_root);
+    if std::path::Path::new(&native_bins).is_dir() {
+        bins.push(native_bins);
+    }
     if let Some(dir) = environment.get("UV_TOOL_BIN_DIR").filter(|d| !d.is_empty()) {
         bins.push(dir.clone());
     }

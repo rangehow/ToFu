@@ -39,14 +39,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use working_fact_sources::QuotedSources;
 
-use tofu_contracts::working_facts_records;
+use tofu_contracts::working_facts_records::{self, RecordError, ScopedRecord};
+use tofu_memory::working_facts::commands::{ProposalAuthor, ProposalError, RecordProposal};
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
     "prepared_and_provider_confirmed_dependencies_not_task_acceptance";
 const WORKING_FACTS_MAX_REQUEST_BYTES: usize = 131_072;
-const WORKING_FACTS_MAX_RECORD_BYTES: usize = 8_388_608;
-const WORKING_FACTS_MAX_FACTS: usize = 256;
 const WORKING_FACT_CONSUMER_DEFAULT_PAGE: usize = 50;
 const WORKING_FACT_CONSUMER_MAX_PAGE: usize = 200;
 const MEMORY_FRONTMATTER_READ_MAX_CHARS: usize = 65_536;
@@ -300,46 +299,17 @@ async fn handle_read_working_facts(
     }
 
     let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
-    let key = working_facts_key(owner_id, tenant, conv_id);
-    let mut rec_payload = Map::new();
-    rec_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    rec_payload.insert("key".to_owned(), Value::String(key));
-    rec_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    rec_payload.insert("user_id".to_owned(), Value::from(owner_id));
-
-    let row = match routes.query("record.get", rec_payload).await {
+    let scope = ScopedRecord::new(owner_id as u64, tenant, conv_id, sha256_hex);
+    let row = match routes.query("record.get", scope.request()).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    if row.is_null() {
-        let data = json!({
-            "conversationId": conv_id,
-            "facts": [],
-            "revision": 0,
-            "schemaVersion": 1,
-            "semantics": WORKING_FACTS_SEMANTICS,
-        });
-        return Some(v4_conditional_read_response(
-            method, headers, &data, request_id,
-        ));
-    }
-
-    let row_obj = row.as_object()?;
-    let value_obj = row_obj.get("value").and_then(Value::as_object)?;
-    let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
-    let stored_tenant = match value_obj.get("tenant") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        _ => return Some(v4_not_found(method, "not_found", path, request_id)),
+    let view = match scope.view(&row) {
+        Ok(view) => view,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
-    let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
-    if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id) {
-        return Some(v4_not_found(method, "not_found", path, request_id));
-    }
-    let revision = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let empty_document = Map::new();
+    let (value_obj, revision) = view.map_or((&empty_document, 0), |view| (view.document, view.revision));
     let empty = Map::new();
     let facts_map = value_obj
         .get("facts")
@@ -360,6 +330,20 @@ async fn handle_read_working_facts(
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))
+}
+
+fn working_fact_record_problem(
+    method: &Method,
+    error: RecordError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    match error {
+        RecordError::ScopeMismatch => v4_not_found(method, "not_found", path, request_id),
+        RecordError::InvalidRecord => v4_internal_error(method, "Working facts record is invalid", path, request_id),
+        RecordError::Full => v4_bad_request(method, "Working facts record is full; existing evidence was preserved", path, request_id),
+        RecordError::RevisionExhausted => v4_bad_request(method, "Working facts revision is exhausted", path, request_id),
+    }
 }
 
 fn canonical_digest(value: &Value) -> String {
@@ -425,154 +409,32 @@ async fn handle_update_working_facts(
             ));
         }
     };
-    let Some(expected_revision) = parsed
-        .get("revision")
-        .and_then(is_strict_int)
-        .filter(|r| *r >= 0)
-    else {
-        return Some(v4_bad_request(
-            method,
-            "Invalid WorkingFactCommand: revision must be a non-negative integer",
-            path,
-            request_id,
-        ));
-    };
-
-    let Some(committed_revision) = expected_revision.checked_add(1) else {
-        return Some(v4_bad_request(method, "Working facts revision is exhausted", path, request_id));
-    };
-
-    // Validate command schema branch before touching storage.
-    if action == "record" {
-        if parsed.contains_key("note") {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: unexpected property 'note'",
-                path,
-                request_id,
-            ));
-        }
-        let Some(text) = parsed.get("text").and_then(Value::as_str) else {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: text is required",
-                path,
-                request_id,
-            ));
-        };
-        if text.is_empty() || text.chars().count() > 2000 {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: text length must be 1..=2000",
-                path,
-                request_id,
-            ));
-        }
-        if let Some(id_val) = parsed.get("id") {
-            let Some(id_s) = id_val.as_str() else {
-                return Some(v4_bad_request(
-                    method,
-                    "Invalid WorkingFactRecord: id must be a string",
-                    path,
-                    request_id,
-                ));
-            };
-            if id_s.is_empty() || id_s.chars().count() > 128 {
-                return Some(v4_bad_request(
-                    method,
-                    "Invalid WorkingFactRecord: id length must be 1..=128",
-                    path,
-                    request_id,
-                ));
-            }
-        }
-        let Some(kind) = parsed.get("kind").and_then(Value::as_str) else {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: kind must be observation or derived",
-                path,
-                request_id,
-            ));
-        };
-        if !matches!(kind, "observation" | "derived") {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: kind must be observation or derived",
-                path,
-                request_id,
-            ));
-        }
-        let Some(sources) = parsed.get("sources").and_then(Value::as_array) else {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: sources must be a non-empty array",
-                path,
-                request_id,
-            ));
-        };
-        if sources.is_empty() || sources.len() > 8 {
-            return Some(v4_bad_request(
-                method,
-                "Invalid WorkingFactRecord: sources must have 1..=8 items",
-                path,
-                request_id,
-            ));
-        }
-        for source in sources {
-            let Some(sobj) = source.as_object() else {
-                return Some(v4_bad_request(
-                    method,
-                    "Invalid WorkingFactSource: must be an object",
-                    path,
-                    request_id,
-                ));
-            };
-            let skind = sobj.get("kind").and_then(Value::as_str);
-            if matches!(skind, Some("artifact" | "criterion" | "file" | "tool_result")) {
-                if !working_fact_sources::valid_source(source) {
-                    return Some(v4_bad_request(
-                        method,
-                        "Invalid quoted working fact source",
-                        path,
-                        request_id,
-                    ));
-                }
-                continue;
-            }
-            if skind != Some("fact") || sobj.len() != 3 {
-                return Some(v4_bad_request(
-                    method,
-                    "Invalid WorkingFactSource",
-                    path,
-                    request_id,
-                ));
-            }
-            let valid_id = sobj
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128);
-            let valid_ver = sobj
-                .get("version")
-                .and_then(is_strict_int)
-                .is_some_and(|v| v >= 1);
-            if !valid_id || !valid_ver {
-                return Some(v4_bad_request(
-                    method,
-                    "Invalid WorkingFactSource",
-                    path,
-                    request_id,
-                ));
-            }
-        }
-        if text.trim().is_empty() {
-            return Some(v4_bad_request(
-                method,
-                "Working fact text must not be blank",
-                path,
-                request_id,
-            ));
+    let proposal = if action == "record" {
+        match RecordProposal::parse(&parsed) {
+            Ok(proposal) => Some(proposal),
+            Err(message) => return Some(v4_bad_request(method, message, path, request_id)),
         }
     } else {
+        None
+    };
+    let (expected_revision, committed_revision) = if let Some(proposal) = &proposal {
+        (proposal.revision, proposal.next_revision)
+    } else {
+        let Some(revision) = parsed.get("revision").and_then(is_strict_int).filter(|r| *r >= 0) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactCommand: revision must be a non-negative integer",
+                path,
+                request_id,
+            ));
+        };
+        let Some(next) = revision.checked_add(1) else {
+            return Some(v4_bad_request(method, "Working facts revision is exhausted", path, request_id));
+        };
+        (revision, next)
+    };
+
+    if proposal.is_none() {
         // Owner decision: correct | confirm | retract
         if parsed.contains_key("kind") || parsed.contains_key("sources") {
             return Some(v4_bad_request(
@@ -654,40 +516,16 @@ async fn handle_update_working_facts(
     }
 
     let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
-    let key = working_facts_key(owner_id, tenant, conv_id);
-    let mut get_payload = Map::new();
-    get_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    get_payload.insert("key".to_owned(), Value::String(key.clone()));
-    get_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let scope = ScopedRecord::new(owner_id as u64, tenant, conv_id, sha256_hex);
+    let get_payload = scope.request();
     let row = match routes.query("record.get", get_payload.clone()).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
 
-    let (mut document, current_revision) = if row.is_null() {
-        let mut doc = Map::new();
-        doc.insert("facts".to_owned(), Value::Object(Map::new()));
-        (doc, 0i64)
-    } else {
-        let row_obj = row.as_object()?;
-        let value_obj = row_obj.get("value").and_then(Value::as_object)?;
-        let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
-        let stored_tenant = match value_obj.get("tenant") {
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(Value::Null) | None => None,
-            _ => return Some(v4_not_found(method, "not_found", path, request_id)),
-        };
-        let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
-        if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id)
-        {
-            return Some(v4_not_found(method, "not_found", path, request_id));
-        }
-        let rev = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
-        (value_obj.clone(), rev)
+    let (mut document, current_revision) = match scope.into_document(row) {
+        Ok(current) => current,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
 
     let existing_facts = document
@@ -707,175 +545,45 @@ async fn handle_update_working_facts(
     let subject_id = principal_subject_id(principal, owner_id);
     let now = now_millis();
     let mut facts_map = existing_facts;
-    let proposed = parsed
-        .get("sources")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let proposed = proposal.as_ref().map_or(&[][..], |proposal| proposal.sources);
     let quoted =
         match QuotedSources::load(routes, owner_id, tenant, conv_id, &document, proposed).await {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
 
-    let target_id: String = if action == "record" {
-        let supplied_id = parsed.get("id").and_then(Value::as_str);
-        let identifier = match supplied_id {
-            Some(id) => id.to_owned(),
-            None => match random_hex(16) {
-                Ok(hex) => format!("wf_{hex}"),
-                Err(_) => return None,
-            },
-        };
-        let previous = facts_map
-            .get(&identifier)
-            .and_then(Value::as_object)
-            .cloned();
-        if supplied_id.is_some() && previous.is_none() {
-            return Some(v4_not_found(method, "not_found", path, request_id));
-        }
-        if previous
-            .as_ref()
-            .and_then(|p| p.get("actor"))
-            .and_then(Value::as_str)
-            == Some("owner")
-        {
-            return Some(v4_forbidden(
-                method,
-                "An agent cannot overwrite an owner-confirmed, corrected or retracted fact",
-                path,
-                request_id,
-            ));
-        }
-        if previous.is_none() && facts_map.len() >= WORKING_FACTS_MAX_FACTS {
-            return Some(v4_bad_request(
-                method,
-                "Working facts capacity reached; existing facts were preserved",
-                path,
-                request_id,
-            ));
-        }
-        // Project existing facts to evaluate fact-source bindings.
-        let projected_existing = project_fact_graph(&facts_map, &quoted)?;
-        let projected_by_id: HashMap<String, Value> = projected_existing
-            .into_iter()
-            .filter_map(|v| {
-                let id = v.get("id")?.as_str()?.to_owned();
-                Some((id, v))
-            })
-            .collect();
-        let sources = parsed.get("sources")?.as_array()?;
-        let mut binding_states: Vec<(String, String)> = Vec::with_capacity(sources.len());
-        for source in sources {
-            if source["kind"] != "fact" {
-                let (state, _) = quoted.state(source);
-                if state != "observed" {
-                    return Some(v4_conflict(
-                        method,
-                        "A source changed or is unavailable; acquire its current version",
-                        path,
-                        request_id,
-                    ));
-                }
-                let Some(quote) = quoted.quote(source) else {
-                    return Some(v4_bad_request(
-                        method,
-                        if source["kind"] == "criterion" {
-                            "A criterion source must quote its exact current text"
-                        } else {
-                            "Artifact quote was not found in the exact source version"
-                        },
-                        path,
-                        request_id,
-                    ));
-                };
-                binding_states.push((state.to_owned(), quote.to_owned()));
-                continue;
+    let target_id = if let Some(proposal) = proposal {
+        match proposal.apply(
+            &mut facts_map,
+            ProposalAuthor { subject: &subject_id, task: "", now_ms: now },
+            || random_hex(16).map(|hex| format!("wf_{hex}")),
+            |source| quoted.state(source),
+            |source| quoted.quote(source).is_some(),
+        ) {
+            Ok(id) => id,
+            Err(ProposalError::Invalid(message)) => {
+                return Some(v4_bad_request(method, &message, path, request_id));
             }
-            let dep_id = source.get("id")?.as_str()?;
-            let dep_ver = source.get("version")?;
-            let Some(dep_raw) = facts_map.get(dep_id).and_then(Value::as_object) else {
+            Err(ProposalError::Missing) => {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            }
+            Err(ProposalError::Conflict) => {
                 return Some(v4_conflict(
-                    method,
-                    "A source changed or is unavailable; acquire its current version",
-                    path,
-                    request_id,
-                ));
-            };
-            if dep_raw.get("revision") != Some(dep_ver) {
-                return Some(v4_conflict(
-                    method,
-                    "A source changed or is unavailable; acquire its current version",
-                    path,
-                    request_id,
+                    method, "A source changed or is unavailable; acquire its current version", path, request_id,
                 ));
             }
-            let dep_status = projected_by_id
-                .get(dep_id)
-                .and_then(|v| v.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("unavailable");
-            if matches!(dep_status, "stale" | "unavailable" | "withdrawn") {
-                return Some(v4_conflict(
-                    method,
-                    "A source changed or is unavailable; acquire its current version",
-                    path,
-                    request_id,
+            Err(ProposalError::Forbidden) => {
+                return Some(v4_forbidden(
+                    method, "An agent cannot overwrite an owner-confirmed, corrected or retracted fact", path, request_id,
                 ));
             }
-            let dep_text = dep_raw
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            binding_states.push((dep_status.to_owned(), dep_text));
-        }
-        let text = parsed.get("text")?.as_str()?;
-        let kind = parsed.get("kind")?.as_str()?;
-        if kind == "observation" {
-            let valid_obs = binding_states.len() == 1
-                && matches!(binding_states[0].0.as_str(), "observed" | "owner_asserted")
-                && binding_states[0].1 == text;
-            if !valid_obs {
-                return Some(v4_bad_request(
-                    method,
-                    "An observation must quote exactly one current source, with text equal to that quote; use derived for a paraphrase or inference",
-                    path,
-                    request_id,
-                ));
+            Err(ProposalError::InvalidSnapshot) => {
+                return Some(v4_internal_error(method, "Working facts graph is invalid", path, request_id));
+            }
+            Err(ProposalError::AllocationFailed(message)) => {
+                return Some(v4_internal_error(method, &message, path, request_id));
             }
         }
-        let prev_rev = previous
-            .as_ref()
-            .and_then(|p| p.get("revision"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let created_at = previous
-            .as_ref()
-            .and_then(|p| p.get("createdAt"))
-            .and_then(Value::as_i64)
-            .unwrap_or(now);
-        facts_map.insert(
-            identifier.clone(),
-            json!({
-                "id": identifier,
-                "revision": prev_rev + 1,
-                "text": text,
-                "kind": kind,
-                "sources": Value::Array(sources.clone()),
-                "active": true,
-                "actor": "agent",
-                "subject": subject_id,
-                "producerTaskId": "",
-                "note": "",
-                "createdAt": created_at,
-                "updatedAt": now,
-            }),
-        );
-        if let Err(msg) = tofu_memory::working_facts::assert_acyclic(&facts_map) {
-            return Some(v4_bad_request(method, &msg, path, request_id));
-        }
-        identifier
     } else {
         // Owner decision: confirm | correct | retract
         let identifier = parsed.get("id")?.as_str()?.to_owned();
@@ -936,57 +644,13 @@ async fn handle_update_working_facts(
     document.insert("facts".to_owned(), Value::Object(facts_map.clone()));
     tofu_memory::working_facts::prune_seals(&mut document, "file", "_fileSources");
     tofu_memory::working_facts::prune_seals(&mut document, "tool_result", "_toolSources");
-    document.insert("owner".to_owned(), Value::from(owner_id));
-    document.insert(
-        "tenant".to_owned(),
-        tenant
-            .map(|s| Value::String(s.to_owned()))
-            .unwrap_or(Value::Null),
-    );
-    document.insert(
-        "conversationId".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
-    document.remove("_commitDigest");
-
-    let doc_value = Value::Object(document.clone());
-    if serde_json::to_string(&doc_value)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
-        > WORKING_FACTS_MAX_RECORD_BYTES
-    {
-        return Some(v4_bad_request(
-            method,
-            "Working facts record is full; existing evidence was preserved",
-            path,
-            request_id,
-        ));
-    }
-    let commit = canonical_digest(&Value::Array(vec![
-        Value::String(key.clone()),
-        Value::from(expected_revision),
-        doc_value,
-    ]));
-    document.insert("_commitDigest".to_owned(), Value::String(commit.clone()));
-
-    let mut put_payload = Map::new();
-    put_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    put_payload.insert("key".to_owned(), Value::String(key));
-    put_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    put_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    put_payload.insert("value".to_owned(), Value::Object(document));
-    put_payload.insert(
-        "expected_version".to_owned(),
-        Value::from(expected_revision),
-    );
-    match routes
-        .command("record.put", put_payload, Some(format!("working-facts:{commit}")))
-        .await
-    {
-        Ok(receipt) if receipt["version"] == committed_revision => {}
+    let mut write = match scope.prepare_write(document, expected_revision, sha256_hex) {
+        Ok(write) => write,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
+    };
+    let put_payload = std::mem::take(&mut write.request);
+    match routes.command("record.put", put_payload, Some(write.command_id.clone())).await {
+        Ok(receipt) if write.matches_receipt(&receipt) => {}
         Ok(_) => {
             return Some(v4_internal_error(method, "Working facts write was not acknowledged", path, request_id));
         }
@@ -1004,8 +668,7 @@ async fn handle_update_working_facts(
                 "database_timeout" | "database_busy" | "database_unavailable"
             ) {
                 matches!(routes.query("record.get", get_payload).await,
-                    Ok(record) if record["version"] == committed_revision
-                        && record["value"]["_commitDigest"] == commit)
+                    Ok(record) if write.matches_readback(&record))
             } else {
                 false
             };
@@ -1041,27 +704,15 @@ pub(crate) async fn project_review_facts(
     if ids.is_empty() {
         return Ok(Map::new());
     }
-    let request = json!({
-        "user_id":owner,"namespace":working_facts_records::FACTS,
-        "key":working_facts_key(owner,tenant,conversation),
-        (working_facts_records::CONVERSATION):conversation,
-    });
-    let mut row = routes.query("record.get", request.as_object().expect("working facts lookup").clone()).await?;
-    let Some(document) = row.get_mut("value").and_then(Value::as_object_mut) else {
-        if row.is_null() {
-            return Ok(Map::new());
-        }
-        return Err(crate::routes::RouteStorageError::new(
+    let scope = ScopedRecord::new(owner as u64, tenant, conversation, sha256_hex);
+    let row = routes.query("record.get", scope.request()).await?;
+    let mut document = match scope.into_document(row) {
+        Ok((document, _)) => document,
+        Err(RecordError::ScopeMismatch) => return Ok(Map::new()),
+        Err(_) => return Err(crate::routes::RouteStorageError::new(
             "database_internal", "Working facts record is invalid", false, None, None,
-        ));
+        )),
     };
-    if document.get("owner").and_then(Value::as_i64) != Some(owner)
-        || document.get("tenant").and_then(Value::as_str) != tenant
-        || document.get("tenant").is_some_and(|value| !value.is_null() && !value.is_string())
-        || document.get("conversationId").and_then(Value::as_str) != Some(conversation)
-    {
-        return Ok(Map::new());
-    }
     let mut available = document.remove("facts")
         .and_then(|value| match value { Value::Object(map) => Some(map), _ => None })
         .unwrap_or_default();
@@ -1081,7 +732,7 @@ pub(crate) async fn project_review_facts(
         selected.insert(id, fact);
     }
     document.insert("facts".into(), Value::Object(selected));
-    let quoted = QuotedSources::load(routes, owner, tenant, conversation, document, &[]).await?;
+    let quoted = QuotedSources::load(routes, owner, tenant, conversation, &document, &[]).await?;
     let facts = document["facts"].as_object().expect("selected fact graph");
     let view = project_fact_graph(facts, &quoted).ok_or_else(|| {
         crate::routes::RouteStorageError::new(

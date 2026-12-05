@@ -222,17 +222,8 @@ mod tests {
             .iter()
             .find(|server| server["id"] == "overleaf")
             .unwrap();
-        assert_eq!(overleaf["command"], json!("uvx"));
-        assert_eq!(
-            overleaf["args"],
-            json!([
-                "--exclude-newer-package",
-                "overleaf-mcp-plus=false",
-                "--from",
-                "overleaf-mcp-plus[compile]==0.3.2",
-                "overleaf-mcp"
-            ])
-        );
+        assert_eq!(overleaf["command"], json!("tofu-overleaf-mcp"));
+        assert_eq!(overleaf["args"], json!([]));
         let batch = cat
             .as_array()
             .unwrap()
@@ -260,23 +251,26 @@ mod tests {
             }),
         );
         assert_eq!(mig["changed"], json!(true));
-        assert_eq!(mig["config"]["overleaf"]["command"], json!("uvx"));
         assert_eq!(
-            mig["config"]["overleaf"]["args"],
-            json!([
-                "--exclude-newer-package",
-                "overleaf-mcp-plus=false",
-                "--from",
-                "overleaf-mcp-plus[compile]==0.3.2",
-                "overleaf-mcp"
-            ])
+            mig["config"]["overleaf"]["command"],
+            json!("tofu-overleaf-mcp")
         );
+        assert_eq!(mig["config"]["overleaf"]["args"], json!([]));
         let repaired = call(
             &mut state,
             "mcp_migrate_stale_entries",
             json!({
                 "config": {
-                    "overleaf": {"command": "tofu-overleaf-mcp", "args": []}
+                    "overleaf": {
+                        "command": "uvx",
+                        "args": [
+                            "--exclude-newer-package",
+                            "overleaf-mcp-plus=false",
+                            "--from",
+                            "overleaf-mcp-plus[compile]==0.3.2",
+                            "overleaf-mcp"
+                        ]
+                    }
                 }
             }),
         );

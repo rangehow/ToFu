@@ -111,20 +111,21 @@ pub fn parse_frontmatter(text: &str) -> (Map<String, Value>, String) {
 
         // Case A2: nested YAML block (`key:` + indented lines)
         if val.is_empty() {
-            let mut buf: Vec<&str> = Vec::new();
+            let mut has_content = false;
             let mut j = i + 1;
             while j < raw_lines.len() {
                 let nxt = raw_lines[j];
-                if !nxt.trim().is_empty() && !nxt.starts_with(' ') && !nxt.starts_with('\t') {
+                let nonblank = !nxt.trim().is_empty();
+                if nonblank && !nxt.starts_with(' ') && !nxt.starts_with('\t') {
                     break;
                 }
-                if !nxt.trim().is_empty() {
-                    buf.push(nxt);
-                }
+                has_content |= nonblank;
                 j += 1;
             }
-            if !buf.is_empty() {
-                let block = buf.join("\n");
+            if has_content {
+                let mut block = raw_lines[i + 1..j].join("\n");
+                // The following key or frontmatter delimiter ends the last line.
+                block.push('\n');
                 let parsed = match serde_yaml::from_str::<serde_yaml::Value>(&block) {
                     Ok(v) => yaml_to_json(v),
                     Err(_) => Value::String(String::new()),
@@ -447,6 +448,32 @@ mod tests {
         assert_eq!(pkg["requires_env"], json!(["API_KEY"]));
         assert_eq!(pkg["requires_bins"], json!(["git"]));
         assert_eq!(pkg["always"], json!(true));
+    }
+
+    #[test]
+    fn nested_yaml_metadata_preserves_literal_paragraph_and_trailing_breaks() {
+        let text = concat!(
+            "---\n",
+            "name: pkg\n",
+            "metadata:\n",
+            "  description: |\n",
+            "    first paragraph\n",
+            "\n",
+            "    second paragraph\n",
+            "  notes: |+\n",
+            "    final line\n",
+            "\n",
+            "---\n",
+            "body\n",
+        );
+        for document in [text.to_owned(), text.replace('\n', "\r\n")] {
+            let (meta, _) = parse_frontmatter(&document);
+            assert_eq!(
+                meta["metadata"]["description"],
+                json!("first paragraph\n\nsecond paragraph\n")
+            );
+            assert_eq!(meta["metadata"]["notes"], json!("final line\n\n"));
+        }
     }
 
     #[test]

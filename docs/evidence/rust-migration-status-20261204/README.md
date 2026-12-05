@@ -118,14 +118,18 @@ Verified live on 2026-12-04:
   a separate API-surface change.
 - Python-era domain documents and tables remain under `docs/` as design
   history. Entry documents now state that status explicitly.
-- The Overleaf MCP catalog entry now launches the maintained upstream
-  `overleaf-mcp-plus[compile]==0.3.2` through `uvx` with the exact-pin supply
-  exemption, and stale `tofu-overleaf-mcp` launch commands migrate to it.
-  The repository-local wrapper's extra paper-build MCP tools are retired with
-  the Python tree; host-side selection/capability/chunk ops remain in
-  `packages/tofu-paper/`. The paper-build task request still pins
-  `"source":"local"`, so a native Overleaf build-execution path remains
-  follow-up work.
+- The Overleaf MCP catalog entry now launches the native
+  `tofu-overleaf-mcp` lease server from
+  `packages/tofu-overleaf-mcp-rs/`. It is built by `make build-native`, shipped
+  in the release bundle, and resolved from the repository's `target/release`
+  by the MCP launcher. The server proxies the pinned upstream
+  `overleaf-mcp-plus[compile]==0.3.2` (with the exact-pin supply exemption) and
+  adds `paper_build_bundle`, `paper_read_artifact` and `paper_release_build`
+  with a temp-directory artifact lease, verified by an in-process MCP test.
+  `build_paper_build_request` now preserves an Overleaf binding, and
+  `packages/tofu-paper/src/overleaf_build.rs` executes the lease protocol, but
+  the Rust preview scheduler/artifact repository and
+  `POST /api/v4/paper/builds` composition remain follow-up work.
 - The `tofu healthcheck --runtime` / `doctor` browser probe is native as of
   2026-12-05: it launches the discovered Chromium/headless shell directly with
   `--dump-dom` and measures DOM glyph widths, so it needs no Python, Playwright

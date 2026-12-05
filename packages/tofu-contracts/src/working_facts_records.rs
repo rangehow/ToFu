@@ -1,9 +1,194 @@
 //! Working-fact record keys and the owner-only SQLite request boundary.
 use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
 
 pub const FACTS: &str = "working_facts_v1";
 pub const CONSUMERS: &str = "working_fact_consumers_v1";
 pub const CONVERSATION: &str = "working_facts_conversation_id";
+
+const COMMIT_DIGEST: &str = "_commitDigest";
+
+pub struct ScopedRecord<'a> {
+    owner: u64,
+    tenant: Option<&'a str>,
+    conversation: &'a str,
+    key: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecordError {
+    ScopeMismatch,
+    InvalidRecord,
+    Full,
+    RevisionExhausted,
+}
+
+pub struct RecordView<'a> {
+    pub document: &'a Map<String, Value>,
+    pub revision: i64,
+}
+
+pub struct PreparedWrite {
+    pub request: Map<String, Value>,
+    pub command_id: String,
+    version: i64,
+    digest: String,
+}
+
+impl<'a> ScopedRecord<'a> {
+    pub fn new(
+        owner: u64,
+        tenant: Option<&'a str>,
+        conversation: &'a str,
+        digest: impl FnOnce(&[u8]) -> String,
+    ) -> Self {
+        Self {
+            owner,
+            tenant,
+            conversation,
+            key: key(owner, tenant, conversation, digest),
+        }
+    }
+
+    pub fn request(&self) -> Map<String, Value> {
+        Map::from_iter([
+            ("user_id".into(), self.owner.into()),
+            ("namespace".into(), FACTS.into()),
+            ("key".into(), self.key.clone().into()),
+            (CONVERSATION.into(), self.conversation.into()),
+        ])
+    }
+
+    pub fn view<'row>(&self, row: &'row Value) -> Result<Option<RecordView<'row>>, RecordError> {
+        if row.is_null() {
+            return Ok(None);
+        }
+        let document = row["value"].as_object().ok_or(RecordError::InvalidRecord)?;
+        let tenant = match document.get("tenant") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(tenant)) => Some(tenant.as_str()),
+            _ => return Err(RecordError::ScopeMismatch),
+        };
+        if document.get("owner").and_then(Value::as_u64) != Some(self.owner)
+            || tenant != self.tenant
+            || document.get("conversationId").and_then(Value::as_str) != Some(self.conversation)
+        {
+            return Err(RecordError::ScopeMismatch);
+        }
+        let revision = row["version"]
+            .as_i64()
+            .filter(|value| *value > 0)
+            .ok_or(RecordError::InvalidRecord)?;
+        Ok(Some(RecordView { document, revision }))
+    }
+
+    pub fn into_document(&self, mut row: Value) -> Result<(Map<String, Value>, i64), RecordError> {
+        let Some(view) = self.view(&row)? else {
+            return Ok((Map::new(), 0));
+        };
+        let revision = view.revision;
+        let Value::Object(document) = std::mem::take(&mut row["value"]) else {
+            return Err(RecordError::InvalidRecord);
+        };
+        Ok((document, revision))
+    }
+
+    pub fn prepare_write(
+        &self,
+        mut document: Map<String, Value>,
+        expected_revision: i64,
+        digest: impl FnOnce(&[u8]) -> String,
+    ) -> Result<PreparedWrite, RecordError> {
+        let version = expected_revision
+            .checked_add(1)
+            .filter(|version| *version > 0)
+            .ok_or(RecordError::RevisionExhausted)?;
+        document.insert("owner".into(), self.owner.into());
+        document.insert("tenant".into(), self.tenant.into());
+        document.insert("conversationId".into(), self.conversation.into());
+        document.remove(COMMIT_DIGEST);
+        // Preserve the pre-seal document bound from the working-facts protocol.
+        if serde_json::to_vec(&document)
+            .map_err(|_| RecordError::InvalidRecord)?
+            .len()
+            > max_record_bytes()
+        {
+            return Err(RecordError::Full);
+        }
+        let mut payload = json!([self.key, expected_revision, &document]);
+        payload.sort_all_objects();
+        let encoded = serde_json::to_vec(&payload).map_err(|_| RecordError::InvalidRecord)?;
+        let digest = digest(&encoded);
+        document.insert(COMMIT_DIGEST.into(), digest.clone().into());
+        let mut request = self.request();
+        request.insert("expected_version".into(), expected_revision.into());
+        request.insert("value".into(), Value::Object(document));
+        Ok(PreparedWrite {
+            request,
+            command_id: format!("working-facts:{digest}"),
+            version,
+            digest,
+        })
+    }
+}
+
+impl PreparedWrite {
+    pub fn matches_receipt(&self, receipt: &Value) -> bool {
+        receipt["version"] == self.version
+    }
+
+    pub fn matches_readback(&self, record: &Value) -> bool {
+        self.matches_receipt(record) && record["value"][COMMIT_DIGEST] == self.digest
+    }
+}
+
+fn max_record_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let contract: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/working_facts_v1.schema.json"
+        )))
+        .expect("working facts contract");
+        contract["x-limits"]["maxRecordBytes"]
+            .as_u64()
+            .expect("working facts document limit") as usize
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(bytes: &[u8]) -> String {
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn scopes_preserve_the_existing_key_and_require_both_receipt_fields() {
+        let scope = ScopedRecord::new(7, None, "conversation", encoded);
+        assert_eq!(scope.request()["key"], r#"[7,null,"conversation"]"#);
+        assert!(scope.view(&Value::Null).unwrap().is_none());
+        let document = json!({ "facts": {"b": "second", "a": "first"} });
+        let write = scope
+            .prepare_write(document.as_object().unwrap().clone(), 2, encoded)
+            .unwrap();
+        let mut retained = json!({ "value": write.request["value"], "version": 3 });
+        assert!(write.matches_readback(&retained));
+        assert_eq!(scope.view(&retained).unwrap().unwrap().revision, 3);
+        retained["version"] = 4.into();
+        assert!(!write.matches_readback(&retained));
+        retained["version"] = 3.into();
+        retained["value"][COMMIT_DIGEST] = "another write".into();
+        assert!(write.matches_receipt(&retained));
+        assert!(!write.matches_readback(&retained));
+        retained["value"]["tenant"] = "foreign".into();
+        assert!(matches!(
+            scope.view(&retained),
+            Err(RecordError::ScopeMismatch)
+        ));
+    }
+}
 
 pub fn owns(payload: &Map<String, Value>) -> bool {
     matches!(

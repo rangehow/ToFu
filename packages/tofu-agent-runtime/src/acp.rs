@@ -368,11 +368,7 @@ impl AcpRuntime {
     }
 
     fn initialize(&mut self) -> Result<(), RuntimeError> {
-        let process = self
-            .process
-            .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
-        let result = process
+        let result = self
             .request(
                 "initialize",
                 json!({
@@ -431,13 +427,18 @@ impl AcpRuntime {
         let executable = resolve_executable(&self.binding)
             .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         let environment = self.child_environment();
-        self.with_request_deadline(Instant::now() + timeout, |runtime| {
+        let deadline = || {
+            Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| RuntimeError::invalid("ACP request deadline is out of range"))
+        };
+        self.with_request_deadline(deadline()?, |runtime| {
             runtime.ensure_ready(&executable, &environment)
         })?;
         if !self.handshake.logout {
             return Err(RuntimeError::unsupported("acp_logout"));
         }
-        let result = self.with_request_deadline(Instant::now() + timeout, |runtime| {
+        let result = self.with_request_deadline(deadline()?, |runtime| {
             runtime.request("logout", json!({}))
         });
         match result {

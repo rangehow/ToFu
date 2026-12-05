@@ -1326,6 +1326,11 @@ pub enum TransactionIrStep {
         updated_at_ms: u64,
         slot: usize,
     },
+    RecoverCoordinatorDeadline {
+        request: tofu_contracts::coordinator_deadline::Recovery,
+        updated_at_ms: u64,
+        slot: usize,
+    },
     CoordinatorBoard {
         write: tofu_contracts::coordinator_board::Write,
         updated_at_ms: u64,
@@ -2767,6 +2772,16 @@ impl TransactionIr {
                     }
                     *initialized_slots.get_or_insert(*slot) = true;
                     literal_bytes = literal_bytes.checked_add(serde_json::to_vec(delivery)?.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
+                    if !request.valid() || request.user_id != self.owner_user_id
+                        || *updated_at_ms == 0 || *initialized_slots.get_or_insert(*slot)
+                    {
+                        return Err(invalid_input("Invalid retained Coordinator deadline Transaction IR"));
+                    }
+                    *initialized_slots.get_or_insert(*slot) = true;
+                    literal_bytes = literal_bytes.checked_add(serde_json::to_vec(request)?.len())
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
@@ -6163,7 +6178,7 @@ impl TransactionIr {
                         || matches!(step, TransactionIrStep::Swarm { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Scheduler { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::Timer { request, .. } if request.mutates_state())
-                        || matches!(step, TransactionIrStep::CoordinatorReport { .. } | TransactionIrStep::CoordinatorBoard { .. } | TransactionIrStep::CoordinatorDeadline { .. })
+                        || matches!(step, TransactionIrStep::CoordinatorReport { .. } | TransactionIrStep::CoordinatorBoard { .. } | TransactionIrStep::CoordinatorDeadline { .. } | TransactionIrStep::RecoverCoordinatorDeadline { .. })
                         || matches!(step, TransactionIrStep::RouterReportNotice { .. })
                         || matches!(step, TransactionIrStep::Paper { request, .. } if request.mutates_state())
                         || matches!(step, TransactionIrStep::PaperLibrary { request, .. } if request.mutates_state())
@@ -6820,6 +6835,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::CoordinatorReport { .. }
                 | TransactionIrStep::CoordinatorBoard { .. }
                 | TransactionIrStep::CoordinatorDeadline { .. }
+                | TransactionIrStep::RecoverCoordinatorDeadline { .. }
                 | TransactionIrStep::RouterReportNotice { .. }
                 | TransactionIrStep::Optimizer { .. }
                 | TransactionIrStep::PaperPodcast { .. }
@@ -7033,6 +7049,11 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::CoordinatorDeadline { delivery, updated_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::coordinator_deadline::deliver(
                     database, &mut transaction, delivery, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::coordinator_deadline::recover(
+                    database, &mut transaction, request, *updated_at_ms,
                 )?));
             }
             TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
@@ -7364,6 +7385,7 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
                         (tofu_contracts::coordinator_board::CAPABILITY): 1,
                         (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
+                        (tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY): 1,
                         (tofu_contracts::router_report_notice::CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,

@@ -5,6 +5,7 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
 use super::*;
+use tofu_storage_client::StorageV2Client;
 
 const CONVERSATION: &str = "coordinator-native-report-publication";
 const TITLE: &str = "Verified project checkpoint";
@@ -106,6 +107,17 @@ fn tofudb_coordinator_delivers_a_due_board_commitment() {
     verify(false, ReportExercise::CommitmentDue);
 }
 
+#[test]
+fn sqlite_coordinator_recovers_a_retained_deadline_schedule() {
+    verify(true, ReportExercise::RetainedDeadline);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_recovers_a_retained_deadline_schedule() {
+    verify(false, ReportExercise::RetainedDeadline);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
@@ -116,6 +128,172 @@ enum ReportExercise {
     BoardWriter,
     OfficeBoard,
     CommitmentDue,
+    RetainedDeadline,
+}
+
+fn start_resident(root: &Path, address: SocketAddr, state: &Path, log: &Path) -> RunningServer {
+    RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "checkpoint_continue::resident_child", "--nocapture"])
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
+            .env("TOFU_TEST_GUIDANCE_STATE", state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    }
+}
+
+fn verify_retained_deadline(
+    root: &Path,
+    project: &str,
+    connection: &Value,
+    client: &StorageV2Client,
+    provider: TcpListener,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
+    use sha2::{Digest, Sha256};
+    use tofu_contracts::{
+        coordinator_deadline::Job,
+        router_report_notice::json_dumps_ascii_compact,
+        utc::format_utc_iso8601,
+    };
+    let scope = tofu_contracts::coordinator_report::ReportScope {
+        owner: 1,
+        project_path: project.into(),
+        coordinator_id: CONVERSATION.into(),
+        binding_revision: 1,
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let due = (now / 60 * 60 - 120) * 1000;
+    let board = json!({
+        "namespace":"project.coordinator.progress.v1", "user_id":1,
+        "key":tofu_contracts::coordinator_board::head_key(&scope, |text| format!("{:x}", Sha256::digest(text))),
+    });
+    let mut saved = board.clone();
+    saved["expected_version"] = json!(0);
+    saved["value"] = json!({
+        "scope":scope,
+        "board":{"summary":"Retained pilot board", "revision":8,"updatedAt":due - 1000,
+            "tasks":[{"title":"Review the retained prototype","status":"pending",
+                "due":format_utc_iso8601((due / 1000) as i64)}]},
+        "taskKeys":[BOARD_TASK],
+        "historyDelta":[],
+        "commitments":[{"title":"Review the retained prototype","state":"open","dueAt":due,
+            "firstDueAt":due,"slips":0,"createdAt":due - 1000}],
+    });
+    seed("record.put", saved, "retained-deadline-board");
+    let job = Job::new(&scope, due, MODEL).unwrap();
+    let candidate = |at, revision| {
+        let schedule = job.schedule(at);
+        let identity = json_dumps_ascii_compact(&json!([1, CONVERSATION, &schedule[5..]]));
+        let hash = format!("{:x}", Sha256::digest(identity));
+        let id = format!("commitment-due-{}", &hash[..24]);
+        seed("scheduler.task.create", json!({
+            "task_id":id,"user_id":1,"name":"Coordinator commitment due","schedule":schedule,
+            "command":json!({"projectPath":project,"coordinatorId":CONVERSATION,
+                "bindingRevision":revision}).to_string(),"target_conv_id":CONVERSATION,
+            "task_type":"coordinator_commitment_due",
+        }), &id);
+        id
+    };
+    let legacy_id = candidate(due + 60_000, 1);
+    let stale_id = candidate(due, 2);
+    let read = || client.query("record.get", board.as_object(), None, None).unwrap();
+    let task = |id: &str| {
+        let request = json!({"user_id":1,"task_id":id});
+        client.query("scheduler.task.get", request.as_object(), None, None).unwrap()
+    };
+    let native_id = job.id(|text| format!("{:x}", Sha256::digest(text)));
+    assert!(task(&native_id).is_null());
+    assert!(read()["value"]["commitments"][0]["wake"].is_null());
+
+    let api = launch_server(root, connection, true);
+    let address = provider.local_addr().unwrap();
+    let (notice_seen, observe_notice) = mpsc::channel();
+    let responder = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["content"].as_str().is_some_and(|content|
+                content.starts_with(tofu_contracts::coordinator_deadline::NOTICE)
+                && content.contains("Review the retained prototype"))
+        }), "{request}");
+        send(&mut wire, json!({"content":"The retained due commitment reached me.\n[END_TURN: done]"}), "stop");
+        notice_seen.send(()).unwrap();
+        provider
+    });
+    let state = root.join("data/execution-service.json");
+    let log = root.join("resident-retained-deadline.stderr");
+    let mut resident = start_resident(root, address, &state, &log);
+    wait_for_resident_ready(&mut resident, &state, &log);
+    observe_notice.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap_or_else(|error| panic!(
+        "Retained schedule {legacy_id} produced no notice: {error}\n{}",
+        std::fs::read_to_string(&log).unwrap(),
+    ));
+    let provider = responder.join().unwrap();
+    let completed = task(&native_id);
+    assert_eq!(completed["last_result"], "started", "{completed}");
+    let attempt = json!({"user_id":1,"task_id":completed["last_execution_task_id"]});
+    let worker = client.query("worker_job.get", attempt.as_object(), None, None).unwrap();
+    assert_eq!(worker["payload"]["principal"]["kind"], "system", "{worker}");
+    assert_eq!(worker["payload"]["principal"]["owner_user_id"], 1, "{worker}");
+    assert_eq!(worker["payload"]["principal"]["scopes"], json!([]), "{worker}");
+    let attempt_id = completed["last_execution_task_id"].as_str().unwrap()
+        .strip_prefix("conversation-attempt:").unwrap();
+    wait_for_resident_attempt(client, attempt_id, &mut resident, &log);
+    let settled = read()["value"]["commitments"][0]["wake"].clone();
+    assert_eq!(settled["disposition"], "started", "{settled}");
+    let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let visible = json_response(&get(api.address, &format!(
+        "/api/v4/project/coordination/progress?path={encoded}"
+    )), 200);
+    assert_eq!(visible["data"]["commitments"][0]["wake"], settled, "{visible}");
+    let retired = task(&legacy_id);
+    assert!(retired["enabled"] == false || retired["enabled"] == 0, "{retired}");
+    let stale = task(&stale_id);
+    assert!(stale["enabled"] == true || stale["enabled"] == 1, "{stale}");
+    assert_eq!(retired["schedule"], job.schedule(due + 60_000));
+    assert_eq!(completed["schedule"], retired["schedule"]);
+
+    drop(resident);
+    std::fs::remove_file(&state).unwrap();
+    let mut resident = start_resident(root, address, &state, &log);
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let witness = "Check that the Coordinator can take my next request after restarting.";
+    let next_model_call = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == witness
+        }), "{request}");
+        send(&mut wire, json!({"content":"The Coordinator is ready.\n[END_TURN: done]"}), "stop");
+        provider
+    });
+    let submitted = json_response(&request_with_body(
+        api.address, "POST", &format!("/api/v4/conversations/{CONVERSATION}/turns"), None,
+        &json!({"commandId":"retained-deadline-restart-witness", "message":witness,
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
+    ), 200);
+    let following_attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    wait_for_resident_attempt(client, following_attempt, &mut resident, &log);
+    let provider = next_model_call.join().unwrap();
+    assert_eq!(read()["value"]["commitments"][0]["wake"], settled);
+    assert_eq!(task(&native_id), completed);
+    let schedules = json!({"user_id":1,"limit":0});
+    let retained_tasks = client.query("scheduler.task.list", schedules.as_object(), None, None).unwrap();
+    assert_eq!(retained_tasks.as_array().unwrap().len(), 3, "{retained_tasks}");
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    drop(api);
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
@@ -162,7 +340,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let project = root.join("project");
     std::fs::create_dir(&project).unwrap();
     let project = project.to_str().unwrap();
-    let seed = |operation, payload: Value, command| {
+    let seed = |operation: &str, payload: Value, command: &str| {
         if let Some(sql) = &sql {
             sql.seed(operation, payload, command)
         } else {
@@ -171,10 +349,14 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .unwrap()
         }
     };
+    let mut settings = json!({"projectPath":project});
+    if exercise == ReportExercise::RetainedDeadline {
+        settings["model"] = json!(MODEL);
+    }
     seed(
         "conversation.create",
         json!({
-            "conv_id":CONVERSATION,"user_id":1,"settings":{"projectPath":project},
+            "conv_id":CONVERSATION,"user_id":1,"settings":settings,
         }),
         "report-coordinator-conversation",
     );
@@ -250,6 +432,10 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             None,
         )
         .unwrap();
+    if exercise == ReportExercise::RetainedDeadline {
+        verify_retained_deadline(&root, project, &connection, &client, provider, seed);
+        return;
+    }
     let initial = launch_server(&root, &connection, false);
     let path = format!("/api/v4/conversations/{CONVERSATION}/turns");
     let unrelated = root.join("unrelated-project");
@@ -294,25 +480,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
 
     let state = root.join("data/execution-service.json");
     let log = root.join("resident-report.stderr");
-    let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "checkpoint_continue::resident_child",
-                "--nocapture",
-            ])
-            .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .env_remove("TOFU_CHECKPOINT_MOCK")
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.clone(),
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
+    let mut resident = start_resident(&root, address, &state, &log);
     wait_for_resident_ready(&mut resident, &state, &log);
     let api = launch_server(&root, &connection, true);
     let foreign_office = sql.as_ref().filter(|_| office_live).map(|_| {

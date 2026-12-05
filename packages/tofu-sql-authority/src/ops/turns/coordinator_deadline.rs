@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::coordinator_board as board;
-use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, JOB_KIND};
+use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, Recovery, JOB_KIND};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::utc::format_utc_iso8601;
 
@@ -31,6 +31,17 @@ pub(crate) fn reserve(
     model: &str,
     now_ms: u64,
 ) -> OpResult<()> {
+    reserve_at(session, scope, head, model, now_ms, 0)
+}
+
+fn reserve_at(
+    session: &Session<'_>,
+    scope: &ReportScope,
+    head: &Value,
+    model: &str,
+    now_ms: u64,
+    scheduled_at: u64,
+) -> OpResult<()> {
     let Some(due_ms) = deadline::next(head).ok_or_else(invalid)? else { return Ok(()) };
     let job = Job::new(scope, due_ms, model).ok_or_else(invalid)?;
     let id = job.id(digest);
@@ -50,14 +61,52 @@ pub(crate) fn reserve(
         }
         return Ok(());
     }
-    let payload = job.scheduler_row(&id, now_ms);
+    let schedule_at = job.minute_ms.max(scheduled_at);
+    let mut payload = job.scheduler_row(&id, now_ms);
+    if schedule_at != job.minute_ms {
+        payload["schedule"] = json!(job.schedule(schedule_at));
+    }
     scheduler_create(session, payload.as_object().expect("deadline scheduler row"))?;
     let payload = json!({
         "user_id":scope.owner,"task_id":id,"task_kind":JOB_KIND,"idempotency_key":id,
-        "available_at_ms":job.minute_ms.max(now_ms),"now_ms":now_ms,"payload":job,
+        "available_at_ms":schedule_at.max(now_ms),"now_ms":now_ms,"payload":job,
     });
     worker_job_enqueue_owned(session, payload.as_object().expect("deadline Worker payload"))?;
     Ok(())
+}
+
+pub(crate) fn recover(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let request = Recovery::from_payload(payload)
+        .ok_or_else(|| StorageError::protocol("Invalid retained Coordinator deadline"))?;
+    let task_id = &request.task_id;
+    let owner = i64::try_from(request.user_id).map_err(|_| invalid())?;
+    session.lock_key("scheduler_task", task_id);
+    let lookup = json!({"task_id":task_id, "user_id":owner});
+    let row = scheduler_get(session, lookup.as_object().expect("retained schedule lookup"))?;
+    let unchanged = || Ok(json!({"changed":false}));
+    let Some((scope, scheduled_at)) = deadline::retained_schedule(&row, request.user_id, digest)
+    else { return unchanged() };
+    if !scope_is_current(session, &scope)? {
+        return unchanged();
+    }
+    let key = board::head_key(&scope, digest);
+    let head = locked_record(session, board::namespace(), &key)?["value"].clone();
+    if head["scope"] != json!(scope) {
+        return unchanged();
+    }
+    let Some(conversation) = session.fetch_one_for_update(
+        "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
+        &crate::params![&scope.coordinator_id, owner],
+    )? else { return unchanged() };
+    let settings = crate::codec::load(conversation.get("settings_json"))?;
+    let model = deadline::recovery_model(&settings, &request.default_model);
+    let now_ms = super::core::now_ms() as u64;
+    reserve_at(session, &scope, &head, model, now_ms, scheduled_at)?;
+    let update = json!({
+        "task_id":task_id, "user_id":owner, "enabled":0,
+        "updated_at":format_utc_iso8601((now_ms / 1000) as i64),
+    });
+    scheduler_update(session, update.as_object().expect("retained deadline update"))
 }
 
 pub(crate) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

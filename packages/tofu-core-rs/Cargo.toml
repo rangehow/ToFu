@@ -24,6 +24,7 @@ tofu-channels-router = { path = "../tofu-channels-router" }
 # Outbound HTTPS/TLS streaming provider transport (same pinned rustls/ring/webpki-roots
 # versions as packages/tofu-manager and packages/tofu-runtime).
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 webpki-roots = "=1.0.9"
 # Event types of the execution engine are generated from contracts/events_v1.json.
 tofu-contracts = { path = "../tofu-contracts" }

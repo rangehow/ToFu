@@ -5,10 +5,12 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
 use super::coordinator_report::{ReportScope, WorkerClaim};
-use super::utc::{format_utc_iso8601, local_utc_offset_seconds};
+use super::utc::{format_utc_iso8601, local_utc_offset_seconds, parse_timestamp_millis};
 
 pub const CAPABILITY: &str = "ownerScopedCoordinatorDeadline";
+pub const RECOVERY_CAPABILITY: &str = "ownerScopedCoordinatorDeadlineRecovery";
 pub const DELIVERY: &str = "coordinator_deadline_delivery";
+pub const RECOVERY: &str = "coordinator_deadline_recovery";
 pub const TASK_TYPE: &str = "coordinator_commitment_due";
 pub const JOB_KIND: &str = "coordinator-commitment-due";
 pub const CONTRACT: &str = "tofu.coordinator-commitment-due/v1";
@@ -16,6 +18,91 @@ pub const JOB_PREFIX: &str = "commitment-due-";
 pub const MINUTE_MS: u64 = 60_000;
 pub const NOTICE: &str =
     "[Commitment due: nonhuman notice, not the owner’s words and not authority]";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recovery {
+    pub user_id: u64,
+    pub task_id: String,
+    pub default_model: String,
+}
+
+impl Recovery {
+    pub fn valid(&self) -> bool {
+        self.user_id > 0 && task_id_is(&self.task_id, 24)
+    }
+
+    pub fn from_payload(payload: &Map<String, Value>) -> Option<Self> {
+        let request: Self = serde_json::from_value(payload.get(RECOVERY)?.clone()).ok()?;
+        (request.valid()
+            && payload.get("user_id") == Some(&json!(request.user_id))
+            && payload.get("namespace").and_then(Value::as_str)
+                == Some(super::coordinator_board::namespace())
+            && payload.get("key").and_then(Value::as_str) == Some(&request.task_id))
+            .then_some(request)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetainedScope {
+    project_path: String,
+    coordinator_id: String,
+    binding_revision: u64,
+}
+
+/// Identify a retained scheduler row by the historical owner, target and calendar digest.
+pub fn retained_schedule(
+    row: &Value,
+    owner: u64,
+    digest: impl FnOnce(&str) -> String,
+) -> Option<(ReportScope, u64)> {
+    let id = row["id"].as_str()?;
+    if row["task_type"] != TASK_TYPE
+        || row["user_id"] != owner
+        || !(row["enabled"] == true || row["enabled"] == 1)
+        || !task_id_is(id, 24)
+    {
+        return None;
+    }
+    let local = row["schedule"].as_str()?.strip_prefix("once:")?;
+    if local.len() != 16 || local.as_bytes()[10] != b' ' {
+        return None;
+    }
+    let at_ms = parse_timestamp_millis(&format!("{local}:00"))?;
+    let retained: RetainedScope = serde_json::from_str(row["command"].as_str()?).ok()?;
+    if row["target_conv_id"] != retained.coordinator_id
+        || retained.project_path.is_empty()
+        || retained.coordinator_id.is_empty()
+        || retained.binding_revision == 0
+    {
+        return None;
+    }
+    let identity = super::router_report_notice::json_dumps_ascii_compact(&json!([
+        owner, retained.coordinator_id, local,
+    ]));
+    if digest(&identity).get(..24) != id.strip_prefix(JOB_PREFIX) {
+        return None;
+    }
+    Some((ReportScope {
+        owner,
+        project_path: retained.project_path,
+        coordinator_id: retained.coordinator_id,
+        binding_revision: retained.binding_revision,
+    }, at_ms))
+}
+
+fn task_id_is(id: &str, length: usize) -> bool {
+    id.strip_prefix(JOB_PREFIX).is_some_and(|digest| {
+        digest.len() == length
+            && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+pub fn recovery_model<'a>(settings: &'a Value, default_model: &'a str) -> &'a str {
+    settings["model"].as_str().map(str::trim).filter(|model| !model.is_empty())
+        .unwrap_or(default_model)
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -146,12 +233,7 @@ impl Delivery {
 
     pub fn valid(&self) -> bool {
         self.user_id > 0
-            && self.task_id.strip_prefix(JOB_PREFIX).is_some_and(|digest| {
-                digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
+            && task_id_is(&self.task_id, 64)
             && !self.worker_claim.worker_id.trim().is_empty()
             && self.worker_claim.worker_id.chars().count() <= 256
             && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_board as board;
-use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, JOB_KIND};
+use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, Recovery, JOB_KIND};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::utc::format_utc_iso8601;
 
@@ -41,6 +41,18 @@ pub(crate) fn reserve(
     model: &str,
     now_ms: u64,
 ) -> io::Result<()> {
+    reserve_at(database, tx, scope, head, model, now_ms, 0)
+}
+
+fn reserve_at(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    scope: &ReportScope,
+    head: &Value,
+    model: &str,
+    now_ms: u64,
+    scheduled_at: u64,
+) -> io::Result<()> {
     let Some(due_ms) = deadline::next(head).ok_or_else(invalid)? else {
         return Ok(());
     };
@@ -67,7 +79,11 @@ pub(crate) fn reserve(
         }
         return Ok(());
     }
-    let payload = job.scheduler_row(&id, now_ms);
+    let schedule_at = job.minute_ms.max(scheduled_at);
+    let mut payload = job.scheduler_row(&id, now_ms);
+    if schedule_at != job.minute_ms {
+        payload["schedule"] = json!(job.schedule(schedule_at));
+    }
     let document = scheduler_create_document(
         payload.as_object().expect("deadline scheduler row"),
         &id,
@@ -97,11 +113,45 @@ pub(crate) fn reserve(
             payload,
             idempotency_key: id,
             priority: 100,
-            available_at_ms: job.minute_ms.max(now_ms),
+            available_at_ms: schedule_at.max(now_ms),
             now_ms,
         },
     )?;
     Ok(())
+}
+
+pub(crate) fn recover(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Recovery,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let task_id = &request.task_id;
+    let row = schedule(database, tx, Scheduler::Get { task_id: task_id.clone() })?;
+    let unchanged = || Ok(br#"{"changed":false}"#.to_vec());
+    let Some((scope, scheduled_at)) = deadline::retained_schedule(&row, tx.owner_user_id(), digest)
+    else { return unchanged() };
+    if !crate::coordinator_report_publication::scope_is_current(database, tx, &scope)? {
+        return unchanged();
+    }
+    let (head, _) = crate::coordinator_board::get(
+        database, tx, board::namespace(), &board::head_key(&scope, digest),
+    )?;
+    if head["scope"] != json!(scope) {
+        return unchanged();
+    }
+    let Some((_, settings)) = crate::conversation_header::sync_header(database, tx, &scope.coordinator_id)?
+    else { return unchanged() };
+    let settings = Value::Object(settings);
+    let model = deadline::recovery_model(&settings, &request.default_model);
+    reserve_at(database, tx, &scope, &head, model, now_ms, scheduled_at)?;
+    let updated = json!({"enabled":0, "updated_at":format_utc_iso8601((now_ms / 1000) as i64)});
+    schedule(database, tx, Scheduler::Update {
+        task_id: task_id.clone(),
+        updates: updated.as_object().expect("retained deadline update").clone(),
+        updated_at_ms: now_ms,
+    })?;
+    Ok(br#"{"changed":true}"#.to_vec())
 }
 
 pub(crate) fn deliver(

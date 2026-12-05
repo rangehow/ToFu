@@ -1229,8 +1229,11 @@ and reads the exact scoped job before offering a new admission. An existing
 job, an entered call awaiting usage, or a completed synthesis awaiting
 semantic assessment leaves the hint false. The listing stays compact. A failed probe of the verified
 live Survey worker returns HTTP 503 with research_survey_runtime_unavailable
-before admission. A resident with confirmed absent support may still return
-the last durable receipt.
+before admission. The storage-backed HTTP tests exercise both SQLite and
+TofuDB. A failed probe preserves the Survey run, creates no new scoped job
+or usage journal entries, and allows it to resume once the worker is reachable.
+A resident with confirmed absent support may still return the last durable
+receipt.
 
 A Research record resume for a verified frozen plan can enqueue the missing
 initial reviews on the selected authority's resident worker. Admission

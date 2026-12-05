@@ -239,6 +239,12 @@ fn sqlite_survey_reports_retryable_error_when_next_batch_probe_fails() {
     verify(true, Some(SurveyFixture::MapProbeFailure));
 }
 
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_survey_reports_retryable_error_when_next_batch_probe_fails() {
+    verify(false, Some(SurveyFixture::MapProbeFailure));
+}
+
 fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let multi_synthesis = matches!(survey, Some(SurveyFixture::MultiSynthesis | SurveyFixture::MultiSynthesisMissingUsage
         | SurveyFixture::MultiSynthesisSettlementFault | SurveyFixture::DirectMultiSynthesis));
@@ -718,6 +724,11 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert!(query("worker_job.get", json!({
                 "task_id":format!("research-survey-map-batch:1:{task}:2"),"user_id":1
             })).is_null());
+            assert_eq!(
+                query("record.get", json!({"namespace":"research.runs.v1","key":key})),
+                run,
+                "an unavailable execution owner must not advance the saved Survey run"
+            );
             assert_eq!(journal_rows(), rows);
         }
         let (settled, retained_rows) = if reduce {

@@ -7149,6 +7149,7 @@
   "devicesPage.change.workspaceSource": "源资源",
   "devicesPage.change.workspaceTarget": "目标资源",
   "devicesPage.change.workspaceBytes": "已校验数据量",
+  "devicesPage.change.workspaceExecutionReview": "可在此目录现有的写入权限范围内执行命令。",
   "devicesPage.change.workspaceMoveId": "迁移回执",
   "devicesPage.change.workspaceMoveRegisterDestination": "切换工作区绑定时，目标目录会同时登记为可读写。",
   "devicesPage.change.workspaceMoveReview": "校验目标副本后切换工作区绑定。源文件会保留。",

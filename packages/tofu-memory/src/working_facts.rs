@@ -35,6 +35,12 @@ pub fn record_tool_schema() -> Value {
     record
 }
 
+pub fn tool_source_page_size() -> usize {
+    schema()["x-limits"]["toolSourcePageSize"]
+        .as_u64()
+        .expect("working tool-source page size") as usize
+}
+
 pub fn canonical_digest(value: &Value) -> String {
     let compact = py_json_dumps(value, true, true);
     let digest = Sha256::digest(compact.as_bytes());

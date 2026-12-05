@@ -1,4 +1,4 @@
-//! Save a completed public response into a confined project or registered workspace.
+//! Save a completed web response into a confined project or registered workspace.
 //! The normal web transport selects the source, and the workspace owner publishes the file.
 
 use super::{ProductionToolPort, ToolRun};
@@ -14,9 +14,9 @@ pub(crate) fn advertise(specs: &mut Vec<Value>) {
     {
         specs.push(json!({"type":"function","function":{
             "name": NAME,
-            "description":"Save a complete public file from a URL to the current project or a registered workspace address. Tofu can use an approved shared exit if the ordinary connection fails. Set overwrite only to replace an existing file.",
+            "description":"Save a complete file from a public URL or an approved tofu://service address to the current project or a registered workspace address. Tofu can use an approved shared exit if the ordinary connection fails. Set overwrite only to replace an existing file.",
             "parameters":{"type":"object","properties":{
-                "url":{"type":"string","description":"The public HTTP(S) file URL."},
+                "url":{"type":"string","description":"The public HTTP(S) file URL or tofu://service address."},
                 "path":{"type":"string","description":"A project file path or tofu://workspace/... file address in an existing directory."},
                 "overwrite":{"type":"boolean","description":"Replace an existing file. Defaults to false."}
             },"required":["url","path"],"additionalProperties":false}

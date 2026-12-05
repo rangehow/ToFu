@@ -13,6 +13,7 @@ use tofu_db::coordinator_report::{
 use tofu_db::router_report_notice::{
     Delivery, Reservation, ATTEMPT_DESTINATION, DELIVER_OPERATION, JOB_KIND,
 };
+use tofu_storage_client::StorageV2Client;
 
 const SOURCE: &str = "relay-project-coordinator";
 const ROUTER: &str = "relay-global-router";

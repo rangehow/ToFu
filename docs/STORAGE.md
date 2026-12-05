@@ -679,6 +679,10 @@ Both authorities store a supplied `images` list unchanged as the pending record'
 `previews[0].images`; any other value stores none. Native legacy steer recovery
 (`turn/recovery_index.rs`) still accepts only image-free suffix records, because
 the writer that left recovery indexes stale never stored images.
+An ordinary Worker event that replaces the Turn projection and omits its
+steer lane preserves the committed records on both authorities. The event
+keeps their existing block identities and delivery states, so a progress
+update cannot discard pending input.
 
 RPC accepts named operations and JSON-compatible payloads only. SQL, paths,
 connections, and transaction handles have no wire representation.

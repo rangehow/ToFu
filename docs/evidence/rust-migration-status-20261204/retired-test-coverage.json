@@ -101,7 +101,7 @@
       "functions": 108,
       "decision": "gap",
       "suites": [],
-      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers subprocess deadlines and output receipts. Provider implementations, batch workflow composition, host tools and the MCP launcher still need Rust runtime coverage."
+      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers process supervision, and JobService drives batch submission, status, cancellation, and sealed output collection. Provider implementations, source archive staging, host tools and the MCP launcher still need Rust runtime coverage."
     },
     {
       "owner": "packages/tofu-harness-py",

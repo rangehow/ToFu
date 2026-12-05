@@ -292,6 +292,7 @@ impl DesktopCommands {
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
         let completion_owned = matches!(command.cmd_type.as_str(),
             tofu_resource_fabric::native_workspace::EXECUTE
+                | tofu_resource_fabric::native_workspace::UPLOAD_FILE
                 | tofu_resource_fabric::network::public_page::STREAM_COMMAND
         );
         let deadline = Instant::now() + ttl;

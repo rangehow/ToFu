@@ -66,11 +66,12 @@ fn execute(
         migration::{export_tree, import_tree, transport_tree_version},
         native_workspace::{
             valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceList, NativeWorkspaceRead,
-            NativeWorkspaceMutation, EXPORT, IMPORT, LIST, MUTATE, READ, SEAL_MUTATION, STREAM_PREFIX,
+            NativeWorkspaceMutation, NativeWorkspaceUpload, EXPORT, IMPORT, LIST, MUTATE, READ,
+            SEAL_MUTATION, STREAM_PREFIX, UPLOAD_FILE,
             VERSION,
         },
         workspace_file::WorkspaceReadOperation,
-        workspace_mutation::{apply_remote_mutation, seal_remote_mutation, MutationTicket},
+        workspace_mutation::{apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket},
     };
 
     if kind == SEAL_MUTATION {
@@ -90,6 +91,23 @@ fn execute(
     let shares = crate::config::share_roots();
     if kind == tofu_resource_fabric::native_workspace::EXECUTE {
         return execute_command(node, credential, params, &shares, stop);
+    }
+    if kind == UPLOAD_FILE {
+        let command: NativeWorkspaceUpload = serde_json::from_value(params)
+            .map_err(|_| "Invalid workspace upload.")?;
+        approved_root(node, &command.root_id, &command.root_path, &shares, true)?;
+        command.upload.mutation.ticket.validate().map_err(|error| error.to_string())?;
+        if !valid_transfer_id(id) || credential.is_empty() {
+            return Err("The paired link could not authorize the workspace stream.".into());
+        }
+        let url = format!("{base}{STREAM_PREFIX}{id}");
+        let response = crate::http::get_workspace_stream(&url, credential)?;
+        approved_root(node, &command.root_id, &command.root_path, &crate::config::share_roots(), true)?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = apply_remote_upload(
+            &directory, Path::new(&command.root_path), command.upload, response.into_reader(),
+        ).map_err(|error| error.to_string())?;
+        return Ok(json!(receipt));
     }
     if kind == MUTATE {
         let command: NativeWorkspaceMutation = serde_json::from_value(params)

@@ -20,7 +20,7 @@ mod local;
 #[cfg(unix)]
 pub use local::{
     copy_verified, export_tree, import_tree, list_directory, mutate_file, open_workspace_directory, read_file_prefix,
-    transport_tree_version, tree_version, workspace_regular_file,
+    transport_tree_version, tree_version, upload_file, workspace_regular_file,
 };
 
 #[cfg(unix)]

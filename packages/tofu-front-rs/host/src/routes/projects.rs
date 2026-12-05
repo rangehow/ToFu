@@ -1714,7 +1714,7 @@ async fn read_coordinator_reports(
     read_coordinator_report_view(routes, owner, &binding, true).await
 }
 
-pub(super) async fn coordinator_report_summary(
+pub(super) async fn coordinator_report_metadata(
     routes: &NativeRoutes,
     owner: i64,
     binding: &super::router::CoordinationBinding,
@@ -1725,7 +1725,15 @@ pub(super) async fn coordinator_report_summary(
         revision: binding.revision,
         availability: binding.availability,
     };
-    let report = read_coordinator_report_view(routes, owner, &binding, false).await?;
+    read_coordinator_report_view(routes, owner, &binding, false).await
+}
+
+pub(super) async fn coordinator_report_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+    binding: &super::router::CoordinationBinding,
+) -> Result<Value, ProjectRouteError> {
+    let report = coordinator_report_metadata(routes, owner, binding).await?;
     let latest = &report["latest"];
     if latest.is_null() {
         return Ok(Value::Null);

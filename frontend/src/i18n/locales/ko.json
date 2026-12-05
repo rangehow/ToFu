@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "관리자가 이 변경을 확인할 수 있습니다.",
   "devicesPage.resources.inventory": "리소스 목록",
   "devicesPage.resources.search": "리소스 검색",
+  "devicesPage.resources.searchOrPaste": "이름, 노드 또는 공개 URL",
   "devicesPage.resources.workspace": "스토리지",
   "devicesPage.resources.model": "모델",
   "devicesPage.resources.compute": "컴퓨팅",
@@ -7483,5 +7484,7 @@
   "trading.sell": "매도",
   "trading.transactionsEmpty": "거래 내역 없음",
   "trading.addHolding": "보유 자산 추가",
-  "trading.assetName": "자산 이름"
+  "trading.assetName": "자산 이름",
+  "trading.holdingActions": "작업",
+  "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?"
 }

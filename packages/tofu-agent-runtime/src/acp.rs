@@ -14,7 +14,7 @@ use crate::contracts::{
 };
 use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,13 +77,14 @@ pub fn capabilities(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 struct Handshake {
     resume: bool,
     fork: bool,
     list: bool,
     delete: bool,
     logout: bool,
+    agent_auth_methods: BTreeSet<String>,
     system_prompt: bool,
 }
 
@@ -96,6 +97,8 @@ pub struct AcpRuntime {
     models: Vec<RuntimeModel>,
     current_model: BTreeMap<String, String>,
     sequence: u64,
+    cancel_observer: Option<Box<dyn Fn(CancelHandle) -> Box<dyn Send> + Send>>,
+    cancel_registration: Option<Box<dyn Send>>,
 }
 
 impl AcpRuntime {
@@ -113,11 +116,22 @@ impl AcpRuntime {
             models: Vec::new(),
             current_model: BTreeMap::new(),
             sequence: 0,
+            cancel_observer: None,
+            cancel_registration: None,
         })
     }
 
     pub fn binding(&self) -> &RuntimeBinding {
         &self.binding
+    }
+
+    /// Observe a fresh child's whole lifetime, before the initialize request.
+    pub fn observe_cancellation(
+        mut self,
+        register: impl Fn(CancelHandle) -> Box<dyn Send> + Send + 'static,
+    ) -> Self {
+        self.cancel_observer = Some(Box::new(register));
+        self
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {
@@ -141,6 +155,68 @@ impl AcpRuntime {
 
     pub fn probe_until(&mut self, deadline: Instant) -> RuntimeProbe {
         self.with_request_deadline(deadline, Self::probe)
+    }
+
+    pub fn offers_agent_authentication(&self, method: &str) -> bool {
+        self.handshake.agent_auth_methods.contains(method)
+    }
+
+    /// Authenticate only when the CLI advertises the method and requires login.
+    /// The protocol acknowledgement must be followed by a usable session.
+    pub fn authenticate_and_probe(
+        &mut self,
+        method: &str,
+        connect_timeout: Duration,
+        deadline: Instant,
+    ) -> RuntimeProbe {
+        let connect_deadline = || {
+            Instant::now()
+                .checked_add(connect_timeout)
+                .map_or(deadline, |connect| connect.min(deadline))
+        };
+        let mut probe = self.probe_until(connect_deadline());
+        if probe.state != "login_required" || !self.offers_agent_authentication(method) {
+            return probe;
+        }
+        match self.with_request_deadline(deadline, |runtime| {
+            runtime.request("authenticate", json!({"methodId": method}))
+        }) {
+            Ok(_) => self.probe_until(connect_deadline()),
+            Err(RuntimeError::Rpc {
+                code: AUTH_REQUIRED,
+            }) => probe,
+            Err(error) => {
+                probe.state = "unavailable".into();
+                probe.issue = error.kind().into();
+                probe
+            }
+        }
+    }
+
+    /// Send a single attended text prompt in a fresh session using the CLI's
+    /// current model, with separate bounds for setup and the entire operation.
+    pub fn prompt_once(
+        &mut self,
+        text: String,
+        connect_deadline: Instant,
+        deadline: Instant,
+    ) -> Result<(RuntimeTurnResult, Vec<RuntimeModel>), RuntimeError> {
+        let workspace = self.workspace();
+        let request = TurnRequest {
+            text,
+            model: String::new(),
+            workspace: workspace.clone(),
+            approval_policy: "never".into(),
+            metadata: BTreeMap::new(),
+        };
+        request.validate()?;
+        let session = self.with_request_deadline(connect_deadline.min(deadline), |runtime| {
+            runtime.open_session("", &workspace, &BTreeMap::new())
+        })?;
+        let result = self.with_request_deadline(deadline, |runtime| {
+            runtime.run_turn(&session, &request, &mut |_| {})
+        })?;
+        Ok((result, self.models.clone()))
     }
 
     fn with_request_deadline<T>(
@@ -356,6 +432,9 @@ impl AcpRuntime {
             Some(handler),
             ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
+        if let Some(register) = &self.cancel_observer {
+            self.cancel_registration = Some(register(process.lifetime_cancel_handle()));
+        }
         self.process = Some(process);
         self.initialized = false;
         if let Err(error) = self.initialize() {
@@ -409,7 +488,25 @@ impl AcpRuntime {
             fork: sessions.get("fork").is_some(),
             list: sessions.get("list").is_some(),
             delete: sessions.get("delete").is_some(),
-            logout: agent.get("auth").and_then(|auth| auth.get("logout")).is_some(),
+            logout: agent
+                .get("auth")
+                .and_then(|auth| auth.get("logout"))
+                .is_some(),
+            agent_auth_methods: result
+                .get("authMethods")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|method| {
+                    method
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent")
+                        == "agent"
+                })
+                .filter_map(|method| method.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect(),
             system_prompt: agent
                 .get("_meta")
                 .and_then(|meta| meta.get("antigravity"))
@@ -438,11 +535,13 @@ impl AcpRuntime {
         if !self.handshake.logout {
             return Err(RuntimeError::unsupported("acp_logout"));
         }
-        let result = self.with_request_deadline(deadline()?, |runtime| {
-            runtime.request("logout", json!({}))
-        });
+        let result =
+            self.with_request_deadline(deadline()?, |runtime| runtime.request("logout", json!({})));
         match result {
-            Ok(_) | Err(RuntimeError::Rpc { code: AUTH_REQUIRED }) => Ok(()),
+            Ok(_)
+            | Err(RuntimeError::Rpc {
+                code: AUTH_REQUIRED,
+            }) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -583,12 +682,13 @@ impl AcpRuntime {
             .process
             .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
-        let result = match process.request_streaming(
+        let result = match process.request_streaming_with_deadline(
             "session/prompt",
             json!({
                 "sessionId": session.external_session_id,
                 "prompt": [{"type": "text", "text": request.text}],
             }),
+            self.request_deadline,
             &mut |message| match message {
                 Incoming::Notification(value) => notification(
                     &value,
@@ -663,7 +763,9 @@ impl AcpRuntime {
     }
 
     fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
-        let process = self.process.as_ref()
+        let process = self
+            .process
+            .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
         match self.request_deadline {
             Some(deadline) => process.request_until(method, params, deadline),
@@ -800,8 +902,8 @@ fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
     let mut search: Vec<PathBuf> = std::env::var("PATH")
         .unwrap_or_default()
         .split(':')
-        .filter(|part| !part.is_empty())
         .map(PathBuf::from)
+        .filter(|part| part.is_absolute())
         .collect();
     if let Ok(home) = std::env::var("HOME") {
         search.push(Path::new(&home).join(".local/bin"));

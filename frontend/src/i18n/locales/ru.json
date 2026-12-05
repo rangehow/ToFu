@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "Изменение может подтвердить администратор.",
   "devicesPage.resources.inventory": "Список ресурсов",
   "devicesPage.resources.search": "Поиск ресурсов",
+  "devicesPage.resources.searchOrPaste": "Название, узел или общедоступный URL",
   "devicesPage.resources.workspace": "Хранилище",
   "devicesPage.resources.model": "Модель",
   "devicesPage.resources.compute": "Вычисления",
@@ -7483,5 +7484,7 @@
   "trading.sell": "Продажа",
   "trading.transactionsEmpty": "Нет операций",
   "trading.addHolding": "Добавить позицию",
-  "trading.assetName": "Название актива"
+  "trading.assetName": "Название актива",
+  "trading.holdingActions": "Действия",
+  "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?"
 }

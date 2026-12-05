@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "Ein Administrator kann diese Änderung bestätigen.",
   "devicesPage.resources.inventory": "Ressourcenliste",
   "devicesPage.resources.search": "Ressourcen suchen",
+  "devicesPage.resources.searchOrPaste": "Name, Knoten oder öffentliche URL",
   "devicesPage.resources.workspace": "Speicher",
   "devicesPage.resources.model": "Modell",
   "devicesPage.resources.compute": "Rechenleistung",
@@ -7483,5 +7484,7 @@
   "trading.sell": "Verkauf",
   "trading.transactionsEmpty": "Keine Transaktionen",
   "trading.addHolding": "Bestand hinzufügen",
-  "trading.assetName": "Name der Anlage"
+  "trading.assetName": "Name der Anlage",
+  "trading.holdingActions": "Aktionen",
+  "trading.confirmRemoveHolding": "Diese Position entfernen und einen Verkauf im Journal erfassen?"
 }

@@ -125,11 +125,12 @@ async fn update_antigravity_binding(
     let stored = routes.query("model_routing.get", boundary.clone()).await?;
     use super::oauth::AntigravityCliOperation;
 
+    let clear_missing_cli = matches!(operation, AntigravityCliOperation::Probe);
     let mut result = super::oauth::run_antigravity_cli(routes, operation).await;
     let ready = match result["state"].as_str() {
         Some("ready") => true,
         Some("login_required") => false,
-        Some("missing_cli") if matches!(operation, AntigravityCliOperation::Probe) => false,
+        Some("missing_cli") if clear_missing_cli => false,
         _ => return Ok(result),
     };
 
@@ -545,7 +546,21 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                super::oauth::run_antigravity_cli(
+                    routes,
+                    super::oauth::AntigravityCliOperation::Prompt(prompt.to_owned()),
+                )
+                .await
+            } else {
+                json!({"state":"unsupported"})
+            };
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &result,
+                request_id,
+            ))
         }
         OAuthExtRoute::AntigravityVerify
         | OAuthExtRoute::AntigravityLogout
@@ -588,12 +603,31 @@ pub(crate) async fn handle(
             let operation = match route {
                 OAuthExtRoute::AntigravityVerify => super::oauth::AntigravityCliOperation::Probe,
                 OAuthExtRoute::AntigravityLogout => super::oauth::AntigravityCliOperation::Logout,
+                OAuthExtRoute::AntigravityLogin => {
+                    let result = if super::oauth::supports_antigravity(routes, auth_ctx) {
+                        super::oauth::run_antigravity_cli(
+                            routes,
+                            super::oauth::AntigravityCliOperation::Login,
+                        )
+                        .await
+                    } else {
+                        json!({"state":"unsupported"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
                 _ => return None,
             };
-            Some(match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
-                Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
-                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
-            })
+            Some(
+                match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
+                    Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                },
+            )
         }
         OAuthExtRoute::AccountsCommands => {
             if !auth_ctx.has_scope("admin") {

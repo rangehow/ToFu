@@ -2447,6 +2447,7 @@ dependencies = [
  "hex",
  "indexmap",
  "percent-encoding",
+ "png",
  "regex",
  "rustix",
  "serde",

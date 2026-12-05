@@ -2,8 +2,8 @@
 use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
 use super::*;
 use tofu_core_rs::engine::storage_v2::{
-    WorkerClaim, claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker,
-    read_attempt, read_turn_record, start_attempt,
+    WorkerClaim, claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record,
+    start_attempt,
 };
 
 #[test]
@@ -14,7 +14,7 @@ fn sqlite_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    verify(root, connection, None);
+    verify(root, connection, None, Some(&sidecar));
 }
 
 #[test]
@@ -25,7 +25,7 @@ fn tofudb_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
     let connection = json!({
         "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
-    verify(root, connection, Some("1"));
+    verify(root, connection, Some("1"), None);
 }
 
 const FIRST_FILE: &str = "first owned budget fixture contents";
@@ -39,7 +39,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
+fn verify(
+    root: PathBuf,
+    connection: Value,
+    tenant: Option<&str>,
+    sqlite: Option<&manual_compaction_sql::Sidecar>,
+) {
     let client = connect_authority(&root, &connection);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -199,17 +204,26 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
 
     // The client-supplied continuation omits the limit, but storage anchors
     // it to the exact interrupted source Attempt and that saved limit.
-    let retry = create_successor_attempt(
-        &client,
-        1,
-        "capped-abandoned",
-        turn,
-        "continue",
-        still_retired["projectionRevision"].as_u64().unwrap(),
-        json!({"model":MODEL}),
-        "try-bounded-checkpoint-continue",
-    )
-    .unwrap();
+    let command = "try-bounded-checkpoint-continue";
+    let proposal = json!({
+        "conversation_id":"capped-abandoned", "turn_id":turn, "user_id":1,
+        "command_id":command, "operation":"continue", "dispatch_mode":"conversation_executor",
+        "expected_projection_revision":still_retired["projectionRevision"],
+        "config":{"model":MODEL},
+    });
+    let retry = match sqlite {
+        // Seed an older accepted successor at the SQLite authority. The
+        // scoped client intentionally does not expose this former producer.
+        Some(sidecar) => sidecar.seed("turn.attempt.create", proposal, command),
+        None => client
+            .command(
+                "turn.attempt.create",
+                proposal.as_object(),
+                Some(command),
+                None,
+            )
+            .unwrap(),
+    };
     let successor = retry["attempt"]["attemptId"].as_str().unwrap();
     let accepted = read_attempt(&client, 1, successor, true).unwrap();
     assert_eq!(

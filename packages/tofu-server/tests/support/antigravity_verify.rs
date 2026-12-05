@@ -72,7 +72,8 @@ done
         json_response(&response, status)
     };
     let origin = format!("http://{}", server.address);
-    request("http://foreign.invalid", "", 403);
+    request("http://foreign.invalid", "", 401);
+    request("", "", 403);
     request(&origin, "{}", 400);
     let payload = request(&origin, "", 200);
     assert_eq!(payload["data"]["state"], "ready");

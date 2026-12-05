@@ -39784,11 +39784,13 @@ paths:
                   selection:
                     type: object
                     required: [workspace, destination_node]
+                    not: {required: [destination_path, destination_directory]}
                     additionalProperties: false
                     properties:
                       workspace: {type: string, description: "Registered workspace name, ID, or logical binding address."}
                       destination_node: {type: string, description: Registered destination node name or ID.}
-                      destination_path: {type: string, description: Exact registered destination directory when needed to select a root.}
+                      destination_path: {type: string, description: Exact path to a registered or currently advertised destination directory.}
+                      destination_directory: {type: string, description: Registered or advertised directory name or ID.}
                       alias: {type: string, description: Workspace binding alias when the workspace has several bindings.}
       responses:
         '201':
@@ -95789,6 +95791,7 @@ components:
             address: {type: string}
             source: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
             destination: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
+            register_destination: {type: boolean, description: Approval also registers this destination with read and write access at cutover.}
         colab:
           type: object
           required: [spec]

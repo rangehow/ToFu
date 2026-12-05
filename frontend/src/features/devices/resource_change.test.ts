@@ -204,6 +204,7 @@ it('reviews the workspace destination and displays the verified move receipt', a
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: { operation: 'move_workspace', workspace_id: 'project', target_resource_id: 'backup-root' } },
     workspace_move_review: {
+      register_destination: true,
       workspace_name: 'Sample Project', address: 'tofu://workspace/project/files/',
       source: { node: 'home', name: 'Tofu Home', path: '/srv/project' },
       destination: { node: 'backup', name: 'Backup server', path: '/archive/project' },
@@ -222,6 +223,7 @@ it('reviews the workspace destination and displays the verified move receipt', a
   try {
     await vi.waitFor(() => expect(document.body.textContent).toContain('Backup server · /archive/project'));
     expect(document.body.textContent).toContain('Tofu Home · /srv/project');
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceMoveRegisterDestination'));
     expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
     Array.from(document.querySelectorAll('button'))

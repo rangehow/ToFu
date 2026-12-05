@@ -168,6 +168,31 @@ async fn plan(
     }
 }
 
+// A reviewed offer authorizes a provisional root for this move. It enters the
+// live configuration with the binding, in the existing cutover CAS.
+async fn config_for_move(
+    routes: &NativeRoutes,
+    record: &ChangeRecord,
+    config: Map<String, Value>,
+) -> Result<Map<String, Value>, Failure> {
+    let Some(review) = &record.workspace_move_review else {
+        return Ok(config);
+    };
+    verify_destination_offer(routes, record).await?;
+    review.stage_destination(config).map_err(Failure::Refused)
+}
+
+async fn verify_destination_offer(routes: &NativeRoutes, record: &ChangeRecord) -> Result<(), Failure> {
+    if let Some((share, path)) = record.workspace_move_review.as_ref()
+        .and_then(|review| review.destination_offer())
+    {
+        super::super::verify_native_workspace(routes, record.owner as i64, share, path, true)
+            .await?
+            .map_err(Failure::Refused)?;
+    }
+    Ok(())
+}
+
 // The filesystem mutex is shared by processes on the same Home. The exact
 // candidate is journaled separately, so a restart can replay a cutover receipt
 // through the same config CAS command ID.
@@ -193,6 +218,7 @@ async fn settle(
             }
             return Ok(current);
         }
+        let config = config_for_move(routes, &record, config).await?;
         plan(routes, &record, &inventory(routes, owner, &config).await?).await?
     } else {
         return Ok(record);
@@ -224,6 +250,7 @@ async fn settle(
             write_change(routes, &record, row_version).await?;
             return Ok(record);
         }
+        let config = config_for_move(routes, &record, config).await?;
         let current = inventory(routes, owner, &config).await?;
         placement
             .revalidate(&current, copy, now())
@@ -270,6 +297,7 @@ async fn settle(
     {
         let (mut config, revision) = load_config(routes, owner).await?;
         let result = if revision == record.base_revision {
+            config = config_for_move(routes, &record, config).await?;
             let current = inventory(routes, owner, &config).await?;
             match placement
                 .revalidate(&current, copy, now())
@@ -339,12 +367,15 @@ async fn settle(
             },
     } = record.settlement.clone()
     {
-        if !verified_here {
+        if verified_here {
+            verify_destination_offer(routes, &record).await?;
+        } else {
             let (current, revision) = load_config(routes, owner).await?;
             // A changed revision can include our own committed cutover. The
             // repeat command below can recover its receipt, but its CAS
             // cannot newly apply at that revision.
             if revision == record.base_revision {
+                let current = config_for_move(routes, &record, current).await?;
                 let current = inventory(routes, owner, &current).await?;
                 placement
                     .revalidate(&current, copy, now())

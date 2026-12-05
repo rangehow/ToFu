@@ -2899,6 +2899,7 @@ dependencies = [
  "tofu-browser",
  "tofu-business-domains",
  "tofu-compaction",
+ "tofu-contracts",
  "tofu-core-lib",
  "tofu-core-rs",
  "tofu-core-utils",

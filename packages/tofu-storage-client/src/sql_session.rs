@@ -1911,6 +1911,7 @@ impl SessionTransport for SqlSession {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if !timer_watch && !conversation_watch && !wallet && !scoped_read && account_patch.is_none()
+            && !coordinator_report_publication
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"

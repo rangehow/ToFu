@@ -385,7 +385,6 @@ pub(crate) enum ReviewError {
     Forbidden(String),
     Internal(String),
     Storage(RouteStorageError),
-    Fallthrough,
 }
 
 pub(crate) fn review_error_response(
@@ -395,7 +394,6 @@ pub(crate) fn review_error_response(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match error {
-        ReviewError::Fallthrough => None,
         ReviewError::NotFound(msg) => Some(v4_not_found(method, &msg, path, request_id)),
         ReviewError::BadRequest(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
         ReviewError::Conflict(msg) => Some(v4_conflict(method, &msg, path, request_id)),

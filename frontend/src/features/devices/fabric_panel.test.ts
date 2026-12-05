@@ -372,6 +372,38 @@ it('finds a covering site share and opens the exact searched page in chat', () =
   expect(review).not.toHaveBeenCalled();
 });
 
+it('reviews the stored audience and revocation scope for a page and its covering site', () => {
+  const center = sampleFabric().resource_center!;
+  const site = 'https://docs.example.test/';
+  const page = site + 'Guide/GettingStarted';
+  center.network_resources = [
+    { id: 'site', name: 'Documentation', address: site, kind: 'public_site',
+      access: ['home_web_read'], follows_delegation: true },
+    { id: 'page', name: 'Getting Started', address: page, kind: 'public_page',
+      access: ['home_web_read', 'paired_web_read'], follows_delegation: false },
+  ];
+  const review = vi.fn();
+  const ask = vi.fn();
+  const state = { query: page, expanded: new Set<string>() };
+  const catalog = renderResourceCatalog(center, state, ask, review);
+  const action = (key: string) => catalog.querySelector<HTMLButtonElement>(`[data-focus-key="review-resource:${key}"]`)!;
+  expect(catalog.querySelector('.resource-catalog__web-review')).toBeNull();
+  expect(review).not.toHaveBeenCalled();
+  action('audience:network/public_site/site').click();
+  action('audience:network/public_page/page').click();
+  action('revoke:network/public_site/site').click();
+  action('revoke:network/public_page/page').click();
+  expect(review.mock.calls.map(([request]) => request)).toEqual([
+    { operation: 'set_public_web_audience', endpoint: site, scope: 'site', paired_nodes: true },
+    { operation: 'set_public_web_audience', endpoint: page, scope: 'page', paired_nodes: false },
+    { operation: 'revoke_public_site', endpoint: site },
+    { operation: 'revoke_public_page', endpoint: page },
+  ]);
+  expect(ask).not.toHaveBeenCalled();
+  expect(renderResourceCatalog(center, state, ask)
+    .querySelector('[data-focus-key^="review-resource:"]')).toBeNull();
+});
+
 it('opens discovery requests and existing workspace bindings in the same catalog', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => en })));
   try { await setLanguage('en'); } finally { vi.unstubAllGlobals(); }

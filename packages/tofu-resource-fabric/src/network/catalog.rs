@@ -101,14 +101,7 @@ fn approved_resource(
     now: f64,
 ) -> Option<NetworkResource> {
     use NetworkResourceAccess::*;
-    if !export.is_active(now)
-        || !export.belongs_to_home(home)
-        || !export.home_allowed
-        || !export.node_exported
-        || !export.resource_allowed
-        || !export.allows_task_scope(None)
-        || !export.data_policy.allowed_environments.is_empty()
-    {
+    if !export.is_standing_export(home, now) {
         return None;
     }
     let paired =

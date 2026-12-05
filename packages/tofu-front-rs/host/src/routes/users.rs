@@ -744,6 +744,23 @@ async fn handle_patch_user(
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
+    let fields = [
+        ("role", USER_ROLES.as_slice(), "tenant.user.set_role"),
+        ("status", USER_STATUSES.as_slice(), "tenant.user.set_status"),
+    ];
+    for (field, allowed, _) in fields {
+        if let Some(value) = parsed.get(field) {
+            if !value.as_str().is_some_and(|value| allowed.contains(&value)) {
+                return v4_bad_request(
+                    method,
+                    &format!("Invalid {field}: {}", py_value_repr(value)),
+                    path,
+                    request_id,
+                );
+            }
+        }
+    }
+
     let mut get_payload = Map::new();
     get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
     let mut current_row = match routes.query("tenant.user.get", get_payload).await {
@@ -752,14 +769,9 @@ async fn handle_patch_user(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    if let Some(role_val) = parsed.get("role") {
-        let Some(role) = role_val.as_str().filter(|role| USER_ROLES.contains(role)) else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid role: {}", py_value_repr(role_val)),
-                path,
-                request_id,
-            );
+    for (field, _, operation) in fields {
+        let Some(value) = parsed.get(field) else {
+            continue;
         };
         let suffix = match random_hex(16) {
             Ok(hex) => hex,
@@ -771,57 +783,9 @@ async fn handle_patch_user(
         };
         let mut cmd_payload = Map::new();
         cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("role".to_owned(), Value::String(role.to_owned()));
+        cmd_payload.insert(field.to_owned(), value.clone());
         match routes
-            .command(
-                "tenant.user.set_role",
-                cmd_payload,
-                Some(format!("tenant.user.set_role:{suffix}")),
-            )
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_bad_request(
-                    method,
-                    &format!("No such user: {user_id}"),
-                    path,
-                    request_id,
-                );
-            }
-            Ok(updated) => current_row = updated,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-        }
-    }
-
-    if let Some(status_val) = parsed.get("status") {
-        let Some(status) = status_val
-            .as_str()
-            .filter(|status| USER_STATUSES.contains(status))
-        else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid status: {}", py_value_repr(status_val)),
-                path,
-                request_id,
-            );
-        };
-        let suffix = match random_hex(16) {
-            Ok(hex) => hex,
-            Err(msg) => {
-                let err =
-                    RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
-                return v4_storage_problem(method, &err, path, request_id, false);
-            }
-        };
-        let mut cmd_payload = Map::new();
-        cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("status".to_owned(), Value::String(status.to_owned()));
-        match routes
-            .command(
-                "tenant.user.set_status",
-                cmd_payload,
-                Some(format!("tenant.user.set_status:{suffix}")),
-            )
+            .command(operation, cmd_payload, Some(format!("{operation}:{suffix}")))
             .await
         {
             Ok(Value::Null) => {

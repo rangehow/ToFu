@@ -89,6 +89,12 @@ authentication succeeds only while that account exists, is active, and maps
 to the credential's owner. Suspending an account therefore invalidates all of
 its bound credentials without a cache-invalidation race.
 
+### Administrator account updates
+
+The native administrator account PATCH validates every supplied role and
+status before it accesses the identity authority. An invalid field returns
+HTTP 400 and leaves both account fields unchanged.
+
 ### Trusted front door peer
 
 Problem: the open-mode synthetic local admin is granted from the **direct

@@ -6,11 +6,8 @@ Current backend selection and connection policy live in `docs/STORAGE.md`.
 - The contract tests compare the client with the native wire metadata.
   `tests/client.rs` checks framing and request policy, and
   `tests/sql_sidecar_transport.rs` exercises the actual SQLite authority.
-- `src/python.rs` is the PyO3 boundary (`--features python`, abi3):
-  `StorageV2Client`, `Cancellation`, the observer/recovery callbacks and the
-  Python session connector for the supervisor-owned embedded engine.
-  `lib/storage/v2_client.py` resolves it through `lib/storage/_v2_native.py`
-  and fails closed when absent.
+- The retired Python application's PyO3 boundary was removed with the Python
+  tree; Rust owners embed this crate directly.
 - `src/cancel.rs` binds a socket for the whole authenticated exchange,
   including the Hello handshake; keep a cold connect cancellable.
 - Framing, message types and the Hello token come from `tofu_db::protocol` and

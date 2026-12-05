@@ -11,17 +11,14 @@ publish = false
 
 [lib]
 name = "tofu_conversation_sync"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "tofu-conversation-sync-cli"
 path = "src/bin/tofu_conversation_sync_cli.rs"
 
-[features]
-python = ["dep:pyo3"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 base64 = "0.22"
 regex = "1"
 serde_json = "1"

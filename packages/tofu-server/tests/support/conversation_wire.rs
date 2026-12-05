@@ -91,6 +91,17 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
         "wire-snapshot-delta",
     );
     assert_eq!(delta["inserted"], true);
+    let child = seed(
+        "event.append",
+        json!({
+            "user_id":1,"task_id":format!("{TASK}#agent:review"),"sequence":1,
+            "event":{"type":"messages_snapshot","roundNum":1,"kind":"request",
+                     "messages":[{"role":"user","content":"Wire input"},
+                                 {"role":"assistant","content":"Agent wire"}]},
+        }),
+        "wire-agent",
+    );
+    assert_eq!(child["inserted"], true);
 
     let server = start_server_at_connection(root, connection, |_, _| {});
     let response = get(
@@ -107,6 +118,37 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
     assert_eq!(data["messages"][0]["role"], "user");
     assert_eq!(data["messages"][0]["content"], "Wire input");
     assert_eq!(data["messages"][1]["content"], "Wire continuation");
+    assert_eq!(data["messages"][2]["content"], "Agent wire");
+    assert_eq!(data["sections"][1]["type"], "agent");
+    let head = request(
+        server.address,
+        "HEAD",
+        &format!("/api/v4/tasks/conv-wire/{CONVERSATION}"),
+    );
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.ends_with("\r\n\r\n"), "{head}");
+    let invalid = seed(
+        "event.append",
+        json!({
+            "user_id":1,"task_id":TASK,"sequence":3,
+            "event":{"type":"messages_snapshot","roundNum":3,"kind":"request",
+                     "prefixLen":4,"newMessages":[{"role":"assistant","content":"Missing baseline"}],
+                     "messageCount":5},
+        }),
+        "wire-snapshot-incomplete",
+    );
+    assert_eq!(invalid["inserted"], true);
+    let partial = json_response(
+        &get(
+            server.address,
+            &format!("/api/v4/tasks/conv-wire/{CONVERSATION}"),
+        ),
+        200,
+    );
+    assert_eq!(partial["data"]["coverage"], "partial");
+    assert_eq!(partial["data"]["readError"], true);
+    assert_eq!(partial["data"]["messages"], json!([]));
+    assert_eq!(partial["data"]["turns"][0]["turnId"], turn);
     json_response(
         &get(
             server.address,

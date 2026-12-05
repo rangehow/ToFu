@@ -31,27 +31,46 @@ fn now_ms() -> u64 {
 
 #[test]
 fn sqlite_public_report_reaches_its_bound_global_router() {
-    verify(true, false);
+    verify(true, Probe::Passive);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_public_report_reaches_its_bound_global_router() {
-    verify(false, false);
+    verify(false, Probe::Passive);
 }
 
 #[test]
 fn sqlite_resident_persists_a_confirmed_peer_steer() {
-    verify(true, true);
+    verify(true, Probe::CommittedSteer);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_resident_persists_a_confirmed_peer_steer() {
-    verify(false, true);
+    verify(false, Probe::CommittedSteer);
 }
 
-fn verify(sqlite: bool, confirm_live: bool) {
+#[test]
+fn sqlite_report_steers_the_bound_running_router() {
+    verify(true, Probe::PublishedReport);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_report_steers_the_bound_running_router() {
+    verify(false, Probe::PublishedReport);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Passive,
+    CommittedSteer,
+    PublishedReport,
+}
+
+fn verify(sqlite: bool, probe: Probe) {
+    let confirm_live = probe != Probe::Passive;
     let root = scratch("coordinator-router-report-relay");
     let sqlite_authority = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -220,26 +239,29 @@ fn verify(sqlite: bool, confirm_live: bool) {
             .unwrap()
     };
     assert_eq!(read_job(&held_task)["status"], "suspended");
-    let receipt = publish(&report);
-    let report_id = receipt["turnId"].as_str().unwrap();
-    assert_eq!(receipt, report.receipt(report_id));
-    let source = client
-        .query(
-            "turn.get",
-            json!({
-                "user_id":1,"conversation_id":SOURCE,"turn_id":report_id,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        source["projection"]["content"],
-        "Project relay fixture\n\nVerified internal notice body"
-    );
-    let active_task = reservation(&receipt["turnId"]).task_id(digest);
-    assert_eq!(read_job(&active_task)["status"], "queued");
+    let passive = (!confirm_live).then(|| {
+        let receipt = publish(&report);
+        let report_id = receipt["turnId"].as_str().unwrap();
+        assert_eq!(receipt, report.receipt(report_id));
+        let source = client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id":1,"conversation_id":SOURCE,"turn_id":report_id,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            source["projection"]["content"],
+            "Project relay fixture\n\nVerified internal notice body"
+        );
+        let active_task = reservation(&receipt["turnId"]).task_id(digest);
+        assert_eq!(read_job(&active_task)["status"], "queued");
+        (receipt, active_task)
+    });
     // A child-local timezone makes noon independent of the host's quiet hours.
     let utc_hour = (now_ms() / 3_600_000) % 24;
     let timezone = format!("Etc/GMT{:+}", utc_hour as i64 - 12);
@@ -293,26 +315,57 @@ fn verify(sqlite: bool, confirm_live: bool) {
         stderr: Arc::default(),
     };
     wait_for_resident_ready(&mut resident, &state, &log);
-    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
-    loop {
-        let job = read_job(&active_task);
-        if job["status"] == "succeeded" {
-            assert_eq!(job["resultRef"], active_task);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
-            "Router report stayed unserved: {job}\n{}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(publish(&report), receipt);
-    assert_eq!(read_job(&held_task)["status"], "suspended");
     if let Some(turn) = live_turn {
-        verify_live_consumption(&client, &seed, &turn, &provider, &mut resident, &log);
+        verify_live_consumption(&client, &seed, &turn, &provider, &mut resident, &log, |commit, resident| {
+            if probe == Probe::CommittedSteer {
+                let peer = "[Peer notice fixture] This payload came from the owned project.";
+                return (peer.to_owned(), commit("fixture-committed-peer", peer));
+            }
+            let mut fresh = report.clone();
+            let mut long = report.clone();
+            long.request.idempotency_key = "long-report-during-router-round".into();
+            long.request.message = format!("{} Only on the long passive notice.",
+                "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS));
+            let long_published = publish(&long);
+            let long_task = reservation(&long_published["turnId"]).task_id(digest);
+            wait_for_notice(&read_job, &long_task, resident, &log);
+            let long_notice = client.query(
+                "turn.get",
+                json!({"user_id":1,"conversation_id":ROUTER,"turn_id":long_task}).as_object(), None, None,
+            ).unwrap();
+            assert!(long_notice["projection"]["content"].as_str().unwrap().contains(&long.request.message));
+            let active = client.query(
+                "turn.get",
+                json!({"user_id":1,"conversation_id":ROUTER,"turn_id":turn["attempt"]["turnId"]}).as_object(),
+                None, None,
+            ).unwrap();
+            assert!(active["projection"]["_userSteerInjects"].as_array().is_none_or(Vec::is_empty));
+            fresh.request.idempotency_key = "published-during-router-round".into();
+            fresh.request.message = "Exact verified body while the Router is still running".into();
+            let published = publish(&fresh);
+            let relay = reservation(&published["turnId"]);
+            let task = relay.task_id(digest);
+            wait_for_notice(&read_job, &task, resident, &log);
+            assert_eq!(publish(&fresh), published, "report publication replay");
+            let notice = client.query(
+                "turn.get", json!({"user_id":1,"conversation_id":ROUTER,"turn_id":task}).as_object(), None, None,
+            ).unwrap();
+            assert_eq!(notice["kind"], "router_report_notice");
+            assert_eq!(notice["projection"]["origin"]["initiator"], "peer");
+            assert_eq!(notice["projection"]["origin"]["sourceConversationId"], SOURCE);
+            let text = notice["projection"]["content"].as_str().unwrap();
+            assert!(text.contains(&fresh.request.message));
+            (text.to_owned(), json!({
+                "turnId": turn["attempt"]["turnId"], "blockId": format!("injection:user-steer:{task}"),
+            }))
+        });
         return;
     }
+    let (receipt, active_task) = passive.unwrap();
+    wait_for_notice(&read_job, &active_task, &mut resident, &log);
+    assert_eq!(publish(&report), receipt);
+    let report_id = receipt["turnId"].as_str().unwrap();
+    assert_eq!(read_job(&held_task)["status"], "suspended");
     assert_eq!(
         provider.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -412,6 +465,28 @@ fn verify(sqlite: bool, confirm_live: bool) {
     );
 }
 
+fn wait_for_notice(
+    read_job: &impl Fn(&str) -> Value,
+    task: &str,
+    resident: &mut RunningServer,
+    log: &Path,
+) {
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    loop {
+        let job = read_job(task);
+        if job["status"] == "succeeded" {
+            assert_eq!(job["resultRef"], task);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "Router report stayed unserved: {job}\n{}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn verify_live_consumption(
     client: &StorageV2Client,
     seed: &impl Fn(&str, Value, &str) -> Value,
@@ -419,6 +494,7 @@ fn verify_live_consumption(
     provider: &TcpListener,
     resident: &mut RunningServer,
     log: &Path,
+    prepare_peer: impl FnOnce(&dyn Fn(&str, &str) -> Value, &mut RunningServer) -> (String, Value),
 ) {
     let attempt = turn["attempt"]["attemptId"].as_str().unwrap();
     let mut first = receive_round(provider, resident, log);
@@ -441,8 +517,7 @@ fn verify_live_consumption(
         assert_eq!(receipt["steered"], true, "{receipt}");
         receipt
     };
-    let peer = "[Peer notice fixture] This payload came from the owned project.";
-    let receipt = commit("fixture-committed-peer", peer);
+    let (peer, receipt) = prepare_peer(&commit, resident);
     send(
         &mut first,
         json!({"tool_calls":[{"index":0,"id":"fixture-tool","type":"function",
@@ -453,6 +528,7 @@ fn verify_live_consumption(
     let mut second = receive_round(provider, resident, log);
     let input = read_request(&mut second);
     let history = input["messages"].as_array().unwrap();
+    assert!(!input.to_string().contains("Only on the long passive notice."));
     assert!(
         history
             .iter()
@@ -489,6 +565,11 @@ fn verify_live_consumption(
     };
     let delivered = read_steer(&receipt);
     assert_eq!(delivered["deliveryState"], "pending", "{delivered}");
+    assert!(delivered.get("author").is_none(), "{delivered}");
+    if receipt["blockId"].as_str().is_some_and(|id| id.starts_with("injection:user-steer:router-relay:")) {
+        eprintln!("Live Router report steer stored {} JSON bytes",
+            serde_json::to_vec(&delivered).unwrap().len());
+    }
     let late = commit(
         "fixture-peer-after-send",
         "This notice missed the provider request.",

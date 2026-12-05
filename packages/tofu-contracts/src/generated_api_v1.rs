@@ -12410,6 +12410,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "list_tools_v1",
     },
     Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}"),
+        rule: "/api/v4/trading/replays/<run_id>",
+        operation_id: Some("getTradingReplay"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}/days/{date}"),
+        rule: "/api/v4/trading/replays/<run_id>/days/<date>",
+        operation_id: Some("getTradingReplayDay"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "POST",
         path: Some("/api/v4/translate"),
         rule: "/api/v4/translate",
@@ -58176,6 +58208,134 @@ pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/builds`.
 pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetTradingReplayResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayResponseN200Data {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: GetTradingReplayResponseN200DataStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetTradingReplayResponseN200DataStatus {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}`.
+pub type GetTradingReplayResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayDayParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "date")]
+    pub date: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayDayResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetTradingReplayDayResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayDayResponseN200Data {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: GetTradingReplayDayResponseN200DataStatus,
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "request_id")]
+    pub request_id: String,
+    #[serde(rename = "report")]
+    pub report: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetTradingReplayDayResponseN200DataStatus {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "complete")]
+    Complete,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
+pub type GetTradingReplayDayResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/paper/builds/tasks/{task_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -568,7 +568,11 @@ fn run_roster_with_poll(
                 let resume = requests.remove(child.id).expect("each child model may be called once");
                 let outcome = child.outcome;
                 handlers.push(thread::spawn(move || {
-                    resume.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    // The test owns this deliberate hold after the provider request arrives.
+                    // Dropping the sender on an assertion failure also releases the handler.
+                    if resume.recv().is_err() {
+                        return;
+                    }
                     match outcome {
                         MemberOutcome::Answer(answer) => send(&mut wire, json!({"content":answer}), "stop"),
                         MemberOutcome::Incomplete => send(&mut wire, json!({"content":"An intentionally incomplete child reply."}), "length"),

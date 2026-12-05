@@ -23,6 +23,7 @@ pub mod authz;
 pub mod conversation_sse;
 mod control_rpc;
 pub mod credential;
+pub mod project_dispatch_service;
 pub mod proxy_identity;
 pub mod routes;
 pub mod static_http;

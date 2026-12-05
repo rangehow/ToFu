@@ -28,9 +28,15 @@ export interface CoordinationWork {
   status: 'active' | 'completed' | 'failed' | 'cancelled';
   resultSummary?: string; changedPaths?: string[];
 }
+import type { FollowUpAction, ProjectFollowUp } from '../api/endpoint-registry/project';
+
 export interface ProjectCoordinationPorts {
   path: string; currentConversationId: string; currentPath(): string;
   currentConversation?(): string;
+  followUp?: {
+    read(path: string): Promise<ProjectFollowUp>;
+    change(path: string, action: FollowUpAction, revision: number, reason: string): Promise<ProjectFollowUp>;
+  };
   dispatch?: ProjectDispatchPorts;
   scopeChanges?: ProjectScopeChangePorts;
   responsibilities?: ProjectResponsibilityPorts;

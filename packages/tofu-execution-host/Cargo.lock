@@ -1459,6 +1459,7 @@ dependencies = [
  "tofu-business-domains",
  "tofu-core-rs",
  "tofu-db",
+ "tofu-project",
  "tofu-storage-client",
  "uuid",
 ]

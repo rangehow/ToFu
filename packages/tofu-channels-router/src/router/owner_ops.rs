@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::router::scoped_directive::guard_legacy_broadcast_disabled;
 use serde_json::{json, Map, Value};
 
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
@@ -1119,43 +1120,16 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
             Ok(json!({ "view": Value::Object(view) }))
         }
 
-        // broadcast chunking
+        // broadcast chunking — RETIRED. The Global Router no longer owns any
+        // multi-project or worker-mailbox broadcast tool; the only legal
+        // downward primitive is one ScopedDirective. The operation is kept
+        // only to answer legacy callers with the physical guard error.
         "broadcast.lead_worker_reports" => {
-            let workers = payload
-                .get("workers")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let limit = py_int_or_zero(payload.get("limit_chars")).max(1) as usize;
-            let header = "The Global Router broadcast above also reached these running Workers of your project:";
-            let lines: Vec<String> = workers
-                .iter()
-                .map(|w| {
-                    format!(
-                        "- {} (assignment {})",
-                        w.get("conversation_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                        w.get("assignment_id").and_then(Value::as_str).unwrap_or("")
-                    )
-                })
-                .collect();
-            let mut reports: Vec<Value> = Vec::new();
-            if !lines.is_empty() {
-                let mut part = 0usize;
-                let mut report = header.to_string();
-                for line in &lines {
-                    if report.chars().count() + 1 + line.chars().count() > limit {
-                        reports.push(json!({ "part": part, "text": report }));
-                        part += 1;
-                        report = header.to_string();
-                    }
-                    report.push('\n');
-                    report.push_str(line);
-                }
-                reports.push(json!({ "part": part, "text": report }));
-            }
-            Ok(json!({ "reports": reports }))
+            let error = guard_legacy_broadcast_disabled(&[], false)
+                .expect_err("the legacy broadcast guard always refuses");
+            Err(RpcError::value(format!(
+                "router.misc.broadcast.lead_worker_reports is retired: {error}"
+            )))
         }
 
         // quiet-hours held

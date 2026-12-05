@@ -328,3 +328,74 @@ pub(super) fn compile(
         command_effects: effects,
     })
 }
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    /// Contract drift gate: the checked-in generated collection whitelist must
+    /// be exactly the collections declared by
+    /// `contracts/project_dispatch_storage_v2.json` in the same order. A
+    /// contract edit that is not mirrored into the generated module (or the
+    /// reverse) fails here instead of silently rejecting valid collections at
+    /// runtime.
+    #[test]
+    fn generated_collections_match_the_dispatch_storage_contract() {
+        const CONTRACT: &str =
+            include_str!("../../../contracts/project_dispatch_storage_v2.json");
+        let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
+        let declared: Vec<&str> = parsed["collections"]
+            .as_array()
+            .expect("contract declares a collections array")
+            .iter()
+            .map(|value| value.as_str().expect("collection names are strings"))
+            .collect();
+        assert_eq!(
+            contract::COLLECTIONS,
+            declared.as_slice(),
+            "generated project dispatch collection whitelist drifted from the storage contract"
+        );
+    }
+
+    /// The five autonomy collections must carry a machine-readable key rule, so
+    /// an id format cannot drift silently from the contract.
+    #[test]
+    fn autonomy_collections_declare_their_primary_key_format() {
+        const CONTRACT: &str =
+            include_str!("../../../contracts/project_dispatch_storage_v2.json");
+        let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
+        let keys = parsed["collectionKeys"]
+            .as_object()
+            .expect("contract declares collectionKeys");
+        for collection in [
+            "scoped_directives",
+            "dag_revisions",
+            "task_nodes",
+            "decisions",
+            "decision_memos",
+        ] {
+            assert!(
+                contract::COLLECTIONS.contains(&collection),
+                "{collection} must be in the collection whitelist"
+            );
+            let rule = keys
+                .get(collection)
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{collection} must declare its key rule"));
+            assert!(
+                rule.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()),
+                "{collection} key id is required"
+            );
+            assert!(
+                rule.get("format").and_then(Value::as_str).is_some_and(|f| !f.is_empty()),
+                "{collection} key format is required"
+            );
+        }
+        let decision_format = keys["decisions"]["format"].as_str().unwrap();
+        assert!(decision_format.starts_with("dec:<32 lowercase hex>"));
+        let memo_format = keys["decision_memos"]["format"].as_str().unwrap();
+        assert!(memo_format.starts_with("memo:<24 lowercase hex>"));
+        let revision_format = keys["dag_revisions"]["format"].as_str().unwrap();
+        assert!(revision_format.starts_with("rev:<dag_revision as 8 decimal digits>"));
+    }
+}

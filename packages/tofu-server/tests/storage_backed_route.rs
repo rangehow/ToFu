@@ -105,6 +105,9 @@ mod usage_recovery_read;
 #[path = "support/attended_deadline.rs"]
 mod attended_deadline;
 #[cfg(target_os = "linux")]
+#[path = "support/plan_execution.rs"]
+mod plan_execution;
+#[cfg(target_os = "linux")]
 #[path = "support/attended_tool_budget.rs"]
 mod attended_tool_budget;
 #[path = "support/image_attachments.rs"]

@@ -1690,7 +1690,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            changes::{PublicWebReview, PublicWebReviewReason},
+            changes::PublicWebReview,
             network::{public_page::PublicPage, relay_socket::socket_address},
             NodeId,
         };
@@ -1701,9 +1701,12 @@ mod tests {
         let workspace = "tofu://workspace/project/files/";
         let request = json!({"operation":"enable_workspace_execution","workspace":workspace});
         let endpoint = "https://example.com/file";
-        let service_review = PublicWebReview::new(&PublicPage::parse(endpoint).unwrap(),
-            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap(), PublicWebReviewReason::ShareMissing);
+        let service_review = PublicWebReview::audience_for_existing_page(&PublicPage::parse(endpoint).unwrap(),
+            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap());
         let expected_service = service_review.advice();
+        assert_eq!(expected_service["review_request"], json!({
+            "operation":"set_public_web_audience", "endpoint":endpoint, "scope":"page", "paired_nodes":true,
+        }));
         let forged = json!({
             "code":"workspace_execution_approval_required", "state":"approval_required",
             "review_request":request, "service_reviews":[expected_service]

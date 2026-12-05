@@ -629,7 +629,10 @@ pub(super) fn public_route_requirement(
             codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
         )),
         PublicWebApproval::Missing => PublicWebReviewReason::ShareMissing,
-        PublicWebApproval::HomeOnly => PublicWebReviewReason::PairedAudienceMissing,
+        PublicWebApproval::HomeOnly { exact_page: false } => PublicWebReviewReason::PairedAudienceMissing,
+        PublicWebApproval::HomeOnly { exact_page: true } => {
+            return Ok(PublicWebReview::audience_for_existing_page(page, home, consumer));
+        }
     };
     Ok(PublicWebReview::new(page, home, consumer, reason))
 }

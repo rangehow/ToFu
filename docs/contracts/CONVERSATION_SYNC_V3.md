@@ -1899,6 +1899,11 @@ do not select a live execution owner.
 normal system/workspace constraints are still composed. Fresh execution never
 deletes or rewrites durable conversation history.
 
+The native HTTP command accepts retained proposals in managed chat. SQLite and
+TofuDB check the source revision and lane tail in the transaction that creates
+the handoff and worker job. The resident renders the committed handoff into
+the model request using the shared Plan prompt.
+
 ## Replay and recovery
 
 Cursors are opaque and scoped to owner/conversation. Native EventSource uses

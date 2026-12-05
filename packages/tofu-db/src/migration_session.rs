@@ -757,14 +757,14 @@ pub fn run(
         ));
     }
     let mut database = AuthorityDatabase::open(path)?;
-    let mut source_binding = SourceBinding::load(&database, tenant)?;
-    let mut source_confirmed = false;
-    let mut unbound_activity = false;
     // Offline migration performs whole-store verification reads. Publish the
     // catalog location table once so every blob get resolves its segment
     // position instead of scanning all catalogued segments (the 2026-11-30
     // resume read 1.5 TB in two hours from that fallback).
     database.publish_first_catalog_locations()?;
+    let mut source_binding = SourceBinding::load(&database, tenant)?;
+    let mut source_confirmed = false;
+    let mut unbound_activity = false;
     writer.write_all(&serde_json::to_vec(&json!({"format":FORMAT,"authority_uuid":database.authority_uuid().to_string(),"tenant_id":tenant,"owner_id":owner})).unwrap())?;
     writer.write_all(b"\n")?;
     writer.flush()?;

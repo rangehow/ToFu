@@ -120,6 +120,7 @@ fn public_headless_client_tool_round_trip_sqlite() {
 
 fn public_headless_client_tool_round_trip(sqlite: bool) {
     const TOKEN: &str = "tofu_live_headless_callback_owner";
+    const TENANT_TOKEN: &str = "tofu_live_headless_callback_foreign_tenant";
     const CALLBACK: &str = "The owner confirmed the handoff.";
     const OUTPUT: &str = "The acknowledged handoff is complete.";
     let root = unique_test_dir("headless-client-tool-http");
@@ -140,7 +141,12 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
     });
     if let Some(sidecar) = &sidecar {
+        let mut other_tenant = credential.clone();
+        other_tenant["credential_id"] = json!("headless-callback-foreign-tenant");
+        other_tenant["tenant_id"] = json!("another-tenant");
+        other_tenant["secret_hash"] = json!(format!("{:x}", sha2::Sha256::digest(TENANT_TOKEN)));
         sqlite_fixture_command(&sidecar.backend, "credential.create", "headless-callback-owner", credential);
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "headless-callback-foreign-tenant", other_tenant);
     } else {
         client.command("credential.create", credential.as_object(), Some("headless-callback-owner"), None).unwrap();
     }
@@ -174,7 +180,7 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
     });
     let routing = json!({
         "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 0,
-        "document": catalog, "updated_at": 11.0,
+        "document": catalog.clone(), "updated_at": 11.0,
     });
     if let Some(sidecar) = &sidecar {
         sqlite_fixture_command(&sidecar.backend, "model_routing.commit", "headless-callback-catalog", routing);
@@ -182,7 +188,7 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         client.command("model_routing.commit", routing.as_object(), Some("headless-callback-catalog"), None).unwrap();
     }
     let app = ComposedHttp::start(&root, &storage);
-    let response = app.request("POST", "/api/v4/agent/run", TOKEN, Some(json!({
+    let run_request = json!({
         "async": true, "model": {"creator_id": "openai", "model_id": "gpt-4.1"},
         "messages": [{"role": "user", "content": "Record the handoff and report the result."}],
         "tools": [{
@@ -194,7 +200,12 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
             },
             "execution": {"mode": "client"},
         }],
-    })), 202);
+    });
+    if sqlite {
+        app.request("POST", "/api/v4/agent/run", TENANT_TOKEN, Some(run_request.clone()), 422);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    let response = app.request("POST", "/api/v4/agent/run", TOKEN, Some(run_request.clone()), 202);
     let task_id = response["data"]["task_id"].as_str().unwrap();
     let events = format!("/api/v4/tasks/{task_id}/events");
     let call = wait_until("owned headless client tool request", || {
@@ -210,6 +221,29 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let callback = format!("/api/v4/tasks/{task_id}/tool_result");
+    if sqlite {
+        app.request("GET", &events, TENANT_TOKEN, None, 404);
+        app.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), TENANT_TOKEN, None, 404);
+        app.request("POST", &callback, TENANT_TOKEN, Some(result.clone()), 404);
+        let batch = |owner, tenant| json!({
+            (tofu_contracts::headless_client_sqlite::EVENT_BATCH_SCOPE): true,
+            "tenant_id": tenant, "user_id": OWNER_ID,
+            "events": [{"task_id":task_id,"user_id":owner,"sequence":999,"event":{
+                "taskId":task_id,"seq":999,"type":"custom_tool_call",
+            }}],
+        });
+        for (owner, tenant, expected) in [
+            (OWNER_ID, "another-tenant", "database_forbidden"),
+            (OWNER_ID + 1, "", "database_forbidden"),
+            (OWNER_ID, "", "database_conflict"),
+        ] {
+            let payload = batch(owner, tenant);
+            let command = format!("headless-callback-invalid-batch:{owner}:{tenant}");
+            assert_eq!(client.command("event.append_batch", payload.as_object(), Some(&command), None)
+                .unwrap_err().code, expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
     let accepted = app.request("POST", &callback, TOKEN, Some(result.clone()), 200);
     assert_eq!(accepted["data"]["callId"], call["callId"]);
     assert_eq!(accepted["data"]["resolved"], true);
@@ -225,8 +259,28 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
 
     let reopened = ComposedHttp::start(&root, &storage);
     assert_eq!(reopened.request("GET", &events, TOKEN, None, 200)["data"]["events"], live);
+    let cursor = call["seq"].as_u64().unwrap();
+    let expected: Vec<_> = live.as_array().unwrap().iter()
+        .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > cursor)).cloned().collect();
+    let resumed = reopened.request(
+        "GET", &format!("{events}?cursor={cursor}"), TOKEN, None, 200,
+    );
+    assert_eq!(resumed["data"]["events"], json!(expected));
+    let task = reopened.request("GET", &format!("/api/v4/tasks/{task_id}"), TOKEN, None, 200);
+    assert_eq!(task["data"]["status"], "done");
     reopened.request("POST", &callback, TOKEN, Some(result), 404);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    if let Some(sidecar) = &sidecar {
+        catalog["revision"] = json!(2);
+        catalog["offerings"][0]["actual_pricing"]["input"] = json!(1);
+        sqlite_fixture_command(&sidecar.backend, "model_routing.commit", "headless-callback-paid-catalog", json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 1,
+            "document": catalog, "updated_at": 12.0,
+        }));
+        reopened.request("POST", "/api/v4/agent/run", TOKEN, Some(run_request), 503);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     drop(reopened);
     drop(client);

@@ -24,6 +24,7 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
 
 pub(super) enum Provider<'a> {
     Direct(ResolvedProviderTarget),
+    SqliteFreeClientTools(ResolvedProviderTarget),
     OwnerRoute { model: &'a str, selection: Value },
 }
 
@@ -99,7 +100,7 @@ pub(super) async fn start(
         messages.insert(0, json!({"role": "system", "content": system}));
     }
     let (model, provider_id, mut provider, route) = match &target {
-        Provider::Direct(target) => (
+        Provider::Direct(target) | Provider::SqliteFreeClientTools(target) => (
             target.model_id.as_str(),
             Some(target.provider_id.as_str()),
             json!({
@@ -126,7 +127,7 @@ pub(super) async fn start(
         model,
         &messages,
         provider_id,
-        None,
+        matches!(&target, Provider::SqliteFreeClientTools(_)).then_some(SqliteChatMode::ClientTools),
     )
     .await
     {

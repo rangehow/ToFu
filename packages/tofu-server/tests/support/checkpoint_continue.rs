@@ -834,7 +834,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
 
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident.stderr");
-    let spawn_worker = || {
+    let spawn_worker = |takeover| {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -845,6 +845,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TOFU_FIXTURE_WORKER_ID", if takeover { "checkpoint-takeover-resident" } else { "checkpoint-fixture-resident" })
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log_path).unwrap());
         if registered_model {
@@ -859,7 +860,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             stderr: Arc::new(Mutex::new(String::new())),
         }
     };
-    let mut worker = spawn_worker();
+    let mut worker = spawn_worker(false);
     wait_for_resident_ready(&mut worker, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     let (current_turn, guidance_id) = loop {
@@ -889,6 +890,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     let route = format!("/api/v4/conversations/{conversation}/turns/{turn_id}/attempts");
     let command_id = if late { "answer-late" } else { "answer-live" };
     let answered_attempt = if late {
+        if automatic {
+            let revision = current_turn["projectionRevision"].as_u64().unwrap();
+            let running = read_resume_source_plan(&client, 1, conversation, turn_id, attempt_id, revision).unwrap();
+            assert_eq!(running, json!({"status":"source_unavailable"}));
+        }
         let pid = worker.child.id();
         worker.child.kill().unwrap();
         worker.child.wait().unwrap();
@@ -907,7 +913,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
         if automatic {
-            worker = spawn_worker();
+            worker = spawn_worker(true);
             wait_for_resident_ready(&mut worker, &state, &log_path);
             let deadline = Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
             loop {
@@ -916,6 +922,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                     assert_eq!(recovered["status"], "cancelled", "{recovered}\n{}",
                         std::fs::read_to_string(&log_path).unwrap());
                     assert_eq!(recovered["error"]["code"], "server_restart_retired", "{recovered}");
+                    assert_eq!(recovered["claimOwner"], "checkpoint-takeover-resident");
                     assert!(recovered["fencingToken"].as_u64().unwrap() > claim.fencing_token, "{recovered}");
                     assert!(received.try_recv().is_err(), "takeover answered the human question");
                     break;
@@ -960,6 +967,12 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                 "conversationId":conversation,"turnId":turn_id,"attemptId":attempt_id,"projectionRevision":revision}));
             let stale = read_resume_source_plan(&client, 1, conversation, turn_id, attempt_id, revision - 1).unwrap();
             assert_eq!(stale, json!({"status":"stale_source"}));
+            if sqlite {
+                let foreign = json!({"user_id":2,"conversation_id":conversation,"turn_id":turn_id,
+                    "attempt_id":attempt_id,"projection_revision":revision});
+                let error = client.query("turn.resume.plan.read", foreign.as_object(), None, None).unwrap_err();
+                assert_eq!(error.code, "database_forbidden");
+            }
         }
         let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{"model":model},
             "humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
@@ -1032,7 +1045,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         request["humanResponse"] = json!("Different answer");
         post(&server, &route, &request, 409);
         if !automatic {
-            worker = spawn_worker();
+            worker = spawn_worker(true);
             wait_for_resident_ready(&mut worker, &state, &log_path);
         }
         next

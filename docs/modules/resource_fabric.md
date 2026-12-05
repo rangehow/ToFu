@@ -727,12 +727,21 @@ resource, root grant, and primary logical binding together. The default is
 read-only. An explicit write request appears in the review. The Home server’s
 own storage is excluded.
 
-For a paired node, the same change can name one of that node’s advertised
-workspace shares. `resource_query` with `shared_roots_on` returns the
-share and filesystem identities from its current credential-bound manifest.
-The registration review displays the node and directory. Confirmation checks
-the share’s ID, exact path, filesystem and access against the current manifest
-and Home policy.
+In chat, ask to register a directory shared by a paired node using its node
+name and the directory name or exact path. `resource_change` accepts
+`register_workspace` with `paired_workspace` and resolves the current
+credential-bound manifest in the same call. A node with one advertised
+directory needs only its name. Multiple matches return candidate paths for
+the owner to choose from. Guessing among directories could grant access to
+the wrong files. The review displays the node, exact path, requested access,
+and stable workspace URI. The canonical review keeps the share ID, path,
+and filesystem identity that the owner saw. Confirmation checks these
+against current evidence and Home policy. In the single-directory fixture,
+the selector and reviewed node name add 66 compact JSON bytes to the
+existing change record. Replaying the same chat tool call reads the
+original review without resolving the current manifest again. The existing explicit
+`native` fields and the `shared_roots_on` query remain available to
+clients that already know the share identities.
 
 An automatically registered current directory was rejected because a
 conversation may use an unintended working directory. The saved logical ID

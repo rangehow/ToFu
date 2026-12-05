@@ -23,6 +23,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+mod draft;
+mod paired_workspace;
+
+pub use draft::DraftRequest;
+pub use paired_workspace::{PairedWorkspaceRequest, PairedWorkspaceReview};
+
+const REGISTERED_WORKSPACE_ALIAS: &str = "files";
+
 pub const NAMESPACE: &str = "resource_fabric.change.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +168,8 @@ pub struct ChangeRecord {
     pub intent: ChangeIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_move_review: Option<WorkspaceMoveReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_workspace_review: Option<PairedWorkspaceReview>,
     pub settlement: Settlement,
 }
 
@@ -609,6 +619,10 @@ impl ChangeIntent {
                 verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
                 let registration =
                     WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
+                let address = format!(
+                    "{}{}/{}/",
+                    crate::workspace::WORKSPACE_URI_PREFIX, registration.workspace, REGISTERED_WORKSPACE_ALIAS,
+                );
                 let intent = Self::RegisterWorkspace {
                     name: registration.name,
                     workspace_root: registration.root,
@@ -619,6 +633,7 @@ impl ChangeIntent {
                 return Ok(json!({
                     "resource_id": registration.resource,
                     "workspace_id": registration.workspace,
+                    "address": address,
                     "intent": intent,
                 }));
             }
@@ -1169,7 +1184,7 @@ impl<'a> WorkspaceRegistration<'a> {
             "id": self.workspace,
             "name": self.name,
             "bindings": [{
-                "alias": "files",
+                "alias": REGISTERED_WORKSPACE_ALIAS,
                 "node_id": node,
                 "resource_id": self.resource,
                 "mode": if write { "read_write" } else { "read_only" },
@@ -1237,6 +1252,9 @@ impl ChangeRecord {
             "revision": revision, "conversation_id": self.conversation_id,
             "preview": self.intent.preview()?, "can_confirm": can_confirm,
         });
+        if let Some(review) = &self.paired_workspace_review {
+            response["preview"]["node_name"] = json!(review.node_name);
+        }
         if let Some(review) = &self.workspace_move_review {
             response["workspace_move_review"] = review.view();
         }

@@ -19,9 +19,9 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
+use tofu_core_utils::server_config::{self, static_document as server_config_static_doc};
 
 const EXPERIMENTS_STATIC_JSON: &str = include_str!("experiments_static.json");
-const SERVER_CONFIG_STATIC_JSON: &str = include_str!("server_config_static.json");
 
 const SERVER_CONFIG_SAVE_FIELDS: [&str; 14] = [
     "cost_experiment",
@@ -57,40 +57,18 @@ fn experiments_static_doc() -> &'static Value {
     DOC.get_or_init(|| serde_json::from_str(EXPERIMENTS_STATIC_JSON).unwrap_or_else(|_| json!({})))
 }
 
-fn server_config_static_doc() -> &'static Value {
-    static DOC: OnceLock<Value> = OnceLock::new();
-    DOC.get_or_init(|| {
-        serde_json::from_str(SERVER_CONFIG_STATIC_JSON).unwrap_or_else(|_| json!({}))
-    })
-}
-
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(path, "/api/v4/server-config" | "/api/v4/network/proxy-test")
 }
 
 fn read_saved_server_config(routes: &NativeRoutes) -> Map<String, Value> {
-    let path = routes.config_dir().join("server_config.json");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    server_config::read_saved(&routes.config_dir())
 }
 
 /// The server default for conversations without a model selection.
 pub(super) fn default_conversation_model(routes: &NativeRoutes) -> String {
-    let saved = read_saved_server_config(routes);
-    let model = [
-        saved.get("model_defaults").and_then(|defaults| defaults.get("default_model")),
-        saved.get("models").and_then(|models| models.get("LLM_MODEL")),
-        server_config_static_doc().pointer("/default_model_defaults/default_model"),
-    ]
-    .into_iter()
-    .map(value_as_trimmed_str)
-    .find(|model| !model.is_empty())
-    .unwrap_or_default();
-    model
+    server_config::default_conversation_model(&read_saved_server_config(routes))
 }
 
 fn value_as_trimmed_str(v: Option<&Value>) -> String {

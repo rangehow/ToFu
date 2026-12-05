@@ -361,6 +361,22 @@ worker lease each have their own checks. TofuDB and the SQLite Sidecar apply
 these changes in their storage transactions. See
 [scope withdrawal and finite responsibility](PROJECT_COORDINATION.md#scope-withdrawal-finite-responsibility-and-shared-versions).
 
+The resident runs text `agent.run` steps through the existing conversation
+executor. It derives the child Turn and Attempt IDs from the frozen effect key
+and narrows dispatch to the rule's system principal with
+`conversation.execute`. The attempt carries the approved objective digest.
+SQLite and TofuDB check the parent lease, cancellation, deadline, grant and
+step intent inside the transaction that creates the Turn and queues its job.
+Retries read the same Attempt, including after a lost acknowledgment. Reuse
+requires an owned ordinary conversation with a current revision.
+
+The child makes one metered model exchange using the rule's remaining budget
+and deadline. A subsequent Agent step subtracts the earlier Turn's confirmed
+usage. The output cites the exact completed Turn revision. Cancellation
+targets the verified child job, and the parent settles from the child's
+durable outcome. Requests with a skill snapshot or explicit MCP targets receive
+a typed capability error until those resources have native admission.
+
 ## Authenticated management
 
 `routes/api_v1/automations.py` is projected into `/api/v4/automations` by the
@@ -372,6 +388,10 @@ Publish/pause/retire use revisions/request IDs; manual admission owns human
 origin/time, freezes the revision and recovers the first event on concurrent retry.
 History hydrates at most eight runs through a definition-scoped descending index.
 Responses omit private grants, principals, fences and worker IDs.
+Project and definition lists and details use the authenticated owner and tenant
+through the selected SQLite or TofuDB authority. The owner can read saved
+drafts before publication. Foreign project and definition IDs return 404 from
+the detail routes.
 Project rules use the installed owned-binding resolver; missing/retired bindings
 are 404. An explicitly unavailable injected resolver remains 503.
 This API creates no pool/timer. Settings UI remains separate work;

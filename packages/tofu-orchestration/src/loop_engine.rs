@@ -2,8 +2,9 @@
 
 use serde_json::{json, Map, Value};
 
-pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
-pub const DEFAULT_EXECUTOR_MAX_ITERATIONS: i64 = 12;
+pub use tofu_contracts::orchestration_passive_loop::{
+    DEFAULT_EXECUTOR_MAX_ITERATIONS, DEFAULT_MAX_ITERATIONS,
+};
 pub const MAX_EXECUTOR_MAX_ITERATIONS: i64 = 64;
 pub const MAX_REPLANS: i64 = 3;
 pub const MAX_ZERO_DELIVERABLE_TURNS: i64 = 2;

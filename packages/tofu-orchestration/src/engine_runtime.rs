@@ -1014,11 +1014,136 @@ pub fn start_control_flow(
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
     if definition["nodes"].as_array().is_some_and(|nodes| {
-        nodes.iter().any(|node| node["type"] == "control" && node["kind"] == "parallel")
+        nodes
+            .iter()
+            .any(|node| node["type"] == "control" && node["kind"] == "parallel")
     }) {
         return start_parallel_control_flow(definition, input);
     }
-    run_control_flow(definition, input, true)
+    match run_control_flow(definition, input, true) {
+        Err(ControlFlowRunError::RequiresResidentExecutor)
+            if definition["nodes"].as_array().is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node["type"] == "control" && node["kind"] == "loop")
+            }) =>
+        {
+            start_passive_loop(definition, input)
+        }
+        result => result,
+    }
+}
+
+fn start_passive_loop(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    use crate::loop_engine::{
+        evaluate_iteration, finalize_exit_reason, init_loop_state, BUDGET_POLICY_BOUNDED,
+        DEFAULT_EXECUTOR_MAX_ITERATIONS,
+    };
+    use tofu_contracts::orchestration_passive_loop::{plan, MAX_ITERATIONS_REASON};
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let started = Instant::now();
+    let (definition, inspection) = prepare_definition(definition, false);
+    let Some(definition) = definition else {
+        return Err(ControlFlowRunError::InvalidDefinition(inspection));
+    };
+    let proof = plan(definition.as_object().ok_or(RequiresResidentExecutor)?)
+        .ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+        .collect();
+    let graph = GraphNavigator::from_edges(
+        nodes,
+        definition["edges"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?,
+    );
+    let (body, exit) = graph.loop_parts(proof.loop_id);
+    if body.as_deref() != Some(proof.body_id) || exit.as_deref() != Some(proof.exit_id) {
+        return Err(RequiresResidentExecutor);
+    }
+    let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
+    walk_passive_segment(&graph, proof.start_id, proof.loop_id)?;
+    let init = init_loop_state(
+        proof.loop_id,
+        None,
+        DEFAULT_EXECUTOR_MAX_ITERATIONS,
+        proof.iterations,
+        BUDGET_POLICY_BOUNDED,
+    )
+    .map_err(|_| RequiresResidentExecutor)?;
+    let mut state = init["state"].clone();
+    let mut events = vec![init["start_event"].clone()];
+    for iteration in 1..=proof.iterations {
+        state["iteration"] = json!(iteration);
+        state["completed_iterations"] = json!(iteration);
+        events.push(json!({
+            "type":"loop_iteration","node_id":proof.loop_id,"iteration":iteration,"max":state["cap"],
+        }));
+        walk_passive_segment(&graph, proof.body_id, proof.loop_id)?;
+        // A barrier produces no evidence and there is no verifier in this topology.
+        let step = evaluate_iteration(&state, "", "", None, None, None, None, 0, 0, false, 0)
+            .map_err(|_| RequiresResidentExecutor)?;
+        if step["action"] != "continue" {
+            return Err(RequiresResidentExecutor);
+        }
+        state = step["state"].clone();
+    }
+    let reason = finalize_exit_reason(&state);
+    if reason != MAX_ITERATIONS_REASON {
+        return Err(RequiresResidentExecutor);
+    }
+    walk_passive_segment(&graph, proof.exit_id, proof.stop_id)?;
+    let receipt = json!({
+        "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
+    });
+    Ok(finish_control_flow(
+        definition,
+        inspection,
+        start["flow_start_event"].clone(),
+        start["context"].as_str().unwrap_or_default(),
+        started,
+        events,
+        &[receipt],
+    ))
+}
+
+fn walk_passive_segment<'a>(
+    graph: &'a GraphNavigator,
+    node: &'a str,
+    stop: &str,
+) -> Result<(), ControlFlowRunError> {
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let mut node = node;
+    let mut guard = 0;
+    while node != stop {
+        let step = walk_step(
+            &graph.nodes,
+            &graph.fwd,
+            Some(node),
+            Some(stop),
+            guard,
+            graph.nodes.len(),
+        )
+        .map_err(|_| RequiresResidentExecutor)?;
+        if step["action"] != "advance" {
+            return Err(RequiresResidentExecutor);
+        }
+        node = step["next"]
+            .as_str()
+            .and_then(|next| graph.nodes.get_key_value(next))
+            .map(|(id, _)| id.as_str())
+            .ok_or(RequiresResidentExecutor)?;
+        guard += 1;
+    }
+    Ok(())
 }
 
 fn start_parallel_control_flow(
@@ -1050,7 +1175,7 @@ fn start_parallel_control_flow(
     let context = proof.final_context(input);
     let event = proof.event();
     Ok(finish_control_flow(
-        definition, inspection, start["flow_start_event"].clone(), &context, started, vec![event],
+        definition, inspection, start["flow_start_event"].clone(), &context, started, vec![event], &[],
     ))
 }
 
@@ -1061,7 +1186,7 @@ fn run_control_flow(
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
     let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
     Ok(finish_control_flow(
-        plan.definition, plan.inspection, plan.start_event, &plan.context, plan.started, plan.branch_events,
+        plan.definition, plan.inspection, plan.start_event, &plan.context, plan.started, plan.branch_events, &[],
     ))
 }
 
@@ -1072,8 +1197,9 @@ fn finish_control_flow(
     context: &str,
     started: Instant,
     control_events: Vec<Value>,
+    loop_exits: &[Value],
 ) -> ControlFlowRun {
-    let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
+    let outcome = classify_terminal_outcome("completed", "", "", "", None, loop_exits, &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
         0,
@@ -1082,7 +1208,8 @@ fn finish_control_flow(
         &Value::Null,
     );
     let mut result = finish["result_base"].clone();
-    for field in ["transcript", "trace", "loop_exits", "artifacts"] {
+    result["loop_exits"] = json!(loop_exits);
+    for field in ["transcript", "trace", "artifacts"] {
         result[field] = json!([]);
     }
     ControlFlowRun {

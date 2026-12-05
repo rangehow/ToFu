@@ -345,11 +345,14 @@ async fn verify_native_workspace(
     let Some((observed, _)) = read_observation(routes, owner, id).await? else {
         return Ok(Err(MISSING.into()));
     };
-    if node["state"] != "active" || node["credentialId"].as_str() != Some(&observed.credential_id) {
+    let manifest = node["credentialId"].as_str()
+        .filter(|_| node["state"] == "active")
+        .and_then(|credential| observed.manifest_for(id, credential));
+    let Some(manifest) = manifest else {
         return Ok(Err(MISSING.into()));
-    }
+    };
     let now = now_millis() as f64 / 1000.0;
-    let Some(root) = registered::declared_workspace_roots(&observed.manifest, now)
+    let Some(root) = registered::declared_workspace_roots(manifest, now)
         .iter().find(|root| root.id == share.root_id && root.path == path && root.filesystem_id == share.filesystem_id)
     else {
         return Ok(Err(MISSING.into()));

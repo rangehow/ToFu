@@ -29,18 +29,23 @@ parallel rerun with the readiness-event fixture, using the same server, TofuDB
 and MCP binaries. Both neighboring resident review cases also passed.
 
 The SQLite authority suite passed all 184 tests on source revision
-`abdbbcf8c`. The TofuDB library run on `50d35e70a` recorded 2802 passes,
-three failures and 56 ignored tests. All three failures occurred in timed
-fixture waits and passed when run in isolation with the same test binary.
+`de103d6ca`, including the SQLite client-tool Session and deterministic
+orchestration start changes. The TofuDB library run on `50d35e70a` recorded
+2802 passes, three failures and 56 ignored tests. All three failures occurred
+in timed fixture waits and passed in isolation with the same test binary.
 On `f6456e092`, the four storage fixture regressions (generation handover,
 SIGKILL recovery, owned outbox worker and background WAL drain) passed in
 one run. The generation test group also passed all 16 entries, including
-the internal child entry. Both runs used the same locally built test binary.
+the internal child entry. The same binary completed all 2,861 library test
+entries in two groups. The disk fastpath group recorded 19 passes and one
+ignored test. The remaining group used tmpfs and recorded 2,786 passes and
+55 ignored tests. Both groups recorded zero failures, with a matching binary
+hash before and after the runs.
 
 The root Cargo workspace passed 927 tests on `1ae4c7299` with eight ignored
-and zero failures. The Rust contract check passed on `bbb658712`. Offline
-Linux dependency resolution for all 64 supported Cargo manifests passed on
-`a5c420249`; the manifests and lockfiles were unchanged on `bbb658712`.
+and zero failures. The Rust contract check passed on `bbb658712`. All 64
+supported Cargo manifests passed locked offline Linux dependency resolution
+on `ea05666af`, including the updated server and execution-host lockfiles.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

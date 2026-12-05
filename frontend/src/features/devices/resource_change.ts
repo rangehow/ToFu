@@ -54,7 +54,11 @@ export function openResourceChange(
       const sharing = intent.operation === 'share_public_page';
       body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicPage' : 'devicesPage.change.revokePublicPage')));
       renderFacts([[t('devicesPage.change.publicPageUrl'), intent.endpoint]]);
-      const summary = t(sharing ? 'devicesPage.change.sharePublicPageReview' : 'devicesPage.change.revokePublicPageReview');
+      const summary = t(sharing
+        ? intent.follow_delegated_providers
+          ? 'devicesPage.change.followDelegatedPageReview'
+          : 'devicesPage.change.sharePublicPageReview'
+        : 'devicesPage.change.revokePublicPageReview');
       renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
       return;
     }
@@ -62,7 +66,11 @@ export function openResourceChange(
       const sharing = intent.operation === 'share_public_site';
       body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicSite' : 'devicesPage.change.revokePublicSite')));
       renderFacts([[t('devicesPage.change.publicSiteUrl'), intent.endpoint]]);
-      const summary = t(sharing ? 'devicesPage.change.sharePublicSiteReview' : 'devicesPage.change.revokePublicSiteReview');
+      const summary = t(sharing
+        ? intent.follow_delegated_providers
+          ? 'devicesPage.change.followDelegatedSiteReview'
+          : 'devicesPage.change.sharePublicSiteReview'
+        : 'devicesPage.change.revokePublicSiteReview');
       renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
       return;
     }
@@ -337,7 +345,12 @@ export function openResourceChange(
     error = '';
     render();
     try {
-      current = await store.client.confirmResourceChange(id);
+      const intent = current?.preview.intent;
+      const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site')
+        && intent.follow_delegated_providers;
+      current = await (followsDelegation
+        ? store.client.confirmResourceChange(id, true)
+        : store.client.confirmResourceChange(id));
       if (current.state === 'applied') void store.refresh();
     } catch (failure) {
       if (disposed) return;

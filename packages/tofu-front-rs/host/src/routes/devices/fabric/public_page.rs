@@ -135,7 +135,7 @@ impl NativeRoutes {
         let exports: Vec<NetworkServiceExport> =
             registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
         let scopes: Vec<_> = public_web_shares(page).collect();
-        let exports: Vec<_> = exports
+        let mut exports: Vec<_> = exports
             .into_iter()
             .filter(|export| {
                 !failed.contains(&export.provider_node_id)
@@ -145,10 +145,42 @@ impl NativeRoutes {
                     })
             })
             .collect();
-        if exports.is_empty() {
-            return Ok(None);
-        }
-        let Some((inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, exports).await? else {
+        let grants = changes::delegated_public_web(&config).map_err(super::integrity_err)?;
+        let scopes_following_delegation: Vec<_> = grants.iter().filter_map(|grant| {
+            if !tenant.is_empty() || (source.is_some() && !grant.paired_nodes) {
+                return None;
+            }
+            scopes.iter().find(|scope| scope.target() == grant.target).map(|scope| (grant, scope))
+        }).collect();
+        let projected = if scopes_following_delegation.is_empty() {
+            if exports.is_empty() {
+                return Ok(None);
+            }
+            self.egress_provider_inventory(owner, tenant, source, exports).await?
+        } else {
+            let home = NodeId::parse("home").expect("stable Home identity");
+            let mut providers = Vec::new();
+            for (binding, manifest, credential) in available_web_providers(self, owner, tenant).await? {
+                let node = &manifest.node.id;
+                if failed.contains(node) || source.is_some_and(|(consumer, _)| consumer == node) {
+                    continue;
+                }
+                let pinned = exports.iter().any(|export| &export.provider_node_id == node);
+                let before = exports.len();
+                if self.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
+                    for (grant, scope) in &scopes_following_delegation {
+                        if self.desktop_commands.public_web_scope_available(&binding, scope.scope()) {
+                            grant.project_provider(scope, &home, node.clone(), &mut exports);
+                        }
+                    }
+                }
+                if pinned || exports.len() > before {
+                    providers.push((binding, manifest, credential));
+                }
+            }
+            self.egress_inventory_from_live(owner, source, exports, providers).await?
+        };
+        let Some((inventory, mut bindings)) = projected else {
             return Ok(None);
         };
         let now = now_millis() as f64 / 1000.0;
@@ -192,25 +224,37 @@ impl NativeRoutes {
             .iter()
             .map(|export| &export.provider_node_id)
             .collect();
-        let mut bindings = BTreeMap::new();
-        let mut native_nodes = Vec::new();
-        let mut manifests = Vec::new();
+        let mut live = Vec::new();
         for node_id in providers {
             let id = node_id.as_str();
             let Some((node, _)) = read_node_row(self, owner, id).await? else {
                 continue;
             };
-            let Some((binding, manifest, credential)) =
-                live_provider(self, owner, tenant, id, &node, &policy).await?
-            else {
-                continue;
-            };
+            if let Some(provider) = live_provider(self, owner, tenant, id, &node, &policy).await? {
+                live.push(provider);
+            }
+        }
+        self.egress_inventory_from_live(owner, source, exports, live).await
+    }
+
+    async fn egress_inventory_from_live(
+        &self,
+        owner: i64,
+        source: Option<(&NodeId, &str)>,
+        exports: Vec<NetworkServiceExport>,
+        providers: Vec<(CommandBinding, NodeManifest, String)>,
+    ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
+        let mut bindings = BTreeMap::new();
+        let mut native_nodes = Vec::new();
+        let mut manifests = Vec::new();
+        for (binding, manifest, credential) in providers {
+            let node_id = manifest.node.id.clone();
             manifests.push(manifest);
             native_nodes.push(project_live_node(
                 &node_id,
                 BTreeSet::from(["egress".into()]),
             ));
-            bindings.insert(node_id.clone(), (binding, credential));
+            bindings.insert(node_id, (binding, credential));
         }
         if let Some((id, credential)) = source {
             if let Some((_, current)) = bindings.get(id) {
@@ -459,22 +503,25 @@ async fn live_provider(
         .map(|(observation, _)| (binding, observation.manifest, credential.to_owned())))
 }
 
-/// Resolve available providers at confirmation. The approved URL is the only
-/// input, and the resulting grants name the connected nodes that offered it.
+/// Settle an exact public scope against named providers or current and future
+/// providers that affirmatively delegate public web access to this Home.
 pub(super) async fn approve_web_share(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,
     config: Map<String, Value>,
-    endpoint: &str,
-    scope: PublicWebScope,
-    paired_nodes: bool,
+    intent: &changes::ChangeIntent,
 ) -> Result<Result<Map<String, Value>, String>, RouteStorageError> {
     if !cfg!(target_os = "linux") || !tenant.is_empty() {
         return Ok(Err(
             "Shared page reading requires a personal Home on Linux.".into(),
         ));
     }
+    let Some((scope, endpoint, true)) = intent.public_web_request() else {
+        return Ok(Err("Choose a public page or site to share.".into()));
+    };
+    let paired_nodes = intent.shares_with_paired_nodes();
+    let follow_delegated_providers = intent.follows_public_web_delegation();
     let share = match changes::parse_public_web_share(endpoint, scope) {
         Ok(share) => share,
         Err(message) => return Ok(Err(message)),
@@ -483,7 +530,7 @@ pub(super) async fn approve_web_share(
     let mut delegated = Vec::new();
     let mut probes = tokio::task::JoinSet::new();
     let now = now_millis() as f64 / 1000.0;
-    for (binding, manifest) in available_web_providers(routes, owner, tenant).await? {
+    for (binding, manifest, _) in available_web_providers(routes, owner, tenant).await? {
         if !routes.desktop_commands.public_web_scope_available(&binding, scope) {
             continue;
         }
@@ -491,7 +538,9 @@ pub(super) async fn approve_web_share(
             && observed_route_is_usable(&manifest, share.target(), share.page().protocol(), now)
         {
             providers.push(manifest.node.id);
-        } else if routes.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
+        } else if !follow_delegated_providers
+            && routes.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE)
+        {
             let commands = routes.desktop_commands.clone();
             let node = manifest.node.id;
             let target = share.target().to_owned();
@@ -507,10 +556,13 @@ pub(super) async fn approve_web_share(
             delegated.push(node);
         }
     }
+    let home = NodeId::parse("home").expect("stable Home identity");
+    if follow_delegated_providers {
+        return Ok(changes::share_public_web_following_delegation(config, &share, &home, providers, paired_nodes));
+    }
     if providers.is_empty() && delegated.is_empty() {
         return Ok(Err("No connected paired node can serve this address. An egress-enabled node can declare this exact share or delegate public web reads to this Home.".into()));
     }
-    let home = NodeId::parse("home").expect("stable Home identity");
     Ok(changes::share_public_web_with_delegation(config, &share, &home, providers, delegated, paired_nodes))
 }
 
@@ -553,7 +605,7 @@ pub(super) async fn offered_providers(
 ) -> Result<Vec<NodeId>, RouteStorageError> {
     let now = now_millis() as f64 / 1000.0;
     Ok(available_web_providers(routes, owner, tenant).await?.into_iter()
-        .filter_map(|(binding, manifest)| {
+        .filter_map(|(binding, manifest, _)| {
             (supports(&routes.desktop_commands, &binding, &manifest, now)
                 && observed_route_is_usable(&manifest, target, protocol, now))
                 .then_some(manifest.node.id)
@@ -564,7 +616,7 @@ async fn available_web_providers(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,
-) -> Result<Vec<(CommandBinding, NodeManifest)>, RouteStorageError> {
+) -> Result<Vec<(CommandBinding, NodeManifest, String)>, RouteStorageError> {
     let (records, (policy, _)) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
@@ -574,12 +626,9 @@ async fn available_web_providers(
         let Some(id) = node["nodeId"].as_str() else {
             continue;
         };
-        let Some((binding, manifest, _)) =
-            live_provider(routes, owner, tenant, id, &node, &policy).await?
-        else {
-            continue;
-        };
-        providers.push((binding, manifest));
+        if let Some(provider) = live_provider(routes, owner, tenant, id, &node, &policy).await? {
+            providers.push(provider);
+        }
     }
     Ok(providers)
 }

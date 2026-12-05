@@ -402,6 +402,16 @@ async fn build_inventory(
     let policy = policy.0;
     let now_ms = now_millis();
     let now = now_ms as f64 / 1000.0;
+    let delegated_public_web = match tofu_resource_fabric::changes::delegated_public_web(config) {
+        Ok(grants) => grants,
+        Err(message) => return Ok(Err(message)),
+    };
+    let delegated_public_web: Vec<_> = delegated_public_web.iter().filter_map(|grant| {
+        tofu_resource_fabric::network::public_page::PublicWebShare::from_target(&grant.target)
+            .map(|share| (grant, share))
+    }).collect();
+    let home = NodeId::parse("home").expect("stable Home identity");
+    let mut delegated_exports = Vec::new();
     let mut native_nodes = Vec::new();
     let mut native_manifests = Vec::new();
     for node in records.iter().filter(|node| node["state"] == "active") {
@@ -425,6 +435,23 @@ async fn build_inventory(
                 .last_seen(owner, id, credential)
                 .is_some_and(|seen| now_ms - seen < LIVENESS_WINDOW_S * 1000)
         });
+        if online && observation.is_some() && !delegated_public_web.is_empty()
+            && node.get("tenantId").and_then(Value::as_str).unwrap_or_default().is_empty()
+            && ceiling_tiers(&policy, id)["egress"] == true
+        {
+            use super::dispatch::CommandBinding;
+            use tofu_resource_fabric::network::public_page::DELEGATION_FEATURE;
+            if let Some(credential) = node["credentialId"].as_str() {
+                let binding = CommandBinding::new(owner, "", id, credential);
+                if routes.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
+                    for (grant, share) in &delegated_public_web {
+                        if routes.desktop_commands.public_web_scope_available(&binding, share.scope()) {
+                            grant.project_provider(share, &home, node_id.clone(), &mut delegated_exports);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(mut obs) = observation {
             if obs.manifest.is_expired(now) {
                 obs.manifest.inventory.discovery_state = DiscoveryState::Partial;
@@ -459,12 +486,19 @@ async fn build_inventory(
         native_manifests,
         ssh_observations,
         now,
-    ))
+    ).and_then(|mut inventory| {
+        if !delegated_exports.is_empty() {
+            inventory.network_exports.extend(delegated_exports);
+            inventory.validate().map_err(|error| error.message)?;
+        }
+        Ok(inventory)
+    }))
 }
 
 fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Result<Value, String> {
     let now = now_millis() as f64 / 1000.0;
-    let center = resource_center(inventory, now);
+    let mut center = resource_center(inventory, now);
+    center.delegated_public_web = tofu_resource_fabric::changes::delegated_public_web(config)?;
     let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;
     Ok(json!({
         "available": true, "rev": rev, "config": config, "change_drafts": true,
@@ -522,6 +556,8 @@ pub(super) async fn put(
     };
     let mut allowed = CONFIG_FIELDS.to_vec();
     allowed.push("expected_version");
+    let delegated_public_web = tofu_resource_fabric::changes::DELEGATED_PUBLIC_WEB_FIELD;
+    allowed.push(delegated_public_web);
     let mut patch = match parse_json_body(body, headers, true, true, Some(&allowed)) {
         Ok(patch) => patch,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
@@ -560,6 +596,7 @@ pub(super) async fn put(
     // Preserve the authoritative values, including when a client omits them.
     patch.remove("ssh_manifests");
     patch.remove("task_network_grants");
+    patch.remove(delegated_public_web);
     if let Some(next_hosts) = patch.get_mut("ssh_hosts").and_then(Value::as_array_mut) {
         for host in next_hosts {
             if host["ssh"]["known_hosts"] == "~/.ssh/known_hosts" {

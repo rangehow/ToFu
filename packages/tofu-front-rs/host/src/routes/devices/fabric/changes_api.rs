@@ -230,6 +230,7 @@ pub(in crate::routes::devices) async fn confirm(
     method: &Method,
     path: &str,
     id: &str,
+    body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -339,6 +340,16 @@ pub(in crate::routes::devices) async fn confirm(
         .await;
     }
     if record.settlement == Settlement::AwaitingConfirmation {
+        if record.intent.follows_public_web_delegation()
+            && !serde_json::from_slice::<Value>(body).is_ok_and(|value| {
+                value.get("follow_delegated_providers").and_then(Value::as_bool) == Some(true)
+            })
+        {
+            return v4_bad_request(
+                method, "Confirm the reviewed scope for current and future delegated providers.",
+                path, request_id,
+            );
+        }
         let (existing, revision) = match load_config(routes, owner).await {
             Ok(pair) => pair,
             Err(error) => return storage(error),
@@ -418,15 +429,13 @@ pub(in crate::routes::devices) async fn confirm(
                     Ok(result) => result,
                     Err(error) => return storage(error),
                 }
-            } else if let Some((scope, endpoint, true)) = record.intent.public_web_request() {
+            } else if record.intent.public_web_request().is_some_and(|(_, _, share)| share) {
                 match super::public_page::approve_web_share(
                     routes,
                     owner,
                     &tenant_id_str(Some(principal)),
                     existing,
-                    endpoint,
-                    scope,
-                    record.intent.shares_with_paired_nodes(),
+                    &record.intent,
                 ).await {
                     Ok(result) => result,
                     Err(error) => return storage(error),

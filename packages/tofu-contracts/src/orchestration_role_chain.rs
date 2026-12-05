@@ -200,6 +200,32 @@ fn selected_roles(
     allow_branch: bool,
     checklist: bool,
 ) -> Option<Cursor> {
+    selected_path(definition, allow_branch, checklist, false)
+}
+
+/// Reconstruct the only human effect and its surrounding branch picks from
+/// the same saved edge order used by role admission.
+pub(crate) fn human_gate_branch_path(
+    definition: &Map<String, Value>,
+    node_id: &str,
+) -> Option<[Vec<Value>; 2]> {
+    let nodes = definition.get("nodes")?.as_array()?;
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let cursor = selected_path(definition, true, false, true)?;
+    if cursor.node_ids.as_slice() != [node_id] || cursor.branch_picks.is_empty() {
+        return None;
+    }
+    Some([cursor.branch_events(0).collect(), cursor.branch_events(1).collect()])
+}
+
+fn selected_path(
+    definition: &Map<String, Value>,
+    allow_branch: bool,
+    checklist: bool,
+    human_gate: bool,
+) -> Option<Cursor> {
     let nodes = definition.get("nodes")?.as_array()?;
     let edges = definition.get("edges")?.as_array()?;
     if !allow_branch && edges.len() != nodes.len().checked_sub(1)? {
@@ -255,12 +281,17 @@ fn selected_roles(
             (Some("control"), Some("start")) if index == 0 && outgoing.len() == 1 => {}
             (Some("control"), Some("barrier")) if outgoing.len() == 1 => {}
             (Some("role"), _)
-                if authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
+                if !human_gate && authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
             {
                 result.node_ids.push(id.to_owned());
                 has_checklist_tool |= node["params"]["tools"]
                     .as_array()
                     .is_some_and(|tools| !tools.is_empty());
+            }
+            (Some("control"), Some("human"))
+                if human_gate && result.node_ids.is_empty() && outgoing.len() == 1 =>
+            {
+                result.node_ids.push(id.to_owned());
             }
             (Some("control"), Some("branch"))
                 if allow_branch

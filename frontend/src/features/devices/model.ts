@@ -200,6 +200,7 @@ export interface FabricResourceCenter {
   services: FabricServiceSummary[];
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
+  delegated_public_web?: { target: string; paired_nodes: boolean }[];
 }
 
 export interface FabricGraph {
@@ -481,9 +482,9 @@ export type ResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
-  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_page'; endpoint: string }
-  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }

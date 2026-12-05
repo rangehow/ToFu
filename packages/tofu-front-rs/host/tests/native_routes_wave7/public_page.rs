@@ -549,22 +549,28 @@ async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_download_a_public_file_through_the_stream() {
-    exercise_download(false, false).await;
+    exercise_download(false, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_and_home_can_read_an_exact_named_http_endpoint() {
-    exercise_download(true, false).await;
+    exercise_download(true, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn one_owner_review_shares_a_site_through_a_delegated_node() {
-    exercise_download(false, true).await;
+    exercise_download(false, true, false).await;
 }
 
-async fn exercise_download(named: bool, delegated: bool) {
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn approved_site_adopts_a_later_delegated_provider() {
+    exercise_download(false, true, true).await;
+}
+
+async fn exercise_download(named: bool, delegated: bool, follows_delegation: bool) {
     use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
@@ -691,23 +697,34 @@ async fn exercise_download(named: bool, delegated: bool) {
     if delegated {
         change_delegation("delegate-public-web").await;
     }
-    let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
-    let mut provider = Command::new(&binary)
-        .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
-        .env("TOFU_DESKTOP_CONFIG", &provider_config)
-        .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
-        .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
-        .kill_on_drop(true).spawn().unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if store.records.lock().unwrap().contains_key(
-                &("desktop.resource_manifest.v1".into(), "1:file-provider".into())
-            ) {
-                break;
+    let start_provider = || {
+        let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
+        Command::new(&binary)
+            .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
+            .env("TOFU_DESKTOP_CONFIG", &provider_config)
+            .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
+            .kill_on_drop(true).spawn().unwrap()
+    };
+    let wait_for_provider = || async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if store.records.lock().unwrap().contains_key(
+                    &("desktop.resource_manifest.v1".into(), "1:file-provider".into())
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(directory.0.join("provider.log")).unwrap()));
+        }).await.unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(directory.0.join("provider.log")).unwrap()));
+    };
+    let mut provider = if follows_delegation {
+        None
+    } else {
+        let provider = start_provider();
+        wait_for_provider().await;
+        Some(provider)
+    };
 
     let admin = [("Authorization", "Bearer owner-token"), ("Content-Type", "application/json")];
     let reviews = "/api/v4/resources/changes";
@@ -717,7 +734,7 @@ async fn exercise_download(named: bool, delegated: bool) {
         ("Accept", STREAM_MEDIA_TYPE),
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
-    let request = if named {
+    let mut request = if named {
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
@@ -725,6 +742,9 @@ async fn exercise_download(named: bool, delegated: bool) {
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };
+    if follows_delegation {
+        request["follow_delegated_providers"] = true.into();
+    }
     let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     if delegated {
@@ -733,13 +753,29 @@ async fn exercise_download(named: bool, delegated: bool) {
     }
     if named { assert_eq!(draft["data"]["preview"]["address"], url); }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    let approval = if follows_delegation {
+        assert_eq!(draft["data"]["preview"]["intent"]["follow_delegated_providers"], true);
+        assert_eq!(send_raw(address, "POST", &confirm, &admin, b"{}").await.0, 400);
+        br#"{"follow_delegated_providers":true}"#.as_slice()
+    } else {
+        b"{}".as_slice()
+    };
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
     if delegated {
-        assert_eq!(heads.load(Ordering::SeqCst), 1);
+        assert_eq!(heads.load(Ordering::SeqCst), usize::from(!follows_delegation));
         let config = std::fs::read_to_string(&provider_config).unwrap();
         assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
+    }
+    if follows_delegation {
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
+            {"target":format!("public-site:{site}"), "paired_nodes":true}
+        ]));
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        provider = Some(start_provider());
+        wait_for_provider().await;
     }
 
     let consumer_config = directory.0.join("consumer.json");
@@ -774,6 +810,15 @@ async fn exercise_download(named: bool, delegated: bool) {
     }).await.unwrap();
     assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(from_home, bytes);
+    if follows_delegation {
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(snapshot["data"]["rev"], receipt["data"]["revision"]);
+        let routes = snapshot["data"]["resource_center"]["network_exports"].as_array().unwrap();
+        assert!(routes.iter().any(|route| {
+            route["target"] == format!("public-site:{site}") && route["provider_node_id"] == "file-provider"
+                && route["authorized"] == true
+        }));
+    }
     if delegated {
         change_delegation("revoke-public-web").await;
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
@@ -788,8 +833,18 @@ async fn exercise_download(named: bool, delegated: bool) {
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
     }
+    if follows_delegation {
+        let revoke = json!({"operation":"revoke_public_site","endpoint":site});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, revoke.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
+    }
     origin.await.unwrap();
-    provider.kill().await.unwrap();
+    provider.unwrap().kill().await.unwrap();
     stop.send(()).unwrap();
     server.await.unwrap();
 }

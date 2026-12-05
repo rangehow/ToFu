@@ -530,7 +530,7 @@ fn verify_paid_direct_chat(
         "ref_id":"paid-direct-funds","ledger_id":"paid-direct-funds",
     }), "paid-direct-funds");
 
-    let upstream = |provider: TcpListener, include_usage| thread::spawn(move || {
+    let upstream = |provider: TcpListener, include_usage, malformed_trailer| thread::spawn(move || {
         let (socket, _) = provider.accept().unwrap();
         socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
         let mut socket = BufReader::new(socket);
@@ -565,14 +565,17 @@ fn verify_paid_direct_chat(
         } else {
             ""
         };
-        let response = format!("{output}{usage}data: [DONE]\n\n");
+        let mut response = format!("{output}{usage}data: [DONE]\n\n");
+        if malformed_trailer {
+            response.push_str("data: {\"incomplete\":\n\n");
+        }
         write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         provider
     });
     let balance = || client.query(
         "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
     ).unwrap()["balance_micro"].as_i64().unwrap();
-    let completed = upstream(provider, true);
+    let completed = upstream(provider, true, false);
     let response = send(server.address, "paid-direct", None);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("Verified provider output"), "{response}");
@@ -589,13 +592,21 @@ fn verify_paid_direct_chat(
     assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     provider.set_nonblocking(false).unwrap();
 
-    let incomplete = upstream(provider, false);
-    let response = send(server.address, "paid-direct-missing-usage", Some(model));
+    let incomplete = upstream(provider, false, false);
+    let response = send(server.address, "paid-direct-missing-usage", Some(model.clone()));
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("billing_pending_usage"), "{response}");
     assert!(!response.contains("\"finish_reason\":\"stop\""), "{response}");
-    incomplete.join().unwrap();
+    let provider = incomplete.join().unwrap();
     assert_eq!(balance(), 49200 - 16384);
+
+    let malformed = upstream(provider, true, true);
+    let response = send(server.address, "paid-direct-malformed-trailer", Some(model));
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("billing_pending_usage"), "{response}");
+    assert!(!response.contains("\"finish_reason\":\"stop\""), "{response}");
+    malformed.join().unwrap();
+    assert_eq!(balance(), 49200 - 2 * 16384);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

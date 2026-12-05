@@ -2744,6 +2744,42 @@ mod tests {
     }
 
     #[test]
+    fn request_snapshot_rejects_dependent_deltas_and_recovers_from_full_snapshot() {
+        let mut replay = SnapshotRebuilder::default();
+        let message = json!({"role":"user","content":"initial"});
+        let initial = json!({"turn":"t1","kind":"request","messages":[message]});
+        assert_eq!(
+            replay.rebuild(SNAPSHOT_TYPE, initial.as_object().unwrap()).unwrap()["messages"],
+            initial["messages"],
+        );
+
+        let corrupt = json!({
+            "turn":"t1","kind":"request","snapshotDeltaVersion":2,
+            "prefixLen":1,"prefixHash":"incorrect","messageCount":1,"newMessages":[],
+        });
+        assert_eq!(
+            replay.rebuild(SNAPSHOT_TYPE, corrupt.as_object().unwrap()).unwrap()["degraded"],
+            true,
+        );
+        let dependent = json!({
+            "turn":"t1","kind":"request","snapshotDeltaVersion":2,
+            "prefixLen":1,"messageCount":1,"newMessages":[],
+        });
+        assert_eq!(
+            replay.rebuild(SNAPSHOT_TYPE, dependent.as_object().unwrap()).unwrap()["degraded"],
+            true,
+        );
+
+        let complete = json!({
+            "turn":"t1","kind":"request","messages":[{"role":"user","content":"replacement"}],
+        });
+        replay.rebuild(SNAPSHOT_TYPE, complete.as_object().unwrap()).unwrap();
+        let recovered = replay.rebuild(SNAPSHOT_TYPE, dependent.as_object().unwrap()).unwrap();
+        assert_eq!(recovered["messages"], complete["messages"]);
+        assert!(!recovered.contains_key("degraded"));
+    }
+
+    #[test]
     fn inspector_page_cache_and_snapshot_rebuild() {
         let page = inspector_filter_event_page(&json!({
             "mode": "page",

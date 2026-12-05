@@ -339,6 +339,7 @@ pub struct NativeRoutes {
     last_proxied_api_traffic_ms: AtomicU64,
     push_hub: Option<Arc<PushHub>>,
     wake_broker: Option<Arc<ConversationWakeBroker>>,
+    office_reports: router::OfficeReports,
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
@@ -460,6 +461,7 @@ impl NativeRoutes {
             last_proxied_api_traffic_ms: AtomicU64::new(0),
             push_hub: None,
             wake_broker: None,
+            office_reports: router::OfficeReports::default(),
             browser_bridge: None,
             motion_subtitle_tasks: None,
             presentation_page_html: None,
@@ -504,6 +506,13 @@ impl NativeRoutes {
             .expect("wake broker attaches before NativeRoutes is shared")
             .wake_broker = Some(broker);
         self
+    }
+
+    /// Project Office report facts from the existing conversation commit watch.
+    pub(crate) fn observe_office_reports(self: &Arc<Self>, sse: &Arc<crate::conversation_sse::ConversationSse>) {
+        if self.push_hub.is_some() {
+            self.office_reports.observe(self, sse);
+        }
     }
 
     /// Attach the owner of subtitle submission, replay and abort.

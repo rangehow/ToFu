@@ -1,4 +1,6 @@
 //! Exercise the public Continue route and its actual resident worker.
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{connect_authority, launch_server};
 use super::*;
 use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
 use tofu_core_rs::engine::cost::TurnUsageTotals;
@@ -135,35 +137,43 @@ fn post(server: &RunningServer, path: &str, body: &Value, status: u16) -> Value 
 
 #[test]
 fn ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
-    verify_attended_resume("continue");
+    verify_attended_resume("continue", false);
 }
 
 #[test]
 fn ordinary_browser_checkpoint_resume_rewinds_the_paid_draft_in_place() {
-    verify_attended_resume("checkpoint_resume");
+    verify_attended_resume("checkpoint_resume", false);
 }
 
-fn verify_attended_resume(operation: &str) {
+#[test]
+fn sqlite_ordinary_browser_continue_uses_the_owned_checkpoints_paid_receipts() {
+    verify_attended_resume("continue", true);
+}
+
+#[test]
+fn sqlite_ordinary_browser_checkpoint_resume_rewinds_the_paid_draft_in_place() {
+    verify_attended_resume("checkpoint_resume", true);
+}
+
+fn verify_attended_resume(operation: &str, sqlite: bool) {
     let rewind = operation == "checkpoint_resume";
     let root = scratch(operation);
     let draft = "Discard this paid but unpublished final draft";
-    let authority = authority_with_database(Some(Arc::new(Mutex::new(
-        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
-    ))));
-    let client = Arc::new(
-        StorageV2Client::new(ClientConfig::new(
-            "127.0.0.1",
-            authority.port,
-            TOKEN.as_bytes(),
-            1,
-            Some(1),
-        ))
-        .unwrap(),
-    );
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    let server = start_server_in(root.clone(), authority.port, |_, command| {
-        command.env("TOFU_PROCESS_ROLE", "api");
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| {
+        authority_with_database(Some(Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+        ))))
     });
+    let connection = if let Some(sql) = &sql {
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":native.as_ref().unwrap().port,"token":TOKEN,
+            "tenantId":1,"ownerId":1})
+    };
+    let client = Arc::new(connect_authority(&root, &connection));
+    let server = launch_server(&root, &connection, true);
     let prepare = |conversation: &str, unreceipted: bool| {
         let create = json!({"user_id":1,"conv_id":conversation,"settings":{"model":"gpt-4.1"}});
         client
@@ -355,11 +365,17 @@ fn verify_attended_resume(operation: &str) {
             )
             .unwrap();
         if rewind {
-            let branch = client.command("turn.branch.create", Some(json!({
+            let branch_payload = json!({
                 "conversation_id":conversation,"user_id":1,"parent_turn_id":format!("note-{conversation}"),
                 "expected_projection_revision":retained_note["turn"]["projectionRevision"],
                 "title":"Retain this saved branch",
-            }).as_object().unwrap()), Some(&format!("branch-{conversation}")), None).unwrap();
+            });
+            let command = format!("branch-{conversation}");
+            let branch = if let Some(sql) = &sql {
+                sql.seed("turn.branch.create", branch_payload, &command)
+            } else {
+                client.command("turn.branch.create", branch_payload.as_object(), Some(&command), None).unwrap()
+            };
             assert_eq!(branch["lane"]["title"], "Retain this saved branch");
         }
         (turn.to_owned(), attempt.to_owned())
@@ -370,17 +386,24 @@ fn verify_attended_resume(operation: &str) {
         let mut body = json!({"commandId":format!("resume-{conversation}"),"operation":operation,
             "expectedProjectionRevision":before["projectionRevision"],
             "resumeAnchor":{"bogus":true},"config":{"model":"gpt-4.1","checkpointArchiveId":"unowned"}});
-        post(&server, &route, &body, 409);
+        let attempt_response = |value: &Value| request_with_body(
+            server.address, "POST", &route, None, &value.to_string(),
+        );
+        let forged = attempt_response(&body);
         body["resumeAnchor"] = json!({});
-        if rewind {
+        let wrong_operation = rewind.then(|| {
             let mut plain = body.clone();
             plain["operation"] = json!("continue");
-            post(&server, &route, &plain, 409);
-        }
+            attempt_response(&plain)
+        });
         let mut discard = body.clone();
         discard["discardLaterTurnIds"] = json!([format!("note-{conversation}")]);
         post(&server, &route, &discard, 400);
         let accepted = post(&server, &route, &body, 200);
+        assert!(forged.starts_with("HTTP/1.1 409 "), "{forged}");
+        if let Some(response) = wrong_operation {
+            assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        }
         assert_eq!(accepted["data"]["deletedTurnIds"], json!([]));
         let attempt = &accepted["data"]["attempt"];
         assert_eq!(attempt["operation"], operation);
@@ -442,14 +465,6 @@ fn verify_attended_resume(operation: &str) {
         let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
         write!(wire.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}", stream.len()).unwrap();
     });
-    std::fs::write(
-        root.join("resident-storage.json"),
-        json!({
-            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1,"ownerId":1,
-        })
-        .to_string(),
-    )
-    .unwrap();
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident.stderr");
     let log = std::fs::File::create(&log_path).unwrap();

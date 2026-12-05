@@ -108,6 +108,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -4181,6 +4182,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     } else {
         None
     };
+
+    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1 {
+        coordinator_deadline_recovery::recover(&authority.client, authority.owner_user_id, &config.data_root);
+    }
 
     let mut state_record: Option<Map<String, Value>> = if let Some(ref state_path) =
         config.state_file

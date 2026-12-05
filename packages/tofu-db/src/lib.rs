@@ -66,6 +66,7 @@ pub use tofu_contracts::{acceptance_records, account_patch, account_read};
 pub use tofu_contracts::conversation_task_read;
 pub use tofu_contracts::coordinator_report;
 pub use tofu_contracts::live_guidance;
+pub use tofu_contracts::pending_guidance;
 pub use tofu_contracts::router_report_notice;
 pub use tofu_contracts::automation_flow;
 pub use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;

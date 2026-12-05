@@ -573,7 +573,7 @@ export interface NamedServiceOfferSelector {
 
 export type DiscoveredResourceReview =
   | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
-  | { operation: 'share_named_service'; service_id: string; offer?: NamedServiceOfferSelector };
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector };
 
 export type ResourceChangeRequest = ResourceChangeIntent | DiscoveredResourceReview;
 

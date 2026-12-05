@@ -139,6 +139,21 @@ impl CommandServices {
         consumer: &NodeId,
         now: f64,
     ) -> io::Result<BTreeSet<ServiceId>> {
+        let (http, tcp) = Self::approved_named_protocols(ids, exports, home, consumer, now)?;
+        if let Some(id) = ids.iter().find(|id| !tcp.contains(*id) && !http.contains(*id)) {
+            return Err(Self::missing_approval(id, home, consumer));
+        }
+        Ok(http)
+    }
+
+    /// Classify existing approvals without interpreting a missing grant as TCP.
+    pub fn approved_named_protocols(
+        ids: &BTreeSet<ServiceId>,
+        exports: &[NetworkServiceExport],
+        home: &NodeId,
+        consumer: &NodeId,
+        now: f64,
+    ) -> io::Result<(BTreeSet<ServiceId>, BTreeSet<ServiceId>)> {
         let mut http = BTreeSet::new();
         let mut tcp = BTreeSet::new();
         for export in exports {
@@ -173,24 +188,18 @@ impl CommandServices {
                 http_service::address(id),
             )));
         }
-        if let Some(id) = ids
-            .iter()
-            .find(|id| !tcp.contains(*id) && !http.contains(*id))
-        {
-            let audience = if consumer == home {
-                "Home commands".into()
-            } else {
-                format!("commands on node {consumer}")
-            };
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Service {} is not approved for {audience}.",
-                    http_service::address(id)
-                ),
-            ));
-        }
-        Ok(http)
+        Ok((http, tcp))
+    }
+
+    pub fn missing_approval(id: &ServiceId, home: &NodeId, consumer: &NodeId) -> io::Error {
+        let audience = if consumer == home {
+            "Home commands".into()
+        } else {
+            format!("commands on node {consumer}")
+        };
+        io::Error::new(io::ErrorKind::PermissionDenied, format!(
+            "Service {} is not approved for {audience}.", http_service::address(id),
+        ))
     }
 
     pub fn addresses(&self) -> BTreeMap<&str, String> {

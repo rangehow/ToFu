@@ -7,6 +7,7 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
+const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 16_000;
 
 enum ModelQuote {
     TrustedAutomatic,
@@ -203,7 +204,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let registered_capacity = if tool_schema_floor {
         8000
     } else if ordinary_automatic {
-        16000
+        AUTOMATIC_FIXTURE_CONTEXT_WINDOW
     } else {
         24000
     };
@@ -318,7 +319,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             "Prior settled history"
         };
         let content = if index == 0 && scheduled_price.is_none() {
-            format!("{source} {index}: {}", "settled evidence ".repeat(2500))
+            format!("{source} {index}: {}", "settled evidence ".repeat(4000))
         } else if index == 1 && scheduled_price.is_some() {
             format!("Old assistant detail: {}", "settled evidence ".repeat(1800))
         } else {
@@ -366,7 +367,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             json!({
                 "conversation_id":CONVERSATION,"user_id":owner,"command_id":"trusted-working-view-turn",
                 "parent_turn_id":"prior-3","input_projection":{"content":"Please write the next reply."},
-                "config":{"model":model,"contextWindow":8000,"maxTokens":200},
+                "config":{"model":model,"contextWindow":AUTOMATIC_FIXTURE_CONTEXT_WINDOW,"maxTokens":200},
             }),
             "trusted-working-view-turn",
         );

@@ -1185,6 +1185,8 @@ free-text question by omitting `guidanceId` and supplying `humanResponse`.
 The retired Attempt must have a scoped checkpoint, exact pending question
 and confirmed usage for its only model round. The answer updates that
 original tool call and queues the successor in one storage transaction.
+For an ordinary owner-only SQLite conversation, that transaction verifies
+that the successor retains the source Attempt's managed workspace.
 The resident rechecks the evidence before replaying the original call and
 owner answer into the model context. It carries the source usage forward
 and preserves later Turns. Requests without that recovery evidence conflict.

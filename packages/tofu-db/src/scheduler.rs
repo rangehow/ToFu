@@ -6,6 +6,7 @@
 //! the same OCC transaction.
 
 mod manual_delivery;
+mod run_history;
 pub(crate) use manual_delivery::Delivery;
 
 use std::collections::BTreeMap;
@@ -155,13 +156,7 @@ fn task_history_range(
     namespace: &str,
     task_id: &str,
 ) -> io::Result<(EntityKey, EntityKey)> {
-    let mut prefix = Vec::with_capacity(task_id.len() + 2);
-    prefix.extend_from_slice(
-        &u16::try_from(task_id.len())
-            .map_err(|_| invalid_input("scheduler task ID is too long"))?
-            .to_be_bytes(),
-    );
-    prefix.extend_from_slice(task_id.as_bytes());
+    let prefix = task_history_prefix(task_id)?;
     EntityKey::prefix_range(
         transaction.tenant_id(),
         transaction.owner_user_id(),
@@ -170,7 +165,7 @@ fn task_history_range(
     )
 }
 
-fn poll_task_prefix(task_id: &str) -> io::Result<Vec<u8>> {
+fn task_history_prefix(task_id: &str) -> io::Result<Vec<u8>> {
     let mut prefix = Vec::with_capacity(task_id.len() + 2);
     prefix.extend_from_slice(
         &u16::try_from(task_id.len())
@@ -186,7 +181,7 @@ fn poll_document_key(
     task_id: &str,
     poll_id: u64,
 ) -> io::Result<EntityKey> {
-    let mut raw = poll_task_prefix(task_id)?;
+    let mut raw = task_history_prefix(task_id)?;
     raw.extend_from_slice(&poll_id.to_be_bytes());
     owner_key(transaction, SCHEDULER_POLL_DOCUMENT_NAMESPACE, &raw)
 }
@@ -197,7 +192,7 @@ fn poll_index_key(
     poll_time: &str,
     poll_id: u64,
 ) -> io::Result<EntityKey> {
-    let mut raw = poll_task_prefix(task_id)?;
+    let mut raw = task_history_prefix(task_id)?;
     descending_text(&mut raw, poll_time);
     raw.extend_from_slice(&(!poll_id).to_be_bytes());
     owner_key(transaction, SCHEDULER_POLL_TIME_INDEX_NAMESPACE, &raw)
@@ -1058,6 +1053,7 @@ fn delete_task_state(
     for namespace in [
         SCHEDULER_POLL_DOCUMENT_NAMESPACE,
         SCHEDULER_POLL_TIME_INDEX_NAMESPACE,
+        run_history::NAMESPACE,
     ] {
         let (start, end) = task_history_range(transaction, namespace, task_id)?;
         if !database
@@ -1087,6 +1083,10 @@ pub enum Request {
     },
     Get {
         task_id: String,
+    },
+    RunHistory {
+        task_id: String,
+        limit: usize,
     },
     List {
         limit: usize,
@@ -1208,6 +1208,14 @@ impl Request {
             Self::Get { task_id } | Self::Delete { task_id } => {
                 if !valid_task_id(task_id) {
                     return Err(invalid_input("invalid scheduler task ID"));
+                }
+                Ok(task_id.len())
+            }
+            Self::RunHistory { task_id, limit } => {
+                if !valid_task_id(task_id)
+                    || !(1..=tofu_contracts::scheduler_run_history::MAX_HISTORY_LIMIT as usize).contains(limit)
+                {
+                    return Err(invalid_input("invalid scheduler run history query"));
                 }
                 Ok(task_id.len())
             }
@@ -1543,6 +1551,15 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("scheduler get response cannot be encoded"))
             })
             .transpose(),
+        Request::RunHistory { task_id, limit } => {
+            let Some(document) = read_document(database, transaction, task_id)? else {
+                return Ok(None);
+            };
+            let history = run_history::list(database, transaction, task_id, *limit)?;
+            serde_json::to_vec(&json!({"task": document, "history": history}))
+                .map(Some)
+                .map_err(|_| invalid_data("scheduler run history cannot be encoded"))
+        }
         Request::List {
             limit,
             enabled_only,
@@ -1735,6 +1752,7 @@ pub(crate) fn execute(
                 .ok_or_else(|| invalid_data("scheduler fail count is malformed"))?
                 .checked_add(i64::from(!success))
                 .ok_or_else(|| invalid_data("scheduler fail count overflows"))?;
+            run_history::record_result(database, transaction, &document, run_count, now, *success, result)?;
             document.insert("last_run".to_owned(), json!(now));
             document.insert("last_result".to_owned(), json!(result));
             document.insert(

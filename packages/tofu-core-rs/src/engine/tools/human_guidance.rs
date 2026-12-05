@@ -94,6 +94,11 @@ impl ProductionToolPort {
         self
     }
 
+    pub(in crate::engine) fn with_managed_owner_guidance(mut self, admitted: bool) -> Self {
+        self.managed_owner_guidance = admitted;
+        self
+    }
+
     pub(super) fn prepare_conversation_question<'a>(
         &'a self,
         call: &ToolCall,
@@ -161,7 +166,7 @@ impl ProductionToolPort {
         let tenant_id = client.tenant_id();
         let target = self.task_id.strip_prefix("conversation-attempt:")
             .filter(|_| tenant_id.is_some() || (client.backend() == StorageBackend::Sqlite
-                && self.coordinator_report.is_some()))
+                && (self.coordinator_report.is_some() || self.managed_owner_guidance)))
             .map(|attempt| LiveGuidanceTarget {
                 tenant_id, conversation_id: conversation.clone(), turn_id: turn.clone(),
                 attempt_id: attempt.to_owned(),

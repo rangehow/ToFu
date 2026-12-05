@@ -473,6 +473,7 @@ impl Server {
                     if !self.read_only_preview {
                         health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
                         health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
+                        health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
                         health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
                     }

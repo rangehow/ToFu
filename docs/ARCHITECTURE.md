@@ -140,7 +140,8 @@ database_unavailable`. No fallback store, proxy or child process is opened.
 **Production entrypoint cutover.** The serving process launched by
 `tofu-manager`, `tofu ctl start`, `tofu bootstrap`, `supervisor.sh` and the
 system-supervisord template is `tofu-server serve`; the manager resolves it via
-`TOFU_SERVER_BINARY`, checkout release/debug outputs, or `PATH` and fails
+`TOFU_SERVER_BINARY`, the published `data/releases/current/tofu-server`, the
+retained ready build, checkout release/debug outputs, or `PATH` and fails
 closed with the build hint when absent. `tofu serve` dispatches to the same
 binary; `tofu-front-host` moved to `tofu front-host` for the optional
 front-door-only topology. The Python entrypoints, backend source and test

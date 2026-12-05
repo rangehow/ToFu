@@ -829,6 +829,37 @@ async fn handle_response_artifact(
     response
 }
 
+/// Application-level readiness: a live process is not enough. The SPA shell,
+/// the Settings server-config route, and model-routing must all be owned by
+/// this binary before the manager may mark the worker ready.
+fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
+    let root = crate::routes::pages::resolve_checkout_root(routes);
+    let shell = crate::routes::pages::application_shell_health(&root);
+    let server_config =
+        crate::routes::server_config::claims_read(&Method::GET, "/api/v4/server-config");
+    let server_config_write =
+        crate::routes::server_config::claims_mutation(&Method::POST, "/api/v4/server-config");
+    let model_routing =
+        crate::routes::model_routing::claims_read(&Method::GET, "/api/v4/model-routing");
+    let auth_mode = crate::authz::operation_for("GET", "/api/v4/auth/mode").is_some();
+    let shell_error = shell.err().unwrap_or_default();
+    let ready = shell_error.is_empty()
+        && server_config
+        && server_config_write
+        && model_routing
+        && auth_mode;
+    (
+        ready,
+        json!({
+            "shell": { "ok": shell_error.is_empty(), "detail": shell_error },
+            "serverConfig": server_config,
+            "serverConfigWrite": server_config_write,
+            "modelRouting": model_routing,
+            "authMode": auth_mode,
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -861,14 +892,21 @@ pub(crate) async fn handle(
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/ready" | "/health/ready" | "/health/startup") => {
+            let (ready, checks) = application_readiness(routes);
+            let status = if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             return Some(raw_json_response(
                 method,
-                StatusCode::OK,
+                status,
                 &json!({
-                    "ok": true,
-                    "ready": true,
-                    "status": "ready",
+                    "ok": ready,
+                    "ready": ready,
+                    "status": if ready { "ready" } else { "degraded" },
                     "ts": now_millis(),
+                    "checks": checks,
                 }),
             ));
         }

@@ -260,6 +260,8 @@ __pycache__/
 # belong beside their owning docs or in the canonical static asset tree.
 /propaganda/
 /scripts/*
+!/scripts/release_server.sh
+!/scripts/smoke_server.sh
 !/scripts/measure_board_wiring.py
 !/scripts/check_agent_wheel_run.py
 !/scripts/document_pipeline.py

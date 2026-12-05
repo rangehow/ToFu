@@ -31,6 +31,10 @@ const MIN_QUOTE_CHARS: usize = 4;
 pub enum FacetKind {
     Quoted,
     Identifier,
+    /// A named document section such as `Article 50` or `Artículo 14`.
+    Article,
+    /// An explicit calendar date such as `12 September 2025`.
+    Date,
     Term,
 }
 
@@ -76,6 +80,8 @@ pub struct EvidenceUnit {
     pub via: Option<String>,
     pub source: String,
     pub archived: String,
+    /// Nearest preceding Markdown heading, when the extractor preserved one.
+    pub heading: String,
 }
 
 /// Different values observed for one facet. This is a warning to verify, not a
@@ -153,6 +159,44 @@ pub fn build_facets(query: &str) -> Vec<Facet> {
         facets.push(Facet {
             label,
             kind: FacetKind::Identifier,
+            terms,
+        });
+    }
+
+    for label in article_labels(query) {
+        let key = chars::lower(&label);
+        if !used_labels.insert(key) {
+            continue;
+        }
+        let terms = ordered_terms(&label);
+        if terms.is_empty() {
+            continue;
+        }
+        for term in &terms {
+            used_terms.insert(term.clone());
+        }
+        facets.push(Facet {
+            label,
+            kind: FacetKind::Article,
+            terms,
+        });
+    }
+
+    for label in date_labels(query) {
+        let key = chars::lower(&label);
+        if !used_labels.insert(key) {
+            continue;
+        }
+        let terms = ordered_terms(&label);
+        if terms.is_empty() {
+            continue;
+        }
+        for term in &terms {
+            used_terms.insert(term.clone());
+        }
+        facets.push(Facet {
+            label,
+            kind: FacetKind::Date,
             terms,
         });
     }
@@ -235,6 +279,107 @@ fn numeric_identifiers(query: &str) -> Vec<String> {
     out
 }
 
+fn article_labels(query: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    for (index, word) in words.iter().enumerate() {
+        let cleaned = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+        let lower = chars::lower(cleaned);
+        if !matches!(lower.as_str(), "article" | "artículo" | "articulo" | "art.") {
+            continue;
+        }
+        let Some(next) = words.get(index + 1) else {
+            continue;
+        };
+        let number: String = next
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if number.is_empty() {
+            continue;
+        }
+        let label = format!("{cleaned} {number}");
+        if !labels.iter().any(|seen| seen.eq_ignore_ascii_case(&label)) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+fn date_labels(query: &str) -> Vec<String> {
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ];
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut labels: Vec<String> = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let month = word.trim_matches(|c: char| !c.is_alphabetic());
+        if !MONTHS.iter().any(|known| month.eq_ignore_ascii_case(known)) {
+            continue;
+        }
+        let Some(day) = words.get(index.wrapping_sub(1)) else {
+            continue;
+        };
+        let day = day.trim_matches(|c: char| !c.is_ascii_digit());
+        if day.is_empty() || day.len() > 2 {
+            continue;
+        }
+        let mut year_index = index + 1;
+        if let Some(de) = words.get(year_index) {
+            if de.eq_ignore_ascii_case("de") {
+                year_index += 1;
+            }
+        }
+        let Some(year) = words.get(year_index) else {
+            continue;
+        };
+        let year = year.trim_matches(|c: char| !c.is_ascii_digit());
+        if year.len() != 4 {
+            continue;
+        }
+        let mut years = vec![year.to_string()];
+        for following in words.iter().skip(year_index + 1) {
+            let value = following.trim_matches(|c: char| !c.is_ascii_digit());
+            if value.len() == 4 && value.chars().all(|c| c.is_ascii_digit()) {
+                years.push(value.to_string());
+            } else {
+                break;
+            }
+        }
+        for year in years {
+            let label = format!("{day} {month} {year}");
+            if !labels.iter().any(|seen| seen.eq_ignore_ascii_case(&label)) {
+                labels.push(label);
+            }
+        }
+    }
+    labels
+}
+
 fn ordered_terms(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     lexical::tokenize(text)
@@ -264,7 +409,13 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
         match page.text.as_deref() {
             Some(text) if !text.trim().is_empty() => {
                 dossier.pages_read += 1;
-                collect_candidates(page, text, &dossier.facets, &mut candidates);
+                collect_candidates(
+                    page,
+                    text,
+                    &dossier.facets,
+                    &lexical::matching_text(query),
+                    &mut candidates,
+                );
             }
             _ => {}
         }
@@ -334,16 +485,31 @@ struct Candidate {
     /// Number of facet-term occurrences in the passage; a tie-breaker only.
     density: usize,
     position: usize,
+    heading_hits: usize,
+    heading_is_locator: bool,
+    /// A followed source link is more specific than its parent's link text.
+    deeper: bool,
 }
 
-fn collect_candidates(page: &EvidencePage, text: &str, facets: &[Facet], out: &mut Vec<Candidate>) {
+fn collect_candidates(
+    page: &EvidencePage,
+    text: &str,
+    facets: &[Facet],
+    query_match: &str,
+    out: &mut Vec<Candidate>,
+) {
     let host = host_of(&page.url);
     let mut seen_blocks: HashSet<String> = HashSet::new();
     let mut position = 0;
+    let mut current_heading = String::new();
+    let page_context = format!("{} {}", page.title, page.url);
+    let page_terms: HashSet<String> = lexical::tokenize(&page_context).into_iter().collect();
+    let page_match = lexical::matching_text(&page_context);
+    let page_has_locator = facets.iter().any(|facet| {
+        matches!(facet.kind, FacetKind::Quoted | FacetKind::Identifier)
+            && facet_supports(facet, &page_match, &page_terms)
+    });
     for block in text_blocks(text) {
-        if block.text.trim_start().starts_with('#') {
-            continue;
-        }
         let key = chars::lower(&chars::collapse_whitespace(
             &block.text.chars().collect::<Vec<_>>(),
         ));
@@ -352,8 +518,36 @@ fn collect_candidates(page: &EvidencePage, text: &str, facets: &[Facet], out: &m
         }
         let block_terms: HashSet<String> = lexical::tokenize(&block.text).into_iter().collect();
         let block_match = lexical::matching_text(&block.text);
+        if !block.heading.is_empty() {
+            current_heading = block.heading.clone();
+        }
+        // The HTML-to-Markdown extractor does not always preserve an
+        // `Article 50` heading. A block that is exactly an article label is a
+        // section locator for the plain paragraphs that follow it.
+        if page_has_locator {
+            if let Some(label) = facets.iter().find_map(|facet| {
+                (facet.kind == FacetKind::Article
+                    && !block_match.is_empty()
+                    && lexical::matching_text(&facet.label) == block_match)
+                    .then(|| facet.label.clone())
+            }) {
+                current_heading = label.clone();
+            }
+        }
+        let effective_heading = if current_heading.is_empty() {
+            block.heading.clone()
+        } else {
+            current_heading.clone()
+        };
+        let heading_terms: HashSet<String> =
+            lexical::tokenize(&effective_heading).into_iter().collect();
+        let heading_match = lexical::matching_text(&effective_heading);
         let mut matches: Vec<usize> = Vec::new();
         let mut density = 0;
+        let mut heading_hits = 0;
+        let mut heading_is_locator = false;
+        let heading_in_query =
+            heading_match.split_whitespace().count() >= 2 && query_match.contains(&heading_match);
         for (index, facet) in facets.iter().enumerate() {
             if facet_supports(facet, &block_match, &block_terms) {
                 matches.push(index);
@@ -363,8 +557,25 @@ fn collect_candidates(page: &EvidencePage, text: &str, facets: &[Facet], out: &m
                     .filter(|term| block_terms.contains(*term))
                     .count();
             }
+            if !effective_heading.is_empty()
+                && facet_supports(facet, &heading_match, &heading_terms)
+            {
+                heading_hits += 1;
+                if (facet.kind == FacetKind::Article && page_has_locator)
+                    || (facet.kind == FacetKind::Identifier && is_section_identifier(&facet.label))
+                {
+                    heading_is_locator = true;
+                }
+            }
         }
-        if matches.is_empty() {
+        let heading_is_article = facets.iter().any(|facet| {
+            facet.kind == FacetKind::Article
+                && facet_supports(facet, &heading_match, &heading_terms)
+        });
+        if heading_in_query && !heading_is_article {
+            heading_is_locator = true;
+        }
+        if matches.is_empty() && !heading_is_locator {
             position += 1;
             continue;
         }
@@ -388,14 +599,25 @@ fn collect_candidates(page: &EvidencePage, text: &str, facets: &[Facet], out: &m
                 via: page.via.clone(),
                 source: page.source.clone(),
                 archived: page.archived.clone(),
+                heading: effective_heading.clone(),
             },
             facets: matches,
             host: host.clone(),
             density,
             position,
+            heading_hits,
+            heading_is_locator,
+            deeper: page.via.is_some(),
         });
         position += 1;
     }
+}
+
+/// Section identifiers such as `2.5.8`, `39/2015` or `2023-2854` identify a
+/// document section. A version such as `2.2` is too broad: its heading can
+/// cover an entire overview page, so it is not used to pull a whole section.
+fn is_section_identifier(label: &str) -> bool {
+    label.matches('.').count() >= 2
 }
 
 fn facet_supports(facet: &Facet, block_match: &str, block_terms: &HashSet<String>) -> bool {
@@ -405,10 +627,12 @@ fn facet_supports(facet: &Facet, block_match: &str, block_terms: &HashSet<String
             let label = lexical::matching_text(&facet.label);
             !label.is_empty() && block_match.contains(&label)
         }
-        FacetKind::Identifier => {
+        FacetKind::Identifier | FacetKind::Article | FacetKind::Date => {
+            // Version/act/article identifiers must appear as the identifier
+            // itself. Falling back to individual digits would let `2.2` match
+            // every section number that happens to contain a `2`.
             let label = lexical::matching_text(&facet.label);
-            (!label.is_empty() && block_match.contains(&label))
-                || facet.terms.iter().all(|term| block_terms.contains(term))
+            !label.is_empty() && block_match.contains(&label)
         }
     }
 }
@@ -439,12 +663,25 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
                 if spent + cost > budget {
                     return None;
                 }
-                Some((index, new_coverage, candidate.density, candidate.position))
+                Some((
+                    index,
+                    new_coverage,
+                    candidate.deeper,
+                    candidate.heading_hits,
+                    candidate.density,
+                    candidate.position,
+                ))
             })
-            .max_by_key(|&(_, coverage, density, position)| {
-                (coverage, density, usize::MAX - position)
+            .max_by_key(|&(_, coverage, deeper, heading_hits, density, position)| {
+                (
+                    coverage,
+                    deeper,
+                    heading_hits,
+                    density,
+                    usize::MAX - position,
+                )
             });
-        let Some((index, _, _, _)) = best else {
+        let Some((index, _, _, _, _, _)) = best else {
             break;
         };
         let candidate = &candidates[index];
@@ -453,6 +690,21 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
         for facet in &candidate.facets {
             uncovered.remove(facet);
         }
+    }
+
+    // When the query names a section identifier, read the passages under that
+    // heading even if their terms were already covered by another block. This
+    // is what keeps a definition and its exception together.
+    for (index, candidate) in candidates.iter().enumerate() {
+        if selected.contains(&index) || !candidate.heading_is_locator {
+            continue;
+        }
+        let cost = passage_cost(candidate);
+        if spent + cost > budget {
+            continue;
+        }
+        selected.push(index);
+        spent += cost;
     }
 
     let mut used_hosts: BTreeSet<String> = selected
@@ -476,12 +728,16 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
                 Some((
                     index,
                     candidate.facets.len(),
+                    candidate.deeper,
+                    candidate.heading_hits,
                     candidate.density,
                     candidate.position,
                 ))
             })
-            .max_by_key(|&(_, facets, density, position)| (facets, density, usize::MAX - position));
-        let Some((index, _, _, _)) = best else {
+            .max_by_key(|&(_, facets, deeper, heading_hits, density, position)| {
+                (facets, deeper, heading_hits, density, usize::MAX - position)
+            });
+        let Some((index, _, _, _, _, _)) = best else {
             break;
         };
         let candidate = &candidates[index];
@@ -593,6 +849,7 @@ struct TextBlock {
     text: String,
     start: usize,
     end: usize,
+    heading: String,
 }
 
 /// Split extracted text into paragraph/sentence blocks while retaining exact
@@ -603,6 +860,7 @@ fn text_blocks(text: &str) -> Vec<TextBlock> {
     let mut out = Vec::new();
     let mut paragraph_start: Option<usize> = None;
     let mut paragraph_end = 0usize;
+    let mut heading = String::new();
     let mut index = 0;
     while index <= chars.len() {
         let line_end = chars[index..]
@@ -610,9 +868,20 @@ fn text_blocks(text: &str) -> Vec<TextBlock> {
             .position(|&c| c == '\n')
             .map_or(chars.len(), |offset| index + offset);
         let line = &chars[index..line_end];
-        if line.iter().all(|&c| chars::is_space(c)) {
+        let trimmed = chars::strip(line);
+        if trimmed.first() == Some(&'#') {
             if let Some(start) = paragraph_start.take() {
-                push_blocks(&chars, start, paragraph_end, &mut out);
+                push_blocks(&chars, start, paragraph_end, &heading, &mut out);
+            }
+            let content = trimmed
+                .iter()
+                .skip_while(|&&c| c == '#')
+                .copied()
+                .collect::<Vec<char>>();
+            heading = chars::strip(&content).iter().collect();
+        } else if line.iter().all(|&c| chars::is_space(c)) {
+            if let Some(start) = paragraph_start.take() {
+                push_blocks(&chars, start, paragraph_end, &heading, &mut out);
             }
         } else {
             if paragraph_start.is_none() {
@@ -626,12 +895,12 @@ fn text_blocks(text: &str) -> Vec<TextBlock> {
         index = line_end + 1;
     }
     if let Some(start) = paragraph_start {
-        push_blocks(&chars, start, paragraph_end, &mut out);
+        push_blocks(&chars, start, paragraph_end, &heading, &mut out);
     }
     out
 }
 
-fn push_blocks(chars: &[char], start: usize, end: usize, out: &mut Vec<TextBlock>) {
+fn push_blocks(chars: &[char], start: usize, end: usize, heading: &str, out: &mut Vec<TextBlock>) {
     let mut start = start;
     let mut end = end;
     while start < end && chars::is_space(chars[start]) {
@@ -648,6 +917,7 @@ fn push_blocks(chars: &[char], start: usize, end: usize, out: &mut Vec<TextBlock
             text: chars[start..end].iter().collect(),
             start,
             end,
+            heading: heading.to_string(),
         });
         return;
     }
@@ -656,6 +926,7 @@ fn push_blocks(chars: &[char], start: usize, end: usize, out: &mut Vec<TextBlock
             text: chars[chunk_start..chunk_end].iter().collect(),
             start: chunk_start,
             end: chunk_end,
+            heading: heading.to_string(),
         });
     }
 }
@@ -705,6 +976,12 @@ fn sentence_chunks(chars: &[char], start: usize, end: usize) -> Vec<(usize, usiz
 /// Format the dossier as a compact model-facing block. It deliberately never
 /// uses the word "verified" for a lexical match.
 pub fn format_dossier(dossier: &Dossier) -> String {
+    format_dossier_bounded(dossier, usize::MAX)
+}
+
+/// Bounded form used by the tool path. Whole evidence units are added while
+/// they fit; a partial quote is never emitted just to fill the budget.
+pub fn format_dossier_bounded(dossier: &Dossier, max_chars: usize) -> String {
     let mut out = String::new();
     out.push_str("## Evidence dossier\n");
     out.push_str(&format!("Query: {}\n", dossier.query));
@@ -770,38 +1047,66 @@ pub fn format_dossier(dossier: &Dossier) -> String {
         return out;
     }
 
+    let footer = "\nExcerpts are exact extracted text. Extraction and the output budget can omit \
+                  surrounding context; a missing facet is unknown coverage, not a denial.\n";
+    let mut used = out.chars().count();
+    let mut included = 0;
     for (index, unit) in dossier.units.iter().enumerate() {
-        out.push_str(&format!("\n### Evidence [{}]", index + 1));
-        if !unit.title.is_empty() {
-            out.push_str(&format!(" {}", unit.title));
+        let block = format_unit(index, unit);
+        let needed = used
+            .saturating_add(block.chars().count())
+            .saturating_add(footer.chars().count());
+        if needed > max_chars {
+            break;
         }
-        out.push('\n');
-        out.push_str(&format!("URL: {}\n", unit.url));
-        if !unit.published.is_empty() {
-            out.push_str(&format!("Published: {}\n", unit.published));
-        }
-        if let Some(via) = &unit.via {
-            out.push_str(&format!("Via: {via}\n"));
-        }
-        if !unit.source.is_empty() {
-            out.push_str(&format!("Source: {}\n", unit.source));
-        }
-        if !unit.archived.is_empty() {
-            out.push_str(&format!("Archived: {}\n", unit.archived));
-        }
-        out.push_str(&format!("Matches: {}\n", unit.facets.join(", ")));
-        out.push_str(&format!(
-            "Excerpt: source chars {}..{}\n",
-            unit.start, unit.end
-        ));
-        for line in unit.quote.lines() {
-            out.push_str(&format!("> {line}\n"));
-        }
+        used += block.chars().count();
+        out.push_str(&block);
+        included += 1;
     }
-    out.push_str(
-        "\nExcerpts are exact extracted text. Extraction and the output budget can omit \
-         surrounding context; a missing facet is unknown coverage, not a denial.\n",
-    );
+    if included < dossier.units.len() {
+        out.push_str(&format!(
+            "\n[{} additional evidence passage(s) omitted by the output budget]\n",
+            dossier.units.len() - included
+        ));
+    }
+    out.push_str(footer);
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
+    }
+    out
+}
+
+fn format_unit(index: usize, unit: &EvidenceUnit) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("\n### Evidence [{}]", index + 1));
+    if !unit.title.is_empty() {
+        out.push_str(&format!(" {}", unit.title));
+    }
+    out.push('\n');
+    out.push_str(&format!("URL: {}\n", unit.url));
+    if !unit.published.is_empty() {
+        out.push_str(&format!("Published: {}\n", unit.published));
+    }
+    if !unit.heading.is_empty() {
+        out.push_str(&format!("Section: {}\n", unit.heading));
+    }
+    if let Some(via) = &unit.via {
+        out.push_str(&format!("Via: {via}\n"));
+    }
+    if !unit.source.is_empty() {
+        out.push_str(&format!("Source: {}\n", unit.source));
+    }
+    if !unit.archived.is_empty() {
+        out.push_str(&format!("Archived: {}\n", unit.archived));
+    }
+    out.push_str(&format!("Matches: {}\n", unit.facets.join(", ")));
+    out.push_str(&format!(
+        "Excerpt: source chars {}..{}\n",
+        unit.start, unit.end
+    ));
+    for line in unit.quote.lines() {
+        out.push_str(&format!("> {line}\n"));
+    }
     out
 }
 
@@ -896,6 +1201,96 @@ mod tests {
         assert_eq!(dossier.conflicts.len(), 1, "{dossier:?}");
         assert!(dossier.conflicts[0].values.contains(&"2025".to_string()));
         assert!(dossier.conflicts[0].values.contains(&"2026".to_string()));
+    }
+
+    #[test]
+    fn identifier_heading_keeps_its_section_together() {
+        let text = "# Change log\n\n- 2020-03-30: Added Target Size (Minimum) and Pointer Target Spacing.\n\n# 2.5.8 Target Size (Minimum)\n\nFor each target, the target size is at least 24 by 24 CSS pixels.\n\nThe spacing exception applies when undersized targets are far enough apart.";
+        let dossier = build_dossier(
+            "WCAG 2.2 2.5.8 target size minimum spacing exception",
+            &[page("https://www.w3.org/TR/WCAG22/", text)],
+            8_000,
+        );
+        let section_units: Vec<_> = dossier
+            .units
+            .iter()
+            .filter(|unit| unit.heading.starts_with("2.5.8"))
+            .collect();
+        assert!(!section_units.is_empty(), "{dossier:?}");
+        assert!(
+            section_units
+                .iter()
+                .any(|unit| unit.quote.contains("24 by 24 CSS pixels")),
+            "{dossier:?}"
+        );
+        assert!(
+            section_units
+                .iter()
+                .any(|unit| unit.quote.contains("spacing exception")),
+            "{dossier:?}"
+        );
+    }
+
+    #[test]
+    fn article_heading_keeps_the_requested_article_section() {
+        let text = "# Article 49\n\nEarlier provision applies from 12 September 2025.\n\n# Article 50\n\nIt applies from 12 September 2025. Article 3(1) applies from 12 September 2026.";
+        let dossier = build_dossier(
+            "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
+            &[page("https://eur-lex.europa.eu/eli/reg/2023/2854/oj", text)],
+            8_000,
+        );
+        assert!(
+            dossier.units.iter().any(|unit| {
+                unit.heading.starts_with("Article 50")
+                    && unit.quote.contains("12 September 2025")
+                    && unit.quote.contains("12 September 2026")
+            }),
+            "{dossier:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_dates_become_their_own_facets() {
+        let facets = build_facets(
+            "Regulation (EU) 2023/2854 applies 12 September 2025 and 12 September 2026",
+        );
+        assert!(facets
+            .iter()
+            .any(|f| f.label == "12 September 2025" && f.kind == FacetKind::Date));
+        assert!(facets
+            .iter()
+            .any(|f| f.label == "12 September 2026" && f.kind == FacetKind::Date));
+        let text =
+            "It applies from 12 September 2025. Article 3(1) applies after 12 September 2026.";
+        let dossier = build_dossier(
+            "Regulation (EU) 2023/2854 applies 12 September 2025 and 12 September 2026",
+            &[page("https://eur-lex.europa.eu/eli/reg/2023/2854/oj", text)],
+            8_000,
+        );
+        assert!(
+            dossier.units.iter().any(|unit| {
+                unit.quote.contains("12 September 2025") && unit.quote.contains("12 September 2026")
+            }),
+            "{dossier:?}"
+        );
+    }
+
+    #[test]
+    fn plain_article_label_opens_its_section() {
+        let text = "Article 49\n\nEarlier provision applies from 12 September 2025.\n\nArticle 50\n\nIt applies from 12 September 2025. Article 3(1) applies from 12 September 2026.\n\nArticle 51\n\nLater provision.";
+        let dossier = build_dossier(
+            "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
+            &[page("https://eur-lex.europa.eu/eli/reg/2023/2854/oj", text)],
+            8_000,
+        );
+        assert!(
+            dossier.units.iter().any(|unit| {
+                unit.heading == "Article 50"
+                    && unit.quote.contains("12 September 2025")
+                    && unit.quote.contains("12 September 2026")
+            }),
+            "{dossier:?}"
+        );
     }
 
     #[test]

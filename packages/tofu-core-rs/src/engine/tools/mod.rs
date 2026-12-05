@@ -799,7 +799,7 @@ impl ProductionToolPort {
                     None => ToolRun::RefusedBeforeEntry { reason: "Colab execution is unavailable for this Turn.".into() },
                 },
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
-                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
+                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args, &self.web_config, cancel))
                 }
                 "resource_change" if self.tool_schemas.contains_key("resource_change") => {
                     self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))

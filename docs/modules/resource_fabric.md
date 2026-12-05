@@ -679,12 +679,21 @@ evidence, physical endpoints, credentials, and configuration bodies. It is adver
 with storage when the tool engine supports conversation interaction.
 The optional `placement` request resolves a workspace, execution
 requirements, model service, dependency service, and an observed network
-target using the owner’s inventory and existing placement authorities. The
-response is compact and contains the selected resource and transport IDs.
-Runtime requirements need fresh toolchain evidence before ranking. Network
-placement uses fresh, credential-bound observations from paired nodes and
-starts from the selected execution or storage node, with Home as the default.
-The query never starts probes or launches work.
+target. The private Home resource socket handles the request for the
+authenticated owner. Home uses its live pairing state and current grants.
+The storage decision includes the logical binding address. A caller can
+provide a workspace name, ID, or binding URI. A request without a path uses
+the registered primary binding. If there are several bindings with no
+primary, include the intended binding in the path or URI.
+Runtime requirements need fresh toolchain evidence before ranking.
+For an execution request, Home checks the same workspace and command-service
+permissions as `run_command`. It verifies that each explicitly requested
+named TCP service has an eligible route for the selected command node. The
+response returns the exact `cwd` and optional `services` in `execution.run_command`
+for the caller to use with its own command. The binding address follows a
+migration. Actual execution checks current access and the use of a service
+can still encounter a connection failure. The query uses reported evidence
+and does not start probes, reserve service ports, or launch commands.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.

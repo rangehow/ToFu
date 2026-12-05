@@ -763,14 +763,37 @@ impl PgBackend {
         Ok(result)
     }
 
-    pub fn health(&self) -> Value {
+    pub fn health(&self, deadline: Instant) -> Value {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs_f64(self.config.transaction_timeout_s));
+        let closed = *self.closed.lock().expect("pg closed");
+        let ready = if closed {
+            false
+        } else if let Ok(mut lease) = self.read_pool.acquire(deadline) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let connection = lease.connection_mut();
+            let ready = !remaining.is_zero()
+                && connection.set_io_timeout(Some(remaining)).is_ok()
+                && connection.query_one("SELECT 1 AS ready", &[]).is_ok_and(|row| row.is_some())
+                && Instant::now() < deadline;
+            if !ready {
+                lease.mark_broken();
+            }
+            self.read_pool.release(lease);
+            ready
+        } else {
+            false
+        };
         json!({
-            "ready": !*self.closed.lock().expect("pg closed"),
+            "ready": ready,
             "backend": "postgres",
             "protocol": "storage.v1",
             "preflight": self.preflight,
             "authority_implementation": "rust",
         })
+    }
+
+    pub(crate) fn startup_preflight(&self) -> &Value {
+        &self.preflight
     }
 
     pub fn diagnostic_locator(&self) -> Value {

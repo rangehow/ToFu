@@ -17,7 +17,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -399,9 +399,63 @@ fn paired_resource_nodes(ctx: &StorageToolContext<'_>, tool: &str, until_node: O
     Ok(PairedResourceNodes { nodes: native_nodes, credentials: native_credentials })
 }
 
-pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
+fn live_placement(
+    owner: u64,
+    input: &Value,
+    web: &super::web::WebToolConfig,
+    cancel: &super::super::cancel::CancelToken,
+) -> ToolRun {
+    #[cfg(target_os = "linux")]
+    {
+        use std::net::Shutdown;
+        use tofu_resource_fabric::network::relay_socket;
+        let request = match placement_advice::AdviceRequest::parse(input) {
+            Ok(request) => request,
+            Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
+        };
+        let Some(endpoint) = web.home_resources.as_ref().filter(|endpoint| endpoint.owner == owner) else {
+            return draft_error("Live placement is unavailable for this Home.");
+        };
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: false };
+        }
+        let Ok(stream) = relay_socket::connect(&endpoint.data_dir, web.timeout) else {
+            return draft_error("The Home resource connection is unavailable.");
+        };
+        let Ok(stop) = stream.try_clone() else {
+            return draft_error("The Home resource connection could not be opened.");
+        };
+        let _guard = cancel.on_cancel(move || { let _ = stop.shutdown(Shutdown::Both); });
+        let reply = relay_socket::request_placement(stream, owner, &request);
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: true };
+        }
+        match reply {
+            Ok(Ok(advice)) => ToolRun::Finished { output: advice.to_string(), is_error: false },
+            Ok(Err(error)) => ToolRun::Finished { output: json!(error).to_string(), is_error: true },
+            Err(_) => draft_error("The Home did not return live placement advice."),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (owner, input, web, cancel);
+        draft_error("Live placement is unavailable for this Home.")
+    }
+}
+
+pub(super) fn query(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    web: &super::web::WebToolConfig,
+    cancel: &super::super::cancel::CancelToken,
+) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
+    }
+    if let Some(input) = args.get("placement").filter(|_| {
+        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true
+    }) {
+        return live_placement(ctx.owner_user_id, input, web, cancel);
     }
     let request =
         json!({"namespace": registered::CONFIG_NAMESPACE, "key": ctx.owner_user_id.to_string()});
@@ -468,25 +522,10 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             Err(error) => error,
         };
     }
-    let native_manifests = if args.get("placement").is_some() {
-        match native_manifest_evidence(ctx, &native_credentials, now) {
-            Ok(manifests) => manifests,
-            Err(error) => return error,
-        }
-    } else {
-        Vec::new()
-    };
-    let inventory = match registered::project_with_ssh_observations(config, native_nodes, native_manifests, ssh_observations, now) {
+    let inventory = match registered::project_with_ssh_observations(config, native_nodes, Vec::new(), ssh_observations, now) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
-    if let Some(request) = args.get("placement") {
-        let (output, is_error) = match placement_advice::report(&inventory, request, now) {
-            Ok(decision) => (decision, false),
-            Err(error) => (json!(error), true),
-        };
-        return ToolRun::Finished { output: output.to_string(), is_error };
-    }
     let needle = args
         .get("query")
         .and_then(Value::as_str)

@@ -67,6 +67,11 @@ struct NativeNetworkLaunch {
     storage_config: Option<PathBuf>,
 }
 
+fn saved_server_enabled(row: &Value) -> Option<bool> {
+    let config = row.as_object()?;
+    config.get("enabled").map_or(Some(true), Value::as_bool)
+}
+
 /// Thread-safe, demand-spawned JSON-lines client to `tofu-mcp-host`.
 /// Supports unlimited concurrent in-flight MCP calls and cooperative cancellation.
 pub struct McpHostClient {
@@ -373,7 +378,7 @@ impl McpHostClient {
     pub(crate) fn connect_configured(
         &self,
         owner: u64,
-        name: &str,
+        name: Option<&str>,
         budget: Duration,
     ) -> Result<Value, McpCallError> {
         let deadline = Instant::now() + budget;
@@ -393,30 +398,46 @@ impl McpHostClient {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(json!({"error":"mcp_server_not_found"}));
+        let rows: serde_json::Map<String, Value> = match options.open(path) {
+            Ok(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
+                let Ok(rows) = serde_json::from_reader(file) else {
+                    return Ok(json!({"error":"mcp_config_unavailable"}));
+                };
+                rows
             }
-            Err(_) => return Ok(json!({"error":"mcp_config_unavailable"})),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            _ => return Ok(json!({"error":"mcp_config_unavailable"})),
         };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(json!({"error":"mcp_config_unavailable"}));
-        }
-        let Ok(rows) = serde_json::from_reader::<_, serde_json::Map<String, Value>>(file) else {
-            return Ok(json!({"error":"mcp_config_unavailable"}));
+        let (method, params) = if let Some(name) = name {
+            let Some(row) = rows.get(name) else {
+                return Ok(json!({"error":"mcp_server_not_found"}));
+            };
+            match saved_server_enabled(row) {
+                Some(false) => return Ok(json!({"error":"mcp_server_disabled"})),
+                Some(true) => {}
+                None => return Ok(json!({"error":"mcp_config_unavailable"})),
+            }
+            (
+                "connect_saved_server",
+                json!({"owner_user_id":owner,"name":name,"config":row}),
+            )
+        } else {
+            let enabled: serde_json::Map<_, _> = rows
+                .into_iter()
+                .filter(|(name, row)| {
+                    !name.is_empty()
+                        && name.trim() == name.as_str()
+                        && saved_server_enabled(row) == Some(true)
+                })
+                .collect();
+            if enabled.is_empty() {
+                return Ok(json!({"connections":{}}));
+            }
+            (
+                "connect_saved_servers",
+                json!({"owner_user_id":owner,"configs":enabled}),
+            )
         };
-        let Some(row) = rows.get(name) else {
-            return Ok(json!({"error":"mcp_server_not_found"}));
-        };
-        if !row.is_object() {
-            return Ok(json!({"error":"mcp_config_unavailable"}));
-        }
-        match row.get("enabled") {
-            Some(Value::Bool(false)) => return Ok(json!({"error":"mcp_server_disabled"})),
-            None | Some(Value::Bool(true)) => {}
-            Some(_) => return Ok(json!({"error":"mcp_config_unavailable"})),
-        }
         if Instant::now() >= deadline {
             return Err(McpCallError::new(
                 "unavailable",
@@ -424,13 +445,7 @@ impl McpHostClient {
             ));
         }
         let process = self.ensure_started()?;
-        self.request_on_process(
-            &process,
-            "connect_saved_server",
-            json!({"owner_user_id":owner,"name":name,"config":row}),
-            None,
-            Some(deadline),
-        )
+        self.request_on_process(&process, method, params, None, Some(deadline))
     }
 
     fn request_on_process(

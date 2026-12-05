@@ -84,15 +84,17 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let lifecycle = Arc::clone(&composition.lifecycle);
+    let stop_timer_recovery = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop_timer_recovery);
     tokio::spawn(async move {
         shutdown_signal().await;
+        stopping.store(true, Ordering::Release);
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
 
     let host = Arc::clone(&composition.host);
     let composition = Arc::new(composition);
-    let stop_timer_recovery = Arc::new(AtomicBool::new(false));
     let timer_recovery = {
         let composition = Arc::clone(&composition);
         let logger = Arc::clone(&logger);

@@ -75,7 +75,7 @@ use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, PyHostClient, PyHostClientConfig,
     SearchCliClient, SearchProviderKind, WebToolConfig, ARTIFACT_NAMESPACE,
 };
-use super::types::{Message, MessageImage, Role, ToolCall};
+use super::types::{Message, MessageImage, MessageVideo, Role, ToolCall};
 
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
@@ -100,7 +100,7 @@ mod research_harvest;
 mod research_survey_map;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
-mod image_input;
+mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -1675,6 +1675,7 @@ fn load_initial_messages(
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         let mut formatted = content.to_owned();
         let mut images = Vec::new();
+        let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
             use tofu_tasks_handlers::conv_message_builder::{
                 format_conversation_references, format_reply_quotes,
@@ -1746,11 +1747,20 @@ fn load_initial_messages(
                     images.push(MessageImage::Reference(reference));
                 }
             }
+            if let Some(entries) = projection.get("videos").and_then(Value::as_array) {
+                use tofu_contracts::video_attachments::VideoReference;
+                for entry in entries.iter().filter(|entry| entry.get("videoDigest").is_some()) {
+                    let reference = VideoReference::from_projection(entry)
+                        .ok_or("Invalid retained video attachment")?;
+                    videos.push(MessageVideo::Reference(reference));
+                }
+            }
         }
-        if !formatted.is_empty() || !images.is_empty() {
+        if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
             let role = if actor == "assistant" { Role::Assistant } else { Role::User };
             let mut message = Message::text(role, formatted);
             message.images = images;
+            message.videos = videos;
             chain.push(message);
         }
         cursor = parent
@@ -2798,7 +2808,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let consultation_provider = consultation.as_ref().map(|admission| {
         project_consultation::SingleCall::new(&provider, admission)
     });
-    let owned_image_provider = image_input::OwnedImageProvider {
+    let owned_attachment_provider = attachment_input::OwnedAttachmentProvider {
         provider: &provider,
         client: &ctx.client,
         owner: ctx.owner_user_id,
@@ -2806,7 +2816,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
     let provider_port: &dyn ProviderPort = match &consultation_provider {
         Some(provider) => provider,
-        None => &owned_image_provider,
+        None => &owned_attachment_provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
     turn_web_cfg.search_enabled = web_search_enabled;

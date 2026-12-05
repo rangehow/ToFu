@@ -2987,6 +2987,11 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
     provider.set_nonblocking(true).unwrap();
+    let server = start_server_in(root, backend.port, |_, process| {
+        process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
+        process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
+    });
+    // Start the mock's request window once the API server can accept the DAG.
     let model_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = Arc::clone(&model_requests);
     let model = thread::spawn(move || {
@@ -3020,10 +3025,6 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
             ).as_bytes()).unwrap();
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-    });
-    let server = start_server_in(root, backend.port, |_, process| {
-        process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
-        process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
     });
     let body = json!({"expectedDagRevision":0,"nodes":[
         {"nodeId":"first","title":"Inspect","promptSpec":"Inspect fixture","model":"fixture"},

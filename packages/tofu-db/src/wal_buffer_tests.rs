@@ -721,20 +721,22 @@ impl Committers {
     }
 }
 
-/// While one physical write is held, `count` concurrent committers queue
-/// behind it; returns their threads once every frame is queued.
+/// Keep the physical write held until each follower has its own witness.
 fn queue_behind_held_write(
     committers: &Arc<Committers>,
     barrier: &WalBarrier,
     count: usize,
 ) -> Vec<std::thread::JoinHandle<(WalWitness, io::Result<()>)>> {
+    let (ready, witnesses) = std::sync::mpsc::channel();
     let workers = (0..count)
         .map(|index| {
             let (committers, barrier) = (Arc::clone(committers), barrier.clone());
+            let ready = ready.clone();
             std::thread::spawn(move || {
                 let witness = committers
                     .commit(&barrier, format!("grouped-{index}").into_bytes())
                     .unwrap();
+                ready.send(()).unwrap();
                 let acknowledged = barrier.wait_acknowledged(
                     &witness,
                     std::time::Instant::now() + Duration::from_secs(30),
@@ -743,17 +745,12 @@ fn queue_behind_held_write(
             })
         })
         .collect::<Vec<_>>();
+    drop(ready);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while barrier.write_buffer_metrics()["queuedFrames"]
-        .as_u64()
-        .unwrap()
-        < 1 + count as u64
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "committers never queued"
-        );
-        std::thread::sleep(Duration::from_millis(1));
+    for _ in 0..count {
+        witnesses
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("every queued committer acquired a witness");
     }
     workers
 }

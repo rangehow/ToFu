@@ -199,7 +199,9 @@ separately owned run jobs under the same definition lock or native OCC dependenc
 
 The resident registers clock, event and run handlers against the selected
 storage authority. Each supported action enters through the run worker and
-uses the existing worker queue and its action owner's execution boundary.
+uses the existing worker queue and its action owner's execution boundary. The
+resident evaluates dependencies and conditions before checking the selected
+action. A skipped action needs no executor.
 
 ## Deterministic orchestration effects
 

@@ -25,7 +25,7 @@ fn exercise_agent(sqlite: bool) {
     let credential = json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"automation-agent-owner",
         "name":"Automation Agent owner","prefix":"tofu_live_",
-        "scopes":["chat","conversations","automations:read","automations:manage","automations:execute","conversation.execute"],
+        "scopes":["chat","conversations","automations:read","automations:manage","automations:execute","conversation.execute","skills:install"],
         "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
         "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)),
     });
@@ -325,14 +325,18 @@ fn exercise_agent(sqlite: bool) {
         client.command("orchestration.definition.create", definition.as_object(),
             Some("automation-flow-graph"), None).unwrap();
     }
-    let flow_steps = |definition_id| json!([{
-        "id":"flow","action":"flow.run","after":[],
-        "arguments":{"definitionId":definition_id,"inputs":{"message":"Bound flow input"}},
-    }]);
+    let flow_steps = |definition_id| json!([
+        {"id":"flow","action":"flow.run","after":[],
+         "arguments":{"definitionId":definition_id,"inputs":{"message":"Bound flow input"}}},
+        {"id":"optional","action":"skills.activate","after":["flow"],
+         "when":{"source":{"from":"steps/flow","pointer":"/status"},"operator":"eq","value":"failed"},
+         "arguments":{"snapshotId":"unused-staged-snapshot"}},
+    ]);
     let (flow_runs, flow_trigger, flow_id) = publish("native-automation-flow", flow_steps(definition_id), 1);
     let flow = wait_for_run(&flow_runs, &flow_id);
     assert_eq!(flow["status"], "succeeded", "sqlite={sqlite} {flow}\n{}",
         fs::read_to_string(&engine_log).unwrap_or_default());
+    assert_eq!(flow["steps"]["optional"]["status"], "skipped");
     let output = &flow["steps"]["flow"]["output"];
     let run_id = output["runId"].as_str().unwrap();
     let conversation_id = output["conversationId"].as_str().unwrap();

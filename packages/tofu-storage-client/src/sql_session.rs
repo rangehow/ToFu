@@ -1055,9 +1055,6 @@ impl SessionTransport for SqlSession {
         }
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
-            "orchestration.definition.get" if payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
-                && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
-                && payload.get("orchestration_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
             "orchestration.run.create" if self.automation_execution
                 && payload.len() == 9

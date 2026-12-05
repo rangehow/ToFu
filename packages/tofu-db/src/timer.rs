@@ -95,8 +95,17 @@ fn status_index_key(
     let status = text_field(document, "status")?;
     let created_at = text_field(document, "created_at")?;
     let timer_id = text_field(document, "id")?;
+    status_index_position(tx, u8::from(status != "active"), created_at, timer_id)
+}
+
+fn status_index_position(
+    tx: &AuthorityTransaction,
+    lane: u8,
+    created_at: &str,
+    timer_id: &str,
+) -> io::Result<EntityKey> {
     let mut raw = Vec::with_capacity((created_at.len() + timer_id.len()) * 2 + 3);
-    raw.push(u8::from(status != "active"));
+    raw.push(lane);
     descending_text(&mut raw, created_at);
     descending_text(&mut raw, timer_id);
     owner_key(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE, &raw)
@@ -559,6 +568,10 @@ pub enum Request {
     List {
         limit: usize,
     },
+    ListActivePage {
+        limit: usize,
+        before: Option<(String, String)>,
+    },
     History,
     ActiveListAll {
         limit: usize,
@@ -639,6 +652,15 @@ impl Request {
                 updated_at_ms,
             } if now.chars().count() <= 64 && *updated_at_ms > 0 => timer_id.len() + now.len(),
             Self::List { limit } if (1..=MAX_TIMER_LIST_ROWS).contains(limit) => 0,
+            Self::ListActivePage { limit, before } if (1..=MAX_TIMER_LIST_ROWS).contains(limit) => {
+                match before {
+                    None => 0,
+                    Some((created_at, id)) if valid_timer_id(id) => {
+                        created_at.len() + id.len()
+                    }
+                    Some(_) => return Err(invalid_input("timer recovery cursor is malformed")),
+                }
+            }
             Self::ActiveListAll { limit } if (0..=MAX_TIMER_GLOBAL_ACTIVE_ROWS).contains(limit) => {
                 0
             }
@@ -875,7 +897,21 @@ pub(crate) fn execute(
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;
             let rows = database.entity_scan(tx, &start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), None, false)
+            encode_documents(database, tx, rows.into_iter(), None, false, None)
+        }
+        Request::ListActivePage { limit, before } => {
+            let (start, end) = EntityKey::prefix_range(
+                tx.tenant_id(), tx.owner_user_id(), TIMER_STATUS_CREATED_INDEX_NAMESPACE, &[0],
+            )?;
+            let start = match before {
+                Some((created_at, id)) => status_index_position(tx, 0, created_at, id)?.exact_range()?.1,
+                None => start,
+            };
+            let rows = database.entity_scan(tx, &start, &end, *limit)?;
+            encode_documents(
+                database, tx, rows.into_iter(), Some("active"), false,
+                Some(&["id", "created_at", "last_poll_decision"]),
+            )
         }
         Request::History => Ok(Some(
             serde_json::to_vec(&(read_count(database, tx, TIMER_TOTAL_COUNT_NAMESPACE)? > 0))
@@ -888,7 +924,7 @@ pub(crate) fn execute(
             let (start, end) =
                 global_namespace_range(tx, TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE)?;
             let rows = scan_rows_paged(database, tx, start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), Some("active"), true)
+            encode_documents(database, tx, rows.into_iter(), Some("active"), true, None)
         }
         Request::Cancel {
             timer_id,
@@ -1062,6 +1098,7 @@ fn encode_documents<I>(
     rows: I,
     required_status: Option<&str>,
     allow_cross_owner: bool,
+    fields: Option<&[&str]>,
 ) -> io::Result<Option<Vec<u8>>>
 where
     I: Iterator<Item = (EntityKey, Vec<u8>)>,
@@ -1081,10 +1118,13 @@ where
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid_data("timer index ID is malformed"))?;
-        let document = read_document_for_owner(database, tx, timer_id, owner)?
+        let mut document = read_document_for_owner(database, tx, timer_id, owner)?
             .ok_or_else(|| invalid_data("timer index target is missing"))?;
         if required_status.is_some_and(|status| document["status"] != status) {
             return Err(invalid_data("timer status index target differs"));
+        }
+        if let Some(fields) = fields {
+            document.retain(|key, _| fields.contains(&key.as_str()));
         }
         documents.push(Value::Object(document));
     }

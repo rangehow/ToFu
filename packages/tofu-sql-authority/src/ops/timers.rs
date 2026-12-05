@@ -89,6 +89,30 @@ fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 fn timer_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
     let user_id = timer_owner(payload)?;
+    if payload.get("recovery_page").and_then(Value::as_bool) == Some(true) {
+        let fields = &["id", "created_at", "last_poll_decision"];
+        let base = format!(
+            "SELECT {} FROM storage_timers WHERE user_id=? AND status='active'",
+            fields.join(", "),
+        );
+        let order = "ORDER BY created_at DESC, id DESC LIMIT ?";
+        let rows = if let Some(before) = payload.get("before") {
+            let Some(cursor) = before.as_object() else {
+                return fail("database_invalid_payload", "Invalid timer recovery cursor");
+            };
+            let Some(created_at) = cursor.get("created_at").and_then(Value::as_str) else {
+                return fail("database_invalid_payload", "Invalid timer recovery timestamp");
+            };
+            let id = timer_id(cursor)?;
+            session.fetch_all(
+                &format!("{base} AND (created_at, id) < (?, ?) {order}"),
+                &params![user_id, created_at, &id, limit],
+            )?
+        } else {
+            session.fetch_all(&format!("{base} {order}"), &params![user_id, limit])?
+        };
+        return Ok(Value::Array(rows.iter().map(|row| document(row, fields, &[])).collect::<OpResult<_>>()?));
+    }
     let sql = format!(
         "SELECT {} FROM storage_timers WHERE user_id=? \
          ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",

@@ -3075,6 +3075,8 @@ fn manual_compaction_over_http(
 
 #[path = "support/checkpoint_continue.rs"]
 mod checkpoint_continue;
+#[path = "support/worker_claim_replay.rs"]
+mod worker_claim_replay;
 
 #[test]
 fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {

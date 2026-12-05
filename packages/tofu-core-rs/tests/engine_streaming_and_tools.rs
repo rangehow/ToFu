@@ -1782,6 +1782,95 @@ fn memory_tools_full_crud_merge_and_persistence_against_real_tofudb() {
 }
 
 #[test]
+fn timer_manage_runs_through_the_native_owner_storage_port() {
+    let dir = unique_test_dir("timer-manage");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = "2026-12-04T09:00:00";
+    for (operation, id, payload) in [
+        ("timer.create", "timer-manage-desktop", json!({
+            "timer_id":"managed-timer", "user_id":OWNER_ID, "conv_id":"conv-timer",
+            "check_instruction":"Check the owned fixture", "continuation_message":"Run the timer",
+            "created_at":now, "updated_at":now,
+        })),
+        ("timer.poll.commit", "managed-timer-poll", json!({
+            "timer_id":"managed-timer", "user_id":OWNER_ID, "poll_id":"managed-timer.p1",
+            "poll_time":now, "decision":"wait", "reason":"Owned timer evidence",
+        })),
+    ] {
+        client.command(operation, payload.as_object(), Some(id), None).unwrap();
+    }
+    let owner_config = json!({"schedulerEnabled": true});
+    let specification = tofu_contracts::timer_management::specification();
+    let cancel = CancelToken::new();
+    let cancel_call = ToolCall {
+        id: "approval-denied".into(),
+        name: "timer_manage".into(),
+        arguments: json!({"action":"cancel","timer_id":"managed-timer"}).to_string(),
+    };
+    for denied_config in [
+        json!({}),
+        json!({"schedulerEnabled": true, "planMode": true}),
+        json!({"schedulerEnabled": true, "sessionRole": "l0"}),
+        json!({"schedulerEnabled": true, "session_role": "task_worker_l2"}),
+        json!({"schedulerEnabled": true, "dagNodeId": "delegated"}),
+    ] {
+        let denied = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-denied", None, None)
+            .with_storage(Arc::clone(&client), "conv-timer")
+            .with_timer_management(denied_config.as_object());
+        let attempt = denied.run(&cancel_call, &cancel);
+        assert!(matches!(attempt, ToolRun::RefusedBeforeEntry { .. }), "{attempt:?}");
+        let mut specs = vec![specification.clone()];
+        ProductionToolPort::project_timer_management(&mut specs,
+            ProductionToolPort::permits_timer_management(denied_config.as_object()));
+        assert!(specs.is_empty(), "{denied_config}");
+    }
+    let mut specs = vec![specification.clone(), specification.clone()];
+    ProductionToolPort::project_timer_management(&mut specs, true);
+    assert_eq!(specs, vec![specification]);
+    let tools = ProductionToolPort::new(dir.clone(), OWNER_ID, "t-timer", None, None)
+        .with_storage(Arc::clone(&client), "conv-timer")
+        .with_timer_management(owner_config.as_object());
+    let run = |command: &str, action: &str| {
+        tools.run(&ToolCall {
+            id: command.into(),
+            name: "timer_manage".into(),
+            arguments: json!({"action":action,"timer_id":"managed-timer","limit":1}).to_string(),
+        }, &cancel)
+    };
+    for (action, expected) in [
+        ("list", "managed-timer"),
+        ("status", "Status: active"),
+        ("log", "Owned timer evidence"),
+        ("cancel", "Timer managed-timer cancelled."),
+    ] {
+        let ToolRun::Finished { output, is_error } = run(action, action) else {
+            panic!("timer_manage {action} did not reach native execution");
+        };
+        assert!(!is_error, "{output}");
+        assert!(output.contains(expected), "{output}");
+    }
+    let replay = run("cancel", "cancel");
+    assert!(matches!(replay, ToolRun::Finished { is_error:false, .. }), "{replay:?}");
+    let duplicate = run("cancel-again", "cancel");
+    assert!(matches!(duplicate, ToolRun::Finished { is_error:true, .. }), "{duplicate:?}");
+    let row = client.query("timer.get", json!({
+        "timer_id":"managed-timer","user_id":OWNER_ID,
+    }).as_object(), None, None).unwrap();
+    assert_eq!(row["status"], "cancelled");
+    assert!(row["cancelled_at"].as_str().is_some_and(|time| time.ends_with('Z')));
+    let other_owner = ProductionToolPort::new(dir.clone(), 999, "t-foreign", None, None)
+        .with_storage(Arc::clone(&client), "conv-timer")
+        .with_timer_management(owner_config.as_object());
+    let attempt = other_owner.run(&ToolCall {
+        id: "foreign".into(),
+        name: "timer_manage".into(),
+        arguments: json!({"action":"status","timer_id":"managed-timer"}).to_string(),
+    }, &cancel);
+    assert!(matches!(attempt, ToolRun::RefusedBeforeEntry { .. }), "{attempt:?}");
+}
+
+#[test]
 fn schedule_tools_full_lifecycle_against_real_tofudb() {
     let dir = unique_test_dir("sched-crud");
     let db = IsolatedTofuDb::start(&dir.join("db"));

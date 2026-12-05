@@ -7766,7 +7766,11 @@ fn compile_timer(
         "timer.active.count" => crate::timer::Request::ActiveCount,
         "timer.cancel" => crate::timer::Request::Cancel {
             timer_id: timer_id(&payload)?,
-            now: scheduler_optional_text(&payload, "now", 64)?,
+            now: if payload.contains_key("now") {
+                scheduler_optional_text(&payload, "now", 64)?
+            } else {
+                tofu_contracts::utc::format_utc_iso8601((now_unix_ms / 1000) as i64)
+            },
             updated_at_ms: now_unix_ms.max(1),
         },
         "timer.update" if payload.contains_key("delivery") => {

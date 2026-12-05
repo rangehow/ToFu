@@ -126,6 +126,34 @@ fn sqlite_timer_controls_use_the_owned_authority() {
     };
     assert_eq!(bound_read("trigger-me")["user_id"], 1);
     assert!(bound_read("foreign").is_null());
+    sidecar.seed(
+        "timer.create",
+        json!({
+            "timer_id":"tool-cancel", "user_id":1, "conv_id":"timer-owned-conversation",
+            "check_instruction":"Check owned timer", "continuation_message":"Run the timer",
+            "created_at":fixture_time, "updated_at":fixture_time,
+        }),
+        "tool-cancel-fixture",
+    );
+    let cancel = json!({"timer_id":"tool-cancel","user_id":1});
+    let cancel_tool_replay = || {
+        storage
+            .command(
+                "timer.cancel",
+                cancel.as_object(),
+                Some("tool-cancel-stable"),
+                None,
+            )
+            .unwrap()
+    };
+    let first = cancel_tool_replay();
+    assert_eq!(first["changed"], true);
+    let cancelled = bound_read("tool-cancel");
+    assert!(cancelled["cancelled_at"]
+        .as_str()
+        .is_some_and(|time| time.ends_with('Z')));
+    assert_eq!(cancel_tool_replay(), first);
+    assert_eq!(bound_read("tool-cancel"), cancelled);
     let other_update = json!({"user_id":1,"timer_id":"cancel-me","status":"active"});
     let error = storage
         .command(

@@ -241,6 +241,11 @@ pub(super) fn ordinary_config(
             ordinary.insert(key.into(), value.clone());
         }
     }
+    if principal.has_scope("admin") {
+        if let Some(enabled) = setting("schedulerEnabled").and_then(Value::as_bool) {
+            ordinary.insert("schedulerEnabled".into(), Value::Bool(enabled));
+        }
+    }
     if ordinary
         .get("model")
         .and_then(Value::as_str)
@@ -501,6 +506,7 @@ pub(super) async fn submit(
         "thinkingEnabled",
         "maxTokens",
         "temperature",
+        "schedulerEnabled",
         "systemPrompt",
     ]
     .into_iter()
@@ -802,6 +808,37 @@ mod tests {
         assert!(writes[2].1["expected_conversation_revision"].is_null());
         assert_eq!(writes[2].1["require_new_conversation"], true);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_full_access_turns_adopt_the_timer_management_setting() {
+        let store = Arc::new(Store {
+            settings: json!({"schedulerEnabled":true}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!("tofu-timer-submit-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        for (id, scope, override_value, expected) in [
+            ("stored-scheduling", "admin", None, Some(true)),
+            ("disabled-scheduling", "admin", Some(false), Some(false)),
+            ("scoped-scheduling", "chat", Some(true), None),
+            ("new-conversation", "admin", Some(true), Some(true)),
+        ] {
+            let mut body = browser_body();
+            body["commandId"] = json!(id);
+            if let Some(enabled) = override_value {
+                body["config"]["schedulerEnabled"] = json!(enabled);
+            }
+            let (status, response) = request(&routes, id, scope, Some("37"), body).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let writes = store.writes.lock().unwrap();
+            let payload = &writes.last().unwrap().1;
+            assert_eq!(payload["config"]["schedulerEnabled"].as_bool(), expected);
+            assert_eq!(payload["conversation_defaults"]["settings"]["schedulerEnabled"].as_bool(), expected);
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

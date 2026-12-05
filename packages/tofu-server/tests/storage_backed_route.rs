@@ -80,6 +80,8 @@ mod swarm_dependency;
 mod router_reads;
 #[path = "support/coordinator_report_publication.rs"]
 mod coordinator_report_publication;
+#[path = "support/coordinator_report_relay.rs"]
+mod coordinator_report_relay;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
 #[path = "support/myday_linked.rs"]

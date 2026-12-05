@@ -89,6 +89,7 @@ mod trading;
 mod trading_cash;
 mod trading_holdings;
 mod trading_replays;
+mod trading_transactions;
 pub mod paper_pipeline;
 pub mod pricing;
 pub mod project_workspace;
@@ -1462,6 +1463,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_holdings::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_transactions::handle(self, method, path, principal, request_id).await
         {
             return Some(response);
         }

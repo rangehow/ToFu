@@ -192,6 +192,29 @@ fn verify(root: PathBuf, connection: Value) {
     );
     assert_eq!(empty["data"]["users"], json!([]));
 
+    let key_path = format!("{neighbor}/keys");
+    let mint = |path, token| {
+        request_with_body(
+            server.address,
+            "POST",
+            path,
+            token,
+            r#"{"name":"Fixture conversations key","scopes":["conversations"]}"#,
+        )
+    };
+    json_response(&mint(&key_path, None), 401);
+    json_response(&mint(&key_path, Some(USER_TOKEN)), 403);
+    json_response(&mint(&format!("{missing}/keys"), Some(ADMIN_TOKEN)), 404);
+    let minted = json_response(&mint(&key_path, Some(ADMIN_TOKEN)), 201);
+    let key = &minted["data"]["key"];
+    assert_eq!(key["owner_user_id"], OWNER + 1);
+    assert_eq!(key["account_user_id"], NEIGHBOR);
+    assert_eq!(key["scopes"], json!(["conversations"]));
+    assert!(key.get("secret_hash").is_none());
+    assert!(minted["data"]["token"]
+        .as_str()
+        .is_some_and(|token| token.starts_with("tofu_live_")));
+
     let patch = |token, body| {
         request_with_body(server.address, "PATCH", &neighbor, Some(token), body)
     };

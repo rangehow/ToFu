@@ -106,22 +106,6 @@ where
 }
 
 impl WorkspaceMoveSelection {
-    pub fn from_change_request(request: &Value) -> std::result::Result<Option<Self>, String> {
-        let Some(selection) = request.get("selection") else {
-            return Ok(None);
-        };
-        if request["operation"] != "move_workspace"
-            || request.as_object().map_or(0, serde_json::Map::len) != 2
-        {
-            return Err(
-                "Use move_workspace with either selection or explicit resource IDs.".into(),
-            );
-        }
-        serde_json::from_value(selection.clone())
-            .map(Some)
-            .map_err(|_| "Specify the registered workspace and destination node.".into())
-    }
-
     pub fn resolve(
         &self,
         inventory: &Inventory,

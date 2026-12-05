@@ -15,8 +15,7 @@
 //! - `POST` `/api/v4/router/watchdog/review`
 //! - `GET` / `HEAD` `/api/v4/router/portfolio`
 //! - `POST` `/api/v4/router/portfolio/review`
-//! - `GET` / `HEAD` `/api/v4/router/projects` (empty binding fast-path native;
-//!   populated project list falls through for live dispatch/board projection)
+//! - `GET` / `HEAD` `/api/v4/router/projects` (owned binding pages and execution health)
 //! - `POST` `/api/v4/router/questions/confirm-default`
 //! - `GET` / `HEAD` `/api/v4/router/owner-delegation` (falls through when any
 //!   owner action has `status == "restarting"` with finite `acceptedAt`)
@@ -3077,6 +3076,54 @@ async fn handle_set_session_model(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn project_execution_health(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+) -> Option<Value> {
+    use tofu_contracts::generated_api_v1::{ConversationSyncV3TurnStatus, TypedErrorEnvelopeKind};
+
+    let identity = Map::from_iter([
+        ("user_id".to_owned(), json!(owner)),
+        ("conversation_id".to_owned(), json!(conversation)),
+    ]);
+    let page = routes
+        .query("turn.timing_trace.list", identity.clone())
+        .await
+        .ok()?;
+    let has_more = page["has_more"].as_bool()?;
+    for row in page["records"].as_array()? {
+        let turn_id = row["turn_id"].as_str()?;
+        let attempt_id = row["attempt_id"].as_str()?;
+        let mut request = identity.clone();
+        request.insert("turn_id".to_owned(), json!(turn_id));
+        request.insert("include_projection".to_owned(), json!(false));
+        let turn = routes.query("turn.get", request).await.ok()?;
+        if turn["turnId"].as_str() != Some(turn_id)
+            || turn["conversationId"].as_str() != Some(conversation)
+        {
+            return None;
+        }
+        if turn["laneId"].as_str()? != "main"
+            || turn["currentAttemptId"].as_str() != Some(attempt_id)
+        {
+            continue;
+        }
+        let status =
+            serde_json::from_value::<ConversationSyncV3TurnStatus>(turn["status"].clone()).ok()?;
+        let cause =
+            serde_json::from_value::<TypedErrorEnvelopeKind>(turn["settlement"]["cause"].clone()).ok();
+        let authority_withdrawn = matches!(
+            cause,
+            Some(TypedErrorEnvelopeKind::DispatchAuthorityLost | TypedErrorEnvelopeKind::DispatchGrantRevoked)
+        );
+        return Some(json!({
+            "state":"observed","turnId":turn_id,"status":status,"authorityWithdrawn":authority_withdrawn,
+        }));
+    }
+    (!has_more).then(|| json!({"state":"no_bound_attempt"}))
+}
+
 async fn handle_router_projects(
     routes: &NativeRoutes,
     method: &Method,
@@ -3198,6 +3245,12 @@ async fn handle_router_projects(
                 "bindingRevision": binding.revision,
                 "availability": binding.availability,
             });
+            if binding.availability == "available" {
+                project["executionHealth"] =
+                    project_execution_health(routes, owner_id, &binding.conversation_id)
+                        .await
+                        .unwrap_or_else(|| json!({"state":"unknown"}));
+            }
             match follow_up {
                 Ok(state) => project["followUpState"] = state,
                 Err(error) => project["activityError"] = json!(error.message()),

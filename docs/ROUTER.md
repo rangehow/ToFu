@@ -3189,8 +3189,8 @@ target execution authority. See
   the authenticated owner's record partition. An applications page also binds
   to its instruction, including when it resumes from a cursor.
   A binding can be `available` while the lead's last observed execution failed.
-  For available bindings the directory separately reports `execution_health`
-  (`executionHealth` on HTTP): the Turn ID, status and dispatch-authority
+  For available bindings the native SQLite and TofuDB directory reports
+  `executionHealth`: the Turn ID, status and dispatch-authority
   withdrawal flag of the newest current main-lane bound attempt observed in
   the first durable timing-trace identity page. It reports `no_bound_attempt`
   only when that catalogue page is exhausted without a match, and `unknown`

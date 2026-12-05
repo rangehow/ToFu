@@ -3254,6 +3254,11 @@ async fn handle_router_projects(
                     Ok(report) => project["lastReport"] = report,
                     Err(_) => project["activityError"] = json!("The Coordinator report could not be read"),
                 }
+                match super::projects::coordinator_progress_summary(routes, owner_id, &binding).await {
+                    Ok(Some(summary)) => project.as_object_mut().expect("project object").extend(summary),
+                    Ok(None) => {}
+                    Err(_) => project["activityError"] = json!("The Coordinator progress could not be read"),
+                }
             }
             match follow_up {
                 Ok(state) => project["followUpState"] = state,

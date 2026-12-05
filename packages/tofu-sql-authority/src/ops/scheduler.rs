@@ -459,7 +459,6 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
         &["user_id", "run_count"],
     )?;
     let result = text_or(payload, "result", "", Some(10000));
-    run_history::record_result(session, &witness, &now, success, &result)?;
     let changed = session.execute(
         "UPDATE storage_scheduled_tasks SET last_run=?, last_result=?, last_status=?, \
          run_count=run_count+1, fail_count=fail_count+?, updated_at=? \
@@ -477,6 +476,7 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
     if changed != 1 {
         return fail("database_conflict", "Scheduled task changed while recording its run");
     }
+    run_history::record_result(session, &witness, &now, success, &result)?;
     Ok(json!({"changed": true}))
 }
 
@@ -591,6 +591,26 @@ fn scheduler_settle_execution(session: &Session<'_>, payload: &Payload) -> OpRes
         &params![&status, &now, owner, &execution_id],
     )?;
     Ok(json!({"changed": changed}))
+}
+
+pub(super) fn settle_worker_execution(
+    session: &Session<'_>,
+    owner: i64,
+    execution_id: &str,
+    status: &str,
+) -> OpResult<()> {
+    let statement = format!(
+        "UPDATE storage_scheduled_tasks SET last_execution_status=?
+         WHERE user_id=? AND task_type='agent' AND last_execution_task_id=?
+           AND last_execution_status='running'
+         RETURNING {}",
+        columns()
+    );
+    let settled = session.fetch_all(&statement, &params![status, owner, execution_id])?;
+    for row in settled {
+        run_history::record_completed_attempt(session, &scheduler_document(&row)?)?;
+    }
+    Ok(())
 }
 
 fn scheduler_execution_lookup(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

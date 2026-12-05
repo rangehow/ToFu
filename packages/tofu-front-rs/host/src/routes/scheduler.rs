@@ -832,40 +832,6 @@ async fn handle_timer_status(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-// Older deployments kept prior history in memory. The durable task row
-// witnesses the latest execution or the latest recorded scheduler run.
-fn latest_persisted_history(task: &Map<String, Value>) -> Option<Value> {
-    let text = |key| {
-        task.get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-    };
-    let mut entry = json!({
-        "task_id": text("id")?,
-        "user_id": task.get("user_id").and_then(Value::as_i64)?,
-        "task_name": task.get("name").and_then(Value::as_str).unwrap_or_default(),
-    });
-    if task.get("execution_count").and_then(Value::as_i64).unwrap_or(0) > 0 {
-        if let (Some(time), Some(execution_id), Some(status @ ("running" | "ok" | "error"))) = (
-            text("last_execution_at"),
-            text("last_execution_task_id"),
-            text("last_execution_status"),
-        ) {
-            entry["time"] = json!(time);
-            entry["execution_task_id"] = json!(execution_id);
-            entry["status"] = json!(status);
-            match status {
-                "ok" => entry["success"] = json!(true),
-                "error" => entry["success"] = json!(false),
-                _ => {}
-            }
-            return Some(entry);
-        }
-    }
-
-    tofu_contracts::scheduler_run_history::last_recorded_run(task)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_task_history(
     routes: &NativeRoutes,
@@ -878,7 +844,8 @@ async fn handle_task_history(
     request_id: &str,
 ) -> Response<BoxBody> {
     use tofu_contracts::scheduler_run_history::{
-        DEFAULT_HISTORY_LIMIT, HISTORY_LIMIT, MAX_HISTORY_LIMIT,
+        last_agent_attempt, last_recorded_run, DEFAULT_HISTORY_LIMIT, HISTORY_LIMIT,
+        MAX_HISTORY_LIMIT,
     };
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
@@ -892,18 +859,29 @@ async fn handle_task_history(
     ]);
     match routes.query("scheduler.task.get", payload).await {
         Ok(projection) => {
-            let history = match projection.get("history").and_then(Value::as_array) {
-                Some(rows) if !rows.is_empty() => json!({"history": rows}),
-                _ => {
-                    let latest = projection
-                        .get("task")
-                        .and_then(Value::as_object)
-                        .and_then(latest_persisted_history);
-                    let history: Vec<_> = latest.into_iter().collect();
-                    json!({"history": history})
+            let mut history = projection
+                .get("history")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(task) = projection.get("task").and_then(Value::as_object) {
+                let present_attempt = last_agent_attempt(task)
+                    .filter(|entry| history.is_empty() || entry["status"] == "running");
+                let current = present_attempt.or_else(|| {
+                    if history.is_empty() {
+                        last_recorded_run(task)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(current) = current {
+                    if history.len() == limit as usize {
+                        history.remove(0);
+                    }
+                    history.push(current);
                 }
-            };
-            v4_conditional_read_response(method, headers, &history, request_id)
+            }
+            v4_conditional_read_response(method, headers, &json!({"history": history}), request_id)
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }

@@ -38,33 +38,42 @@ impl PairedWorkspaceRequest {
         &self,
         candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(&'a str, &'a str)> {
-        let reference = self.node.trim();
-        let folded = reference.to_lowercase();
-        let mut matches = Vec::new();
-        for (id, name) in candidates {
-            if id == reference {
-                return Ok((id, name));
-            }
-            if name.to_lowercase() == folded {
-                matches.push((id, name));
-            }
+        select_paired_node(&self.node, candidates)
+    }
+}
+
+pub fn select_paired_node<'a>(
+    reference: &str,
+    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(&'a str, &'a str)> {
+    let reference = reference.trim();
+    let folded = reference.to_lowercase();
+    let mut matches = Vec::new();
+    for (id, name) in candidates {
+        if id == reference {
+            return Ok((id, name));
         }
-        match matches.as_slice() {
-            [node] => Ok(*node),
-            [] => Err(FabricError::new(
-                codes::UNKNOWN_NODE,
-                "Choose an active paired node.",
-            )),
-            _ => {
-                matches.sort_unstable();
-                Err(FabricError::invalid(
-                    "Several paired nodes have that name. Choose the node ID.",
-                )
-                .with_reasons(matches.into_iter().map(|(id, _)| id)))
-            }
+        if name.to_lowercase() == folded {
+            matches.push((id, name));
         }
     }
+    match matches.as_slice() {
+        [node] => Ok(*node),
+        [] => Err(FabricError::new(
+            codes::UNKNOWN_NODE,
+            "Choose an active paired node.",
+        )),
+        _ => {
+            matches.sort_unstable();
+            Err(
+                FabricError::invalid("Several paired nodes have that name. Choose the node ID.")
+                    .with_reasons(matches.into_iter().map(|(id, _)| id)),
+            )
+        }
+    }
+}
 
+impl PairedWorkspaceRequest {
     pub fn resolve(
         &self,
         node: &str,

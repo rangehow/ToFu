@@ -2,10 +2,11 @@
 //! Preview uses a private candidate repository. Apply installs that same
 //! repository with an exclusive rename after its baseline is durable.
 
-use super::{lane_err, lanes_git, project_identity};
+use super::{lane_err, lanes_git, linear_checkpoint, project_identity};
 use crate::deep_retire_core::mr_validate_repo_layout;
 use crate::deep_retire_part4::mr_build_manifest;
 use crate::error::{ProjectError, ProjectResult};
+use crate::git_landing_engine::publication::record_working_input;
 use crate::git_lanes_engine::{
     read_managed_manifest, TempDirGuard, BULK_DIRECTORY_FILES, LARGE_FILE_BYTES,
 };
@@ -505,8 +506,8 @@ fn existing_repository(
     })))
 }
 
-/// Preview or prepare the exact project root. A separate writer owns all later
-/// checkout operations and consumes the admitted repository by its Git identity.
+/// Preview or prepare the exact project root for a writer. Applying a recorded
+/// managed policy captures current versioned inputs before the writer binds.
 pub fn prepare_managed_folder(
     root: &Path,
     options: &ManagedFolderOptions,
@@ -528,14 +529,24 @@ pub fn prepare_managed_folder(
         ));
     }
     if let Some(report) = existing_repository(&root, options)? {
-        return Ok(report);
+        if !options.apply || report["state"] != "unchanged" {
+            return Ok(report);
+        }
     }
     let root_handle = File::open(&root).map_err(os_error)?;
     if options.apply {
         root_handle.try_lock_exclusive().map_err(|error| {
             ProjectError::workspace_busy(format!("Managed folder preparation is held: {error}"))
         })?;
-        if let Some(report) = existing_repository(&root, options)? {
+        if let Some(mut report) = existing_repository(&root, options)? {
+            let env = git_environment();
+            if report["state"] == "unchanged" && linear_checkpoint(&root, &env)? {
+                let baseline = record_working_input(&root, &env, before_apply)?;
+                if report["baseline"] != baseline {
+                    report["state"] = json!("refreshed");
+                    report["baseline"] = json!(baseline);
+                }
+            }
             return Ok(report);
         }
     }

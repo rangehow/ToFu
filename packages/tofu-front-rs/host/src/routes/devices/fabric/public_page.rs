@@ -612,6 +612,49 @@ pub(super) async fn offered_providers(
         }).collect())
 }
 
+pub(super) async fn verify_named_service_move(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    plan: &changes::NamedServiceMove,
+) -> Result<Result<f64, String>, RouteStorageError> {
+    let (target, protocol) = match plan.destination() {
+        Ok(destination) => destination,
+        Err(error) => return Ok(Err(error)),
+    };
+    use tofu_resource_fabric::network::tcp_service;
+    if !tenant.is_empty() || !cfg!(unix) || (protocol != tcp_service::PROTOCOL && !cfg!(target_os = "linux")) {
+        return Ok(Err("This Home does not support the reviewed service transport.".into()));
+    }
+    let id = plan.provider().as_str();
+    let unavailable = || Err("The reviewed destination must still offer the exact service through its current authorized pairing.".into());
+    let (node, (policy, _)) = tokio::try_join!(
+        read_node_row(routes, owner, id),
+        read_device_policy(routes, owner),
+    )?;
+    let Some((node, _)) = node else {
+        return Ok(unavailable());
+    };
+    let Some((binding, manifest, credential)) = live_provider(routes, owner, tenant, id, &node, &policy).await? else {
+        return Ok(unavailable());
+    };
+    let commands = &routes.desktop_commands;
+    let supports_transport = if protocol == tcp_service::PROTOCOL {
+        commands.web_feature_available(&binding, tcp_service::FEATURE)
+    } else {
+        commands.public_web_stream_available(&binding)
+            && commands.web_feature_available(&binding, http_service::FEATURE)
+    };
+    let now = now_millis() as f64 / 1000.0;
+    if supports_transport && plan.matches_provider(id, &credential, &manifest, now)
+        && observed_route_is_usable(&manifest, &target, &protocol, now)
+    {
+        Ok(Ok(now))
+    } else {
+        Ok(unavailable())
+    }
+}
+
 pub(super) async fn available_web_providers(
     routes: &NativeRoutes,
     owner: i64,

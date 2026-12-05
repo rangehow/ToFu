@@ -202,7 +202,12 @@ pub fn completed_control_events<'a>(
     if nodes.iter().any(|node| node["type"] == "subflow") {
         return None;
     }
-    if middle.first().is_some_and(|event| event["type"] == "loop_start") {
+    let loop_opening = match middle {
+        [first, next, ..] if first["type"] == "parallel_start" => next["type"] == "loop_start",
+        [first, ..] => first["type"] == "loop_start",
+        [] => false,
+    };
+    if loop_opening {
         use crate::orchestration_passive_loop::{plan, MAX_ITERATIONS_REASON};
         if has_subflow || start.get("name") != definition.get("name") {
             return None;

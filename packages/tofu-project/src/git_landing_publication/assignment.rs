@@ -304,6 +304,7 @@ pub fn deliver_assignment_delta(
             .map(|bytes| encode_b64(&bytes))
             .unwrap_or_default(),
         steps: steps.clone(),
+        input_snapshot: false,
         delivery_ref: Some(reference),
         delivery_mode: mode,
     };

@@ -119,4 +119,56 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
         record["value"]["named_service_request"].to_string().len(),
         24
     );
+
+    let service = changes::parse_tcp_service(
+        &tofu_resource_fabric::ServiceId::parse("reports").unwrap(),
+        "tcp://archive-old.test:5432",
+    )
+    .unwrap();
+    let home = tofu_resource_fabric::NodeId::parse("home").unwrap();
+    let origin = tofu_resource_fabric::NodeId::parse("old-archive").unwrap();
+    let config = changes::share_tcp_service(
+        serde_json::Map::new(),
+        &service,
+        &home,
+        [origin],
+        tofu_resource_fabric::network::tcp_service::Audience::HomeCommands,
+    )
+    .unwrap();
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace":registered::CONFIG_NAMESPACE, "key":OWNER_ID.to_string(),
+                "user_id":OWNER_ID, "value":config, "expected_version":0
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let move_service = || {
+        port.run(&ToolCall {
+            id: "move-reports".into(), name: "resource_change".into(),
+            arguments: json!({"operation":"move_service","service_id":"tofu://service/reports","destination_node":"Archive"}).to_string(),
+        }, &CancelToken::new())
+    };
+    let planned = result(move_service());
+    assert_eq!(planned["preview"]["address"], "tofu://service/reports");
+    assert_eq!(
+        planned["preview"]["intent"]["operation"],
+        "move_named_service"
+    );
+    assert_eq!(planned["preview"]["intent"]["destination_node"], "archive");
+    assert_eq!(
+        planned["preview"]["intent"]["endpoint"],
+        "tcp://archive.test:5432"
+    );
+    observe(
+        "active-pair",
+        "tcp-service:reports:tcp://archive.test:5433",
+        "tcp",
+        3,
+    );
+    assert_eq!(result(move_service()), planned);
 }

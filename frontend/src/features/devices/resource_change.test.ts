@@ -67,6 +67,33 @@ it('shows the logical address, exact HTTP endpoint and paired audience before ap
   }
 });
 
+it('shows both providers and the stable address before switching a paired service', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { address: 'tofu://service/builds', intent: {
+      operation: 'move_named_service', service_id: 'builds',
+      sources: [['build-old', 'tcp://127.0.0.1:5001']],
+      destination: 'New Builder', destination_node: 'build-next', endpoint: 'tcp://127.0.0.1:5002',
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('tofu://service/builds'));
+    expect(document.body.textContent).toContain('build-old · tcp://127.0.0.1:5001');
+    expect(document.body.textContent).toContain('New Builder · tcp://127.0.0.1:5002');
+    expect(confirm).not.toHaveBeenCalled();
+    const button = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+      .find(node => node.textContent === t('devicesPage.wizard.confirm'))!;
+    button.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+  } finally {
+    close();
+  }
+});
+
 it.each([
   { label: 'an existing paired-node review', audience: undefined, home: false, paired: true },
   { label: 'a Home-only review', audience: 'home_commands', home: true, paired: false },

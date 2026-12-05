@@ -713,6 +713,21 @@ pub fn lanes_capture_working_tree(
     checkout: &str,
     caller_env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    capture_working_tree(checkout, caller_env, false)
+}
+
+pub(crate) fn capture_managed_input(
+    checkout: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    capture_working_tree(checkout, caller_env, true)
+}
+
+fn capture_working_tree(
+    checkout: &str,
+    caller_env: &HashMap<String, String>,
+    from_head: bool,
+) -> ProjectResult<Value> {
     let checkout_p = Path::new(checkout);
     let head = lanes_git(
         checkout_p,
@@ -742,7 +757,13 @@ pub fn lanes_capture_working_tree(
 
     let tmp = TempDirGuard::new("lane-wip-")?;
     let private = tmp.path().join("index");
-    if index_p.exists() {
+    let priv_str = private.to_string_lossy().into_owned();
+    let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
+    if from_head {
+        lanes_git(
+            checkout_p, &["read-tree", &head], caller_env, &extra, "", None, true,
+        )?;
+    } else if index_p.exists() {
         fs::copy(&index_p, &private)
             .map_err(|e| ProjectError::os(format!("cannot copy git index: {e}")))?;
         if let Ok(meta) = fs::metadata(&index_p) {
@@ -753,8 +774,6 @@ pub fn lanes_capture_working_tree(
             }
         }
     }
-    let priv_str = private.to_string_lossy().into_owned();
-    let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
     let entries_raw = lanes_git(
         checkout_p,
         &["ls-files", "-v", "-z"],

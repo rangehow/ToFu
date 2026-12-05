@@ -1724,7 +1724,16 @@ Preparation writes the baseline, index and manifest together in a private
 candidate. An exclusive rename publishes the complete candidate at `.git` and
 protects a concurrently created repository. A worker rechecks its current
 grant and lease before that rename and before binding a writer. Existing
-committed repositories keep their history and configuration.
+user repositories keep their history and configuration.
+
+Applying an already managed repository's policy records the current versioned
+input on its branch before the worker binds. Capture seeds a private index
+from the previous commit and selects working files under the recorded policy.
+Forced staging cannot grant access to ignored files. The native landing
+journal installs the new index and advances the
+branch by compare-and-swap. Index entries with separately staged bytes retain
+their contents, and publication writes no working files. A successful retry
+reuses the recorded commit when the current tree is identical.
 
 File grants read declared shared inputs from the canonical folder through the
 same exact path allowance and live grant checks as isolated files. The

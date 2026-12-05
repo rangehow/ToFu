@@ -134,6 +134,9 @@ ID fits the separate storage command-ID wire limit.
 or loads the caller's persisted report. The script writer must be a canonical
 loopback language model with explicit zero USD input and output prices. A
 configured speech route must meet the same owner, route and price conditions.
+Every media rate declared for the selected speech model must also be a
+non-estimated zero for a supported speech unit. A priced or invalid speech
+selection fails before either provider receives a request.
 Without a speech route, validated scripts publish as script-only. The existing
 task registry coalesces live requests for the same owner, tenant, paper,
 variant and writer. A different writer for the same active variant receives a
@@ -151,7 +154,12 @@ writes a 51,264-byte WAV in each storage configuration, including pauses. A
 later forced run writes a different artifact so a failed or unconfirmed replacement cannot remove a
 prior file. The exact transcript and byte-range audio remain available after
 API restart. In-flight work runs in the API process and can be interrupted by
-a restart. Paid model and speech routes require their charging owners.
+a restart. The catalog supports speech prices per million input characters and
+per generated second, including tiers and estimates. The WAV exchange supplies
+audio bytes. The paid speech path needs a provider-bound billable quantity and
+unit, the exact admitted rate and tier, and durable per-request settlement
+before publishing completion. The existing direct-model billing path settles
+USD token receipts. Measured PCM positions and assembled pauses serve playback.
 
 The public abort route resolves the original task ID within the caller's owner
 and tenant. Before publication begins, it waits for the local provider

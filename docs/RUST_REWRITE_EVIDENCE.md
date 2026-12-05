@@ -5,15 +5,20 @@
 > execution host, storage authorities, manager, and CLI are Rust binaries.
 > The inventories and per-phase tables below describe historical milestones.
 
-On 2026-12-05, the route-inventory test on source revision `8b46c9db6` recorded
-744 of 744 documented v4 endpoints answered by the native router (308 reads,
-436 writes). This test checks whether routes return a response with a mock
-storage authority and generic request bodies. A valid error response satisfies
-the route assertion. Behavioral parity requires operation-specific evidence,
-including persistence, authorization, execution and recovery where applicable.
-For example, My Day goal decomposition still needs to connect its model call
-and suggestion persistence. The owning route behavior tests and `tofu-server`
-storage-backed HTTP suite provide workflow-level evidence.
+On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
+`5f16d3c6e` recorded native responses for 752 of 752 documented v4 operations
+(310 reads and 442 writes), with two streaming reads audited separately.
+The test uses a mock storage authority and generic request bodies. A valid
+error response satisfies the routing assertion. Behavioral parity requires
+operation-specific evidence for persistence, authorization, execution and
+recovery where applicable.
+
+On source revision `f559659e8`, the local `tofu-server` release suite passed
+180 storage-backed HTTP cases, with the internal resident child fixture
+filtered from top-level execution. The companion execution gate audit passed
+both cases. The server, standalone TofuDB, MCP host and both test runners had
+matching hashes before and after verification. These results describe that
+revision's local build and the exercised workflows.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

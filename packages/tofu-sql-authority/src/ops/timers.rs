@@ -565,6 +565,9 @@ fn start_paid_check(session: &Session<'_>, payload: &Payload, value: &Value) -> 
     if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
         return Ok(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
     }
+    if super::worker_jobs::timer_evaluation_admitted(session, owner, &timer_id, request.poll_count)? {
+        return Ok(json!({"outcome":"already_admitted"}));
+    }
     let payer = &request.payer;
     if model_check_instruction(&timer) != Some(request.instruction.as_str()) {
         return fail("database_forbidden", "Timer lost its exact active owner and instruction");

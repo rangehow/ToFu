@@ -145,18 +145,22 @@ fn exercise(sqlite: bool, public_check: bool) {
         seed(
             "conversation.create",
             json!({
-                "conv_id":"model-check-conversation","user_id":owner,"settings":{"model":"local/timer-poll"},
+            "conv_id":"model-check-conversation","user_id":owner,
+            "settings":{"model":"local/timer-poll","modelRef":{"creator_id":"local","model_id":"timer-poll"}},
             }),
             "model-check-conversation",
         );
-        seed(
-            "billing.wallet.apply",
-            json!({
-                "user_id":wallet,"kind":"topup","amount_micro":100_000,"ref_type":"test",
-                "ref_id":"public-paid-timer-credit","ledger_id":"public-paid-timer-credit",
-            }),
-            "public-paid-timer-credit",
-        );
+        for id in ["model-unknown-usage", "model-cancelled"] {
+            seed(
+                "timer.create",
+                json!({
+                    "timer_id":id,"user_id":owner,"conv_id":"model-check-conversation",
+                    "condition_kind":"llm","check_instruction":"Require positive readiness evidence.",
+                    "continuation_message":"Continue when the condition is ready.",
+                }),
+                id,
+            );
+        }
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
@@ -172,12 +176,61 @@ fn exercise(sqlite: bool, public_check: bool) {
     };
     let mut server = start_api();
     if public_check {
+        let check_at = |timer: &str| {
+            request_with_body(
+                server.address,
+                "POST",
+                &format!("/api/v4/timer/{timer}/check"),
+                Some(token),
+                "{}",
+            )
+        };
+        let charge = |timer: &str, poll: u64| {
+            query(
+                "billing.ledger.find",
+                json!({
+                    "user_id":wallet,"kind":"debit","ref_type":"task",
+                    "ref_id":format!("timer-model-check:{owner}:{poll}:{timer}"),
+                }),
+            )
+        };
+        let worker = |timer: &str, poll: u64| {
+            query(
+                "worker_job.get",
+                json!({
+                    "user_id":owner,"task_id":format!("timer-poll:{owner}:{poll}:{timer}"),
+                }),
+            )
+        };
+        let timer_state =
+            |timer: &str| query("timer.get", json!({"timer_id":timer,"user_id":owner}));
+        let listen = || provider_listener.try_clone().unwrap();
+        assert_eq!(
+            json_response(&check_at("model-only"), 402)["code"],
+            "insufficient_funds"
+        );
+        assert!(worker("model-only", 0).is_null());
+        provider_listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            provider_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        seed(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"topup","amount_micro":100_000,"ref_type":"test",
+                "ref_id":"public-paid-timer-credit","ledger_id":"public-paid-timer-credit",
+            }),
+            "public-paid-timer-credit",
+        );
+
         let listener = provider_listener.try_clone().unwrap();
         let endpoint = thread::spawn(move || {
             serve_model_response(
                 listener,
                 json!({"prompt_tokens":10,"completion_tokens":2}),
                 json!({"ready":false,"reason":"Condition is still waiting"}),
+                None,
             );
         });
         let reply = request_with_body(
@@ -204,6 +257,108 @@ fn exercise(sqlite: bool, public_check: bool) {
             }),
         );
         assert_eq!(debit["amount_micro"], -12);
+        assert_eq!(worker("model-only", 0)["status"], "succeeded");
+        let listener = listen();
+        let endpoint = thread::spawn(move || {
+            serve_model_response(
+                listener,
+                json!({"prompt_tokens":10,"completion_tokens":2}),
+                json!({"ready":true,"reason":"Condition is ready"}),
+                None,
+            )
+        });
+        let ready = json_response(&check_at("model-only"), 200);
+        endpoint.join().unwrap();
+        assert_eq!(ready["decision"], "ready");
+        assert!(ready["execution_task_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("conversation-attempt:"));
+        assert_eq!(timer_state("model-only")["poll_count"], 2);
+        assert_eq!(worker("model-only", 1)["status"], "succeeded");
+        assert_eq!(charge("model-only", 1)["amount_micro"], -12);
+        json_response(&check_at("model-only"), 409);
+
+        let listener = listen();
+        let endpoint = thread::spawn(move || {
+            serve_model_response(
+                listener,
+                Value::Null,
+                json!({"ready":true,"reason":"No metering evidence"}),
+                None,
+            )
+        });
+        assert_eq!(
+            json_response(&check_at("model-unknown-usage"), 503)["code"],
+            "timer_usage_pending"
+        );
+        endpoint.join().unwrap();
+        assert_eq!(
+            json_response(&check_at("model-unknown-usage"), 503)["code"],
+            "timer_usage_pending"
+        );
+        assert!(charge("model-unknown-usage", 0).is_null());
+        let unknown_ledger = |kind: &str| {
+            query(
+                "billing.ledger.find",
+                json!({
+                    "user_id":wallet,"kind":kind,"ref_type":"reserve","ref_id":"timer-model-check:2:0:model-unknown-usage",
+                }),
+            )
+        };
+        assert!(unknown_ledger("reserve")["amount_micro"].as_i64().unwrap() < 0);
+        assert!(unknown_ledger("reserve_release").is_null());
+        assert_eq!(timer_state("model-unknown-usage")["poll_count"], 0);
+        assert_eq!(
+            provider_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let listener = listen();
+        let (arrived, request_arrived) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        let endpoint = thread::spawn(move || {
+            serve_model_response(
+                listener,
+                json!({"prompt_tokens":10,"completion_tokens":2}),
+                json!({"ready":true,"reason":"Too late after cancellation"}),
+                Some((arrived, finish)),
+            )
+        });
+        let address = server.address;
+        let checking = thread::spawn(move || {
+            request_with_body(
+                address,
+                "POST",
+                "/api/v4/timer/model-cancelled/check",
+                Some(token),
+                "{}",
+            )
+        });
+        request_arrived.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+        let cancel = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/timer/model-cancelled/cancel",
+            Some(token),
+            "{}",
+        );
+        json_response(&cancel, 200);
+        release.send(()).unwrap();
+        assert_eq!(
+            json_response(&checking.join().unwrap(), 409)["code"],
+            "timer_inactive"
+        );
+        endpoint.join().unwrap();
+        let cancelled = timer_state("model-cancelled");
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["poll_count"], 0);
+        assert!(cancelled["execution_task_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
+        assert_eq!(worker("model-cancelled", 0)["status"], "cancelled");
+        assert_eq!(charge("model-cancelled", 0)["amount_micro"], -12);
         return;
     }
     let check = request_with_body(
@@ -801,7 +956,7 @@ fn read_provider_response(
 ) -> Value {
     let address = listener.local_addr().unwrap();
     let endpoint = thread::spawn(move || {
-        serve_model_response(listener, usage, json!({"ready":true}));
+        serve_model_response(listener, usage, json!({"ready":true}), None);
     });
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, max_tokens);
@@ -843,7 +998,12 @@ fn read_provider_response(
     }
 }
 
-fn serve_model_response(listener: TcpListener, usage: Value, readiness: Value) {
+fn serve_model_response(
+    listener: TcpListener,
+    usage: Value,
+    readiness: Value,
+    pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+) {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
     let socket = loop {
@@ -885,6 +1045,10 @@ fn serve_model_response(listener: TcpListener, usage: Value, readiness: Value) {
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(request["model"], "timer-wire");
     assert_eq!(request["stream_options"]["include_usage"], true);
+    if let Some((arrived, release)) = pause {
+        arrived.send(()).unwrap();
+        release.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+    }
     let chunk = json!({
         "choices":[{"index":0,"delta":{"content":readiness.to_string()},"finish_reason":"stop"}],
         "usage":usage,

@@ -77,6 +77,8 @@ pub struct PaidTimerCheckRequest {
     pub tenant: String,
     pub timer: String,
     pub model: String,
+    pub preferred_provider: Option<String>,
+    pub offering: Option<String>,
     pub instruction: String,
     pub poll_count: i64,
     pub billing: CompactionBilling,

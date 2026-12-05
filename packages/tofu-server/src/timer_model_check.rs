@@ -47,6 +47,8 @@ pub(crate) fn check(
     }
     let mut lookup = RouteLookup::for_model(request.owner, &request.model);
     lookup.tenant_id = request.tenant;
+    lookup.preferred_provider_id = request.preferred_provider;
+    lookup.offering_id = request.offering;
     let authority = client
         .get_authority(request.owner, &lookup.tenant_id)
         .ok()

@@ -3,7 +3,7 @@
 use super::{local_iso_now, random_hex, timer_identity, NativeRoutes, RouteStorageError};
 use crate::auth::AuthContext;
 use crate::routes::execution::{CompactionBilling, PaidTimerCheckRequest, TaskExecutionFailure};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_contracts::timer_management::literal_condition;
 
 pub(super) async fn check_literal(
@@ -67,10 +67,11 @@ pub(super) async fn check_paid_model(
     let Some(executor) = routes.task_execution().cloned() else {
         return Ok(None);
     };
-    let mut target = timer_identity(owner, "");
-    target.remove("timer_id");
-    target.insert("conv_id".into(), timer["conv_id"].clone());
-    target.insert("derive_messages".into(), json!(false));
+    let target = Map::from_iter([
+        ("user_id".to_owned(), json!(owner)),
+        ("conv_id".to_owned(), timer["conv_id"].clone()),
+        ("derive_messages".to_owned(), json!(false)),
+    ]);
     let conversation = routes
         .query("conversation.get", target)
         .await
@@ -78,22 +79,42 @@ pub(super) async fn check_paid_model(
     let Some(settings) = conversation.pointer("/metadata/settings") else {
         return Ok(None);
     };
-    if ["externalRuntime", "modelRef", "preferredProviderId"]
-        .iter()
-        .any(|field| match &settings[*field] {
-            Value::Null => false,
-            Value::String(value) => !value.trim().is_empty(),
-            Value::Object(value) => !value.is_empty(),
-            _ => true,
-        })
-    {
+    let present = |value: &Value| match value {
+        Value::Null => false,
+        Value::String(value) => !value.trim().is_empty(),
+        Value::Object(value) => !value.is_empty(),
+        _ => true,
+    };
+    if present(&settings["externalRuntime"]) {
         return Ok(None);
     }
-    let model = settings["model"]
+    let reference = crate::routes::conversations::normalize_model_ref(settings.get("modelRef"));
+    if reference.is_none() && present(&settings["modelRef"]) {
+        return Ok(None);
+    }
+    let reference_text = |key| {
+        reference
+            .as_ref()
+            .and_then(|reference| reference.get(key))
+            .and_then(Value::as_str)
+    };
+    let configured_model = settings["model"]
         .as_str()
         .filter(|model| !model.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::routes::server_config::default_conversation_model(routes));
+    let model = match (reference_text("creator_id"), reference_text("model_id")) {
+        (Some(creator), Some(model)) => format!("{creator}/{model}"),
+        _ => configured_model,
+    };
+    let preferred_provider = reference_text("provider_id")
+        .or_else(|| {
+            settings["preferredProviderId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+        })
+        .map(str::to_owned);
     let Some(poll_count) = timer["poll_count"].as_i64() else {
         return Ok(None);
     };
@@ -102,6 +123,8 @@ pub(super) async fn check_paid_model(
         tenant: principal.tenant_id.clone().unwrap_or_default(),
         timer: timer_id.to_owned(),
         model,
+        preferred_provider,
+        offering: reference_text("offering_id").map(str::to_owned),
         instruction: instruction.to_owned(),
         poll_count,
         billing: CompactionBilling {

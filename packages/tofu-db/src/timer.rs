@@ -1356,6 +1356,9 @@ fn start_paid_check(
     if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
         return encode(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
     }
+    if crate::worker_job::timer_evaluation_admitted(database, tx, timer_id, request.poll_count)? {
+        return encode(json!({"outcome":"already_admitted"}));
+    }
     let owner = tx.owner_user_id();
     let payer = &request.payer;
     if model_check_instruction(&timer) != Some(request.instruction.as_str())

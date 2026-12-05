@@ -827,7 +827,15 @@ pub fn tool_mcp_call(
         (tool_name, args.clone())
     };
 
-    match client.call_tool(owner_user_id, mcp_name, mcp_args, cancel) {
+    project_mcp_run(mcp_name, client.call_tool(owner_user_id, mcp_name, mcp_args, cancel), cancel)
+}
+
+pub(in crate::engine) fn project_mcp_run(
+    mcp_name: &str,
+    result: Result<Value, McpCallError>,
+    cancel: &CancelToken,
+) -> ToolRun {
+    match result {
         Ok(result) => {
             if let Some(text) = result.get("text").and_then(Value::as_str) {
                 let is_err = result

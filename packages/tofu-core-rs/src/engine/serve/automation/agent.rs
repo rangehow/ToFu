@@ -5,6 +5,7 @@ use crate::engine::context::estimate_messages_tokens;
 use crate::engine::ports::{ProviderRequest, StreamItem};
 use crate::engine::types::{Message, ProviderOutcome};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use tofu_contracts::automation_agent::{
     activated_skill_output, child_principal, AgentBudget, AttemptBinding, AttemptIds,
     ConversationAction, QueueClaim, ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
@@ -91,10 +92,10 @@ pub(super) fn progress(
                 "The automation Agent was withdrawn before entry",
             );
         }
-        if !args["targetMcpIds"].is_null() {
+        if !binding.target_mcp_ids.is_empty() && !controller.tenant.is_empty() {
             return fail(
                 "agent_dependencies_unavailable",
-                "The requested MCP binding has no native execution admission",
+                "The selected MCP settings are unavailable in this automation scope",
             );
         }
         if binding.skill_snapshot_id.as_ref().is_some_and(|snapshot| {
@@ -315,6 +316,8 @@ pub(super) fn verified_result_scope(
     Ok(super::verification::ResultScope {
         conversation: binding.conversation_id,
         task: format!("conversation-attempt:{}", ids.attempt),
+        attempt: ids.attempt,
+        mcp_servers: binding.target_mcp_ids,
     })
 }
 
@@ -428,18 +431,23 @@ pub(in crate::engine::serve) fn load_skill_material(
 pub(in crate::engine::serve) struct AgentProvider<'a> {
     inner: &'a ResidentStreamingProvider,
     budget: AgentBudget,
-    entered: AtomicBool,
+    mcp: Option<&'a super::McpReadScope>,
+    last_round: AtomicU32,
+    tokens: AtomicU64,
 }
 
 impl<'a> AgentProvider<'a> {
     pub(in crate::engine::serve) fn new(
         inner: &'a ResidentStreamingProvider,
         budget: AgentBudget,
+        mcp: Option<&'a super::McpReadScope>,
     ) -> Self {
         Self {
             inner,
             budget,
-            entered: AtomicBool::new(false),
+            mcp,
+            last_round: AtomicU32::new(0),
+            tokens: AtomicU64::new(budget.tokens),
         }
     }
 }
@@ -451,13 +459,23 @@ impl ProviderPort for AgentProvider<'_> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        let remaining = self.budget.deadline_ms.saturating_sub(now_unix_ms());
-        if request.round != 1 || self.entered.swap(true, Ordering::AcqRel) {
+        if request.round == 0
+            || (self.mcp.is_none() && request.round != 1)
+            || self
+                .last_round
+                .compare_exchange(
+                    request.round - 1,
+                    request.round,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
             return ProviderOutcome::Internal {
                 detail: "The automation Agent has already entered its model exchange".into(),
             };
         }
-        if cancel.is_cancelled() || remaining == 0 {
+        if cancel.is_cancelled() || now_unix_ms() >= self.budget.deadline_ms {
             return ProviderOutcome::Cancelled {
                 partial_text: String::new(),
             };
@@ -473,7 +491,12 @@ impl ProviderPort for AgentProvider<'_> {
         }
         let framing =
             estimate_messages_tokens(&[Message::text(crate::engine::types::Role::User, "")]);
-        let input = request.messages.iter().fold(0u64, |total, message| {
+        let schemas = self.inner.tools.as_ref().map_or(0, |tools| {
+            serde_json::to_vec(tools)
+                .expect("MCP schema is a JSON value")
+                .len() as u64
+        });
+        let input = request.messages.iter().fold(schemas, |total, message| {
             let calls = message
                 .tool_calls
                 .iter()
@@ -486,52 +509,54 @@ impl ProviderPort for AgentProvider<'_> {
                 .saturating_add(characters as u64)
                 .saturating_add(framing)
         });
-        let output = self.budget.tokens.saturating_sub(input);
+        let tokens = self.tokens.load(Ordering::Acquire);
+        let output = tokens.saturating_sub(input);
         if output == 0 {
             return ProviderOutcome::Internal {
                 detail: "The automation Agent input exceeds its token allowance".into(),
             };
         }
-        let result = thread::scope(|scope| {
-            let (done, wait) = std::sync::mpsc::channel::<()>();
-            let deadline = cancel.clone();
-            scope.spawn(move || {
-                if wait.recv_timeout(Duration::from_millis(remaining))
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    deadline.cancel("automation_agent_deadline");
-                }
-            });
-            let result = self
-                .inner
-                .stream_metered_chat_with_cap(
+        let permits = |name: &str| self.mcp.is_some_and(|scope| scope.permits(name));
+        let result = super::mcp_reads::before_deadline(self.budget.deadline_ms, cancel, || {
+            self.inner.stream_metered_chat_with_cap(
                     request,
                     &mut |item| {
-                        if !matches!(item, StreamItem::ToolCall(_)) {
+                        if !matches!(&item, StreamItem::ToolCall(call) if !permits(call.name.as_str())) {
                             on_item(item);
                         }
                     },
                     cancel,
                     output,
-                )
-                .0;
-            drop(done);
-            result
-        });
-        match &result {
-            ProviderOutcome::Completed {
-                usage, tool_calls, ..
-            } if !tool_calls.is_empty()
-                || usage["total_tokens"]
-                    .as_u64()
-                    .is_none_or(|used| used > self.budget.tokens) =>
-            {
-                ProviderOutcome::Internal {
-                    detail: "The automation Agent returned tools or unconfirmed token use".into(),
-                }
+                ).0
+        }).unwrap_or_else(|| ProviderOutcome::Cancelled { partial_text: String::new() });
+        if let ProviderOutcome::Completed {
+            usage, tool_calls, ..
+        } = &result
+        {
+            let valid = usage["total_tokens"].as_u64().is_some_and(|used| {
+                used > 0
+                    && used <= tokens
+                    && (used < tokens || tool_calls.is_empty())
+                    && tool_calls.iter().all(|call| permits(call.name.as_str()))
+                    && self
+                        .tokens
+                        .compare_exchange(
+                            tokens,
+                            tokens - used,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+            });
+            if !valid {
+                return ProviderOutcome::Internal {
+                    detail:
+                        "The automation Agent returned unauthorized tools or unconfirmed token use"
+                            .into(),
+                };
             }
-            _ => result,
         }
+        result
     }
 }
 

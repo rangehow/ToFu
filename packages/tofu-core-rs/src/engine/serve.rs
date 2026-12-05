@@ -94,6 +94,7 @@ const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
 pub(super) mod attended_deadline;
+mod attended_limits;
 mod automation;
 mod assignment_delivery;
 mod antigravity;
@@ -984,10 +985,15 @@ impl StorageProjection for LiveProjection {
                 settlement_map.insert("usage".into(), guard.usage.to_projection_json());
             }
             let error = &event["error"];
-            if error["kind"] == "budget_exceeded" && error["detail"] == attended_deadline::EXCEEDED {
-                settlement_map.insert("cause".into(), json!(attended_deadline::EXCEEDED));
-                attempt_error = json!({"code":"budget_exceeded","detail":attended_deadline::EXCEEDED});
-                settlement_map.insert("error".into(), attempt_error.clone());
+            if error["kind"] == "budget_exceeded" {
+                if let Some(detail @ (attended_deadline::EXCEEDED
+                    | super::session::attended_tool_budget::EXHAUSTED
+                    | super::session::attended_tool_budget::UNAVAILABLE)) = error["detail"].as_str()
+                {
+                    settlement_map.insert("cause".into(), json!(detail));
+                    attempt_error = json!({"code":"budget_exceeded","detail":detail});
+                    settlement_map.insert("error".into(), attempt_error.clone());
+                }
             }
             if status == "interrupted" {
                 let (cause, evidence) = if user_stopped {
@@ -2342,8 +2348,11 @@ fn recover_crashed_running_attempt(
     // Project authorization names the original physical Attempt. Only the
     // project continuation owner can admit a successor under that grant.
     // A second recovery of an explicit checkpoint Continue would need the
-    // paid lineage of more than one source Attempt, so retain its interrupted head.
-    if project_dispatch || external_runtime
+    // paid lineage of more than one source Attempt. A bounded execution also
+    // needs its original usage and deadline; retain the interrupted head.
+    if project_dispatch
+        || external_runtime
+        || attended_limits::from_saved_config(&Value::Object(config_map.clone()), ctx.owner_user_id).is_some()
         || is_attended_checkpoint_recovery(attempt, &config_map)
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
@@ -2786,12 +2795,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_id: turn_id.to_owned(),
         attempt_id: attempt_id.to_owned(),
     };
-    let deadline = (!staged_consultation && !staged_file_grant && !staged_automation_agent && !deadline_notice)
-        .then(|| attended_deadline::Deadline::read(&attempt, &job, ctx.owner_user_id))
+    let limits = (!staged_consultation && !staged_file_grant && !staged_automation_agent && !deadline_notice)
+        .then(|| attended_limits::read(&attempt, &job, ctx.owner_user_id))
         .flatten();
-    let deadline = match deadline {
-        Some(deadline) => match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
-            Ok(turn) if turn["laneId"] == "main" => Some(deadline),
+    let limits = match limits {
+        Some(limits) => match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
+            Ok(turn) if turn["laneId"] == "main" => Some(limits),
             Ok(_) => None,
             Err(error) => {
                 settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code, &error.message,
@@ -2801,6 +2810,29 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         },
         None => None,
     };
+    let mut inherited_limit = limits.is_some();
+    if matches!(attempt["operation"].as_str(), Some("continue" | "checkpoint_resume" | "answer_guidance")) {
+        if let Some(source_id) = attempt["config"]["_resumeSource"]["attemptId"].as_str() {
+            match read_attempt(&ctx.client, ctx.owner_user_id, source_id, true) {
+                Ok(source) if source["conversationId"] == conversation_id && source["turnId"] == turn_id => {
+                    inherited_limit |= attended_limits::from_saved_config(&source["config"], ctx.owner_user_id).is_some();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code,
+                        &error.message, "execution_budget_scope_unavailable");
+                    return;
+                }
+            }
+        }
+    }
+    if inherited_limit && attempt["operation"] != "generate" {
+        let reason = "execution_budget_resume_unavailable";
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
+    let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
+    let deadline = limits.as_ref().and_then(attended_deadline::Deadline::from_limits);
     if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
         settle_attempt_refusal(
             ctx, &identity, &claim, "error", "budget_exceeded",
@@ -3238,6 +3270,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         );
         return;
     }
+    if let Some(limit) = tool_limit {
+        if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+            specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
+                .is_some_and(super::session::attended_tool_budget::advertises));
+        }
+    }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
         &attempt_config,
@@ -3404,6 +3442,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         tools = tools.with_response_publication(publication);
     }
     tools.client_tools = client_tools;
+    tools.attended_tool_limit = tool_limit;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
         tools = tools.with_command_stdin().with_owner_command_background(

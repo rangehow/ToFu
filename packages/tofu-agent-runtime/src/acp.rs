@@ -710,10 +710,12 @@ impl AcpRuntime {
         ) {
             Ok(result) => result,
             Err(RuntimeError::Cancelled) => {
-                let _ = process.notify(
-                    "session/cancel",
-                    Some(json!({"sessionId": session.external_session_id})),
-                );
+                if self.request_deadline.is_none() {
+                    let _ = process.notify(
+                        "session/cancel",
+                        Some(json!({"sessionId": session.external_session_id})),
+                    );
+                }
                 return Ok(cancelled_result(session, &turn_id));
             }
             Err(error) => return Err(error),

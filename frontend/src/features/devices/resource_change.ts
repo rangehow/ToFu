@@ -307,6 +307,11 @@ export function openResourceChange(
         : 'devicesPage.change.revokePublicPageReview');
       return sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary;
     }
+    if (intent.operation === 'set_public_web_audience') {
+      body.append(el('h3', '', t(intent.paired_nodes ? 'devicesPage.change.allowPairedWeb' : 'devicesPage.change.limitWebToHome')));
+      renderFacts([[t(intent.scope === 'site' ? 'devicesPage.change.publicSiteUrl' : 'devicesPage.change.publicPageUrl'), intent.endpoint]]);
+      return t(intent.paired_nodes ? 'devicesPage.change.shareWithPairedNodes' : 'devicesPage.change.limitWebToHomeReview');
+    }
     if (intent.operation === 'extend_named_service_access') {
       body.append(el('h3', '', t('devicesPage.change.extendNamedServiceAccess')));
       renderFacts([

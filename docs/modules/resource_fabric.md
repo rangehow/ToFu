@@ -268,7 +268,15 @@ and revocation removes it.
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
 and future pairings may use the route. Existing Home-only shares require a
-new approval to extend their audience. A paired node can then run
+new approval to extend their audience. `set_public_web_audience` takes the
+approved address, its exact page or site scope, and the intended paired-node
+access. Home applies the new audience to the existing standing export grants
+and exact delegation row. This uses the same configuration revision check and
+confirmation receipt as the initial approval and works while providers are
+offline. Current provider declarations, reachability, and policy determine
+whether each subsequent request can use the route. Node-specific grants
+require individual reviews. The change adds one ordinary review receipt and
+no additional configuration rows. A paired node can then run
 `tofu node fetch <URL>`. It tries its ordinary connection and consults the
 selected Home after a DNS or TCP failure. A single saved pairing is selected
 automatically. With several pairings, use `--home <attachment ID or name>`.
@@ -907,6 +915,22 @@ composer. New drafts use the same approval records as chat.
 **Alternatives considered.** Routing every pasted URL through the model
 would repeat an exact selection the user already made. Treating a page
 URL as a site share without asking would expand the scope of that selection.
+
+**Problem.** A catalog entry showed where a web share could be used, but
+editing that audience required a new sharing request and could select a
+different provider set.
+
+**Decision.** Expand an approved page or site to review paired-node access,
+limit the scope to Home, or revoke the exact share. Each control opens the
+owner dialog with the reviewed page URL or site origin. The audience review
+edits access on the existing export grants and the exact saved delegation.
+The same operation is available in ordinary chat. A page search can surface
+its covering site, whose management actions use the site's origin. A
+revocation uses the same independent page and site scopes as registration.
+
+**Alternatives considered.** Re-sharing would renew provider selection for
+an audience edit. Binding the action to the search text could revoke the
+exact page when the owner selected its covering site.
 
 The same catalog includes recent paired-node directory and named service
 declarations in `resource_center.discovered`. These are displayed as

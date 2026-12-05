@@ -12,7 +12,9 @@ import type {
 type WebShareReview = Extract<ResourceChangeRequest, {
   operation: 'share_public_page' | 'share_public_site';
 }>;
-export type ResourceCatalogReview = DiscoveredResourceReview | WebShareReview;
+export type ResourceCatalogReview = DiscoveredResourceReview | WebShareReview | Extract<ResourceChangeRequest, {
+  operation: 'set_public_web_audience' | 'revoke_public_page' | 'revoke_public_site';
+}>;
 
 export interface ResourceCatalogSelection {
   id: string;
@@ -48,7 +50,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   observationNode?: string;
   providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
   review?: DiscoveredResourceReview;
-  webScope?: 'public_page' | 'public_site';
+  webShare?: { scope: 'page' | 'site'; home: boolean; paired: boolean };
 }
 
 const networkKindLabels = {
@@ -173,7 +175,11 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       key: 'network/' + asset.kind + '/' + asset.id, id: asset.id, name: asset.name, address: asset.address,
       kind: t(networkKindLabels[asset.kind]), location: '', status,
       capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
-      ...(asset.kind !== 'service' && { webScope: asset.kind }),
+      ...(asset.kind !== 'service' && { webShare: {
+        scope: asset.kind === 'public_site' ? 'site' : 'page',
+        home: asset.access.includes('home_web_read'),
+        paired: asset.access.includes('paired_web_read'),
+      } }),
       ...(needsReview && { registration: { kind: 'service' } }),
       ...(needsReview && offered?.reviewable && { review: { operation: 'share_named_service', service_id: asset.address } }),
     });
@@ -233,8 +239,8 @@ export function renderResourceCatalog(
     const web = webAddress(entered);
     const site = web && `${web.origin}/`;
     const coversWebAddress = (row: ResourceRow) => !!web && (
-      (row.webScope === 'public_page' && row.address === web.href)
-      || (row.webScope === 'public_site' && row.address === site)
+      (row.webShare?.scope === 'page' && row.address === web.href)
+      || (row.webShare?.scope === 'site' && row.address === site)
     );
     const matches = all.filter(row => coversWebAddress(row) || [
       row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities, ...row.details,
@@ -293,8 +299,9 @@ export function renderResourceCatalog(
         }
         detail.append(routes);
       }
+      const resourceActions = el('div', 'ui-row ui-row--wrap');
       if (review && row.review) {
-        detail.append(reviewButton(row.review, 'review-resource:' + row.key, row.name));
+        resourceActions.append(reviewButton(row.review, 'review-resource:' + row.key, row.name));
       } else if (!reviewProviders || !row.providers?.length || row.providers.some(provider => !provider.reviewable)) {
         const action = createButton({
           label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
@@ -305,8 +312,21 @@ export function renderResourceCatalog(
           }),
         });
         action.dataset.focusKey = 'ask-resource:' + row.key;
-        detail.append(action);
+        resourceActions.append(action);
       }
+      if (review && address && row.webShare) {
+        const { scope, home, paired } = row.webShare;
+        if (home) {
+          resourceActions.append(reviewButton({
+            operation: 'set_public_web_audience', endpoint: address, scope, paired_nodes: !paired,
+          }, 'review-resource:audience:' + row.key, address,
+          t(paired ? 'devicesPage.change.limitWebToHome' : 'devicesPage.change.allowPairedWeb')));
+        }
+        const operation = scope === 'site' ? 'revoke_public_site' : 'revoke_public_page';
+        resourceActions.append(reviewButton({ operation, endpoint: address }, 'review-resource:revoke:' + row.key, address,
+          t(scope === 'site' ? 'devicesPage.change.revokePublicSite' : 'devicesPage.change.revokePublicPage')));
+      }
+      if (resourceActions.childElementCount) detail.append(resourceActions);
       if (observe && (row.observationNode || row.bindings?.length)) {
         const targets = row.observationNode
           ? [{ scope: { node: row.observationNode }, subject: row.location }]

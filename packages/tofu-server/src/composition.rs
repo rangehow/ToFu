@@ -56,7 +56,7 @@ pub struct Composition {
     pub storage_owner_id: Option<u64>,
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
-    timer_routes: Arc<NativeRoutes>,
+    native_routes: Arc<NativeRoutes>,
     _storage: OpenedStorage,
 }
 
@@ -95,7 +95,8 @@ fn native_execution(
         .is_none()
         .then(|| McpHostClient::discover_binary(None, Some(&engine_config.data_root)))
         .flatten();
-    let mut factory = NativeEnginePortsFactory::new(engine_config);
+    let mut factory = NativeEnginePortsFactory::new(engine_config)
+        .with_public_page_data_dir(config.data_dir.clone());
     if let Some(binary) = search_host {
         factory = factory.with_web_search_host(binary, config.data_dir.join("config"));
     }
@@ -225,7 +226,7 @@ pub fn compose_with_resident(
         storage_owner_id: config.storage.as_ref().map(|storage| storage.owner_id),
         conversation_sse: storage.client.is_some(),
         log_file: None,
-        timer_routes: routes,
+        native_routes: routes,
         _storage: storage,
     })
 }
@@ -239,7 +240,22 @@ impl Composition {
         let (Some(owner), Some(storage)) = (self.storage_owner_id, &self._storage.client) else {
             return;
         };
-        crate::timer_schedule::run(&self.timer_routes, owner, storage, stop, logger).await;
+        crate::timer_schedule::run(&self.native_routes, owner, storage, stop, logger).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_resource_egress(
+        &self,
+    ) -> std::io::Result<Option<tofu_front_host::resource_egress::Listener>> {
+        let Some(owner) = self.storage_owner_id else {
+            return Ok(None);
+        };
+        tofu_front_host::resource_egress::Listener::bind(
+            &self.data_dir,
+            owner,
+            Arc::clone(&self.native_routes),
+        )
+        .map(Some)
     }
 
     pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {

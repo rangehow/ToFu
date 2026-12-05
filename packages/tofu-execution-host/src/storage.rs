@@ -60,6 +60,7 @@ pub struct NativeEnginePortsFactory {
     human_gates: Arc<PendingHumanGateRegistry>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     search: Option<SearchHosts>,
+    public_page_data_dir: Option<PathBuf>,
 }
 
 struct SearchHosts {
@@ -76,11 +77,17 @@ impl NativeEnginePortsFactory {
             human_gates: PendingHumanGateRegistry::new(),
             browser: None,
             search: None,
+            public_page_data_dir: None,
         }
     }
 
     pub fn with_browser(mut self, browser: Arc<tofu_browser::bridge::BrowserBridge>) -> Self {
         self.browser = Some(browser);
+        self
+    }
+
+    pub fn with_public_page_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.public_page_data_dir = Some(data_dir);
         self
     }
 
@@ -467,6 +474,11 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .then(|| self.web_search_host(task.identity.owner_user_id))
             .flatten();
         tools = tools.with_managed_web_search(search_enabled, search_host);
+        if task.context.as_object().is_some_and(ProductionToolPort::permits_resource_execution) {
+            tools.web_config.public_page_egress = self.public_page_data_dir.clone().map(|data_dir| {
+                web::PublicPageEgress { data_dir, owner: task.identity.owner_user_id }
+            });
+        }
         tools.browser = self.browser_tools(task);
         if ProductionToolPort::permits_conversation_input(task.context.as_object())
             && !task.identity.conversation_id.is_empty()

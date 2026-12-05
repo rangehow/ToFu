@@ -5,6 +5,7 @@
 //! tofu-resource-fabric. A manifest never enables any operation by itself.
 
 pub(super) mod changes_api;
+mod public_page;
 
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,

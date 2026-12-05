@@ -34,6 +34,14 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let _integration = crate::integration_service::IntegrationService::from_environment(
         &composition, Arc::clone(&logger),
     )?;
+    #[cfg(target_os = "linux")]
+    let _resource_egress = match composition.bind_resource_egress() {
+        Ok(listener) => listener,
+        Err(error) => {
+            logger.warn("server.resource_egress.unavailable", &[("detail", error.to_string())]);
+            None
+        }
+    };
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;

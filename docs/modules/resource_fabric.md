@@ -199,16 +199,44 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   falling back to an unauthorized node or multi-hop relay.
 - **Registered-target probing only**: `tofu-node/src/inventory/network.rs`
   probes only explicitly registered targets — never scans LAN/subnet ranges.
-- **Shared outbound network authority**: `lib/network_routes.py`'s
-  `export_fabric_observations()` projects live `RouteManager` route health into
-  `tofu.network-observation/v1` records without creating a second retry loop or
-  circuit breaker.
-- **Node service relay**: `lib/desktop/egress.py`'s `service_relay_request()`
-  validates placement via Rust `fabric.network_place(...)` and forwards through
-  `egress_http(..., target='node_service')`. On the node side,
-  `packages/tofu-node/src/commands/egress.rs` restricts `target == "node_service"`
-  strictly to explicitly declared local model-service endpoints (`allowlist`
-  enforced; never an arbitrary proxy).
+### Shared public webpage reads
+
+**Problem.** A paired node could report that it could reach an endpoint, but
+the ordinary conversation had no way to read the page through that node.
+
+**Decision.** On Linux Home, `web_fetch` and its `fetch_url` alias use the
+ordinary connection first. After a DNS or TCP connection failure, they
+may dispatch one credential-free GET through an authorized, connected native
+node. Home uses the existing network placement authority and paired desktop
+command queue. Each request checks the current Home grant, device ceiling,
+node credential, fresh reachable observation, and the node's own declaration
+of the same URL. The paired process checks its local export and egress switch
+before opening the connection. Home rejects cross-owner requests on the
+process-local socket. Normal extraction, cancellation, and redirect validation
+also apply to replies from a paired node.
+
+An export uses a canonical public HTTP(S) URL with its exact path and no
+query, fragment, or credentials. This keeps the reusable permission bound to
+one page. For example, a node declares the page in
+`resource_fabric.exported_services`, with a `service_id`, the exact URL as
+`target`, matching `protocol`, and `bridge_kind: service_relay`. The node
+probes declared pages automatically. Home must authorize the same target
+and provider in `network_exports` with `service_scope: public_web_read` and
+allow the node's egress tier. The conversation can use the URL directly.
+The node has to advertise the `fabric_public_page` feature in its poll.
+The current execution authority exposes this path to personal Home
+conversations. Managed tenant-bound execution requires a tenant identity
+at the process boundary.
+
+Once an HTTP response is available, its result takes precedence over any
+alternative path. A redirect re-enters ordinary URL admission and receives
+a separate authorization if it also needs a relay. Responses use the existing
+buffered Desktop result envelope and report truncation.
+
+Alternative designs considered included an origin-wide proxy, transferring
+the task to the node, and selecting a route in the conversation before each
+fetch. Exact-page sharing avoids forwarding task payloads or requiring
+explicit node selection for routine reads.
 
 ## Unified Resource Graph & 5D joint scheduling
 

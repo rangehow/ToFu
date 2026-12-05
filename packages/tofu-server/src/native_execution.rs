@@ -763,12 +763,10 @@ impl TaskExecutionPort for NativeExecution {
         if owner != storage.owner_id() {
             return None;
         }
-        let tenant = match principal.tenant_id.as_deref() {
-            Some(id) => Some(id.parse::<u64>().ok().filter(|id| *id > 0)?),
-            None if principal.via_open_mode => storage.tenant_id(),
-            None => None,
-        };
-        if tenant != storage.tenant_id() {
+        let tenant = storage.tenant_id();
+        let bound_tenant = tenant.map(|tenant| tenant.to_string());
+        let local_scope = principal.via_open_mode && principal.tenant_id.is_none();
+        if !local_scope && principal.tenant_id != bound_tenant {
             return None;
         }
         let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;

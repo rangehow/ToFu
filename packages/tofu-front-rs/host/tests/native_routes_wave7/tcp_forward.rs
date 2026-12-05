@@ -396,7 +396,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.workspace_write.v1"));
     check_workspace_tcp(&directory.0, &plan, "tcp-consumer").await;
     let named = json!({"execution":{"run_command":{"workspace":"Consumer project",
-        "services":{"SERVICE_ADDR":"tofu://service/fixture"}}}});
+        "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}}}});
     check_workspace_tcp(&directory.0, &named, "tcp-consumer").await;
     stop_workspace_tcp(&directory.0, &cwd, &consumer_root).await;
     fixture_change(
@@ -582,7 +582,8 @@ async fn workspace_command(
     let request = WorkspaceExecRequest {
         uri: inputs["cwd"].as_str().unwrap_or_default().into(),
         selection: inputs["workspace"].as_str().map(|workspace| WorkspaceSelector { workspace: workspace.into(), path: None }),
-        runtimes: Default::default(),
+        runtimes: inputs.get("runtimes")
+            .map(|value| serde_json::from_value(value.clone())).transpose().unwrap().unwrap_or_default(),
         command: command.into(),
         timeout_seconds: Some(15.0),
         services,

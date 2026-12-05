@@ -12,6 +12,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::engine::resident::{ActiveTurnRegistry, RecoveredBackgroundObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tofu_core_utils::json_store::replace_json_atomically;
@@ -67,6 +68,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn started_at_ms(&self) -> u64 {
+        self.source.started_at_ms
+    }
+
     pub(super) fn create(
         data_root: &Path,
         storage: &StorageV2Client,
@@ -364,10 +369,10 @@ pub(in crate::engine) fn recover(
     data_root: &Path,
     storage: Arc<StorageV2Client>,
     shutdown: Arc<AtomicBool>,
+    registry: Arc<ActiveTurnRegistry>,
 ) -> JoinHandle<()> {
     let data_root = data_root.to_path_buf();
     thread::spawn(move || {
-        drive_wakes(&data_root, &storage, &shutdown, None);
         let mut workers = Vec::new();
         for record in owned_records(&records_root(&data_root), &storage) {
             if record.wake_ready()
@@ -377,14 +382,16 @@ pub(in crate::engine) fn recover(
             }
             let storage = Arc::clone(&storage);
             let shutdown = Arc::clone(&shutdown);
+            let registry = Arc::clone(&registry);
             let data_root = data_root.clone();
             workers.push(thread::spawn(move || {
                 let conversation = record.source.conversation.clone();
-                if record.recover_result(&storage, &shutdown) {
+                if record.recover_result(&storage, &shutdown, &registry) {
                     drive_wakes(&data_root, &storage, &shutdown, Some(&conversation));
                 }
             }));
         }
+        drive_wakes(&data_root, &storage, &shutdown, None);
         for worker in workers {
             let _ = worker.join();
         }
@@ -392,7 +399,37 @@ pub(in crate::engine) fn recover(
 }
 
 impl Record {
-    fn recover_result(self, storage: &StorageV2Client, shutdown: &AtomicBool) -> bool {
+    fn observe_if_live(
+        &self,
+        registry: &ActiveTurnRegistry,
+    ) -> Option<RecoveredBackgroundObservation> {
+        if self.logged_exit().is_some() || self.path.join("completion.json").is_file() {
+            return None;
+        }
+        let identity = &self.source.child;
+        let pid = u32::try_from(identity["pid"].as_u64()?).ok()?;
+        if checkpoint_writer::capture_pid(pid).as_ref() != Some(identity)
+            || checkpoint_writer::quiescent(identity) != Ok(false)
+        {
+            return None;
+        }
+        registry.observe_recovered_background_command(
+            self.source.owner_user_id,
+            &self.source.conversation,
+            &self.source.command_id,
+            &self.source.command,
+            pid,
+            self.source.started_at_ms,
+        )
+    }
+
+    fn recover_result(
+        self,
+        storage: &StorageV2Client,
+        shutdown: &AtomicBool,
+        registry: &ActiveTurnRegistry,
+    ) -> bool {
+        let observation = self.observe_if_live(registry);
         while !shutdown.load(Ordering::SeqCst) {
             let finished =
                 self.logged_exit().is_some() || self.path.join("completion.json").is_file();
@@ -413,6 +450,7 @@ impl Record {
                 }
             }
             // Recheck the sentinel after proving the shell exited.
+            drop(observation);
             let name = self.source.command_id.clone();
             return match self.publish(storage, None, false) {
                 Ok(()) => true,

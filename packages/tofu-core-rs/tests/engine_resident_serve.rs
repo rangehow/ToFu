@@ -2797,6 +2797,25 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
         assert_eq!(source["child"]["pid"], launches[0]["pid"]);
         assert!(source["child"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0));
         eprintln!("background launch record: {} bytes", bytes.len());
+        let commands = record_dir.parent().unwrap();
+        for (id, field) in [
+            ("bg_000000000001", "owner_user_id"),
+            ("bg_000000000002", "tenant_id"),
+            ("bg_000000000003", "start_ticks"),
+        ] {
+            let mut unrelated = source.clone();
+            unrelated["command_id"] = json!(id);
+            unrelated["conversation"] = json!("conv-background-unrelated");
+            if field == "start_ticks" {
+                let started = unrelated["child"]["start_ticks"].as_u64().unwrap();
+                unrelated["child"]["start_ticks"] = json!(started + 1);
+            } else {
+                unrelated[field] = json!(OWNER_ID + 1);
+            }
+            let foreign = commands.join(id);
+            fs::create_dir(&foreign).unwrap();
+            fs::write(foreign.join("record.json"), unrelated.to_string()).unwrap();
+        }
         child.child.kill().unwrap();
         assert_eq!(child.child.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!data.join("background-exit-reached").exists());
@@ -2805,6 +2824,41 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
             root.join("replacement.stderr"),
         );
         assert_eq!(list(&client)["items"], json!([]));
+        let recover_activity = |owner| {
+            let recovered_endpoint = ControlEndpoint::from_file(&control).unwrap();
+            CommandControlClient::call(&recovered_endpoint, "background_activity", "", owner, json!({}), None)
+                .unwrap()["backgroundCommands"].clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let recovered = loop {
+            let rows = recover_activity(OWNER_ID);
+            if rows != json!([]) || Instant::now() >= deadline {
+                break rows;
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(recovered.as_array().unwrap().len(), 1, "the original gated child disappeared from native activity: {recovered}");
+        assert_eq!(recovered[0]["command_id"], command_id);
+        assert_eq!(recovered[0]["conv_id"], conversation);
+        assert_eq!(recovered[0]["pid"], launches[0]["pid"]);
+        assert_eq!(recovered[0]["startedAtMs"], source["started_at_ms"]);
+        assert_eq!(recover_activity(OWNER_ID + 1), json!([]));
+        child.terminate_and_expect_clean_exit();
+        let original_pid = launches[0]["pid"].as_u64().unwrap() as u32;
+        assert_eq!(
+            tofu_process_identity::checkpoint_writer::capture_pid(original_pid),
+            Some(source["child"].clone()),
+            "shutting down a replacement must leave the observed child running",
+        );
+        child = ResidentChild::spawn(
+            &storage, &data, &control, &provider.base_url(), "explicit-background-observe-again",
+            root.join("second-replacement.stderr"),
+        );
+        wait_until("second replacement saw the same live command", || {
+            let rows = recover_activity(OWNER_ID);
+            (rows.as_array()?.len() == 1 && ["command_id", "conv_id", "pid", "startedAtMs", "status"]
+                .into_iter().all(|field| rows[0][field] == recovered[0][field])).then_some(())
+        });
         let blocker = create_turn_pair(
             &client, conversation, "Complete the newer request first.",
             json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
@@ -2839,11 +2893,15 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
     if let Some((source_bytes, blocker)) = recovery_test {
+        let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
+        let activity_after_exit = CommandControlClient::call(
+            &replacement_endpoint, "background_activity", "", OWNER_ID, json!({}), None,
+        ).unwrap();
+        assert_eq!(activity_after_exit["backgroundCommands"], json!([]));
         assert_eq!(read_attempt(&client, OWNER_ID, &blocker, false).unwrap()["status"], "pending");
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
         dispatch_attempt_worker(&client, OWNER_ID, &blocker, now_unix_ms(), "background-unblock-human")
             .unwrap();
-        let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
         CommandControlClient::call(&replacement_endpoint, "wake", "", OWNER_ID, json!({}), None)
             .unwrap();
         let resumed = wake_rx.recv_timeout(Duration::from_secs(15))

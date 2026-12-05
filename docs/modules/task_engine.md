@@ -438,6 +438,13 @@ source attempt identity. Stream files grow with command output and
 publication reads at most 512 KiB per stream. An absent exit sentinel
 never supplies a guessed exit code.
 
+The Linux recovery watcher publishes active commands through the existing
+resident registry after verifying each record's owner, tenant and live kernel
+identity. The activity row carries the original conversation, start time and
+PID. Receipt publication may continue after the row leaves activity.
+Stopping the replacement resident releases its observation and leaves the
+external process running.
+
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected
 original attempt's configuration and uses the same stable owner, conversation,
@@ -446,7 +453,7 @@ the idle lane and queued human work in the transaction that creates the Turn
 and its worker job. The resident supplies the owned durable receipt bodies to
 the model and cleans up the launch journals after admission. Passive receipt
 consumption acknowledgements, the specialized project-dispatch continuation,
-restored activity and kill controls, registered-workspace detachment, and
+restored kill controls, registered-workspace detachment, and
 pull-only delivery for child invocations remain migration gaps.
 
 The Rust API forwards swarm abort and agent stop to the configured resident

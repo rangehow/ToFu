@@ -277,6 +277,26 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
         }
         call("record.delete", 11, archive.clone(), Some("clear-occupied-native-archive")).unwrap();
+        if let Some(task) = dependent_task {
+            let dependent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(b"second-agent"));
+            let target = json!({"namespace":"swarm.run_results.v1","key":dependent_key,"user_id":11});
+            let mut occupied = target.clone();
+            occupied["value"] = json!({"fixture":"one occupied delayed dependent archive"});
+            call("record.put", 11, occupied, Some("occupy-dependent-archive")).unwrap();
+            let mut unknown = start.clone();
+            unknown["status"] = json!("failed");
+            unknown["result"] = json!({
+                "error_message":"The model outcome is unconfirmed",
+                "recovery_reason":tofu_contracts::swarm_native_dispatch::MODEL_OUTCOME_UNCONFIRMED,
+            });
+            assert!(call("swarm.session.save", 11, unknown, Some("late-dependent-archive-conflict")).is_err());
+            assert!(call("record.get", 11, archive.clone(), None).unwrap().is_null());
+            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+            assert_eq!(call("worker_job.get", 11, json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+            let preserved = call("record.get", 11, target.clone(), None).unwrap();
+            assert_eq!(preserved["value"]["fixture"], "one occupied delayed dependent archive");
+            call("record.delete", 11, target, Some("clear-dependent-archive")).unwrap();
+        }
         assert_eq!(
             call("swarm.session.save", 11, start, Some("settle-native-child")).unwrap()["settled"],
             true

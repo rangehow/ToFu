@@ -897,7 +897,7 @@ pub(crate) fn claim_next(
     }) else {
         return Ok(None);
     };
-    let mut job = read_job(database, transaction, &selected.task_id)?
+    let job = read_job(database, transaction, &selected.task_id)?
         .ok_or_else(|| invalid_data("worker job claim index target is missing"))?;
     if job.task_kind != selected.task_kind
         || job.priority != selected.priority
@@ -921,6 +921,18 @@ pub(crate) fn claim_next(
         }
         remove_queued_index(database, transaction, &job)?;
     }
+    let job = claim_job(database, transaction, job, worker_id, now_ms, lease_ms)?;
+    encoded_json_bytes(&job.response()).map(Some)
+}
+
+fn claim_job(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    mut job: Job,
+    worker_id: &str,
+    now_ms: u64,
+    lease_ms: u64,
+) -> io::Result<Job> {
     job.status = "running".to_owned();
     job.lease_authority_epoch = database.worker_lease_epoch();
     job.claim_owner = worker_id.to_owned();
@@ -939,7 +951,51 @@ pub(crate) fn claim_next(
     job.updated_at_ms = now_ms;
     put_job(database, transaction, &job)?;
     put_lease_index(database, transaction, &job)?;
-    encoded_json_bytes(&job.response()).map(Some)
+    Ok(job)
+}
+
+pub(crate) fn start_literal_timer_check(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    request: &tofu_contracts::timer_management::LiteralCheck,
+    now_ms: u64,
+) -> io::Result<tofu_contracts::timer_management::EvaluationAdmission> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND,
+        EVALUATION_WORKER_LEASE_MS,
+    };
+    let owner = transaction.owner_user_id();
+    let task_id = evaluation_job_id(owner, timer, request.poll_count);
+    let payload = json!({"timerId":timer,"pollCount":request.poll_count});
+    let digest = crate::semantic_executor::worker_job_request_digest("", EVALUATION_JOB_KIND, &payload)
+        .map_err(|_| invalid_input("Invalid timer evaluation Worker request"))?;
+    let receipt = enqueue(database, transaction, EnqueueRequest {
+        task_id: task_id.clone(), user_id: owner, tenant_id: String::new(),
+        task_kind: EVALUATION_JOB_KIND.to_owned(), payload, idempotency_key: task_id.clone(),
+        request_digest: digest, priority: 100, available_at_ms: now_ms, now_ms,
+    })?;
+    if serde_json::from_slice::<Value>(&receipt)?["created"] != true {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation Worker already exists"));
+    }
+    let job = read_job(database, transaction, &task_id)?
+        .ok_or_else(|| invalid_data("Timer evaluation Worker disappeared"))?;
+    remove_queued_index(database, transaction, &job)?;
+    let now = database.worker_lease_now_ms()?;
+    let job = claim_job(
+        database, transaction, job, &request.worker_id, now, EVALUATION_WORKER_LEASE_MS,
+    )?;
+    let admission = EvaluationAdmission {
+        poll_count: request.poll_count,
+        worker_claim: EvaluationClaim {
+            worker_id: request.worker_id.clone(),
+            fencing_token: job.fencing_token,
+        },
+    };
+    if !admit_timer_evaluation(database, transaction, timer, &admission)? {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation was already admitted"));
+    }
+    Ok(admission)
 }
 
 /// Read-only answer to: when can `claim_next` claim one of these kinds?

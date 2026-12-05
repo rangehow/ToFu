@@ -88,6 +88,8 @@ mod scheduler_creator_view;
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]
 mod timer_evaluation;
+#[path = "support/timer_literal.rs"]
+mod timer_literal;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,

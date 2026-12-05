@@ -353,6 +353,9 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 }
 
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(check) = payload.get("literal_check") {
+        return timer_literal_check(session, payload, check);
+    }
     if let Some(evaluation) = payload.get("evaluation") {
         if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
             return fail("database_protocol_error", "Conflicting timer evaluation fields");
@@ -409,6 +412,48 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let changed =
         session.execute(&format!("UPDATE storage_timers SET {}{where_clause}", assignments.join(", ")), &params)?;
     Ok(json!({"changed": changed != 0}))
+}
+
+fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        evaluation_poll_id, evaluation_refusal, literal_condition, literal_result, LiteralCheck,
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check")) {
+        return fail("database_protocol_error", "Conflicting literal timer check fields");
+    }
+    let Ok(request) = serde_json::from_value::<LiteralCheck>(check.clone()) else {
+        return fail("database_protocol_error", "Invalid literal timer check");
+    };
+    if !request.valid() {
+        return fail("database_protocol_error", "Invalid literal timer check");
+    }
+    let id = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
+    session.lock_key("timer", &id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&id, owner],
+    )?;
+    let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
+    let timer = timer_document(&row)?;
+    if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+        return Ok(json!({"outcome":outcome}));
+    }
+    let Some(ready) = literal_condition(&timer) else {
+        return Ok(json!({"outcome":"unsupported"}));
+    };
+    let evaluation = super::worker_jobs::start_literal_timer_check(session, owner, &id, &request)?;
+    let (decision, reason) = literal_result(ready);
+    let body = json!({
+        "timer_id":id, "user_id":owner, "poll_time":request.now,
+        "poll_id":evaluation_poll_id(&id, request.poll_count), "decision":decision,
+        "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
+        "evaluation":{"poll_count":request.poll_count,
+            "worker_claim":{"worker_id":evaluation.worker_claim.worker_id,
+                "fencing_token":evaluation.worker_claim.fencing_token}},
+    });
+    timer_poll_commit(session, body.as_object().unwrap())?;
+    Ok(json!({"outcome":decision,"reason":reason}))
 }
 
 fn poll_append(session: &Session<'_>, payload: &Payload, require_active: bool) -> OpResult<Value> {

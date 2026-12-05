@@ -576,6 +576,11 @@ pub enum Request {
         timer_id: String,
         admission: tofu_contracts::timer_management::EvaluationAdmission,
     },
+    LiteralCheck {
+        timer_id: String,
+        request: tofu_contracts::timer_management::LiteralCheck,
+        updated_at_ms: u64,
+    },
     History,
     ActiveListAll {
         limit: usize,
@@ -632,6 +637,7 @@ impl Request {
                 | Self::Update { .. }
                 | Self::Deliver { .. }
                 | Self::AdmitEvaluation { .. }
+                | Self::LiteralCheck { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -654,6 +660,11 @@ impl Request {
             Self::Get { timer_id } => timer_id.len(),
             Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
                 timer_id.len() + admission.worker_claim.worker_id.len()
+            }
+            Self::LiteralCheck { timer_id, request, updated_at_ms }
+                if request.valid() && *updated_at_ms != 0 =>
+            {
+                timer_id.len() + request.now.len() + request.worker_id.len()
             }
             Self::Cancel {
                 timer_id,
@@ -744,6 +755,7 @@ impl Request {
             | Self::Update { timer_id, .. }
             | Self::Deliver { timer_id, .. }
             | Self::AdmitEvaluation { timer_id, .. }
+            | Self::LiteralCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -928,6 +940,39 @@ pub(crate) fn execute(
                 }
             };
             Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
+        }
+        Request::LiteralCheck { timer_id, request, updated_at_ms } => {
+            use tofu_contracts::timer_management::{
+                evaluation_poll_id, evaluation_refusal, literal_condition, literal_result,
+            };
+            let response = |outcome: &str| {
+                Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
+            };
+            let Some(timer) = read_document(database, tx, timer_id)? else {
+                return response("missing");
+            };
+            let timer = Value::Object(timer);
+            if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+                return response(outcome);
+            }
+            let Some(ready) = literal_condition(&timer) else {
+                return response("unsupported");
+            };
+            let evaluation = crate::worker_job::start_literal_timer_check(
+                database, tx, timer_id, request, *updated_at_ms,
+            )?;
+            let (decision, reason) = literal_result(ready);
+            let payload = json!({
+                "poll_time":request.now, "poll_id":evaluation_poll_id(timer_id, request.poll_count),
+                "decision":decision, "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
+            });
+            let poll = crate::semantic_executor::timer_poll_document(payload.as_object().unwrap())
+                .map_err(|_| invalid_input("Invalid literal timer poll"))?;
+            execute(database, tx, &Request::PollCommit {
+                timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
+                updated_at_ms: *updated_at_ms,
+            })?;
+            Ok(Some(serde_json::to_vec(&json!({"outcome":decision,"reason":reason})).unwrap()))
         }
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;

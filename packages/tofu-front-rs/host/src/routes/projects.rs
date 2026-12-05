@@ -4673,8 +4673,7 @@ fn collapse_ws(input: &str) -> String {
 }
 
 fn progress_head_key(owner: i64, project: &str) -> String {
-    let raw = py_json_dumps_str(&Value::String(project.to_owned()), false, false);
-    format!("{owner}:{}", sha256_hex(raw.as_bytes()))
+    tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, project)
 }
 
 fn task_history_digest_parts(parts: &[Value]) -> String {
@@ -4683,12 +4682,9 @@ fn task_history_digest_parts(parts: &[Value]) -> String {
 }
 
 fn task_history_scope_prefix(owner: i64, project: &str, coord_id: &str, rev: i64) -> String {
-    let d = task_history_digest_parts(&[
-        Value::String(project.to_owned()),
-        Value::String(coord_id.to_owned()),
-        Value::from(rev),
-    ]);
-    format!("{owner}:{d}:")
+    tofu_turn_lifecycle::task_history::scope_prefix(&json!({
+        "owner":owner, "projectPath":project, "coordinatorId":coord_id, "bindingRevision":rev,
+    }))
 }
 
 fn report_links_prefix(owner: i64, project: &str, coordinator: &str) -> String {

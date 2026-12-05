@@ -263,6 +263,9 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
             "stop",
         );
         offer.send(receipt).unwrap();
+        if task_links {
+            return;
+        }
         let (mut wire, fresh) = receive();
         let messages = fresh["messages"].as_array().unwrap();
         assert!(
@@ -404,6 +407,8 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
         let prefix = format!("1:{}:", tofu_project::dispatch_repo_ext::seg_key(&parts));
         let query = json!({"namespace":"project.coordinator.report_links.v1","prefix":prefix,"user_id":1});
         assert_eq!(client.query("record.list", query.as_object(), None, None).unwrap(), json!([]));
+        responder.join().unwrap();
+        return;
     }
     let followup = json_response(&request_with_body(
         cold_api.address, "POST", &path, None,

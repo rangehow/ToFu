@@ -16,6 +16,15 @@ use std::{
 /// The artifact PDF deadline retained from the original browser worker.
 pub const PRINT_TIMEOUT: Duration = Duration::from_secs(30);
 const MILLIMETRES_PER_INCH: f64 = 25.4;
+const SLIDE_SCALE: f64 = 1.5;
+const SLIDE_MAX_EDGE: u32 = 4096;
+const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
+const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+pub struct SlideCapture {
+    pub png_base64: String,
+    pub links: Value,
+}
 
 pub fn managed_chromium(project_root: &Path) -> Option<PathBuf> {
     let mut roots = Vec::new();
@@ -134,6 +143,52 @@ impl PdfPrint {
         profile_root: &Path,
         launch: impl FnOnce(&Path, &Path) -> io::Result<Command>,
     ) -> io::Result<Vec<u8>> {
+        self.run(executable, deadline, profile_root, launch, |mut browser| {
+            let session = browser.isolated_page()?;
+            browser.set_content(&session, html)?;
+            browser.print(&session)
+        })
+    }
+
+    pub fn capture_slide(
+        self,
+        executable: &Path,
+        html: String,
+        width: u32,
+        height: u32,
+    ) -> io::Result<SlideCapture> {
+        let device_width = (u64::from(width) * 3).div_ceil(2);
+        let device_height = (u64::from(height) * 3).div_ceil(2);
+        if !(1..=SLIDE_MAX_EDGE).contains(&width)
+            || !(1..=SLIDE_MAX_EDGE).contains(&height)
+            || device_width * device_height > SLIDE_MAX_DEVICE_PIXELS
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.run(
+            executable,
+            Instant::now() + PRINT_TIMEOUT,
+            &env::temp_dir(),
+            isolated_command,
+            |mut browser| {
+                let session = browser.isolated_page()?;
+                browser.call(Some(&session), "Emulation.setDeviceMetricsOverride", json!({
+                    "width":width,"height":height,"deviceScaleFactor":SLIDE_SCALE,"mobile":false,
+                }))?;
+                browser.set_content(&session, html)?;
+                browser.capture_slide(&session)
+            },
+        )
+    }
+
+    fn run<T>(
+        self,
+        executable: &Path,
+        deadline: Instant,
+        profile_root: &Path,
+        launch: impl FnOnce(&Path, &Path) -> io::Result<Command>,
+        render: impl FnOnce(DevTools) -> io::Result<T>,
+    ) -> io::Result<T> {
         if matches!(self.events.try_recv(), Ok(Event::Cancel)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -175,13 +230,12 @@ impl PdfPrint {
             });
             // Dispose the PID namespace before joining threads which may be
             // waiting for Chrome's pipe. Drop covers unwinding as well.
-            let result = DevTools {
+            let result = render(DevTools {
                 send,
                 events: self.events,
                 deadline,
                 next_id: 0,
-            }
-            .print(html);
+            });
             drop(child);
             result
         })
@@ -331,14 +385,15 @@ impl DevTools {
         }
     }
 
-    fn print(mut self, html: String) -> io::Result<Vec<u8>> {
+    fn isolated_page(&mut self) -> io::Result<Value> {
         let target = self.call(None, "Target.createTarget", json!({"url":"about:blank"}))?;
         let session = self.call(
             None,
             "Target.attachToTarget",
             json!({"targetId":target["targetId"],"flatten":true}),
         )?;
-        let session = Some(&session["sessionId"]);
+        let session_id = &session["sessionId"];
+        let session = Some(session_id);
         self.call(
             session,
             "Emulation.setScriptExecutionDisabled",
@@ -350,16 +405,30 @@ impl DevTools {
         self.call(session, "Network.setBlockedURLs", json!({
             "urls":["file://*","http://*","https://*","ftp://*","ws://*","wss://*","chrome://*","chrome-extension://*","devtools://*"],
         }))?;
+        Ok(session_id.clone())
+    }
+
+    fn set_content(&mut self, session: &Value, html: String) -> io::Result<()> {
+        let session = Some(session);
         let frames = self.call(session, "Page.getFrameTree", json!({}))?;
         self.call(
             session,
             "Page.setDocumentContent",
             json!({"frameId":frames["frameTree"]["frame"]["id"],"html":html}),
         )?;
+        self.check_location(session)
+    }
+
+    fn check_location(&mut self, session: Option<&Value>) -> io::Result<()> {
         let frames = self.call(session, "Page.getFrameTree", json!({}))?;
         if frames["frameTree"]["frame"]["url"] != "about:blank" {
             return Err(protocol_error());
         }
+        Ok(())
+    }
+
+    fn print(&mut self, session: &Value) -> io::Result<Vec<u8>> {
+        let session = Some(session);
         let margin = 14.0 / MILLIMETRES_PER_INCH;
         let result = self.call(
             session,
@@ -371,16 +440,56 @@ impl DevTools {
                 "marginTop":margin,"marginBottom":margin,"marginLeft":margin,"marginRight":margin,
             }),
         )?;
-        let frames = self.call(session, "Page.getFrameTree", json!({}))?;
-        if frames["frameTree"]["frame"]["url"] != "about:blank" {
-            return Err(protocol_error());
-        }
+        self.check_location(session)?;
         let data = result["data"].as_str().ok_or_else(protocol_error)?;
         let pdf = STANDARD.decode(data).map_err(|_| protocol_error())?;
         if !pdf.starts_with(b"%PDF-") {
             return Err(protocol_error());
         }
         Ok(pdf)
+    }
+
+    fn capture_slide(&mut self, session: &Value) -> io::Result<SlideCapture> {
+        let session = Some(session);
+        // This expression is fixed by the renderer. It contains no input;
+        // document scripts remain disabled and all file/network URLs blocked.
+        let layout = self.call(
+            session,
+            "Runtime.evaluate",
+            json!({
+                "expression":r#"(async () => {
+                await document.fonts.ready;
+                await Promise.allSettled(Array.from(document.images, image => image.decode()));
+                const width = innerWidth, height = innerHeight;
+                return Array.from(document.querySelectorAll('a[href]')).flatMap(anchor =>
+                    Array.from(anchor.getClientRects(), rect => ({
+                        href: anchor.getAttribute('href'), x: rect.x / width, y: rect.y / height,
+                        w: rect.width / width, h: rect.height / height
+                    })).filter(rect => rect.w > 0 && rect.h > 0));
+            })()"#,
+                "awaitPromise":true,"returnByValue":true,
+            }),
+        )?;
+        let links = layout["result"]["value"].clone();
+        if !links.is_array() {
+            return Err(protocol_error());
+        }
+        let capture = self.call(
+            session,
+            "Page.captureScreenshot",
+            json!({
+                "format":"png","fromSurface":true,
+            }),
+        )?;
+        self.check_location(session)?;
+        let data = capture["data"].as_str().ok_or_else(protocol_error)?;
+        if data.len() > SLIDE_MAX_PNG_BYTES.div_ceil(3) * 4 || !data.starts_with("iVBORw0KGgo") {
+            return Err(protocol_error());
+        }
+        Ok(SlideCapture {
+            png_base64: data.to_owned(),
+            links,
+        })
     }
 }
 
@@ -392,6 +501,30 @@ mod tests {
     fn local_chromium() -> PathBuf {
         managed_chromium(Path::new("."))
             .expect("install managed Chromium before running the print certification")
+    }
+
+    #[test]
+    #[ignore = "certifies managed Chromium and the existing local Linux browser sandbox"]
+    fn chromium_captures_slide_and_anchor_geometry() {
+        let (capture, _cancel) = pdf_print();
+        let slide = capture
+            .capture_slide(
+                &local_chromium(),
+                r#"<!doctype html><a href="https://example.org/resource"
+                style="position:absolute;left:12px;top:15px;width:40px;height:20px">Open</a>"#
+                    .into(),
+                120,
+                80,
+            )
+            .unwrap();
+        let png = STANDARD.decode(slide.png_base64).unwrap();
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 180);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 120);
+        assert_eq!(
+            slide.links,
+            json!([{"href":"https://example.org/resource",
+            "x":0.1,"y":0.1875,"w":40.0 / 120.0,"h":0.25}])
+        );
     }
 
     #[test]

@@ -1567,6 +1567,13 @@ inert text after checking the current conversation owner.
 For an owned PPTX attachment, `GET /api/v4/artifacts/{id}/pages` reads the
 slide list and dimensions from its stored presentation XML. The manifest
 reports the stored file digest and dimensions in points.
+`GET /api/v4/artifacts/{id}/pages/{index}` uses a zero-based index and returns
+the selected slide as a PNG data URL with normalized link rectangles. It
+imports only the selected slide and renders it in the isolated Chromium
+process. The document can use media embedded in the slide; scripts and access
+to local files or network resources are blocked. An invalid index or foreign
+artifact returns 404. If the slide cannot be rendered, the route returns
+`503 preview_render_failed`.
 `GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
 only PDF. The Rust browser owner renders an A4 PDF with 14 mm margins in a
 disposable Chromium print process. JavaScript and resource requests outside the

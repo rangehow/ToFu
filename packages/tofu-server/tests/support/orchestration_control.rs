@@ -494,3 +494,186 @@ fn verify_human_gate(sqlite: bool) {
     );
     assert_eq!(denied["code"], "execution_operation_unsupported");
 }
+
+#[test]
+fn sqlite_orchestration_inline_control_branches_within_subflow() {
+    verify_inline_branch(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_inline_control_branches_within_subflow() {
+    verify_inline_branch(false);
+}
+
+fn verify_inline_branch(sqlite: bool) {
+    let root = scratch("orchestration-inline-control-branch");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = if let Some(sql) = &sql {
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":native.as_ref().unwrap().address.port(),
+            "token":TOKEN,"tenantId":1,"ownerId":1})
+    };
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_PROJECT_PATH");
+    });
+    let child = json!({
+        "schema":"tofu.orchestration/v1","name":"Inline rule",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"select","type":"control","kind":"branch"},
+            {"id":"z-chosen","type":"control","kind":"barrier"},
+            {"id":"a-other","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[
+            {"from":"start","to":"select"},{"from":"select","to":"z-chosen"},
+            {"from":"select","to":"a-other"},{"from":"z-chosen","to":"stop"},
+            {"from":"a-other","to":"stop"}
+        ]
+    });
+    let definition = json!({
+        "schema":"tofu.orchestration/v1","name":"Run inline rule",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"child","type":"subflow","params":{"scope":"inline","definition":child}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"child"},{"from":"child","to":"stop"}]
+    });
+    let post = |path, graph: &Value| {
+        request_with_body(
+            server.address,
+            "POST",
+            path,
+            None,
+            &json!({"definition":graph,"input":"retain me"}).to_string(),
+        )
+    };
+    let check = |graph: &Value, branch, chosen| {
+        let live = post(LIVE, graph);
+        let durable = post(DURABLE, graph);
+        assert!(
+            live.starts_with("HTTP/1.1 200 ") && durable.starts_with("HTTP/1.1 201 "),
+            "ephemeral start {live}\ndurable start {durable}"
+        );
+        let live = json_response(&live, 200);
+        let run = json_response(&durable, 201);
+        let live_id = live["data"]["start"]["id"].as_str().unwrap();
+        let run_id = run["data"]["start"]["id"].as_str().unwrap();
+        let live = json_response(&get(server.address, &format!("{LIVE}/poll/{live_id}")), 200);
+        let persisted = json_response(
+            &get(server.address, &format!("{DURABLE}/{run_id}/events")),
+            200,
+        );
+        let retained = &persisted["data"]["run"]["definition"];
+        assert_eq!(retained["nodes"][1]["type"], "subflow");
+        assert_eq!(
+            retained["nodes"][1]["params"]["definition"],
+            graph["nodes"][1]["params"]["definition"]
+        );
+        assert_eq!(persisted["data"]["run"]["final"], "retain me");
+        assert_eq!(live["data"]["result"]["final"], "retain me");
+        for page in [&live["data"], &persisted["data"]] {
+            let picks = page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["type"] == "branch_pick")
+                .collect::<Vec<_>>();
+            assert_eq!(picks.len(), 1);
+            assert_eq!(picks[0]["node_id"], branch);
+            assert_eq!(picks[0]["chosen"], chosen);
+            assert_eq!(picks[0]["options"], 2);
+            assert_eq!(picks[0]["how"], "first-edge");
+        }
+    };
+    check(&definition, "child/select", "child/z-chosen");
+
+    let mut direct = definition;
+    let inner = &mut direct["nodes"][1]["params"]["definition"];
+    inner["edges"][2]["to"] = json!("stop");
+    inner["edges"].as_array_mut().unwrap().pop();
+    inner["nodes"].as_array_mut().unwrap().remove(3);
+    let mut nested = json!({
+        "schema":"tofu.orchestration/v1","name":"Nested inline rule",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"outer","type":"subflow","params":{"scope":"inline","definition":direct}},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"outer"},{"from":"outer","to":"stop"}]
+    });
+    check(&nested, "outer/child/select", "outer/child/z-chosen");
+    nested["nodes"][1]["params"]["definition"]["nodes"][1]["params"]["definition"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    check(&nested, "outer/child/select", "stop");
+
+    let omitted_pick = json!({
+        "run_id":"inline-omitted-pick","user_id":1,"tenant_id":"",
+        "completed_control_flow":{
+            "definition":nested,"final":"retain me","events":[
+                {"type":"execution_journal_start"},{"type":"execution_journal_ready"},
+                {"type":"flow_start"},{"type":"flow_complete","lifecycle_status":"done","ok":true,"agents_run":0}
+            ]
+        }
+    });
+    if let Some(sql) = &sql {
+        let error = sql
+            .try_seed(
+                "orchestration.run.create",
+                omitted_pick,
+                "inline-omitted-pick",
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("completed control flow requires its ordered events"),
+            "{error:?}"
+        );
+    } else {
+        let config = read_connection_file(
+            &server
+                .data_dir
+                .parent()
+                .unwrap()
+                .join("storage-connection.json"),
+        )
+        .unwrap();
+        let client = StorageV2Client::new(config).unwrap();
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let error = client
+            .command(
+                "orchestration.run.create",
+                omitted_pick.as_object(),
+                Some("inline-omitted-pick"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_protocol_error");
+    }
+
+    let mut classified = nested.clone();
+    classified["nodes"][1]["params"]["definition"]["nodes"][1]["params"]["definition"]["nodes"]
+        [1]["params"] = json!({"classifier":"router"});
+    let mut isolated = nested;
+    isolated["nodes"][1]["params"]["scope"] = json!("isolated");
+    for graph in [&classified, &isolated] {
+        for endpoint in [LIVE, DURABLE] {
+            assert_eq!(
+                json_response(&post(endpoint, graph), 501)["code"],
+                "execution_operation_unsupported"
+            );
+        }
+    }
+    let runs = json_response(&get(server.address, DURABLE), 200);
+    assert_eq!(runs["data"]["runs"].as_array().unwrap().len(), 3);
+}

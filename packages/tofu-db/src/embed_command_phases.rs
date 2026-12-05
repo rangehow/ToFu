@@ -116,10 +116,10 @@ mod tests {
     #[test]
     fn runtime_owned_command_uses_same_commit_and_encoded_read_surface() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
         let mut secret = *b"embedded-transport-test-secret-0001";
-        let runtime =
-            EmbeddedRuntime::open(directory.path(), 11, Some(7), None, &mut secret).unwrap();
+        let runtime = EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
         let deadline = now_unix_ms() + 30_000;
         let input =
             serde_json::to_vec(&json!({"namespace":"runtime-phase","key":"k","value":{"v":1}}))
@@ -165,10 +165,10 @@ mod tests {
     #[test]
     fn runtime_owned_admission_errors_match_existing_response_encoding() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
         let mut secret = *b"embedded-transport-test-secret-0001";
-        let runtime =
-            EmbeddedRuntime::open(directory.path(), 11, Some(7), None, &mut secret).unwrap();
+        let runtime = EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
         let deadline = now_unix_ms() + 30_000;
         let EmbeddedCommandOutcome::Finished(phased) = runtime
             .compile_owned_command(
@@ -199,10 +199,10 @@ mod tests {
     #[test]
     fn conflicting_prepared_command_returns_original_request_for_serialized_retry() {
         let directory = tempfile::tempdir().unwrap();
-        drop(AuthorityDatabase::initialize(directory.path()).unwrap());
+        let data_dir = directory.path().join("authority");
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
         let mut secret = *b"embedded-transport-test-secret-0001";
-        let runtime =
-            EmbeddedRuntime::open(directory.path(), 11, Some(7), None, &mut secret).unwrap();
+        let runtime = EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
         let deadline = now_unix_ms() + 30_000;
         let mut prepared = Vec::new();
         for (id, value) in [("first", 1), ("second", 2)] {

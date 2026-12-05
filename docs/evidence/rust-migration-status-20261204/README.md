@@ -136,12 +136,7 @@ Verified live on 2026-12-04:
   generator replaces `tofu-xtask`.
 - End-to-end service startup was not re-verified after the deletion; the owner
   deferred service availability for this migration.
-- `install.sh` is still the Python-era installer. It clones the now Rust-only
-  tree and then runs `server.py`, `healthcheck.py`, `serverctl.py`,
-  `bootstrap_pkg`, `scripts/verify_pdf_stack.py` and
-  `lib.storage.StorageSupervisor`, none of which are tracked anymore, so a
-  fresh one-command install cannot complete. A native path exists in pieces
-  (build `tofu`/`tofu-manager`/`tofu-server`, then `tofu ctl ensure`,
-  `tofu ctl start`, `tofu healthcheck --runtime`), but replacing the installer
-  needs an owner decision on prebuilt release artifacts versus source builds;
-  do not half-convert the conda/uv bootstrap without that decision.
+- At the retirement checkpoint, the legacy installer still invoked removed
+  Python entrypoints. The current installer builds the locked Rust workspace
+  locally and uses the native manager, storage initializer and readiness probe.
+  The maintained procedure is in [the installation guide](../../INSTALL.md).

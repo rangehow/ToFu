@@ -3,9 +3,11 @@
 use super::*;
 fn open() -> (tempfile::TempDir, EmbeddedRuntime) {
     let directory = tempfile::tempdir().unwrap();
-    drop(AuthorityDatabase::initialize(directory.path()).unwrap());
+    // The embedded runtime puts its default backup store next to the data directory.
+    let data_dir = directory.path().join("authority");
+    drop(AuthorityDatabase::initialize(&data_dir).unwrap());
     let mut secret = [7; 32];
-    let runtime = EmbeddedRuntime::open(directory.path(), 11, Some(7), None, &mut secret).unwrap();
+    let runtime = EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
     (directory, runtime)
 }
 fn execute(runtime: &EmbeddedRuntime, operation: &str, payload: Value) -> Value {
@@ -18,6 +20,28 @@ fn execute(runtime: &EmbeddedRuntime, operation: &str, payload: Value) -> Value 
             deadline_unix_ms: now_unix_ms() + 10000,
         })
         .unwrap()
+}
+
+#[test]
+fn embedded_fixtures_publish_backups_inside_their_own_directories() {
+    let (first_directory, first) = open();
+    let (second_directory, second) = open();
+    for (directory, runtime) in [(first_directory, first), (second_directory, second)] {
+        let response = runtime
+            .execute_json(&EmbeddedRequest {
+                operation: "system.backup".into(),
+                payload: &json!({}),
+                command_id: None,
+                deadline_unix_ms: now_unix_ms() + 30_000,
+            })
+            .unwrap();
+        assert_eq!(response["status"], 0, "{response}");
+        let backup = std::path::Path::new(response["payload"]["backup"].as_str().unwrap());
+        assert!(backup.starts_with(directory.path()), "{backup:?}");
+        let manifest = std::path::Path::new(response["payload"]["manifest"].as_str().unwrap());
+        assert!(manifest.starts_with(backup) && manifest.is_file(), "{manifest:?}");
+        runtime.close().unwrap();
+    }
 }
 fn key() -> Value {
     json!({"namespace":"cache-test","key":"one","user_id":11})

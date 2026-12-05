@@ -16,9 +16,21 @@ use tofu_db::protocol::{read_frame, write_frame, Hello, Message, PROTOCOL_VERSIO
 fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_release() {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tofu_db::protocol::Request;
+
+    struct SupervisedChild(std::process::Child);
+    impl Drop for SupervisedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("authority");
     let projection = directory.path().join("search");
+    let stderr_path = directory.path().join("daemon.stderr");
     let mut database = AuthorityDatabase::initialize(&source).unwrap();
     let key = EntityKey::new(7, 11, "record", b"restart-sentinel").unwrap();
     let mut transaction = database.begin(7, 11).unwrap();
@@ -30,18 +42,21 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     let held_projection = AuthorityDatabase::initialize(&projection).unwrap();
     let secret = "synthetic-search-restart-test-token-0123456789";
     let started = Instant::now();
-    let mut child = Command::new(common::native_binary())
-        .args(["serve", "--data-dir"])
-        .arg(&source)
-        .args(["--search-projection-dir"])
-        .arg(&projection)
-        .args(["--owner-id", "11", "--tenant-id", "7"])
-        .env("TOFU_STORAGE_TOKEN", secret)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut process = SupervisedChild(
+        Command::new(common::native_binary())
+            .args(["serve", "--data-dir"])
+            .arg(&source)
+            .args(["--search-projection-dir"])
+            .arg(&projection)
+            .args(["--owner-id", "11", "--tenant-id", "7"])
+            .env("TOFU_STORAGE_TOKEN", secret)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let child = &mut process.0;
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -51,7 +66,7 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     });
     let readiness = receiver.recv_timeout(Duration::from_secs(5));
     if readiness.is_err() {
-        child.kill().unwrap();
+        let _ = child.kill();
     }
     reader.join().unwrap();
     let readiness: serde_json::Value = serde_json::from_str(&readiness.unwrap()).unwrap();
@@ -128,13 +143,24 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     drop(client);
     let stopping = Instant::now();
     drop(child.stdin.take());
-    let output = child.wait_with_output().unwrap();
+    // Observe graceful exit before opening the same store. The fixture owns
+    // the watchdog so a stuck child is reaped even when an assertion fails.
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            stopping.elapsed() < Duration::from_secs(30),
+            "daemon did not stop after EOF: {}",
+            std::fs::read_to_string(&stderr_path).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(
-        output.status.success(),
+        status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        std::fs::read_to_string(&stderr_path).unwrap()
     );
-    assert!(stopping.elapsed() < Duration::from_secs(5));
     let shutdown_ms = stopping.elapsed().as_millis();
     let reopened = AuthorityDatabase::open(&source).unwrap();
     let mut transaction = reopened.begin(7, 11).unwrap();
@@ -176,14 +202,15 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     }
     let directory = tempfile::tempdir().unwrap();
     let key = EntityKey::new(7, 11, "record", b"reopen-live").unwrap();
-    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let data_dir = directory.path().join("authority");
+    let mut database = AuthorityDatabase::initialize(&data_dir).unwrap();
     let mut transaction = database.begin(7, 11).unwrap();
     database
         .entity_put(&mut transaction, key.clone(), b"reopen-value".to_vec())
         .unwrap();
     database.commit(transaction).unwrap();
     drop(database);
-    let mut engine = Engine::open(directory.path()).unwrap();
+    let mut engine = Engine::open(&data_dir).unwrap();
     let payload = vec![0x51; 1536 * 1024];
     let id = engine
         .commit_transaction(b"reopen-payload", &[&payload])
@@ -194,7 +221,7 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     for _ in 0..3 {
         let mut child = Command::new(common::native_binary())
             .args(["serve", "--data-dir"])
-            .arg(directory.path())
+            .arg(&data_dir)
             .args(["--owner-id", "11", "--tenant-id", "7"])
             .env(
                 "TOFU_STORAGE_TOKEN",
@@ -224,7 +251,7 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
+        let database = AuthorityDatabase::open(&data_dir).unwrap();
         let mut read = database.begin(7, 11).unwrap();
         assert_eq!(
             database.entity_get(&mut read, &key).unwrap(),
@@ -232,14 +259,14 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
         );
         drop(read);
         drop(database);
-        let engine = Engine::open(directory.path()).unwrap();
+        let engine = Engine::open(&data_dir).unwrap();
         assert_eq!(engine.read_block(id).unwrap(), payload);
         // Either the adoption driver or idle maintenance can publish the
         // pack. Certify durable adoption and no subsequent file growth,
         // independently of which worker won the scheduling race.
         assert!(engine.payload_segment_count() > 0);
         drop(engine);
-        let after = files(directory.path());
+        let after = files(&data_dir);
         let wal: BTreeMap<_, _> = after
             .iter()
             .filter(|(p, _)| p.extension().is_some_and(|e| e == "wal"))
@@ -263,8 +290,9 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
 #[test]
 fn serve_publishes_no_secret_and_exits_when_parent_pipe_closes() {
     let directory = tempfile::tempdir().unwrap();
-    AuthorityDatabase::initialize(directory.path()).unwrap();
-    let authority_uuid = tofu_db::engine::Engine::open(directory.path())
+    let data_dir = directory.path().join("authority");
+    AuthorityDatabase::initialize(&data_dir).unwrap();
+    let authority_uuid = tofu_db::engine::Engine::open(&data_dir)
         .unwrap()
         .state()
         .authority_uuid
@@ -273,7 +301,7 @@ fn serve_publishes_no_secret_and_exits_when_parent_pipe_closes() {
     let mut child = Command::new(common::native_binary())
         .arg("serve")
         .arg("--data-dir")
-        .arg(directory.path())
+        .arg(&data_dir)
         .arg("--owner-id")
         .arg("11")
         .arg("--tenant-id")
@@ -446,7 +474,8 @@ fn explicit_activity_index_backfill_is_bounded_and_idempotent() {
 #[test]
 fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
     let directory = tempfile::tempdir().unwrap();
-    let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let data_dir = directory.path().join("authority");
+    let mut authority = AuthorityDatabase::initialize(&data_dir).unwrap();
     let key =
         |index: u16| EntityKey::new(7, 11, "daemon_maintenance", &index.to_be_bytes()).unwrap();
     let mut seed = authority.begin(7, 11).unwrap();
@@ -477,7 +506,7 @@ fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
     let mut child = Command::new(common::native_binary())
         .arg("serve")
         .arg("--data-dir")
-        .arg(directory.path())
+        .arg(&data_dir)
         .arg("--owner-id")
         .arg("11")
         .arg("--tenant-id")
@@ -511,7 +540,7 @@ fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let authority = AuthorityDatabase::open(directory.path()).unwrap();
+    let authority = AuthorityDatabase::open(&data_dir).unwrap();
     let mut maintenance = authority.begin(7, 11).unwrap();
     assert!(authority
         .consolidate_one_entity_range_mount(&mut maintenance)

@@ -245,9 +245,9 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
     Ok(Some(parsed))
 }
 
-fn fetch_index_html(scheme: &str, port: u16, timeout_secs: f64) -> Option<(u16, Vec<u8>)> {
+fn fetch_page(scheme: &str, port: u16, path: &str, timeout_secs: f64) -> Option<(u16, Vec<u8>)> {
     if scheme == "http" {
-        return http_client::get_raw("127.0.0.1", port, "/", timeout_secs).ok();
+        return http_client::get_raw("127.0.0.1", port, path, timeout_secs).ok();
     }
     // Loopback self-signed HTTPS fallback using curl if available.
     let timeout_str = format!("{:.1}", timeout_secs.clamp(0.5, 30.0));
@@ -260,7 +260,7 @@ fn fetch_index_html(scheme: &str, port: u16, timeout_secs: f64) -> Option<(u16, 
             &timeout_str,
             "-w",
             "\n%{http_code}",
-            &format!("https://127.0.0.1:{port}/"),
+            &format!("https://127.0.0.1:{port}{path}"),
         ])
         .output()
         .ok()?;
@@ -274,6 +274,13 @@ fn fetch_index_html(scheme: &str, port: u16, timeout_secs: f64) -> Option<(u16, 
         .parse::<u16>()
         .ok()?;
     Some((code, out.stdout[..split].to_vec()))
+}
+
+fn serves_html(body: &[u8]) -> bool {
+    let prefix_len = body.len().min(2000);
+    String::from_utf8_lossy(&body[..prefix_len])
+        .to_ascii_lowercase()
+        .contains("<html")
 }
 
 fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dotenv: &Env) -> bool {
@@ -695,17 +702,16 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     };
 
     // 3. Index HTML check
-    let (index_ok, index_msg) = match fetch_index_html(scheme, port, probe_timeout) {
-        Some((200, body)) => {
-            let prefix_len = body.len().min(2000);
-            let head = String::from_utf8_lossy(&body[..prefix_len]).to_ascii_lowercase();
-            if head.contains("<html") {
-                (true, "index page serves HTML".to_owned())
-            } else {
-                let m = "index page did not serve HTML (status=200)".to_owned();
-                errors.push(m.clone());
-                (false, m)
-            }
+    let (index_ok, index_msg) = match fetch_page(scheme, port, "/", probe_timeout) {
+        Some((200, body)) if serves_html(&body) => (true, "index page serves HTML".to_owned()),
+        Some((401, _))
+            if fetch_page(scheme, port, "/login", probe_timeout)
+                .is_some_and(|(status, body)| status == 200 && serves_html(&body)) =>
+        {
+            (
+                true,
+                "private workspace sign-in page serves HTML".to_owned(),
+            )
         }
         Some((code, _)) => {
             let m = format!("index page did not serve HTML (status={code})");

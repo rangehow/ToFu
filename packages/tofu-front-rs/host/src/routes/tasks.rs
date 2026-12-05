@@ -4115,6 +4115,9 @@ pub(super) async fn handle_task_stream(
                         request_id,
                     ));
                 }
+            };
+            let is_active = has_active_worker_for_task(routes, owner, task_id).await;
+            (owned, is_active, None)
         }
     };
     if owned.is_none() && !is_active && native_terminal.is_none() {

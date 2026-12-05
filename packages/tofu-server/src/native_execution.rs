@@ -30,7 +30,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole,
-    LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
+    LocalPaperBuildControl, LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
     TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
@@ -53,13 +53,45 @@ pub struct NativeExecution {
     compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
 }
 
-struct StoragePaperStore<'a>(&'a tofu_storage_client::StorageV2Client);
+struct StoragePaperStore<'a> {
+    client: &'a tofu_storage_client::StorageV2Client,
+    control: &'a LocalPaperBuildControl,
+}
 
 impl PaperBuildStore for StoragePaperStore<'_> {
     fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
-        self.0
-            .command(operation, payload.as_object(), None, None)
-            .map_err(|error| format!("{error:?}"))
+        let command = || self.client.command(operation, payload.as_object(), None, None)
+            .map_err(|error| format!("{error:?}"));
+        if operation == "paper.document.finish" {
+            self.control.finish(|| {
+                let owner = self.client.owner_id();
+                let selector = json!({
+                    "namespace": tofu_storage_client::contract::PAPER_BUILD_TASK_NAMESPACE,
+                    "key": format!("{owner}:{}", self.control.task_id),
+                });
+                let task = self.client.query("record.get", selector.as_object(), None, None)
+                    .map_err(|error| format!("{error:?}"))?;
+                let task = &task["value"];
+                if task["owner_user_id"].as_u64() != Some(owner)
+                    || task["task_id"] != self.control.task_id
+                {
+                    return Err("Missing owned paper task".into());
+                }
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?.as_millis();
+                let expires = task["expires_at_ms"].as_u64().ok_or("Missing paper viewer lease")?;
+                if task["detached"] == true || u128::from(expires) <= now
+                    || !matches!(task["status"].as_str(), Some("queued" | "running"))
+                {
+                    return Ok(None);
+                }
+                command().map(Some)
+            })?.ok_or_else(|| "Paper build cancelled".into())
+        } else if self.control.cancelled() {
+            Err("Paper build cancelled".into())
+        } else {
+            command()
+        }
     }
 }
 
@@ -727,6 +759,7 @@ impl TaskExecutionPort for NativeExecution {
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,
+        control: &LocalPaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || {
             TaskExecutionFailure::new(
@@ -736,6 +769,15 @@ impl TaskExecutionPort for NativeExecution {
                 "The local paper compiler is unavailable.",
             )
         };
+        let cancelled = || TaskExecutionFailure::new(
+            StatusCode::CONFLICT,
+            "paper_build_cancelled",
+            "Paper build cancelled",
+            "The paper build no longer has an active viewer.",
+        );
+        if control.cancelled() {
+            return Err(cancelled());
+        }
         let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
         if request.owner_user_id <= 0
             || storage.owner_id() != request.owner_user_id as u64
@@ -782,7 +824,7 @@ impl TaskExecutionPort for NativeExecution {
         let request_key = format!(
             "{:x}",
             sha2::Sha256::digest(
-                format!("{}:{}", request.conversation_id, document_id).as_bytes()
+                format!("{}:{}:{}", request.conversation_id, document_id, control.task_id).as_bytes()
             )
         );
         let requested = client
@@ -811,6 +853,14 @@ impl TaskExecutionPort for NativeExecution {
                 )
             })?;
         let generation = requested["generation"].as_u64().ok_or_else(unavailable)?;
+        let abandon = || {
+            let payload = json!({
+                "user_id": request.owner_user_id,
+                "document_id": document_id,
+                "generation": generation,
+            });
+            let _ = client.command("paper.document.abandon", payload.as_object(), None, None);
+        };
         let build_id = uuid::Uuid::new_v4().simple().to_string();
         let engine = if request.engine.trim().is_empty() {
             "auto"
@@ -824,35 +874,25 @@ impl TaskExecutionPort for NativeExecution {
             &document_id,
             &build_id,
             engine,
+            &|| control.cancelled(),
         ) {
             Ok(result) => result,
             Err(error) => {
-                let _ = client.command(
-                    "paper.document.abandon",
-                    Some(
-                        &json!({
-                            "user_id": request.owner_user_id,
-                            "document_id": document_id,
-                            "generation": generation,
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                    ),
-                    None,
-                    None,
-                );
+                abandon();
+                if error.code() == Some("cancelled") {
+                    return Err(cancelled());
+                }
                 return Err(TaskExecutionFailure::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "paper_build_failed",
                     "Paper build failed",
-                    error,
+                    error.python_text(),
                 ));
             }
         };
         let mut receipt = result.receipt;
         receipt["target"] = json!("host");
-        let store = StoragePaperStore(client);
+        let store = StoragePaperStore { client, control };
         let retained = match retain_paper_build(
             &store,
             request.owner_user_id as u64,
@@ -863,21 +903,10 @@ impl TaskExecutionPort for NativeExecution {
         ) {
             Ok(retained) => retained,
             Err(error) => {
-                let _ = client.command(
-                    "paper.document.abandon",
-                    Some(
-                        &json!({
-                            "user_id": request.owner_user_id,
-                            "document_id": document_id,
-                            "generation": generation,
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                    ),
-                    None,
-                    None,
-                );
+                abandon();
+                if control.cancelled() {
+                    return Err(cancelled());
+                }
                 return Err(TaskExecutionFailure::new(
                     StatusCode::BAD_GATEWAY,
                     "paper_build_unavailable",

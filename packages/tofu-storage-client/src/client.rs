@@ -1097,6 +1097,14 @@ impl StorageV2Client {
                 "Environment checkpoints contain values requiring credential redaction",
             ).not_dispatched());
         }
+        if matches!(operation, crate::contract::TRADING_PUT | crate::contract::TRADING_BATCH)
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Trading records contain values requiring credential redaction",
+            ).not_dispatched());
+        }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
     }
 

@@ -1,9 +1,11 @@
 use chrono::NaiveDate;
+use serde_json::Value;
 use std::num::NonZeroUsize;
 use tofu_trading::fees::{FeeBook, FeeSchedule};
 use tofu_trading::market::{Bar, MarketError, MarketHistory};
 use tofu_trading::replay::{
-    Decision, DecisionOutcome, ExecutionOutcome, Intent, Rejection, Replay, ReplayConfig, Trigger,
+    Decision, DecisionOutcome, ExecutionOutcome, Intent, Rejection, Replay, ReplayCheckpoint,
+    ReplayConfig, ReplayError, Trigger,
 };
 use tofu_trading::risk::{RiskBasis, RiskPolicy};
 
@@ -344,4 +346,56 @@ fn redemption_fee_uses_days_between_actual_fills() {
     assert!((fee - expected).abs() < 1e-10);
     assert_eq!(end.executions[0].decision_date, date(MONDAY));
     assert_eq!(end.executions[0].date, date(next_monday));
+}
+
+#[test]
+fn resumed_frontier_executes_the_exact_pending_next_open_once() {
+    let bars = [
+        bar(STOCK, FRIDAY, Some(10.0), 10.0),
+        bar(STOCK, MONDAY, Some(15.0), 18.0),
+        bar(STOCK, TUESDAY, Some(20.0), 20.0),
+    ];
+    let data = MarketHistory::new(bars.clone()).unwrap();
+    let same_bars = MarketHistory::new(bars.into_iter().rev()).unwrap();
+    let mut configuration = config(TUESDAY);
+    configuration.step_days = NonZeroUsize::new(2).unwrap();
+    let book = FeeBook::cost_free();
+    let mut original = Replay::new(&data, configuration.clone()).unwrap();
+
+    let mut friday = original.stage(&book).unwrap().unwrap();
+    assert_eq!(friday.decide(buy(STOCK)), DecisionOutcome::Queued);
+    let bytes = serde_json::to_vec(&friday.checkpoint().unwrap()).unwrap();
+    drop(friday);
+    let checkpoint: ReplayCheckpoint = serde_json::from_slice(&bytes).unwrap();
+    let mut resumed = Replay::resume(&same_bars, configuration.clone(), checkpoint).unwrap();
+    let monday = resumed.stage(&book).unwrap().unwrap().commit();
+    assert_eq!(monday.date, date(MONDAY));
+    assert!(!monday.is_decision_day);
+    assert_eq!(monday.executions.len(), 1);
+    assert_eq!(monday.holdings[STOCK].buy_price, 15.0);
+    let tuesday = resumed.stage(&book).unwrap().unwrap().commit();
+    assert!(tuesday.is_decision_day);
+    assert!(tuesday.executions.is_empty());
+
+    let changed = MarketHistory::new([
+        bar(STOCK, FRIDAY, Some(10.0), 10.0),
+        bar(STOCK, MONDAY, Some(16.0), 18.0),
+        bar(STOCK, TUESDAY, Some(20.0), 20.0),
+    ])
+    .unwrap();
+    let checkpoint = serde_json::from_slice(&bytes).unwrap();
+    assert!(matches!(
+        Replay::resume(&changed, configuration.clone(), checkpoint),
+        Err(ReplayError::InvalidCheckpoint)
+    ));
+    let mut malformed: Value = serde_json::from_slice(&bytes).unwrap();
+    malformed["settled_through"] = serde_json::json!(MONDAY);
+    assert!(matches!(
+        Replay::resume(
+            &data,
+            configuration,
+            serde_json::from_value(malformed).unwrap()
+        ),
+        Err(ReplayError::InvalidCheckpoint)
+    ));
 }

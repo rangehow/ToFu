@@ -70,6 +70,8 @@ mod coordinator_report_authority;
 mod conversation_wire;
 #[path = "support/archived_turn_read.rs"]
 mod archived_turn_read;
+#[path = "support/conversation_diagnostic.rs"]
+mod conversation_diagnostic;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

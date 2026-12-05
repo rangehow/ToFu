@@ -17,13 +17,12 @@ fn sqlite_billing_reads_keep_account_and_admin_scope() {
     let root = scratch("sqlite-native-billing-reads");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     seed(|op, body, id| sidecar.seed(op, body, id));
-    verify(
-        root,
-        json!({
-            "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
-            "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
-        }),
-    );
+    let connection = json!({
+        "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+        "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
+    });
+    verify(root.clone(), connection);
+    verify_sqlite_scope(&root.join("storage-connection.json"));
 }
 
 #[cfg(target_os = "linux")]
@@ -50,6 +49,36 @@ fn tofudb_billing_reads_keep_account_and_admin_scope() {
     verify(
         root,
         json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
+    );
+}
+
+fn verify_sqlite_scope(connection: &Path) {
+    use tofu_contracts::billing_read::{PAYMENT_LIST, REDEEM_CODE_LIST, SCOPE_FIELD};
+    let client = tofu_front_host::storage_auth::open_storage_client(connection, OWNER).unwrap();
+    let mut foreign = json!({
+        "user_id":OTHER,"provider":"","status":"","limit":1,"offset":0,
+        (SCOPE_FIELD):{"owner_user_id":OWNER,"access":"own_account"},
+    });
+    let query = |operation, payload: &Value| {
+        client
+            .query(operation, payload.as_object(), None, None)
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
+    foreign[SCOPE_FIELD]["owner_user_id"] = json!(OWNER + 1);
+    assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
+    foreign.as_object_mut().unwrap().remove(SCOPE_FIELD);
+    assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
+    assert_eq!(
+        query(
+            REDEEM_CODE_LIST,
+            &json!({
+                "batch":"","status":"all","limit":1,"offset":0,
+                (SCOPE_FIELD):{"owner_user_id":OWNER,"access":"own_account"},
+            })
+        ),
+        "database_forbidden"
     );
 }
 

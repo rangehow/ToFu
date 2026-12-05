@@ -131,11 +131,20 @@ impl Evidence {
             .command(
                 PUBLISH_OPERATION,
                 self.attached_report.as_object(),
-                Some("attached-report-cold-replay"),
+                Some("attached-report-success"),
                 None,
             )
             .unwrap();
         assert_eq!(replay, self.attached_receipt);
+        let stale = client
+            .command(
+                PUBLISH_OPERATION,
+                self.attached_report.as_object(),
+                Some("attached-report-stale-worker"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, "database_conflict");
         let rows = read_report_artifacts(client);
         assert_eq!(rows.as_array().unwrap().len(), 2);
         assert_eq!(read_head(client), self.head);
@@ -460,6 +469,17 @@ fn verify(
             .any(|artifact| artifact["id"] == file["artifactId"]));
     }
     let attached_head = head();
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                attached_report.as_object(),
+                Some("attached-report-replay-without-outer-receipt"),
+                None,
+            )
+            .unwrap(),
+        attached_receipt,
+    );
     let mut changed_files = attached_report.clone();
     changed_files["files"][0] = report_attachment("findings.md", "# Replacement");
     assert_eq!(

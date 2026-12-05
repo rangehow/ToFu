@@ -439,15 +439,21 @@ fn verify(sqlite: bool, publish: bool, task_links: bool, report_files: bool) {
     if report_files {
         let files = receipt["files"].as_array().unwrap_or_else(|| panic!("{receipt}"));
         assert_eq!(files.len(), 2, "{receipt}");
-        for (file, filename, kind) in [
-            (&files[0], "findings.md", "document"),
-            (&files[1], "decision.pdf", "file"),
+        for (file, filename, kind, mime, expected_body) in [
+            (&files[0], "findings.md", "document", "text/markdown", "# Validated project findings\n"),
+            (&files[1], "decision.pdf", "file", "application/pdf", "%PDF-1.4\n"),
         ] {
             assert_eq!(file["filename"], filename, "{receipt}");
             assert_eq!(file["kind"], kind, "{receipt}");
             let query = json!({"user_id":1,"artifact_id":file["artifactId"],"include_content":true});
             let artifact = client.query("artifact.get", query.as_object(), None, None).unwrap();
             assert_eq!(artifact["meta"]["responseFile"]["filename"], filename, "{artifact}");
+            let artifact_id = file["artifactId"].as_str().unwrap();
+            let download = get(cold_api.address, &format!("/api/artifacts/{artifact_id}/download"));
+            let (headers, body) = download.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+            assert!(headers.contains(&format!("content-type: {mime}")), "{headers}");
+            assert_eq!(body, expected_body, "{headers}");
         }
         let turn_id = receipt["turnId"].as_str().unwrap();
         let deliverables = json_response(&get(cold_api.address, &format!(

@@ -1,6 +1,11 @@
 //! One attended, paid timer exchange using the selected owner's provider and wallet.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use http::{StatusCode, Uri};
 use serde_json::{json, Value};
@@ -120,6 +125,7 @@ pub(crate) fn check(
             None,
         )
     };
+    let starting = Instant::now();
     let admitted = update(json!({"paid_check":{
         "poll_count":request.poll_count,"worker_id":worker,"payer":payer,"instruction":request.instruction,
     }}), "admit").map_err(|error| {
@@ -171,10 +177,15 @@ pub(crate) fn check(
         circuit_breaker: None,
     };
     let cancel = CancelToken::new();
+    let remaining =
+        Duration::from_millis(EVALUATION_WORKER_LEASE_MS).saturating_sub(starting.elapsed());
+    if remaining.is_zero() {
+        cancel.cancel();
+    }
     let timeout = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(EVALUATION_WORKER_LEASE_MS)).await;
+            tokio::time::sleep(remaining).await;
             cancel.cancel();
         })
     };
@@ -212,11 +223,14 @@ pub(crate) fn check(
         let _ = model_step("cancel_unstarted", None);
         return Err(pending());
     }
-    if !model_step("settle_observation", None).is_ok_and(|settled| settled["outcome"] == "settled")
-    {
-        return Err(pending());
-    }
-    let result = model_step("publish_observation", None).map_err(|_| pending())?;
+    let result = match model_step("publish_observation", None) {
+        Ok(result) => result,
+        Err(_) => {
+            // A lost lease or failed poll projection cannot erase a completed provider charge.
+            let _ = model_step("settle_observation", None);
+            return Err(pending());
+        }
+    };
     if result["outcome"] == "inactive" {
         let _ = model_step("cancel_unstarted", None);
     }

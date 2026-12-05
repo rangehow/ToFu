@@ -1863,6 +1863,28 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let routes = execution["service_reviews"].as_array().unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["review_request"], json!({"operation":"share_public_page","endpoint":page,"follow_delegated_providers":true}));
+        let refused = tcp_forward::workspace_command(&data, &json!({
+            "workspace":"Project", "services":{"FILE_URL":page, "COPY_URL":page},
+        }), "touch should-not-run").await;
+        let WorkspaceExecReply::Refused { approval: Some(approval), service_reviews, .. } = refused else {
+            panic!("Expected the workspace and page reviews before the Home command starts.");
+        };
+        assert_eq!(approval.refusal()["review_request"], execution["review_request"]);
+        assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
+        assert!(!root.join("should-not-run").exists());
+        let local = data.clone();
+        let review = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::{command_services::CommandServices, network::relay_socket,
+                workspace_execution::CommandServiceReviews};
+            let mut stream = relay_socket::connect(&local, std::time::Duration::from_secs(10)).unwrap();
+            let services = CommandServices::from_tool(Some(&json!({"FILE_URL":page}))).unwrap();
+            let Err(error) = relay_socket::request_command_network(&mut stream, 1, &services) else {
+                panic!("The Home returned listener ports for an unapproved page.");
+            };
+            let reviews = error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>()).unwrap();
+            reviews.refusal()
+        }).await.unwrap();
+        assert_eq!(review["service_reviews"], json!(routes));
         let plan = tcp_forward::workspace_placement(&data, json!({
             "workspace":format!("{}subdirectory", preview["address"].as_str().unwrap()), "execute":true,
         })).await.unwrap();

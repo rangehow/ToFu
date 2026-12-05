@@ -515,7 +515,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 timeout_seconds: Some(15.0),
             };
             let refused = submit_fixture_workspace(data.clone(), named_request("fixture-toolchain-not-installed", "touch should-not-run")).await;
-            assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
+            assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None, .. }
                 if detail.contains("fixture-toolchain-not-installed")));
             assert!(!subdirectory.join("should-not-run").exists());
             let named = submit_fixture_workspace(data.clone(), named_request("git", "pwd && git --version")).await;

@@ -3,8 +3,9 @@
 //! the route must validate the binding, delegate, and return the retained
 //! receipt without a 503 fallback.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{HeaderValue, CONTENT_TYPE};
@@ -25,28 +26,63 @@ use tofu_paper::paper_build::{
 
 struct Store {
     project_root: std::path::PathBuf,
+    records: Mutex<HashMap<(String, String), (Value, i64)>>,
 }
 
 impl ApiStoragePort for Store {
     fn query(
         &self,
         operation: &str,
-        _payload: &Map<String, Value>,
+        payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
         if operation == "conversation.get" {
             return Ok(json!({
                 "metadata": {"settings": {"projectPath": self.project_root.to_string_lossy()}}
             }));
         }
+        if operation == "record.get" {
+            let namespace = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+            return Ok(self
+                .records
+                .lock()
+                .unwrap()
+                .get(&(namespace.to_owned(), key.to_owned()))
+                .map(|(value, version)| json!({"value": value, "version": version}))
+                .unwrap_or(Value::Null));
+        }
         Ok(Value::Null)
     }
 
     fn command(
         &self,
-        _operation: &str,
-        _payload: &Map<String, Value>,
+        operation: &str,
+        payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
+        if operation == "record.put" {
+            let namespace = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+            let expected = payload.get("expected_version").and_then(Value::as_i64).unwrap_or(0);
+            let mut records = self.records.lock().unwrap();
+            let current = records
+                .get(&(namespace.to_owned(), key.to_owned()))
+                .map(|(_, version)| *version)
+                .unwrap_or(0);
+            if current != expected {
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    "record version changed",
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            let value = payload.get("value").cloned().unwrap_or(Value::Null);
+            let version = current + 1;
+            records.insert((namespace.to_owned(), key.to_owned()), (value, version));
+            return Ok(json!({"version": version}));
+        }
         Ok(Value::Null)
     }
 }
@@ -216,6 +252,31 @@ fn body() -> Bytes {
     )
 }
 
+async fn wait_task(routes: &NativeRoutes, task_id: &str) -> Value {
+    let headers = HeaderMap::new();
+    for _ in 0..200 {
+        let response = routes
+            .handle(
+                &Method::GET,
+                &format!("/api/v4/paper/builds/tasks/{task_id}"),
+                None,
+                &headers,
+                Bytes::new(),
+                Some(&principal()),
+                "paper-status-test",
+            )
+            .await
+            .expect("status route must be handled");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
+            return body["data"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("paper task {task_id} did not settle");
+}
+
 async fn post(routes: &NativeRoutes) -> (StatusCode, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -240,6 +301,7 @@ fn store_with_root(root: &std::path::Path) -> Arc<Store> {
     std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
     Arc::new(Store {
         project_root: root.to_path_buf(),
+        records: Mutex::new(HashMap::new()),
     })
 }
 
@@ -250,10 +312,11 @@ async fn post_paper_builds_delegates_and_returns_the_retained_receipt() {
         .with_task_execution(Arc::new(FakeExecution));
     let (status, body) = post(&routes).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["published"], true, "{body}");
-    assert_eq!(body["data"]["task_id"], "b".repeat(32));
-    assert_eq!(body["data"]["receipt"]["status"], "success");
-    assert_eq!(body["data"]["receipt"]["target"], "overleaf");
+    let task_id = body["data"]["task_id"].as_str().unwrap();
+    let task = wait_task(&routes, task_id).await;
+    assert_eq!(task["published"], true, "{task}");
+    assert_eq!(task["receipt"]["status"], "success", "{task}");
+    assert_eq!(task["receipt"]["target"], "overleaf", "{task}");
 }
 
 #[tokio::test]
@@ -330,6 +393,96 @@ async fn post_paper_builds_compiles_an_owned_local_project() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["data"]["published"], true, "{body}");
-    assert_eq!(body["data"]["receipt"]["target"], "host");
+    let task_id = body["data"]["task_id"].as_str().unwrap();
+    let task = wait_task(&routes, task_id).await;
+    assert_eq!(task["published"], true, "{task}");
+    assert_eq!(task["receipt"]["target"], "host", "{task}");
+}
+
+async fn post_json(routes: &NativeRoutes, path: &str, body: Value) -> (StatusCode, Value) {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let response = routes
+        .handle(
+            &Method::POST,
+            path,
+            None,
+            &headers,
+            Bytes::from(body.to_string()),
+            Some(&principal()),
+            "paper-task-test",
+        )
+        .await
+        .expect("route must be handled");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn paper_tasks_detach_renew_and_recover_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store_with_root(root.path());
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_task_execution(Arc::new(FakeExecution));
+    let (status, body) = post(&routes).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = body["data"]["task_id"].as_str().unwrap().to_owned();
+    let _ = wait_task(&routes, &task_id).await;
+
+    let (status, detached) = post_json(
+        &routes,
+        &format!("/api/v4/paper/builds/tasks/{task_id}/detach"),
+        json!({"subscriber_id": "sub-paper"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detached}");
+    assert_eq!(detached["data"]["detached"], true);
+
+    let (status, renewed) = post_json(
+        &routes,
+        &format!("/api/v4/paper/builds/tasks/{task_id}/renew"),
+        json!({"subscriber_id": "sub-paper"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    assert_eq!(renewed["data"]["renewed"], true);
+
+    let old = json!({
+        "task_id": "pb-restart", "owner_user_id": 7, "conversation_id": "conv-paper",
+        "subscriber_id": "sub-paper", "status": "running", "instance": "old-instance",
+        "detached": false, "receipt": null, "document_id": null, "build_id": null,
+        "error": null,
+    });
+    store
+        .command(
+            "record.put",
+            &json!({
+                "namespace": "paper.build.task.v1",
+                "key": "7:pb-restart",
+                "expected_version": 0,
+                "value": old,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    let status_response = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/paper/builds/tasks/pb-restart",
+            None,
+            &HeaderMap::new(),
+            Bytes::new(),
+            Some(&principal()),
+            "paper-restart-test",
+        )
+        .await
+        .unwrap();
+    let bytes = status_response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["data"]["status"], "error");
+    assert_eq!(body["data"]["error"], "interrupted by restart");
 }

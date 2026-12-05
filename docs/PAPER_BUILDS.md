@@ -16,6 +16,14 @@ a silently partial snapshot. One detected source change may restart the copy;
 a second fails with `source_changed`. Only the exclusively owned incomplete
 copy is reclaimed. Accepted snapshots are made read-only before compilation.
 
+`POST /api/v4/paper/builds` admits a durable task and returns its `task_id`
+immediately; the build owner writes queued/running/done/error records under the
+`paper.build.task.v1` namespace. `GET
+/api/v4/paper/builds/tasks/{task_id}` reports the retained receipt, while
+detach/renew update the subscriber record. A task whose owning route instance
+changed is reported as `interrupted by restart` instead of staying queued
+forever.
+
 `paper-build` uses the existing TaskRuntime. Preview requests join by revision
 and options; each document retains one active and one latest pending build.
 Obsolete, failed and cancelled results cannot advance its successful pointer.

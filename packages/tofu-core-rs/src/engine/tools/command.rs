@@ -1044,7 +1044,7 @@ pub fn tool_run_command(
 ) -> ToolRun {
     tool_run_command_with_background(
         CommandDirectory::Project(workspace), owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
-        home_resources, resource_timeout, args, cancel, None,
+        home_resources, resource_timeout, args, cancel, None, false,
     )
 }
 
@@ -1062,6 +1062,7 @@ pub(super) fn tool_run_command_with_background(
     args: &Value,
     cancel: &CancelToken,
     background: Option<super::command_background::Delivery>,
+    expose_resource_reviews: bool,
 ) -> ToolRun {
     if args["background"] == true && background.is_none() {
         return super::command_background::missing_destination();
@@ -1119,22 +1120,45 @@ pub(super) fn tool_run_command_with_background(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let check_toolchains = |directory: &CommandDirectory<'_>, environment: &BTreeMap<String, String>| {
+        match directory {
+            CommandDirectory::Project(_) => Ok(()),
+            CommandDirectory::Approved { runtimes, .. } => tofu_resource_fabric::toolchain_discovery::check_home(
+                runtimes, &cwd, environment.get("PATH").map(String::as_str),
+            ),
+        }
+    };
+
     let services = match super::command_services::bind(
         args.get("services"), &mut extra_env, home_resources, resource_timeout, cancel,
     ) {
         Ok(services) => services,
         Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },
-        Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+        Err(error) => {
+            let reviews = error.get_ref().and_then(|source|
+                source.downcast_ref::<tofu_resource_fabric::workspace_execution::CommandServiceReviews>());
+            let reason = match reviews.filter(|_| expose_resource_reviews) {
+                Some(reviews) => {
+                    #[cfg(target_os = "linux")]
+                    if let Err(reason) = check_toolchains(&directory, &extra_env) {
+                        return ToolRun::RefusedBeforeEntry { reason };
+                    }
+                    reviews.refusal().to_string()
+                }
+                None => format!("Command network setup was refused: {error}"),
+            };
+            return ToolRun::RefusedBeforeEntry { reason };
+        }
     };
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = check_toolchains(&directory, &extra_env) {
+        return ToolRun::RefusedBeforeEntry { reason };
+    }
     #[cfg(target_os = "linux")]
     let services = match directory {
         CommandDirectory::Project(_) => services,
-        CommandDirectory::Approved { directory, runtimes } => {
-            if let Err(reason) = tofu_resource_fabric::toolchain_discovery::check_home(
-                runtimes, &cwd, extra_env.get("PATH").map(String::as_str),
-            ) {
-                return ToolRun::RefusedBeforeEntry { reason };
-            }
+        CommandDirectory::Approved { directory, .. } => {
             let mut lease = services.unwrap_or_default();
             lease.workspace = Some(directory);
             Some(lease)

@@ -6,13 +6,13 @@
 > The inventories and per-phase tables below describe historical milestones.
 
 On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
-`6268c70e4` counted native ownership for all 752 indexed v4 operations
+`bd0ddb579` counted native ownership for all 752 indexed v4 operations
 (310 reads and 442 writes). The count includes two FrontHost streaming reads
 outside the test's mock dispatcher. The other operations use a mock storage
-authority and generic request bodies. A valid error response satisfies the
-routing assertion. Behavioral parity requires operation-specific evidence
-for persistence, authorization, execution and recovery where applicable.
-The v4 index entries are identical on source revision `a5c420249`.
+authority and generic request bodies. The fixture reported 21 HTTP 500
+responses and four HTTP 503 responses. A valid error response satisfies the
+routing assertion. Operation-specific tests verify persistence, authorization,
+execution and recovery. The v4 index entries were identical on `7e19ce6b9`.
 
 On source revision `5ce89c16f`, the local `tofu-server` release suite passed
 184 storage-backed HTTP cases, with the internal resident child fixture
@@ -54,6 +54,10 @@ authority. The six-entry daemon process group also passed with tmpfs fixtures.
 The root Cargo workspace passed 927 tests on `1ae4c7299` with eight ignored
 and zero failures. The CLI and manager suites on the native-source installer
 revision `1a253fbeb` passed 170 tests, with one ignored and zero failures.
+The manager suite on `7e19ce6b9` passed 106 tests. An isolated process probe
+started the `de103d6ca` SQLite authority through that manager library, verified
+that the private connection record named the selected data directory and that a
+second ensure kept the process ID, then stopped the authority cleanly.
 The Rust contract check passed on `bbb658712`. All 64 supported Cargo
 manifests passed locked offline Linux dependency resolution on `bd0ddb579`,
 including the updated server, execution-host and orchestration lockfiles.

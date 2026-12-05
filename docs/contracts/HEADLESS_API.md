@@ -1519,11 +1519,10 @@ graph short- and long-term trends from the same scraper.
 
 ### Direct request settlement
 
-Direct relays with a positive paid hold use `request_settlement.py` after the
-same preflight reservation. Problem: absent usage previously normalized to zero,
-and a cold sweeper could refund dispatched work with no Task record. Decision:
-the shared wallet barrier acknowledges `request_admission` before provider entry;
-the single-call Rust port returns a grant to only the acknowledged contender.
+Missing usage previously normalized to zero, and a cold sweep could refund
+a dispatched request with no task record. The Rust wallet authority now
+acknowledges `request_admission` before the provider send and grants the
+single exchange only to the acknowledged contender.
 It binds the requested model and provider before any send and refuses a second
 execution path on the same hold. A receipt replay within that contender's
 invocation is safe; another invocation, including after restart, cannot obtain

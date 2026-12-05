@@ -181,6 +181,27 @@ fn exercise(sqlite: bool) {
     wrong["evaluation"]["worker_claim"] =
         admit("earlier-worker", first)["evaluation"]["worker_claim"].clone();
     assert!(command("timer.update", wrong, "stale-worker").is_err());
+    let mut wrong = bound.clone();
+    wrong["user_id"] = json!(owner + 1);
+    assert!(command("timer.update", wrong, "wrong-owner").is_err());
+    let account_status = |status, command| {
+        seed(
+            "tenant.user.set_status",
+            json!({
+                "user_id":wallet,"status":status,
+            }),
+            command,
+        )
+    };
+    assert_eq!(
+        account_status("suspended", "suspend-payer")["status"],
+        "suspended"
+    );
+    assert!(command("timer.update", bound.clone(), "suspended-payer").is_err());
+    assert_eq!(
+        account_status("active", "restore-payer")["status"],
+        "active"
+    );
     assert_eq!(state()["replayCursor"], 0);
     let ready = command("timer.update", bound.clone(), "exact-paid-admission").unwrap();
     assert_eq!(ready["outcome"], "admitted");
@@ -198,6 +219,24 @@ fn exercise(sqlite: bool) {
         "unproven-paid-result",
     );
     assert!(result.is_err());
+    command(
+        "worker_job.defer",
+        json!({
+            "task_id":task,"worker_id":"current-worker","fencing_token":fence,"now_ms":now,
+            "available_at_ms":now,"replay_cursor":fence,"observed_cancel_sequence":0,
+        }),
+        "ambiguous-evaluation-handoff",
+    )
+    .unwrap();
+    let successor = claim("later-worker");
+    assert!(successor > fence);
+    let mut later = admit("later-worker", successor);
+    later["evaluation"]["payer"] = bound["evaluation"]["payer"].clone();
+    assert_eq!(
+        command("timer.update", later, "later-paid-admission").unwrap()["outcome"],
+        "already_admitted"
+    );
+    assert_eq!(state()["replayCursor"], fence);
     assert_eq!(
         query(
             "timer.get",

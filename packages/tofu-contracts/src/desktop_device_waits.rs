@@ -190,6 +190,7 @@ impl Registration {
 /// authority. Execute the entire transition in that authority's transaction.
 pub enum RegistrationRecord<'a> {
     Get(&'static str, &'a str),
+    Online(&'a Value),
     Put(&'static str, &'a str, &'a Value, u64),
 }
 
@@ -245,6 +246,9 @@ impl Registration {
             return Err(fail(Forbidden(
                 "Native desktop wait requires an owned active desktop registration",
             )));
+        }
+        if record(RegistrationRecord::Online(&node["value"]))? == true {
+            return Ok(json!({"outcome":"online","agentId":agent_id,"created":false,"wait":null}));
         }
         let conversation_id = json!(self.conversation_id);
         let pointer_key = pending_key(owner, &self.device["key"], &conversation_id)
@@ -354,21 +358,19 @@ impl Delivery {
     pub fn valid(&self, now_ms: u64) -> bool {
         wait_id(&self.wait_id)
             && self.wait_id.is_ascii()
-            && [&self.agent_id, &self.credential_id]
-                .into_iter()
-                .all(|id| !id.is_empty() && id.len() <= 128 && id.trim() == id)
-            && self.tenant_label.len() <= 256
-            && self.connection_epoch > 0
-            && self.connected_at > 0
-            && self.connected_at <= self.observed_at
-            && self.observed_at <= now_ms
+            && valid_connection(
+                &self.agent_id,
+                &self.credential_id,
+                &self.tenant_label,
+                self.connection_epoch,
+                self.connected_at,
+                self.observed_at,
+                now_ms,
+            )
     }
 
     pub fn matches_active_node(&self, owner: u64, item: &Value) -> bool {
-        item["owner"] == owner
-            && item["nodeId"] == self.agent_id
-            && item["state"] == "active"
-            && item["credentialId"] == self.credential_id
+        matches_active_binding(owner, &self.agent_id, &self.credential_id, item)
     }
 
     pub fn started(&self, command_id: &str, now_ms: u64) -> Value {
@@ -411,13 +413,7 @@ pub enum WakeCandidate {
 
 impl Delivery {
     pub fn permits_credential(&self, credential: &Value, now_ms: u64) -> bool {
-        credential["disabled"] == false
-            && credential["expires_at"]
-                .as_f64()
-                .is_none_or(|at| at > now_ms as f64 / 1000.0)
-            && credential["scopes"]
-                .as_array()
-                .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
+        credential_is_usable(credential, now_ms)
     }
 
     pub fn read_pending<E>(
@@ -552,4 +548,191 @@ impl Delivery {
             pending.wait["delivery"] = Value::Null;
         }
     }
+}
+
+fn valid_connection(
+    agent: &str,
+    credential: &str,
+    tenant: &str,
+    epoch: u64,
+    connected: u64,
+    observed: u64,
+    now: u64,
+) -> bool {
+    [agent, credential]
+        .into_iter()
+        .all(|id| !id.is_empty() && id.len() <= 128 && id.trim() == id)
+        && tenant.len() <= 256
+        && epoch > 0
+        && connected > 0
+        && connected <= observed
+        && observed <= now
+}
+
+fn matches_active_binding(owner: u64, agent: &str, credential: &str, row: &Value) -> bool {
+    row["owner"] == owner
+        && row["nodeId"] == agent
+        && row["state"] == "active"
+        && row["credentialId"] == credential
+}
+
+fn credential_is_usable(credential: &Value, now_ms: u64) -> bool {
+    credential["disabled"] == false
+        && credential["expires_at"]
+            .as_f64()
+            .is_none_or(|at| at > now_ms as f64 / 1000.0)
+        && credential["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "agents:bridge"))
+}
+
+/// Internal per-node observation. It is refreshed by accepted bridge polls
+/// and is never evidence of cross-ingress silence or durable offline status.
+pub const OBSERVE: &str = "observe_desktop_connection";
+pub const OBSERVATIONS: &str = "desktop.device_observation.v1";
+
+pub fn connected_window_ms() -> u64 {
+    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../contracts/device_routing_v1.schema.json"
+        ))
+        .expect("desktop routing contract parses");
+        contract["x-liveness-window-seconds"]
+            .as_u64()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .filter(|window| *window > 0)
+            .expect("positive desktop liveness window in milliseconds")
+    })
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Observation {
+    pub agent_id: String,
+    pub credential_id: String,
+    #[serde(default)]
+    pub tenant_label: String,
+    pub connection_epoch: u64,
+    pub connected_at: u64,
+    pub observed_at: u64,
+}
+
+impl Observation {
+    pub fn valid(&self, now_ms: u64) -> bool {
+        valid_connection(
+            &self.agent_id,
+            &self.credential_id,
+            &self.tenant_label,
+            self.connection_epoch,
+            self.connected_at,
+            self.observed_at,
+            now_ms,
+        )
+    }
+
+    pub fn matches_node(&self, owner: u64, node: &Value) -> bool {
+        matches_active_binding(owner, &self.agent_id, &self.credential_id, node)
+    }
+
+    pub fn permits_credential(&self, credential: &Value, now_ms: u64) -> bool {
+        credential_is_usable(credential, now_ms)
+    }
+
+    pub fn key(&self, owner: u64) -> String {
+        format!("{owner}:{}", self.agent_id)
+    }
+
+    pub fn fresh_at(&self, now_ms: u64) -> bool {
+        now_ms
+            .checked_sub(self.observed_at)
+            .is_some_and(|age| age < connected_window_ms())
+    }
+
+    pub fn load(
+        owner: u64,
+        agent: &str,
+        row: &Value,
+    ) -> Result<Option<Self>, RegistrationRejection> {
+        if row.is_null() {
+            return Ok(None);
+        }
+        let invalid =
+            || RegistrationRejection::Integrity("Desktop connection observation is malformed");
+        let value = &row["value"];
+        let stamp: Self =
+            serde_json::from_value(value["observation"].clone()).map_err(|_| invalid())?;
+        if value["owner"] != owner
+            || value["version"] != 1
+            || stamp.agent_id != agent
+            || !stamp.valid(u64::MAX)
+            || !row["version"].as_u64().is_some_and(|version| version > 0)
+        {
+            return Err(invalid());
+        }
+        Ok(Some(stamp))
+    }
+
+    pub fn publish(
+        self,
+        owner: u64,
+        previous: Option<Self>,
+        now_ms: u64,
+    ) -> Option<(Value, bool, u64)> {
+        if !self.fresh_at(now_ms) {
+            return None;
+        }
+        let prior = previous.filter(|previous| {
+            previous.credential_id == self.credential_id
+                && previous.tenant_label == self.tenant_label
+        });
+        if prior
+            .as_ref()
+            .is_some_and(|previous| previous.observed_at >= self.observed_at)
+        {
+            return None;
+        }
+        // Independent ingress clocks can overlap. Keep the newest known
+        // connection start while refreshing its positive last-seen evidence.
+        let new_connection = prior.as_ref().is_none_or(|previous| {
+            !previous.fresh_at(self.observed_at)
+                || self.connected_at > previous.connected_at
+                || (self.connected_at == previous.connected_at
+                    && self.connection_epoch > previous.connection_epoch)
+        });
+        let previous_observed_at = prior.as_ref().map_or(0, |stamp| stamp.observed_at);
+        let observation = if new_connection {
+            self
+        } else {
+            let mut previous = prior.expect("existing connection");
+            previous.observed_at = self.observed_at;
+            previous
+        };
+        Some((
+            json!({"owner":owner,"version":1,"observation":observation}),
+            new_connection,
+            previous_observed_at,
+        ))
+    }
+}
+
+pub fn observed_sqlite(owner: u64, payload: &Map<String, Value>) -> Option<Observation> {
+    if owner == 0
+        || payload.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "owner_user_id" | "user_id" | NATIVE_SCOPE | OBSERVE
+            )
+        })
+        || payload
+            .get("user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
+        || payload
+            .get("owner_user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
+    {
+        return None;
+    }
+    let observation: Observation = serde_json::from_value(payload.get(OBSERVE)?.clone()).ok()?;
+    (observation.tenant_label.is_empty() && observation.valid(u64::MAX)).then_some(observation)
 }

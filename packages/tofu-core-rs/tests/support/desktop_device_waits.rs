@@ -756,14 +756,35 @@ fn sqlite_desktop_device_waits_wake_is_fenced_atomic_and_replayable() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn settle_wait_source(setup: &impl Fn(&str, &str, Value) -> Value, registration: &Value) {
+    use tofu_db::desktop_device_waits::REGISTER;
+    let attempt = registration[REGISTER]["attemptId"].as_str().unwrap();
+    setup(
+        "turn.event.record",
+        "source-turn-complete-before-reconnect",
+        json!({
+            "user_id":OWNER_ID,"attempt_id":attempt,"task_id":format!("conversation-attempt:{attempt}"),
+            "worker_claim":registration[REGISTER]["workerClaim"],"terminal":true,"status":"completed",
+            "projection":{"content":"Waiting for the device."},
+            "settlement":{"outcome":"completed","cause":"completed","resumeOptions":[]},
+        }),
+    );
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WaitObservationOrder {
+    RegistrationFirst,
+    PollFirst,
+    DelayedPublication,
+}
+
 fn public_v3_wait_observation(
     root: &std::path::Path,
     storage: &std::path::Path,
     client: &super::StorageV2Client,
     setup: impl Fn(&str, &str, Value) -> Value,
+    order: WaitObservationOrder,
 ) {
-    use tofu_db::desktop_device_waits::REGISTER;
-
     const BRIDGE: &str = "active-wait-bridge";
     const TOKEN: &str = "tofu_live_active_wait_bridge_fixture";
     const STALE: &str = "tofu_live_old_wait_bridge_fixture";
@@ -804,14 +825,81 @@ fn public_v3_wait_observation(
                      "name":"Wake fixture","platform":"linux","kind":"server","origin":"pairing"},
         }),
     );
-    setup(
-        "record.put",
-        "active-wait-reverse-binding",
-        json!({
-            "namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{BRIDGE}"),"expected_version":0,
-            "value":{"version":1,"owner":OWNER_ID,"nodeId":REGISTERED_NODE,"credentialId":BRIDGE},
-        }),
-    );
+    let bind_reverse = || {
+        setup(
+            "record.put",
+            "active-wait-reverse-binding",
+            json!({
+                "namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{BRIDGE}"),"expected_version":0,
+                "value":{"version":1,"owner":OWNER_ID,"nodeId":REGISTERED_NODE,"credentialId":BRIDGE},
+            }),
+        );
+    };
+    if order != WaitObservationOrder::DelayedPublication {
+        bind_reverse();
+    }
+    let poll = |app: &ComposedHttp, token, statuses: &[u16]| {
+        app.request_with_auth(
+        "POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"),
+        Some(json!({"agent":{
+            "agent_id":REGISTERED_NODE,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
+            "protocol_features":{"resource_manifest":1},
+        }})), statuses,
+    )
+    };
+    if order == WaitObservationOrder::PollFirst {
+        let app = ComposedHttp::start(root, storage);
+        poll(&app, TOKEN, &[200]);
+        let register = |key| {
+            client
+                .command("record.put", registration.as_object(), Some(key), None)
+                .unwrap()
+        };
+        let answer =
+            json!({"outcome":"online","agentId":REGISTERED_NODE,"created":false,"wait":null});
+        assert_eq!(register("poll-first-online"), answer);
+        let list = || {
+            client
+                .query(
+                    "record.list",
+                    json!({
+                        "namespace":WAITS,"prefix":format!("{OWNER_ID}:"),
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(list(), json!([]));
+        drop(app);
+        assert_eq!(register("stored-observation-after-ingress-stops"), answer);
+        assert_eq!(list(), json!([]));
+        setup(
+            "credential.revoke",
+            "revoke-positively-observed-bridge",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":BRIDGE,
+                "revoked_at":now_unix_ms() as f64 / 1000.0,
+            }),
+        );
+        let parked = register("after-observed-credential-revocation");
+        assert_eq!(parked["created"], true, "{parked}");
+        assert_eq!(parked["wait"]["state"], "pending");
+        assert_eq!(list().as_array().unwrap().len(), 1);
+        return;
+    }
+    let delayed = if order == WaitObservationOrder::DelayedPublication {
+        let app = ComposedHttp::start(root, storage);
+        let accepted = poll(&app, TOKEN, &[200]);
+        assert_eq!(accepted["manifest_resync_required"], true);
+        let observed = (accepted["server_time"].as_f64().unwrap() * 1000.0) as u64;
+        // Advance the fixture past the accepted observation's millisecond.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Some((app, observed))
+    } else {
+        None
+    };
     let pending = client
         .command(
             "record.put",
@@ -822,6 +910,47 @@ fn public_v3_wait_observation(
         .unwrap()["wait"]
         .clone();
     let wait_id = pending["waitId"].as_str().unwrap();
+    if let Some((app, observed)) = delayed {
+        use tofu_db::desktop_device_waits::OBSERVE;
+        assert!(pending["createdAt"].as_u64().unwrap() > observed);
+        bind_reverse();
+        assert_eq!(
+            client
+                .command(
+                    "credential.touch",
+                    json!({
+                        "owner_user_id":OWNER_ID,OBSERVE:{
+                            "agentId":REGISTERED_NODE,"credentialId":BRIDGE,"connectionEpoch":1,
+                            "observedAt":observed,"connectedAt":observed,
+                        },
+                    })
+                    .as_object(),
+                    None,
+                    None
+                )
+                .unwrap()["newConnection"],
+            true,
+        );
+        settle_wait_source(&setup, &registration);
+        poll(&app, TOKEN, &[200]);
+        let history = app.request(
+            "GET",
+            &format!("{LIST}?includeClosed=true"),
+            OWNER_TOKEN,
+            None,
+            200,
+        );
+        let delivered = history["data"]["waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|wait| wait["waitId"] == wait_id)
+            .unwrap();
+        assert_eq!(delivered["state"], "delivered", "{history}");
+        assert_eq!(delivered["delivery"]["connectionEpoch"], 1);
+        assert_eq!(delivered["delivery"]["connectedAt"], observed);
+        return;
+    }
     setup(
         "record.put",
         "unrelated-wait-record",
@@ -842,15 +971,6 @@ fn public_v3_wait_observation(
             "value":{"version":1,"owner":OWNER_ID,"waitId":"unrelated-wait","conversationId":WAIT_CONVERSATION,"deviceKey":DEVICE_KEY},
         }),
     );
-    let poll = |app: &ComposedHttp, token, statuses: &[u16]| {
-        app.request_with_auth(
-        "POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"),
-        Some(json!({"agent":{
-            "agent_id":REGISTERED_NODE,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
-            "protocol_features":{"resource_manifest":1},
-        }})), statuses,
-    )
-    };
     let history = |app: &ComposedHttp| {
         app.request(
             "GET",
@@ -895,17 +1015,7 @@ fn public_v3_wait_observation(
         .iter()
         .any(|row| row["waitId"] == wait_id && row["state"] == "pending"));
     assert_eq!(job_list(), initial);
-    let attempt = registration[REGISTER]["attemptId"].as_str().unwrap();
-    setup(
-        "turn.event.record",
-        "source-turn-complete-before-reconnect",
-        json!({
-            "user_id":OWNER_ID,"attempt_id":attempt,"task_id":format!("conversation-attempt:{attempt}"),
-            "worker_claim":registration[REGISTER]["workerClaim"],"terminal":true,"status":"completed",
-            "projection":{"content":"Waiting for the device."},
-            "settlement":{"outcome":"completed","cause":"completed","resumeOptions":[]},
-        }),
-    );
+    settle_wait_source(&setup, &registration);
     let baseline = job_list();
     poll(&app, TOKEN, &[200]);
     assert!(history(&app)
@@ -943,33 +1053,71 @@ fn public_v3_wait_observation(
     assert_eq!(history(&app), afterward);
 }
 
-#[test]
-fn public_v3_desktop_wait_sqlite_reconnect_creates_one_owned_job() {
+fn sqlite_public_v3_wait(order: WaitObservationOrder) {
     let root = unique_test_dir("sqlite-desktop-real-wake");
     let storage = root.join("storage.json");
     let sidecar = SqlSidecar::start(&root, &storage);
     let client = sidecar.client(&storage);
-    public_v3_wait_observation(&root, &storage, &client, |operation, command, value| {
-        fixture_command(&sidecar, operation, command, value)
-    });
+    public_v3_wait_observation(
+        &root,
+        &storage,
+        &client,
+        |operation, command, value| fixture_command(&sidecar, operation, command, value),
+        order,
+    );
     drop(client);
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn public_v3_desktop_wait_tofudb_reconnect_creates_one_owned_job() {
+fn tofudb_public_v3_wait(order: WaitObservationOrder) {
     let root = unique_test_dir("tofudb-desktop-real-wake");
     let storage = root.join("storage.json");
     let backend = super::IsolatedTofuDb::open_or_init(root.join("db"));
     backend.write_storage_config(&storage);
     let client = backend.client();
-    public_v3_wait_observation(&root, &storage, &client, |operation, command, value| {
-        client
-            .command(operation, value.as_object(), Some(command), None)
-            .unwrap()
-    });
+    public_v3_wait_observation(
+        &root,
+        &storage,
+        &client,
+        |operation, command, value| {
+            client
+                .command(operation, value.as_object(), Some(command), None)
+                .unwrap()
+        },
+        order,
+    );
     drop(client);
     drop(backend);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_v3_desktop_wait_sqlite_reconnect_creates_one_owned_job() {
+    sqlite_public_v3_wait(WaitObservationOrder::RegistrationFirst);
+}
+
+#[test]
+fn public_v3_desktop_wait_tofudb_reconnect_creates_one_owned_job() {
+    tofudb_public_v3_wait(WaitObservationOrder::RegistrationFirst);
+}
+
+#[test]
+fn public_v3_desktop_wait_sqlite_poll_wins_registration_race() {
+    sqlite_public_v3_wait(WaitObservationOrder::PollFirst);
+}
+
+#[test]
+fn public_v3_desktop_wait_tofudb_poll_wins_registration_race() {
+    tofudb_public_v3_wait(WaitObservationOrder::PollFirst);
+}
+
+#[test]
+fn public_v3_desktop_wait_sqlite_delayed_observation_is_caught_up() {
+    sqlite_public_v3_wait(WaitObservationOrder::DelayedPublication);
+}
+
+#[test]
+fn public_v3_desktop_wait_tofudb_delayed_observation_is_caught_up() {
+    tofudb_public_v3_wait(WaitObservationOrder::DelayedPublication);
 }

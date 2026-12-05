@@ -16,6 +16,7 @@ use crate::authority::AuthorityDatabase;
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::*;
 use crate::migration::{restore_document, SnapshotDocument, SnapshotRestoreOutcome};
+use crate::migration_source_binding::{SourceBinding, BIND_OPERATION};
 use crate::paper_build_receipt::encode_bounded;
 use crate::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
 use crate::semantic::{admit_request, AuthenticatedScope};
@@ -761,6 +762,9 @@ pub fn run(
     // position instead of scanning all catalogued segments (the 2026-11-30
     // resume read 1.5 TB in two hours from that fallback).
     database.publish_first_catalog_locations()?;
+    let mut source_binding = SourceBinding::load(&database, tenant)?;
+    let mut source_confirmed = false;
+    let mut unbound_activity = false;
     writer.write_all(&serde_json::to_vec(&json!({"format":FORMAT,"authority_uuid":database.authority_uuid().to_string(),"tenant_id":tenant,"owner_id":owner})).unwrap())?;
     writer.write_all(b"\n")?;
     writer.flush()?;
@@ -777,7 +781,31 @@ pub fn run(
             return Err(invalid("migration correlation is not monotonic"));
         }
         previous_id = request.request_id;
-        let result = if MIGRATION_SESSION_ATTEMPT_EVENT_UPLOAD_OPERATIONS
+        let is_source_bind = request.operation == BIND_OPERATION;
+        let result = if is_source_bind {
+            source_confirmed = false;
+            validate_operator_request(&database, &request).and_then(|()| {
+                if unbound_activity {
+                    return Err(invalid(
+                        "bind the SQLite source before using an unbound migration session",
+                    ));
+                }
+                let response = SourceBinding::bind(
+                    &mut source_binding,
+                    &mut database,
+                    tenant,
+                    request.payload,
+                )?;
+                source_confirmed = true;
+                Ok(response)
+            })
+        } else if source_binding.is_some() && !source_confirmed {
+            validate_operator_request(&database, &request).and_then(|()| {
+                Err(denied(
+                    "confirm the durable SQLite migration source binding first",
+                ))
+            })
+        } else if MIGRATION_SESSION_ATTEMPT_EVENT_UPLOAD_OPERATIONS
             .contains(&request.operation.as_str())
         {
             validate_operator_request(&database, &request).and_then(|()| {
@@ -835,6 +863,9 @@ pub fn run(
         } else {
             process(&mut database, tenant, owner, request, &mut parent_memo)
         };
+        if !is_source_bind && source_binding.is_none() {
+            unbound_activity = true;
+        }
         let response = match result {
             Ok(value) => json!({"request_id":previous_id,"ok":true,"value":value}),
             Err(error) => {

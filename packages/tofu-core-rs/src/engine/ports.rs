@@ -72,6 +72,20 @@ pub trait ProviderPort: Send + Sync {
         self.stream(&input.without_section(request), on_item, cancel)
     }
 
+    /// The authoring exchange owned by the Session's retry policy.
+    fn stream_reply(
+        &self,
+        request: &ProviderRequest,
+        facts: Option<&mut WorkingFactWireInput<'_>>,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        match facts {
+            Some(facts) => self.stream_with_working_fact_input(request, facts, on_item, cancel),
+            None => self.stream(request, on_item, cancel),
+        }
+    }
+
     /// The metered wire port must authorize the sealed exchange before it sends.
     fn stream_authorized_metered_chat(
         &self,

@@ -1936,7 +1936,7 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     );
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // External file source in working-facts falls through to Python.
+    // A raw path supplies no file witness.
     let ext = send_req(
         server.addr,
         "POST",
@@ -1959,11 +1959,8 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
         .as_slice(),
     )
     .await;
-    assert_eq!(ext.status, 200);
-    assert_eq!(
-        ext.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(ext.status, 409);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 4: Channels Reads & Thread Configuration Writes

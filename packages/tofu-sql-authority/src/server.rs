@@ -486,6 +486,7 @@ impl Server {
                     health["ownerScopedSwarmStatus"] = json!(1);
                     health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
                     health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] = json!(1);
                     health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
@@ -601,7 +602,7 @@ impl Server {
         let payload = payload_value.as_object().expect("authority payload is an object");
         use tofu_contracts::account_read::{
             AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD,
-            BILLING_SCOPE_FIELD, PAYMENT_LIST,
+            BILLING_SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, WALLET_GET,
         };
         let (scope_field, other_field) = if operation == ADMIN_USER_GET {
             (ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD)
@@ -621,9 +622,11 @@ impl Server {
         }) {
             return Err(read_scope_error());
         }
-        let billing_payment_account = if account_read.is_some() && operation == PAYMENT_LIST {
+        let billing_account = if account_read.is_some()
+            && matches!(operation.as_str(), PAYMENT_LIST | WALLET_GET | LEDGER_LIST)
+        {
             Some(payload.get("user_id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| StorageError::new("database_forbidden", "Billing payment requires an account"))?)
+                .ok_or_else(|| StorageError::new("database_forbidden", "Billing read requires an account"))?)
         } else {
             None
         };
@@ -668,7 +671,7 @@ impl Server {
             if compaction {
                 crate::native_manual_compaction::authorize(session, &operation, payload)?;
             }
-            if let (Some(scope), Some(account)) = (account_read, billing_payment_account) {
+            if let (Some(scope), Some(account)) = (account_read, billing_account) {
                 if matches!(scope.access, AccountReadAccess::OwnAccount) {
                     crate::ops::identity::require_wallet_owner(session, account, scope.owner_user_id as i64)?;
                 }

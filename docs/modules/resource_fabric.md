@@ -904,7 +904,7 @@ compact JSON bytes to the saved request when it selects a node and protocol.
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
 
-### Reading node observations in chat
+### Reading node observations
 
 **Problem.** Registered resources could be found by name or address, but a
 conversation still needed separate calls or shell probes to inspect the
@@ -915,6 +915,16 @@ Use a registered node ID or name, or a workspace name, ID, or binding
 address to follow its current node. Omit the selector for the cluster view.
 Request any combination of `compute`, `storage`, `runtime`, and `network`
 to keep the response to the evidence needed for the task.
+
+The resource center opens the same view for a registered workspace binding,
+an accelerator’s node, or a node in Topology. Reading the inventory or
+expanding an entry does not sample hardware. Selecting **View observations**
+calls the owner-scoped GET `/api/v4/resources/observations` with one
+`node` or `workspace` selector. The view displays the resolved node,
+connection state, report time, and staleness independently. Workspaces with
+several bindings let the user inspect each exact address. Available storage
+is labeled with its volume or node scope. The view closes and cancels its
+browser request when the user leaves the resource center.
 
 Paired and SSH nodes return Home's latest accepted reports with their
 sample time, source, freshness, and separate connection state. Home

@@ -432,6 +432,19 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
   font-size: var(--font-size-sm);
 }
 .resource-catalog__detail p, .resource-catalog__facts { margin: 0; }
+
+.resource-observations .devices-fabric__kv {
+  align-items: baseline;
+}
+
+.resource-observations .ui-badge {
+  align-self: flex-start;
+}
+
+.resource-observations dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .resource-catalog__facts { padding-inline-start: var(--space-5); }
 .resource-catalog__address { overflow-wrap: anywhere; }
 .resource-catalog__routes {

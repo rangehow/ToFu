@@ -11115,6 +11115,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/resources/observations"),
+        rule: "/api/v4/resources/observations",
+        operation_id: Some("resource_observations_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get_observations",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/router"),
         rule: "/api/v4/router",
         operation_id: Some("api_v1_router_v4_router_read_0_get"),
@@ -42169,6 +42185,117 @@ pub struct ResourcesListResponseN200 {
 
 /// `503` JSON response of `GET /api/v4/resources`.
 pub type ResourcesListResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/observations`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceObservationsGetParams {
+    #[serde(rename = "node", default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(rename = "workspace", default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/observations`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceObservationsGetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceObservationsGetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceObservationsGetResponseN200Data {
+    #[serde(rename = "evidence")]
+    pub evidence: ResourceObservationsGetResponseN200DataEvidence,
+    #[serde(rename = "workspace", default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(rename = "nodes")]
+    pub nodes: Vec<ResourceObservationsGetResponseN200DataNodesItem>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceObservationsGetResponseN200DataEvidence {
+    #[serde(rename = "resource_observations")]
+    ResourceObservations,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceObservationsGetResponseN200DataNodesItem {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "online")]
+    pub online: bool,
+    #[serde(rename = "report", default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ResourceObservationsGetResponseN200DataNodesItemReport>,
+    #[serde(rename = "compute", default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "storage", default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceObservationsGetResponseN200DataNodesItemReport {
+    #[serde(rename = "source")]
+    pub source: ResourceObservationsGetResponseN200DataNodesItemReportSource,
+    /// Unix time in seconds
+    #[serde(rename = "observed_at")]
+    pub observed_at: serde_json::Number,
+    #[serde(rename = "stale")]
+    pub stale: bool,
+    #[serde(
+        rename = "discovery_state",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub discovery_state: Option<String>,
+    #[serde(
+        rename = "memory_source",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_source: Option<String>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceObservationsGetResponseN200DataNodesItemReportSource {
+    #[serde(rename = "local")]
+    Local,
+    #[serde(rename = "native")]
+    Native,
+    #[serde(rename = "ssh")]
+    Ssh,
+    #[serde(rename = "service")]
+    Service,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/observations`.
+pub type ResourceObservationsGetResponseN400 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/observations`.
+pub type ResourceObservationsGetResponseN404 = Problem;
+
+/// `503` JSON response of `GET /api/v4/resources/observations`.
+pub type ResourceObservationsGetResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

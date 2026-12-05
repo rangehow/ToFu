@@ -112,6 +112,7 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             billing_read: false,
+            wallet_ledger_read: false,
             admin_user_read: false,
             admin_user_patch: false,
             desktop_pairing: false,
@@ -194,6 +195,8 @@ impl SessionConnector for SqlConnector {
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
+        session.wallet_ledger_read = self.backend == "sqlite"
+            && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
@@ -266,6 +269,7 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     billing_read: bool,
+    wallet_ledger_read: bool,
     admin_user_read: bool,
     admin_user_patch: bool,
     desktop_pairing: bool,
@@ -1096,17 +1100,20 @@ impl SessionTransport for SqlSession {
         };
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
-            PAYMENT_LIST, REDEEM_CODE_LIST,
+            LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
         let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
         let admin_user_read = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
-        let scoped_read = billing_read || admin_user_read;
-        let account_selector_read = operation == PAYMENT_LIST || admin_user_read;
+        let wallet_ledger_read = matches!(operation, WALLET_GET | LEDGER_LIST)
+            && payload.contains_key(BILLING_SCOPE_FIELD);
+        let scoped_read = billing_read || wallet_ledger_read || admin_user_read;
+        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_read;
         if scoped_read {
             let (available, scope_field) = if admin_user_read {
                 (self.admin_user_read, ADMIN_USER_SCOPE_FIELD)
             } else {
-                (self.billing_read, BILLING_SCOPE_FIELD)
+                let available = if wallet_ledger_read { self.wallet_ledger_read } else { self.billing_read };
+                (available, BILLING_SCOPE_FIELD)
             };
             if !available {
                 return Ok(refusal("database_unsupported", "SQL Sidecar account read is unavailable"));
@@ -1117,6 +1124,8 @@ impl SessionTransport for SqlSession {
                 scope.owner_user_id == self.owner && scope.permits(operation)
             });
             let allowed_fields: &[&str] = match operation {
+                WALLET_GET => &["user_id", BILLING_SCOPE_FIELD],
+                LEDGER_LIST => &["user_id", "limit", "offset", "kinds", BILLING_SCOPE_FIELD],
                 PAYMENT_LIST => &["user_id", "provider", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 REDEEM_CODE_LIST => &["user_id", "batch", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 _ => &["user_id", ADMIN_USER_SCOPE_FIELD],
@@ -1904,7 +1913,7 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation kind mismatch",
             ));
         }
-        let wallet = !admin_user_read && matches!(
+        let wallet = !scoped_read && matches!(
             operation,
             "tenant.user.get"
                 | "billing.wallet.get"

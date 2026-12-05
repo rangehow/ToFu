@@ -395,3 +395,28 @@ it('opens discovery requests and existing workspace bindings in the same catalog
   archive.querySelector('button')!.click();
   expect(ask.mock.lastCall?.[0].address).toBe('tofu://workspace/reports-space/archive/');
 });
+
+it('opens observations only for the exact selected workspace binding or node', () => {
+  const fabric = sampleFabric();
+  const center = fabric.resource_center!;
+  const backup = 'tofu://workspace/backup/shared';
+  center.workspaces = [{
+    id: 'backup', name: 'Backup',
+    bindings: [
+      { alias: 'primary', node_id: 'gpu-01', resource_id: 'gpu', mode: 'read_write',
+        primary: true, uri: 'tofu://workspace/backup/primary' },
+      { alias: 'shared', node_id: 'backend-ssh', resource_id: 'data', mode: 'read_only', uri: backup },
+    ],
+  }];
+  const observe = vi.fn();
+  const catalog = renderResourceCatalog(center, { query: backup, expanded: new Set() }, vi.fn(), undefined, observe);
+  const topology = renderFabricPanel(fabric, { client: {} } as DevicesStore, createFabricPanelState(),
+    vi.fn(), undefined, observe)!;
+  expect(observe).not.toHaveBeenCalled();
+  const observationButtons = catalog.querySelectorAll<HTMLButtonElement>('button[data-focus-key^="observe:"]');
+  expect(observationButtons).toHaveLength(1);
+  observationButtons[0]!.click();
+  expect(observe).toHaveBeenLastCalledWith({ workspace: backup }, expect.any(String));
+  topology.querySelector<HTMLButtonElement>('button[data-focus-key^="observe:node:"]')?.click();
+  expect(observe).toHaveBeenLastCalledWith({ node: center.nodes[0]!.id }, expect.any(String));
+});

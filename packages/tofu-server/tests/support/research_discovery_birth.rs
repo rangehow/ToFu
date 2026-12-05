@@ -618,6 +618,8 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             && !detail.contains("native_discovery_plan_v1"),
         "{detail}"
     );
+    wait_for_survey_resume_ready(server.address, task);
+    assert!(query("worker_job.get", json!({"task_id":format!("research-survey-map:1:{task}"),"user_id":1})).is_null());
     let index = get(server.address, "/api/v4/research/records");
     assert!(
         index.starts_with("HTTP/1.1 200 ") && index.contains(task),
@@ -650,6 +652,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         assert_eq!(intent.as_array().unwrap().len(), 1, "{intent}");
         assert_eq!(intent[0]["value"]["phase"], "dispatch_intent");
         assert_eq!(intent[0]["value"]["usage_complete"], false);
+        assert!(!survey_resume_hint(server.address, task));
         assert!(intent[0]["value"]["reserved_tokens"].as_u64().unwrap() >= 4_000);
         let dup = request_with_body(server.address, "POST", &route, None, "{}");
         assert!(dup.starts_with("HTTP/1.1 202 ") && dup.contains("\"deduped\":true"), "{dup}");
@@ -690,6 +693,9 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert_eq!(evidence["settlement"]["response"]["map_summary"]["summary"]["paper_ids"], json!(seeds[..first_batch]));
         } else {
             assert!(evidence["settlement"].is_null());
+        }
+        if reduce || synthesize || second_map {
+            wait_for_survey_resume_ready(server.address, task);
         }
         if matches!(survey, SurveyFixture::MapProbeFailure) {
             let connector = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1055,6 +1061,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let detail = get(server.address, &format!("/api/v4/research/records/{task}"));
             let record = knowledge_batch_upload::json_response(&detail, 200);
             assert!(record["data"]["record"].get("survey_evidence").is_none());
+            assert_eq!(record["data"]["record"]["resumable"], false);
         }
     }
     assert_eq!(
@@ -1118,6 +1125,7 @@ fn assert_public_survey_evidence(server: &RunningServer, task: &str, synthesis: 
     let detail = knowledge_batch_upload::json_response(&response, 200);
     let record = &detail["data"]["record"];
     assert_eq!(record["task_id"], task);
+    assert_eq!(record["resumable"], false);
     for hidden in ["checkpoint", "request", "settlement", "response", "survey_md"] {
         assert!(record.get(hidden).is_none(), "{hidden}: {record}");
     }
@@ -1151,4 +1159,21 @@ fn assert_other_owner_cannot_read_survey_evidence(sql: &manual_compaction_sql::S
         Some(knowledge_batch_upload::OTHER_KEY));
     let detail = knowledge_batch_upload::json_response(&response, 200);
     assert!(detail["data"]["record"].is_null(), "{detail}");
+}
+
+fn survey_resume_hint(address: SocketAddr, task: &str) -> bool {
+    let detail = get(address, &format!("/api/v4/research/records/{task}"));
+    knowledge_batch_upload::json_response(&detail, 200)["data"]["record"]["resumable"]
+        .as_bool().unwrap_or_else(|| panic!("missing Survey resume hint: {detail}"))
+}
+
+fn wait_for_survey_resume_ready(address: SocketAddr, task: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if survey_resume_hint(address, task) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Survey did not offer resume for {task}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -376,52 +376,20 @@ async fn resume_survey(
     task: &str,
     record: &Value,
 ) -> Response<BoxBody> {
-    let valid_synthesis_input = survey_map::synthesis_input(task, record).is_some_and(|input| {
-        let summaries = [input["summary"].clone()];
-        tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
-    });
-    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
-        .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
-        .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
-    let Ok([next_reduce, recorded_reduce]) = survey_reduction_frontier(task, record) else {
-        return conflict(method, path, request_id, "The retained Survey reduction group changed");
-    };
-    let candidates = [
-        valid_synthesis_input.then_some(SurveyPhase::Synthesis),
-        multi_synthesis,
-        next_reduce,
-        recorded_reduce,
-        survey_map::map_frontier(task, record),
-        Some(SurveyPhase::Map),
-    ];
-    let mut selected = None;
-    for phase in candidates.into_iter().flatten() {
-        if !phase.retained(record).is_null() {
-            selected = Some(phase);
-            break;
+    let phase = match select_survey_phase(routes, owner, task, record).await {
+        Ok(Some(phase)) => phase,
+        Ok(None) => return unsupported(method, path, request_id),
+        Err(SurveySelectionError::GroupChanged) => {
+            return conflict(method, path, request_id, "The retained Survey reduction group changed");
         }
-        let availability = routes.task_execution().map_or(
-            DurableJobAvailability::Unsupported,
-            |port| port.survey_worker_availability(owner, phase.kind()),
-        );
-        match availability {
-            DurableJobAvailability::Available => {
-                selected = Some(phase);
-                break;
-            }
-            DurableJobAvailability::Unsupported => {}
-            DurableJobAvailability::ProbeUnavailable => return v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "research_survey_runtime_unavailable",
-                "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
-                path,
-                request_id,
-            ),
-        }
-    }
-    let Some(phase) = selected else {
-        return unsupported(method, path, request_id);
+        Err(SurveySelectionError::ProbeUnavailable) => return v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_survey_runtime_unavailable",
+            "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
+            path,
+            request_id,
+        ),
     };
     let field = match phase {
         SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
@@ -492,6 +460,78 @@ async fn resume_survey(
         Ok(_) => conflict(method, path, request_id, "The resident Survey phase has no active job"),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
+}
+
+enum SurveySelectionError {
+    GroupChanged,
+    ProbeUnavailable,
+}
+
+async fn select_survey_phase(
+    routes: &NativeRoutes,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> Result<Option<SurveyPhase>, SurveySelectionError> {
+    let valid_synthesis_input = survey_map::synthesis_input(task, record).is_some_and(|input| {
+        let summaries = [input["summary"].clone()];
+        tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
+    });
+    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
+        .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
+        .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
+    let [next_reduce, recorded_reduce] = survey_reduction_frontier(task, record).map_err(|_| SurveySelectionError::GroupChanged)?;
+    let candidates = [
+        valid_synthesis_input.then_some(SurveyPhase::Synthesis),
+        multi_synthesis,
+        next_reduce,
+        recorded_reduce,
+        survey_map::map_frontier(task, record),
+        Some(SurveyPhase::Map),
+    ];
+    for phase in candidates.into_iter().flatten() {
+        if !phase.retained(record).is_null() {
+            return Ok(Some(phase));
+        }
+        let availability = if let Some(port) = routes.task_execution().cloned() {
+            tokio::task::spawn_blocking(move || port.survey_worker_availability(owner, phase.kind()))
+                .await
+                .map_err(|_| SurveySelectionError::ProbeUnavailable)?
+        } else {
+            DurableJobAvailability::Unsupported
+        };
+        match availability {
+            DurableJobAvailability::Available => {
+                return Ok(Some(phase));
+            }
+            DurableJobAvailability::Unsupported => {}
+            DurableJobAvailability::ProbeUnavailable => return Err(SurveySelectionError::ProbeUnavailable),
+        }
+    }
+    Ok(None)
+}
+
+pub(in crate::routes) async fn survey_resume_ready(
+    routes: &NativeRoutes,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> bool {
+    if record["schema_version"] != 1 || survey_map::admission(task, record).is_none() {
+        return false;
+    }
+    let Ok(Some(phase)) = select_survey_phase(routes, owner, task, record).await else {
+        return false;
+    };
+    if !phase.retained(record).is_null() {
+        return false;
+    }
+    let job_id = phase.job_id(owner as u64, task);
+    let query = json!({"user_id":owner,"task_id":job_id});
+    matches!(
+        routes.query("worker_job.get", query.as_object().cloned().expect("Survey job lookup")).await,
+        Ok(Value::Null)
+    )
 }
 
 /// Select the next group and its previous ready receipt without probing any

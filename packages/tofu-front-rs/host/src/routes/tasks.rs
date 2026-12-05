@@ -3724,9 +3724,6 @@ async fn handle_task_request_payload(
         }
         return Some(v4_not_found(method, "Round snapshot not found", path, request_id));
     }
-    if has_active_worker_for_task(routes, owner, &task_id).await {
-        return None;
-    }
     let parent = task_id.split_once("#agent:").map_or(task_id.as_str(), |(parent, _)| parent);
     let record = match owned_task_replay_record(routes, parent, owner, false, false).await {
         Ok(Some((record, _))) => record,

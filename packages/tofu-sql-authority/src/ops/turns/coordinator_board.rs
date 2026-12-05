@@ -53,9 +53,11 @@ pub(crate) fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         &write.attempt_id,
         &write.task_id,
     )?;
-    if !attempt.is_some_and(|(config, _, mode)| mode == "conversation_executor" && write.authorized_attempt(&config)) {
+    let Some((config, _, _)) = attempt.filter(|(config, _, mode)| {
+        mode == "conversation_executor" && write.authorized_attempt(config)
+    }) else {
         return fail("database_conflict", contract::CONFLICT);
-    }
+    };
     require_scope(session, scope)?;
     let namespace = contract::namespace();
     let key = contract::head_key(scope, digest);
@@ -66,6 +68,10 @@ pub(crate) fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     }
     index(session, scope, &write.head)?;
     let receipt = record_put(session, namespace, &key, version, &write.head)?;
+    super::coordinator_deadline::reserve(
+        session, scope, &write.head, config["model"].as_str().unwrap_or_default(),
+        super::core::now_ms() as u64,
+    )?;
     session.hint_conversation_change(owner, &scope.coordinator_id);
     Ok(receipt)
 }

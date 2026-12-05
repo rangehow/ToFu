@@ -42,7 +42,10 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
         ),
     ]);
     let routes = NativeRoutes::with_store(store.clone());
-    let _listener = resource_egress::Listener::bind(&directory.0, 1, Arc::clone(&routes)).unwrap();
+    let _listener = resource_egress::Listener::bind(&directory.0, 1, Arc::clone(&routes), |pid| {
+        pid == std::process::id()
+    })
+    .unwrap();
     let attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
     let now = SystemTime::now()

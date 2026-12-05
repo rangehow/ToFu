@@ -58,6 +58,8 @@ pub struct Composition {
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
     pub(crate) native_routes: Arc<NativeRoutes>,
+    #[cfg(target_os = "linux")]
+    resource_egress_resident_state: Option<PathBuf>,
     _storage: OpenedStorage,
 }
 
@@ -151,6 +153,8 @@ pub fn compose_with_resident(
         Some(path) => Arc::new(crate::browser_bridge::ResidentBrowserBridge(path.clone())),
         None => local_browser.clone().expect("standalone browser owner"),
     };
+    #[cfg(target_os = "linux")]
+    let resource_egress_resident_state = resident_control.clone();
     let (execution, model_factory) = native_execution(&config, storage.client.clone(), local_browser, resident_control);
     let execution_port: Arc<dyn ExecutionPort> = execution.clone();
     let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
@@ -298,6 +302,8 @@ pub fn compose_with_resident(
         conversation_sse: storage.client.is_some(),
         log_file: None,
         native_routes: routes,
+        #[cfg(target_os = "linux")]
+        resource_egress_resident_state,
         _storage: storage,
     })
 }
@@ -321,10 +327,16 @@ impl Composition {
         let Some(owner) = self.storage_owner_id else {
             return Ok(None);
         };
+        let resident_state = self.resource_egress_resident_state.clone();
         tofu_front_host::resource_egress::Listener::bind(
             &self.data_dir,
             owner,
             Arc::clone(&self.native_routes),
+            move |peer| match &resident_state {
+                Some(state) => tofu_core_rs::engine::resident::ControlEndpoint::current_service_pid(state)
+                    .is_ok_and(|pid| pid == peer),
+                None => peer == std::process::id(),
+            },
         )
         .map(Some)
     }

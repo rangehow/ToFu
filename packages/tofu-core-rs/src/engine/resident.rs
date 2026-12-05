@@ -234,15 +234,24 @@ impl ControlEndpoint {
     /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
     /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
-        Self::read_service_state(path, false)
+        Self::read_service_state(path, false).map(|(endpoint, _)| endpoint)
     }
 
     /// Select the manager's current incarnation before sending owner input.
     pub fn from_current_service_state(path: &Path) -> Result<Self, String> {
-        Self::read_service_state(path, true)
+        Self::read_service_state(path, true).map(|(endpoint, _)| endpoint)
     }
 
-    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<Self, String> {
+    /// Verify the manager's process identity using the same ready-generation
+    /// check as the command-control client.
+    #[cfg(target_os = "linux")]
+    pub fn current_service_pid(path: &Path) -> Result<u32, String> {
+        Self::read_service_state(path, true)?
+            .1
+            .ok_or_else(|| "execution service pid is unavailable".into())
+    }
+
+    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<(Self, Option<u32>), String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -261,10 +270,10 @@ impl ControlEndpoint {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "state file missing non-empty serviceId".to_owned())?;
+        let pid = obj.get("pid").and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0);
         if cfg!(target_os = "linux") && verify_incarnation {
-            let pid = obj.get("pid").and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|pid| *pid > 0);
             let expected = obj.get("processStartTime").and_then(Value::as_u64);
             if expected.is_none() || pid.and_then(super::serve::read_proc_start_ticks) != expected {
                 return Err("execution incarnation is no longer current".into());
@@ -277,7 +286,7 @@ impl ControlEndpoint {
         if endpoint.service_id != service_id {
             return Err("commandControl.serviceId does not match state file serviceId".into());
         }
-        Ok(endpoint)
+        Ok((endpoint, pid))
     }
 }
 

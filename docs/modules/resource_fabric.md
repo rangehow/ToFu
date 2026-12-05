@@ -212,7 +212,7 @@ command queue. Each request checks the current Home grant, device ceiling,
 node credential, fresh reachable observation, and the node's own declaration
 of the same URL. The paired process checks its local export and egress switch
 before opening the connection. Home rejects cross-owner requests on the
-process-local socket. Normal extraction, cancellation, and redirect validation
+process-local socket and accepts the current execution process. Normal extraction, cancellation, and redirect validation
 also apply to replies from a paired node.
 
 An export uses a canonical public HTTP(S) URL with its exact path and no

@@ -17,13 +17,18 @@ const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Protocol features negotiated on every poll (`AgentRegistration.protocol_features`).
 pub fn protocol_features() -> Value {
+    let mut features = manifest_protocol_features();
+    features[tofu_resource_fabric::network::public_page::FEATURE] = json!(1);
+    features
+}
+
+fn manifest_protocol_features() -> Value {
     let mut features = json!({
         "resource_manifest": 1,
         "inventory_delta": 1,
         "network_observation": 1,
         "workspace_binding": 1,
         "service_export": 1,
-        (tofu_resource_fabric::network::public_page::FEATURE): 1,
         "execution_receipt": 1,
     });
     #[cfg(unix)]
@@ -167,7 +172,7 @@ impl InventoryTracker {
                 "schema": "tofu.node-manifest/v1",
                 "protocol": {
                     "bridge_version": crate::contract::protocol_version(),
-                    "features": protocol_features(),
+                    "features": manifest_protocol_features(),
                 },
                 "node": {
                     "id": agent_id,

@@ -14,7 +14,12 @@ use tokio::task::{JoinHandle, JoinSet};
 pub struct Listener(JoinHandle<()>);
 
 impl Listener {
-    pub fn bind(data_dir: &Path, owner: u64, routes: Arc<NativeRoutes>) -> io::Result<Self> {
+    pub fn bind(
+        data_dir: &Path,
+        owner: u64,
+        routes: Arc<NativeRoutes>,
+        permits_process: impl Fn(u32) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let owner = i64::try_from(owner).map_err(|_| io::ErrorKind::InvalidInput)?;
         let listener = UnixListener::bind_addr(&socket_address(data_dir)?)?;
         listener.set_nonblocking(true)?;
@@ -25,7 +30,10 @@ impl Listener {
                 tokio::select! {
                     incoming = listener.accept() => {
                         let Ok((stream, _)) = incoming else { break };
-                        if stream.peer_cred().is_ok_and(|peer| peer.uid() == rustix::process::geteuid().as_raw()) {
+                        if stream.peer_cred().is_ok_and(|peer| {
+                            peer.uid() == rustix::process::geteuid().as_raw()
+                                && peer.pid().and_then(|pid| u32::try_from(pid).ok()).is_some_and(&permits_process)
+                        }) {
                             active.spawn(handle(stream, owner, Arc::clone(&routes)));
                         }
                     }

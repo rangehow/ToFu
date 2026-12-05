@@ -1,23 +1,27 @@
 //! Ask the existing Resource Fabric planners for compact, read-only advice.
 use crate::{
+    command_services::CommandServices,
     error::{codes, FabricError, Result},
     joint_placement::{place_joint, JointPlacementRequest},
     network::{place_network, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
+    workspace::{encode_path, locate, parse_workspace_uri, LocatedPath, WORKSPACE_URI_PREFIX},
     Inventory, ResourceId, ServiceId, WorkspaceId,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub fn schema() -> Value {
     json!({
         "type":"object",
-        "description":"Plan where requested resources can be used. Returns stable IDs without running anything.",
+        "description":"Plan where registered resources can be used. Returns logical addresses and approved command arguments without running anything.",
         "properties":{
-            "workspace_id":{"type":"string","description":"The registered workspace ID."},
+            "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
+            "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
-            "execute":{"type":"boolean","description":"Check where the selected workspace permits a command."},
+            "execute":{"type":"boolean","description":"Check whether run_command can use the selected paired workspace."},
+            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to approved tofu://service TCP addresses."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},
@@ -29,13 +33,15 @@ pub fn schema() -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub struct AdviceRequest {
+    workspace: Option<String>,
     workspace_id: Option<WorkspaceId>,
     path: Option<String>,
     #[serde(default)]
     execute: bool,
+    services: Option<Value>,
     #[serde(default)]
     runtimes: std::collections::BTreeSet<String>,
     model_resource_id: Option<ResourceId>,
@@ -43,7 +49,7 @@ struct Request {
     network: Option<Network>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Network {
     target: String,
@@ -77,46 +83,149 @@ fn destination(decision: PlacementDecision) -> Value {
     })
 }
 
-fn advise(inventory: &Inventory, request: Request, now: f64) -> Result<Value> {
-    if (request.execute || request.path.is_some()) && request.workspace_id.is_none() {
-        return Err(FabricError::new(
-            codes::INVALID,
-            "Select a registered workspace first.",
+impl AdviceRequest {
+    pub fn parse(input: &Value) -> Result<Self> {
+        serde_json::from_value(input.clone())
+            .map_err(|_| FabricError::invalid("Invalid resource placement requirements."))
+    }
+
+    fn locate_workspace(&self, inventory: &Inventory) -> Result<Option<(LocatedPath, String)>> {
+        if self.workspace.is_some() && self.workspace_id.is_some() {
+            return Err(FabricError::invalid("Use workspace or workspace_id."));
+        }
+        let (id, path) = if let Some(reference) = self.workspace.as_deref() {
+            let reference = reference.trim();
+            if reference.starts_with(WORKSPACE_URI_PREFIX) {
+                if self.path.is_some() {
+                    return Err(FabricError::invalid(
+                        "Include the relative path in the workspace address.",
+                    ));
+                }
+                let (id, alias, relative) = parse_workspace_uri(reference)?;
+                if !inventory
+                    .workspace(&id)
+                    .is_some_and(|workspace| workspace.binding_for_alias(&alias).is_some())
+                {
+                    return Err(FabricError::new(
+                        codes::UNKNOWN_ALIAS,
+                        "Choose a registered workspace binding address.",
+                    ));
+                }
+                (id, format!("{alias}/{relative}"))
+            } else {
+                let workspace = if let Some(workspace) = inventory
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id.as_str() == reference)
+                {
+                    workspace
+                } else {
+                    let reference = reference.to_lowercase();
+                    let mut matches = inventory
+                        .workspaces
+                        .iter()
+                        .filter(|workspace| workspace.name.to_lowercase() == reference);
+                    let workspace = matches.next().ok_or_else(|| {
+                        FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
+                    })?;
+                    if let Some(second) = matches.next() {
+                        return Err(FabricError::invalid(
+                            "Several workspaces have that name. Choose its ID or binding address.",
+                        )
+                        .with_reasons(
+                            [workspace, second]
+                                .into_iter()
+                                .chain(matches)
+                                .map(|workspace| workspace.id.to_string()),
+                        ));
+                    }
+                    workspace
+                };
+                (workspace.id.clone(), self.path.clone().unwrap_or_default())
+            }
+        } else if let Some(id) = &self.workspace_id {
+            (id.clone(), self.path.clone().unwrap_or_default())
+        } else {
+            return Ok(None);
+        };
+        Ok(Some((locate(inventory, &id, &path)?, path)))
+    }
+}
+
+#[derive(Debug)]
+pub struct CommandAdvice {
+    pub cwd: String,
+    pub services: CommandServices,
+}
+
+impl CommandAdvice {
+    pub fn arguments(&self) -> Value {
+        let mut arguments = json!({"cwd":self.cwd});
+        if !self.services.is_empty() {
+            arguments["services"] = json!(self.services.addresses());
+        }
+        arguments
+    }
+}
+
+#[derive(Debug)]
+pub struct Advice {
+    pub summary: Value,
+    pub command: Option<CommandAdvice>,
+}
+
+pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result<Advice> {
+    if request.workspace.is_none()
+        && request.workspace_id.is_none()
+        && (request.execute || request.path.is_some())
+    {
+        return Err(FabricError::invalid("Select a registered workspace first."));
+    }
+    let services = CommandServices::from_tool(request.services.as_ref())
+        .map_err(|error| FabricError::invalid(error.to_string()))?;
+    if !request.execute && (!request.runtimes.is_empty() || !services.is_empty()) {
+        return Err(FabricError::invalid(
+            "Runtime and command service requirements need an execution request.",
         ));
     }
-    if !request.runtimes.is_empty() && !request.execute {
-        return Err(FabricError::new(
-            codes::INVALID,
-            "Runtime requirements need an execution request.",
-        ));
-    }
-    if request.workspace_id.is_none()
+    let location = request.locate_workspace(inventory)?;
+    if location.is_none()
         && request.model_resource_id.is_none()
         && request.service_id.is_none()
         && request.network.is_none()
     {
-        return Err(FabricError::new(
-            codes::INVALID,
+        return Err(FabricError::invalid(
             "Choose a workspace, model, service, or observed network target.",
         ));
     }
-
+    // An address follows its binding. Another node with a shared mount must
+    // never be presented as the execution target for this address.
     let workspace = |operation| {
-        placement(
-            operation,
-            request.workspace_id.clone(),
-            request.path.clone(),
-            None,
-        )
+        location.as_ref().map(|(located, path)| {
+            placement(
+                operation,
+                Some(located.workspace_id.clone()),
+                Some(path.clone()),
+                Some(located.resource.clone()),
+            )
+        })
     };
+    let address = location.as_ref().map(|(located, _)| {
+        format!(
+            "{WORKSPACE_URI_PREFIX}{}/{}/{}",
+            located.workspace_id,
+            located.alias,
+            encode_path(&located.relative)
+        )
+    });
     let plan = place_joint(
         inventory,
         &JointPlacementRequest {
-            storage: request
-                .workspace_id
-                .as_ref()
-                .map(|_| workspace(OperationKind::Read)),
-            execution: request.execute.then(|| workspace(OperationKind::Execute)),
+            storage: workspace(OperationKind::Read),
+            execution: request
+                .execute
+                .then(|| workspace(OperationKind::Execute))
+                .flatten(),
             required_runtimes: request.runtimes,
             model: request
                 .model_resource_id
@@ -159,26 +268,26 @@ fn advise(inventory: &Inventory, request: Request, now: f64) -> Result<Value> {
             "target": path.target,
         });
     }
-    for (key, decision) in [
-        ("storage", plan.storage),
-        ("execution", plan.execution),
-        ("model", plan.model),
-    ] {
-        if let Some(decision) = decision {
-            output[key] = destination(decision);
-        }
+    if let Some(decision) = plan.storage {
+        output["storage"] = destination(decision);
+        output["storage"]["address"] = json!(address);
+    }
+    if let Some(decision) = plan.execution {
+        output["execution"] = destination(decision);
+    }
+    if let Some(decision) = plan.model {
+        output["model"] = destination(decision);
     }
     if let Some(service) = plan.service {
         output["service"] = json!({"id": service.service_id, "node": service.node_id});
     }
-    Ok(output)
-}
-
-pub fn report(inventory: &Inventory, input: &Value, now: f64) -> Result<Value> {
-    let request = serde_json::from_value(input.clone()).map_err(|_| {
-        FabricError::new(codes::INVALID, "Invalid resource placement requirements.")
-    })?;
-    advise(inventory, request, now)
+    let command = address
+        .filter(|_| request.execute)
+        .map(|cwd| CommandAdvice { cwd, services });
+    Ok(Advice {
+        summary: output,
+        command,
+    })
 }
 
 #[cfg(test)]
@@ -205,11 +314,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            answer,
+            answer.summary,
             json!({
                 "evidence":"authorized_resource_placement",
-                "storage":{"node":"home","resource":"source","transport":"local"}
+                "storage":{"node":"home","resource":"source","transport":"local","address":"tofu://workspace/project/files/hello.txt"}
             })
+        );
+        let alternate =
+            AdviceRequest::parse(&json!({"workspace":"Project","path":"files/with space.txt"}))
+                .unwrap();
+        let by_name = advise(&inventory, alternate, 1.0).unwrap();
+        assert_eq!(
+            by_name.summary["storage"]["address"],
+            "tofu://workspace/project/files/with%20space.txt"
+        );
+        let uri = AdviceRequest::parse(
+            &json!({"workspace":"tofu://workspace/project/files/with%20space.txt"}),
+        )
+        .unwrap();
+        assert_eq!(
+            advise(&inventory, uri, 1.0).unwrap().summary,
+            by_name.summary
+        );
+        let unknown =
+            AdviceRequest::parse(&json!({"workspace":"tofu://workspace/project/unknown/"}))
+                .unwrap();
+        assert_eq!(
+            advise(&inventory, unknown, 1.0).unwrap_err().code,
+            codes::UNKNOWN_ALIAS
         );
         let mut command = input;
         command["execute"] = json!(true);

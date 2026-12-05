@@ -269,117 +269,8 @@ fn working_facts_key(owner: i64, tenant: Option<&str>, conv_id: &str) -> String 
     working_facts_records::key(owner as u64, tenant, conv_id, sha256_hex)
 }
 
-fn project_fact_graph(
-    facts_map: &Map<String, Value>,
-    quoted: &QuotedSources,
-) -> Option<Vec<Value>> {
-    // Acyclicity check mirroring `lib/memory/working_facts/service.py:_assert_acyclic`.
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut visiting: HashSet<&str> = HashSet::new();
-    fn visit<'a>(
-        id: &'a str,
-        facts: &'a Map<String, Value>,
-        visited: &mut HashSet<&'a str>,
-        visiting: &mut HashSet<&'a str>,
-    ) -> bool {
-        if visiting.contains(id) {
-            return false;
-        }
-        if visited.contains(id) {
-            return true;
-        }
-        let Some(fact) = facts.get(id).and_then(Value::as_object) else {
-            return false;
-        };
-        visiting.insert(id);
-        if let Some(sources) = fact.get("sources").and_then(Value::as_array) {
-            for source in sources {
-                if source.get("kind").and_then(Value::as_str) == Some("fact") {
-                    let Some(dep_id) = source.get("id").and_then(Value::as_str) else {
-                        return false;
-                    };
-                    if !visit(dep_id, facts, visited, visiting) {
-                        return false;
-                    }
-                }
-            }
-        }
-        visiting.remove(id);
-        visited.insert(id);
-        true
-    }
-    for key in facts_map.keys() {
-        if !visit(key.as_str(), facts_map, &mut visited, &mut visiting) {
-            return None;
-        }
-    }
-
-    let mut memo: HashMap<String, Value> = HashMap::new();
-    fn project_one(
-        id: &str,
-        facts: &Map<String, Value>,
-        quoted: &QuotedSources,
-        memo: &mut HashMap<String, Value>,
-    ) -> Option<Value> {
-        if let Some(cached) = memo.get(id) {
-            return Some(cached.clone());
-        }
-        let fact = facts.get(id)?.as_object()?;
-        let active = fact.get("active")?.as_bool()?;
-        let mut states: Vec<String> = Vec::new();
-        let mut reasons: BTreeSet<String> = BTreeSet::new();
-        if active {
-            for source in fact.get("sources")?.as_array()? {
-                let source_kind = source["kind"].as_str()?;
-                if source_kind != "fact" {
-                    let (state, reason) = quoted.state(source);
-                    states.push(state.to_owned());
-                    if !reason.is_empty() {
-                        reasons.insert(reason.to_owned());
-                    }
-                    continue;
-                }
-                let dep_id = source.get("id")?.as_str()?;
-                let Some(dep) = facts.get(dep_id).and_then(Value::as_object) else {
-                    states.push("unavailable".to_owned());
-                    reasons.insert("dependency_unavailable".to_owned());
-                    continue;
-                };
-                if dep.get("revision") != source.get("version") {
-                    states.push("stale".to_owned());
-                    reasons.insert("dependency_version_changed".to_owned());
-                    continue;
-                }
-                let dep_view = project_one(dep_id, facts, quoted, memo)?;
-                let dep_status = dep_view.get("status")?.as_str()?;
-                states.push(dep_status.to_owned());
-                if !matches!(dep_status, "observed" | "owner_asserted") {
-                    reasons.insert("dependency_not_current".to_owned());
-                }
-            }
-        }
-        let kind = fact.get("kind")?.as_str()?;
-        let status = tofu_memory::working_facts::derive_fact_status(active, kind, &states);
-        let mut projected = fact.clone();
-        projected.insert("status".to_owned(), Value::String(status.to_owned()));
-        projected.insert(
-            "sourceStates".to_owned(),
-            Value::Array(states.into_iter().map(Value::String).collect()),
-        );
-        projected.insert(
-            "reasons".to_owned(),
-            Value::Array(reasons.into_iter().map(Value::String).collect()),
-        );
-        let value = Value::Object(projected);
-        memo.insert(id.to_owned(), value.clone());
-        Some(value)
-    }
-
-    let mut out = Vec::with_capacity(facts_map.len());
-    for key in facts_map.keys() {
-        out.push(project_one(key, facts_map, quoted, &mut memo)?);
-    }
-    Some(out)
+fn project_fact_graph(facts: &Map<String, Value>, quoted: &QuotedSources) -> Option<Vec<Value>> {
+    tofu_memory::working_facts::project_graph(facts, |source| quoted.state(source))
 }
 
 async fn handle_read_working_facts(
@@ -482,45 +373,6 @@ fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_acyclic_facts(facts_map: &Map<String, Value>) -> Result<(), &'static str> {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut visiting: HashSet<&str> = HashSet::new();
-    fn visit<'a>(
-        id: &'a str,
-        facts: &'a Map<String, Value>,
-        visited: &mut HashSet<&'a str>,
-        visiting: &mut HashSet<&'a str>,
-    ) -> Result<(), &'static str> {
-        if visiting.contains(id) {
-            return Err("Working fact dependencies must be acyclic");
-        }
-        if visited.contains(id) {
-            return Ok(());
-        }
-        let Some(fact) = facts.get(id).and_then(Value::as_object) else {
-            return Err("Working fact dependency is unavailable");
-        };
-        visiting.insert(id);
-        if let Some(sources) = fact.get("sources").and_then(Value::as_array) {
-            for source in sources {
-                if source.get("kind").and_then(Value::as_str) == Some("fact") {
-                    let dep_id = source
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or("Working fact dependency is unavailable")?;
-                    visit(dep_id, facts, visited, visiting)?;
-                }
-            }
-        }
-        visiting.remove(id);
-        visited.insert(id);
-        Ok(())
-    }
-    for key in facts_map.keys() {
-        visit(key.as_str(), facts_map, &mut visited, &mut visiting)?;
-    }
-    Ok(())
-}
 
 fn principal_subject_id(principal: Option<&AuthContext>, owner_id: i64) -> String {
     principal
@@ -1021,8 +873,8 @@ async fn handle_update_working_facts(
                 "updatedAt": now,
             }),
         );
-        if let Err(msg) = is_acyclic_facts(&facts_map) {
-            return Some(v4_bad_request(method, msg, path, request_id));
+        if let Err(msg) = tofu_memory::working_facts::assert_acyclic(&facts_map) {
+            return Some(v4_bad_request(method, &msg, path, request_id));
         }
         identifier
     } else {
@@ -1240,33 +1092,6 @@ pub(crate) async fn project_review_facts(
     Ok(view.into_iter().filter_map(|fact| Some((fact["id"].as_str()?.to_owned(), fact))).collect())
 }
 
-fn assess_working_fact_dependency(
-    fact: Option<&Value>,
-    first_rev: i64,
-    last_rev: i64,
-) -> (&'static str, Vec<&'static str>) {
-    let Some(fact) = fact else {
-        return ("unavailable", vec!["source_unavailable"]);
-    };
-    let status = fact
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("unavailable");
-    if status == "unavailable" {
-        return ("unavailable", vec!["source_unavailable"]);
-    }
-    let rev = fact.get("revision").and_then(Value::as_i64).unwrap_or(0);
-    if first_rev != rev || last_rev != rev {
-        return ("changed", vec!["fact_revision_changed"]);
-    }
-    if matches!(status, "stale" | "withdrawn") {
-        return ("changed", vec!["source_dependency_changed"]);
-    }
-    if status == "needs_review" {
-        return ("needs_review", vec!["source_needs_review"]);
-    }
-    ("current", Vec::new())
-}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_read_working_fact_consumers(
@@ -1487,7 +1312,7 @@ async fn handle_read_working_fact_consumers(
                 reasons.push("provider_consumption_not_fully_confirmed");
             }
             let fact = current_map.get(identifier);
-            let (mut status, src_reasons) = assess_working_fact_dependency(fact, p0, p1);
+            let (mut status, src_reasons) = tofu_memory::working_facts::assess_dependency(fact.and_then(Value::as_object), p0, p1);
             reasons.extend(src_reasons);
             if status == "current" {
                 status = if unconfirmed {

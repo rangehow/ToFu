@@ -4,15 +4,27 @@ use super::*;
 
 #[test]
 fn tofudb_literal_timer_create_and_check() {
-    create_and_check(false);
+    create_and_check(false, false);
 }
 
 #[test]
 fn sqlite_literal_timer_create_and_check() {
-    create_and_check(true);
+    create_and_check(true, false);
 }
 
-fn create_and_check(sqlite: bool) {
+#[cfg(target_os = "linux")]
+#[test]
+fn tofudb_workspace_file_timer_create_and_check() {
+    create_and_check(false, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_workspace_file_timer_create_and_check() {
+    create_and_check(true, true);
+}
+
+fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     let root = unique_test_dir("timer-create-check");
     let storage = root.join("storage.json");
     let mut db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -64,7 +76,13 @@ fn create_and_check(sqlite: bool) {
                 .flatten()
                 .any(|tool| tool["function"]["name"] == "timer_create");
             reported.lock().unwrap().push((phase, advertised));
-            let code = if phase == 1 { "true;false" } else { "true" };
+            let code = if phase == 1 {
+                "true;false"
+            } else if workspace_predicate {
+                "test -f ready.txt"
+            } else {
+                "true"
+            };
             sse_tool_call("make-literal-timer", "timer_create", &json!({
                 "condition_command":code,"continuation_message":"Resume the literal timer fixture",
             }).to_string()) + &sse_finish("tool_calls")
@@ -171,7 +189,14 @@ fn create_and_check(sqlite: bool) {
     let timer_id = timer["id"].as_str().unwrap();
     assert_eq!(timer["conv_id"], conv);
     assert_eq!(timer["condition_kind"], "code");
-    assert_eq!(timer["condition_command"], "true");
+    assert_eq!(
+        timer["condition_command"],
+        if workspace_predicate {
+            "test -f ready.txt"
+        } else {
+            "true"
+        }
+    );
     assert_eq!(timer["poll_count"], 0);
     let source = source.unwrap();
     assert_eq!(timer["source_task_id"], source["taskId"]);
@@ -254,6 +279,12 @@ fn create_and_check(sqlite: bool) {
         Path::new(&accepted).canonicalize().unwrap(),
         Path::new(&accepted)
     );
+    if workspace_predicate {
+        let path = format!("/api/v4/timer/{timer_id}/check");
+        let reply = app.request("POST", &path, token, Some(json!({})), 200);
+        assert_eq!(reply["data"]["decision"], "wait");
+        fs::write(Path::new(&accepted).join("ready.txt"), "fixture ready").unwrap();
+    }
     let fixture_command = |operation: &str, id: &str, body: Value| {
         if let Some(sidecar) = &sidecar {
             sqlite_fixture_command(&sidecar.backend, operation, id, body);

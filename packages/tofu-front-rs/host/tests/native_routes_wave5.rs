@@ -2003,6 +2003,106 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
 }
 
 #[tokio::test]
+async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let route = "/api/v4/logs/diagnostics";
+    let empty = send(server.addr, "GET", route, &[ADMIN]).await.json();
+    let timestamp = empty["data"]["generated_at"].as_str().unwrap();
+    let legacy_timestamp = timestamp[..19].replace('T', " ");
+    let error = |request| {
+        format!("{legacy_timestamp} [ERROR] fixture.worker [Thread-1]: Storage request {request} failed\n")
+    };
+    let logs = data_dir.parent().unwrap().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::write(
+        logs.join("error.log"),
+        format!(
+            "{}2000-01-01 12:00:00 [ERROR] expired [Thread-1]: Expired record\n",
+            error(101)
+        ),
+    )
+    .unwrap();
+    std::fs::write(logs.join("error.log.1"), error(102)).unwrap();
+    std::fs::write(logs.join("error.log.archive"), error(103)).unwrap();
+
+    let denied = send(server.addr, "GET", route, &[AUTH1]).await;
+    assert_eq!(denied.status, 403);
+    let report = send(server.addr, "GET", route, &[ADMIN]).await;
+    assert_eq!(report.status, 200, "{}", report.text());
+    let report = report.json();
+    let report = &report["data"];
+    assert_eq!(report["summary"]["source"], "error_log_fallback");
+    assert_eq!(report["summary"]["physical_checkpoints"], 2);
+    assert_eq!(report["summary"]["occurrences"], 2);
+    assert_eq!(
+        report["summary"].get("correlation_occurrences"),
+        Some(&Value::Null)
+    );
+    assert_eq!(report["summary"]["unique_fingerprints"], 1);
+    assert_eq!(report["incidents"][0]["logger"], "fixture.worker");
+    assert_eq!(
+        report["incidents"][0]["template"],
+        "Storage request <n> failed"
+    );
+    assert_eq!(report["timeline"], json!([]));
+
+    let filtered = send(
+        server.addr,
+        "GET",
+        &format!("{route}?request_id=101"),
+        &[ADMIN],
+    )
+    .await;
+    assert_eq!(filtered.status, 200);
+    assert_eq!(
+        filtered.json()["data"]["summary"]["source"],
+        "incident_journal"
+    );
+    assert_eq!(filtered.json()["data"]["incidents"], json!([]));
+
+    let journal = logs.join("incident.jsonl");
+    let expired = json!({"timestamp": "2000-01-01T12:00:00+00:00", "fingerprint": "expired"})
+        .to_string();
+    std::fs::write(&journal, &expired).unwrap();
+    let fallback = send(server.addr, "GET", route, &[ADMIN]).await.json();
+    let summary = &fallback["data"]["summary"];
+    assert_eq!(summary["source"], "error_log_fallback");
+    assert_eq!(summary["occurrences"], 2);
+    assert_eq!(
+        summary["bytes_scanned"].as_u64(),
+        Some(
+            expired.len() as u64
+                + std::fs::metadata(logs.join("error.log")).unwrap().len()
+                + std::fs::metadata(logs.join("error.log.1")).unwrap().len()
+        )
+    );
+
+    std::fs::write(
+        &journal,
+        json!({
+            "timestamp": timestamp, "level": "ERROR", "logger": "fixture.structured",
+            "fingerprint": "fixture", "occurrence_delta": 3, "request_id": "fixture-request",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let preferred = send(server.addr, "GET", route, &[ADMIN]).await.json();
+    let preferred = &preferred["data"];
+    assert_eq!(preferred["summary"]["source"], "incident_journal");
+    assert_eq!(preferred["summary"]["occurrences"], 3);
+    assert_eq!(preferred["summary"]["correlation_occurrences"]["request_id"], 3);
+
+    std::fs::write(journal, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+    let bounded = send(server.addr, "GET", route, &[ADMIN]).await.json();
+    let bounded = &bounded["data"];
+    assert_eq!(bounded["summary"]["source"], "incident_journal");
+    assert_eq!(bounded["summary"]["bytes_scanned"], 8 * 1024 * 1024);
+    assert_eq!(bounded["summary"]["scan_truncated"], true);
+    assert_eq!(bounded["incidents"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;

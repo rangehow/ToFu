@@ -3,6 +3,7 @@
 mod admission;
 mod history;
 mod migration;
+pub(super) mod responsibility;
 pub(super) mod scope_change;
 pub(super) use admission::authorize;
 pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
@@ -193,7 +194,20 @@ impl Dispatch<'_> {
     }
 
     async fn record(&self, namespace: &str, identity: &str) -> Result<Value, Error> {
-        Ok(self.record_envelope(namespace, identity).await?["value"].clone())
+        let envelope = self.record_envelope(namespace, identity).await?;
+        let mut value = envelope["value"].clone();
+        if namespace == tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE && !value.is_null() {
+            let version = envelope["version"].as_u64()
+                .filter(|version| *version > 0)
+                .ok_or(Error::Refused(RetryRefusal::BindingChanged))?;
+            let fields = value.as_object_mut().ok_or(Error::Refused(RetryRefusal::BindingChanged))?;
+            if fields.get("revision").is_some_and(|revision| *revision != version) {
+                return Err(Error::Refused(RetryRefusal::BindingChanged));
+            }
+            fields.insert("revision".to_owned(), json!(version));
+            fields.entry("availability".to_owned()).or_insert_with(|| json!("available"));
+        }
+        Ok(value)
     }
 
     async fn record_envelope(&self, namespace: &str, identity: &str) -> Result<Value, Error> {

@@ -26,6 +26,7 @@ pub mod orchestration_role_chain;
 pub mod pending_guidance;
 pub mod project_dispatch;
 pub mod project_dispatch_cutover;
+pub mod project_responsibility;
 pub mod research_discovery;
 pub mod research_discovery_birth;
 pub mod research_protocol_draft;

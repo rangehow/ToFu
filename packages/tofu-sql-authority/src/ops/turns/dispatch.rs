@@ -304,6 +304,11 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let project_assignment = payload.get("project_assignment").map(|_| required_text(payload, "project_assignment", 128)).transpose()?;
     let project_scope_change_id = payload.get("project_scope_change_id").map(|_| required_text(payload, "project_scope_change_id", 128)).transpose()?;
+    let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment") {
+        None => false,
+        Some(Value::Bool(true)) if project_assignment.is_some() => true,
+        _ => return fail("database_protocol_error", "Invalid staged project cancellation witness"),
+    };
     if project_assignment.is_some() && project_scope_change_id.is_some() {
         return fail("database_protocol_error", "Scope cancellation cannot authorize model entry");
     }
@@ -331,11 +336,12 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
         return Ok(Value::Null);
     };
     let principal = dispatch_principal(payload, user_id)?;
+    let cancel_only = project_scope_change_id.is_some() || cancel_staged_project_assignment;
     if let Some(assignment) = project_assignment {
         if column_text(turn.get("current_attempt_id")) != attempt_id {
             return fail("database_conflict", "Project Attempt is no longer current");
         }
-        super::project_birth::check_queue_association(session, user_id, &attempt, &assignment, principal.tenant_id.as_deref())?;
+        super::project_birth::check_queue_association(session, user_id, &attempt, &assignment, principal.tenant_id.as_deref(), cancel_staged_project_assignment)?;
     }
     if let Some(change_id) = &project_scope_change_id {
         super::project_birth::check_scope_cancellation(session, user_id, &attempt, principal.tenant_id.as_deref(), change_id)?;
@@ -361,7 +367,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     enqueue.insert("now_ms".into(), Value::from(now));
     let existing = column_text(attempt.get("task_id"));
     if !existing.is_empty() {
-        if project_scope_change_id.is_some() {
+        if cancel_only {
             return fail("database_conflict", "Use the existing worker job for scope cancellation");
         }
         if existing != task_id {
@@ -391,8 +397,9 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
         return fail("database_conflict", "Conversation attempt disappeared during worker dispatch");
     };
     let events = public_attempt.shift_remove("_conversationSyncAttemptEvents").unwrap_or(json!([]));
-    let job = if project_scope_change_id.is_some() {
-        let request = json!({"task_id":task_id,"user_id":user_id,"now_ms":now,"reason":"project_scope_change"});
+    let job = if cancel_only {
+        let reason = if cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
+        let request = json!({"task_id":task_id,"user_id":user_id,"now_ms":now,"reason":reason});
         let receipt = crate::ops::worker_jobs::worker_job_request_cancel(session, request.as_object().unwrap())?;
         if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {
             return fail("database_conflict", "Cancellation-only job was not signaled");

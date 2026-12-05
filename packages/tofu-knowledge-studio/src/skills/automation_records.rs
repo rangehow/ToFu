@@ -109,6 +109,16 @@ fn validate_source_record_inner(
     let Some(obj) = value.as_object() else {
         return Err(StudioError::value_error("Invalid stored source settings"));
     };
+    validate_source_record_object(obj, properties, source_meta, environments, safe_int_max)
+}
+
+fn validate_source_record_object(
+    obj: &Map<String, Value>,
+    properties: &Map<String, Value>,
+    source_meta: &Map<String, Value>,
+    environments: &HashSet<&str>,
+    safe_int_max: i64,
+) -> StudioResult<()> {
     const EXPECTED_KEYS: &[&str] = &[
         "contract",
         "id",
@@ -231,6 +241,42 @@ fn validate_source_record_inner(
         ));
     }
     Ok(())
+}
+
+/// Validate the contract and bind a stored record to the authenticated caller.
+pub fn validate_owned_source_record(
+    value: &Map<String, Value>,
+    owner: i64,
+    tenant: &str,
+    storage_schema: &Value,
+) -> StudioResult<()> {
+    let tenant_matches = if tenant.is_empty() {
+        value.get("tenantId") == Some(&Value::Null)
+    } else {
+        value.get("tenantId").and_then(Value::as_str) == Some(tenant)
+    };
+    if value.get("ownerId").and_then(Value::as_i64) != Some(owner) || !tenant_matches {
+        return Err(StudioError::value_error("Stored source ownership differs"));
+    }
+    let properties = &storage_schema["$defs"]["skillSourceUpdate"]["properties"];
+    let source = &storage_schema["x-skillSource"];
+    let (Some(properties), Some(source)) = (properties.as_object(), source.as_object()) else {
+        return Err(StudioError::value_error("Invalid stored source contract"));
+    };
+    let environments = properties
+        .get("environment")
+        .and_then(|environment| environment["enum"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    validate_source_record_object(
+        value,
+        properties,
+        source,
+        &environments,
+        DEFAULT_SAFE_INT_MAX,
+    )
 }
 
 // ── RPC operations ──────────────────────────────────────────────────────────
@@ -595,6 +641,32 @@ pub fn op_classify_storage_error(payload: &Value) -> StudioResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_source_records_keep_the_registered_credential_scope() {
+        let storage_schema: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/automation_storage_v1.schema.json"
+        ))
+        .unwrap();
+        let owner = 19;
+        let tenant = "design";
+        let scope = credential_scope("tofu.mtskills-credential-scope/v1", owner, tenant);
+        let mut record = json!({
+            "contract":"tofu.automation-skill-source/v1","id":"mtskills",
+            "ownerId":owner,"tenantId":tenant,"environment":"test","active":true,
+            "credentialRef":format!("{scope}_{}", "c".repeat(32)),"credentialSeal":"d".repeat(64),
+            "createdAt":10,"updatedAt":11,
+            "command":{"id":"select-source","actorSubjectId":"owner","digest":"e".repeat(64)},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(validate_owned_source_record(&record, owner, tenant, &storage_schema).is_ok());
+        assert!(validate_owned_source_record(&record, owner + 1, tenant, &storage_schema).is_err());
+        assert!(validate_owned_source_record(&record, owner, "other", &storage_schema).is_err());
+        record["credentialRef"] = format!("{}_{}", "f".repeat(24), "c".repeat(32)).into();
+        assert!(validate_owned_source_record(&record, owner, tenant, &storage_schema).is_err());
+    }
 
     #[test]
     fn test_bool_as_int_rejected_and_pattern_lookahead() {

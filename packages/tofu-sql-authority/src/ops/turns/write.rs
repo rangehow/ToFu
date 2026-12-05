@@ -1890,6 +1890,19 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     ).map_err(|error| crate::error::StorageError::new("database_conflict", error))?;
     if let Some(scope) = scope {
         super::coordinator_report::require_scope(session, &scope)?;
+    } else if dispatch_principal.is_some()
+        && matches!(operation.as_str(), "continue" | "checkpoint_resume")
+    {
+        if let Some(workspace) = raw_config.get("_conversationWorkspace") {
+            let same_source = source_config.as_ref().is_some_and(|source| {
+                source.get("_conversationWorkspace") == Some(workspace)
+                    && source["projectPath"] == raw_config["projectPath"]
+                    && source["projectPaths"] == raw_config["projectPaths"]
+            });
+            if !same_source {
+                return fail("database_conflict", "Checkpoint workspace differs from the source Attempt.");
+            }
+        }
     }
     let mut anchor = attempt_resume_anchor(&public, &operation, get(payload, "resume_anchor"))?;
     let checkpoint = if let Some(principal) = dispatch_principal.filter(|_| operation != "regenerate") {

@@ -383,6 +383,28 @@ fn verify_attended_resume(operation: &str, sqlite: bool) {
     let enqueue = |conversation: &str, turn: &str, old_attempt: &str| {
         let route = format!("/api/v4/conversations/{conversation}/turns/{turn}/attempts");
         let before = read_turn_record(&client, 1, conversation, turn).unwrap();
+        if sqlite {
+            let metadata = client.query("conversation.get", json!({
+                "user_id":1,"conv_id":conversation,"derive_messages":false,
+            }).as_object(), None, None).unwrap();
+            let attempt = read_attempt(&client, 1, old_attempt, true).unwrap();
+            let mut moved = attempt["config"].clone();
+            let other = root.join("different-managed-workspace");
+            moved["_conversationWorkspace"]["path"] = json!(other);
+            moved["projectPath"] = json!(other);
+            moved["projectPaths"] = json!([other]);
+            let command = format!("moved-workspace-{conversation}");
+            let payload = json!({
+                "user_id":1,"conversation_id":conversation,"turn_id":turn,
+                "command_id":command,"operation":operation,"dispatch_mode":"conversation_executor",
+                "expected_conversation_revision":metadata["metadata"]["rev"],
+                "expected_projection_revision":before["projectionRevision"],"resume_anchor":{},
+                "dispatch_principal":moved["_conversationExecutionIdentity"]["principal"],"config":moved,
+            });
+            let rejected = client.command("turn.attempt.create", payload.as_object(), Some(&command), None).unwrap_err();
+            assert_eq!(rejected.code, "database_conflict", "{rejected:?}");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn).unwrap(), before);
+        }
         let mut body = json!({"commandId":format!("resume-{conversation}"),"operation":operation,
             "expectedProjectionRevision":before["projectionRevision"],
             "resumeAnchor":{"bogus":true},"config":{"model":"gpt-4.1","checkpointArchiveId":"unowned"}});

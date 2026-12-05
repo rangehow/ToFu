@@ -37,6 +37,11 @@ fn sqlite_paid_headless_settles_each_client_tool_round() {
     verify(true, PaidEndpoint::AgentTools);
 }
 
+#[test]
+fn tofudb_paid_headless_settles_each_client_tool_round() {
+    verify(false, PaidEndpoint::AgentTools);
+}
+
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
     let directory = scratch(match (sqlite, endpoint) {
@@ -44,7 +49,8 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
         (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
         (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
-        (_, PaidEndpoint::AgentTools) => "sqlite-paid-headless-tools",
+        (true, PaidEndpoint::AgentTools) => "sqlite-paid-headless-tools",
+        (false, PaidEndpoint::AgentTools) => "tofudb-paid-headless-tools",
     });
     let owner = 2;
     let wallet = "research-protocol-wallet";
@@ -691,9 +697,13 @@ fn verify_paid_headless_tools(
             socket.read_exact(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], "protocol-wire");
-            assert_eq!(body["stream_options"]["include_usage"], true);
+            let before_send = balance(&client, &wallet);
+            assert_eq!(
+                (body["stream_options"]["include_usage"].as_bool(), before_send),
+                (Some(true), held_balance),
+                "model request did not carry both the metering option and the prior wallet hold",
+            );
             assert_eq!(body["tools"][0]["function"]["name"], "custom__handoff");
-            assert_eq!(balance(&client, &wallet), held_balance);
             let (delta, finish, tokens) = if round == 1 {
                 assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
                 (json!({"choices":[{"index":0,"delta":{"tool_calls":[{
@@ -739,13 +749,13 @@ fn verify_paid_headless_tools(
             let right = send(server.address, key, &request);
             (left.join().unwrap(), right)
         });
+        first.join().unwrap();
         let admitted = json_response(&left, 202);
         let replay = json_response(&right, 202);
         assert_eq!(admitted["data"], replay["data"]);
         assert_ne!(left.contains("idempotency-replay: true"), right.contains("idempotency-replay: true"));
         let task = admitted["data"]["task_id"].as_str().unwrap();
         let call = wait_event(server.address, task, "custom_tool_call");
-        first.join().unwrap();
         assert_eq!(balance(&client, wallet), initial - 800);
         let second = respond(2, initial - 800 - HOLD, known);
         let callback = format!("/api/v4/tasks/{task}/tool_result");

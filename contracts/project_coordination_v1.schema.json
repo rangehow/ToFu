@@ -895,6 +895,7 @@
   },
   "reporting": {
     "headNamespace": "project.coordinator.reports.v1",
+    "markReadFlag": "coordinator_report_read",
     "pendingNamespace": "project.coordinator.reports.pending.v1",
     "linkNamespace": "project.coordinator.report_links.v1",
     "casAttempts": 8,

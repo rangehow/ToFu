@@ -172,12 +172,6 @@ impl NativeRoutes {
                     else { "The paired workspace node needs the command TCP service feature." },
                 ));
             }
-            let consumer = Some((&node, link.credential.as_str()));
-            if has_web {
-                let pages = services.web().map(|(_, page)| page.clone()).collect();
-                self.check_command_web(owner, consumer, pages).await?;
-            }
-            self.check_command_http(owner, consumer, http.clone()).await?;
         }
         Ok((WorkspaceCommandTarget::Paired { path, link, http }, approval))
     }
@@ -213,8 +207,12 @@ impl NativeRoutes {
             }
             WorkspaceCommandTarget::Paired { path, link, http } => (path, link, http),
         };
-        request.services.resolve_http(&http)?;
         let node = path.node_id.clone();
+        let consumer = Some((&node, link.credential.as_str()));
+        let pages = request.services.web().map(|(_, page)| page.clone()).collect();
+        self.check_command_web(owner, consumer, pages).await?;
+        request.services.resolve_http(&http)?;
+        self.check_command_http(owner, consumer, http).await?;
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
         let tcp = request.services.service_ids();
         if selection.is_some() && !tcp.is_empty() {

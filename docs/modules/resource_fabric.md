@@ -502,6 +502,13 @@ tofu://home/workspace/<resource>/<relative>
   control bytes are refused before lookup.
 - Identical absolute paths on unrelated nodes are distinct files unless both
   bindings declare the same `filesystem_id` (shared NFS/DolphinFS mount).
+- **Problem.** The implicit `node:path` storage ID can exceed the 128-byte
+  identity limit even for a valid project directory.
+- **Decision.** The inventory uses `node:path` within that limit and a
+  `path-sha256:` ID of the full node and path beyond it. Explicit storage
+  IDs retain their declared identity. The fallback adds no durable records.
+- **Alternatives considered.** Truncating the path can merge distinct roots
+  that share a long prefix and can invalidate version and migration checks.
 - **Problem.** A chat tool can retain a physical path after the workspace has
   moved, and it may have no filesystem access to the new host.
 - **Decision.** In ordinary owner chat on a Linux Home, `resource_query`
@@ -875,6 +882,25 @@ site from an individual page query would enlarge the scope of that request.
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named TCP service has an eligible route for the selected command node.
+
+**Problem.** Public URLs in command service bindings used a separate
+refusal path. A preflight could discover a missing share only by checking
+each URL again outside the command plan.
+
+**Decision.** The command preflight uses the shared public route check for
+every distinct URL in `placement.services`. Missing page or paired-audience
+approvals appear in `execution.service_reviews`, one intent per exact URL.
+The response can include the workspace execution review alongside them.
+Ordinary chat shows the pending reviews together. The model can pass each
+intent to `resource_change`. The plan supplies `execution.run_command`
+after all prerequisites are satisfied. An unavailable provider, explicit
+denial, or failed toolchain check remains a refusal. Command admission and
+each read recheck current permissions before using a route.
+
+**Alternatives considered.** Asking the model to query each network target
+separately repeats placement and leaves earlier results tied to an older
+workspace binding. Creating approval drafts from every preflight would
+persist work the user may never choose to run.
 
 **Problem.** An execution preflight used to report the missing permission
 without giving the owner the execution review available from a refused command.

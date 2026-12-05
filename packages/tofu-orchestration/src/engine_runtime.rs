@@ -1193,9 +1193,28 @@ fn walk_nested_passive_fork(
     let mut outputs = Vec::with_capacity(fork.branches.len());
     for &arm in &fork.branches {
         if let Some(inner) = nested.next_if(|inner| inner.arm_id == arm) {
-            walk_passive_segment(graph, arm, inner.fork.fork_id, None)?;
-            let merged = walk_passive_fork(graph, &inner.fork, fork.join_id, context, events)?;
-            outputs.push(Cow::Owned(merged));
+            let first = inner
+                .forks
+                .first()
+                .ok_or(ControlFlowRunError::RequiresResidentExecutor)?;
+            walk_passive_segment(graph, arm, first.fork_id, None)?;
+            let boundaries = inner
+                .forks
+                .iter()
+                .skip(1)
+                .map(|next| next.fork_id)
+                .chain(std::iter::once(fork.join_id));
+            let mut arm_context = Cow::Borrowed(context);
+            for (inner_fork, boundary) in inner.forks.iter().zip(boundaries) {
+                arm_context = Cow::Owned(walk_passive_fork(
+                    graph,
+                    inner_fork,
+                    boundary,
+                    &arm_context,
+                    events,
+                )?);
+            }
+            outputs.push(arm_context);
         } else {
             walk_passive_segment(graph, arm, fork.join_id, None)?;
             outputs.push(Cow::Borrowed(context));
@@ -1205,9 +1224,12 @@ fn walk_nested_passive_fork(
         return Err(ControlFlowRunError::RequiresResidentExecutor);
     }
     walk_passive_segment(graph, fork.join_id, stage.boundary, None)?;
-    Ok(tofu_contracts::orchestration_parallel_control::merge_outputs(
-        context, outputs.iter().map(|output| output.as_ref()),
-    ))
+    Ok(
+        tofu_contracts::orchestration_parallel_control::merge_outputs(
+            context,
+            outputs.iter().map(|output| output.as_ref()),
+        ),
+    )
 }
 
 fn walk_passive_segment<'a>(

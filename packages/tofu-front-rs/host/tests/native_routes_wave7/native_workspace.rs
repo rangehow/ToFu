@@ -33,6 +33,7 @@ async fn run_fixture_workspace(
 ) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
     use tofu_resource_fabric::workspace_execution::WorkspaceExecRequest;
     let request = WorkspaceExecRequest {
+        services: Default::default(),
         uri: cwd.into(),
         command: command.into(),
         timeout_seconds: Some(15.0),
@@ -367,6 +368,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
 
             let mut socket = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
             relay_socket::send_workspace_exec(&mut socket, 1, &WorkspaceExecRequest {
+                services: Default::default(),
                 uri: cwd.into(),
                 command: r#"sh -c 'printf "%s" $$ > entering.pid; mv entering.pid entering; while test ! -e release; do sleep 0.03; done; touch escaped' & wait"#.into(),
                 timeout_seconds: Some(15.0),

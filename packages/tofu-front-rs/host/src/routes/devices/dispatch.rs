@@ -192,6 +192,16 @@ impl DesktopCommands {
         self.workspace_feature_available(&binding, command)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn workspace_command_services_available(
+        &self, link: &super::super::desktop_workspace::Link,
+    ) -> bool {
+        let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
+        self.engine.agent_snapshot(&binding.agent_key)["protocol_features"]
+            [tofu_resource_fabric::native_workspace::EXEC_SERVICES_FEATURE]
+            .as_u64().is_some_and(|version| version >= 1)
+    }
+
     #[cfg(unix)]
     fn workspace_feature_available(&self, binding: &CommandBinding, command: &str) -> bool {
         use tofu_resource_fabric::network::public_page::{STREAM_COMMAND, STREAM_FEATURE};

@@ -17,6 +17,11 @@ use tokio::{
 async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
     let directory = new_temp_dir("paired-tcp");
+    let provider_root = directory.0.join("provider-workspace");
+    let consumer_root = directory.0.join("consumer-workspace");
+    std::fs::create_dir(&provider_root).unwrap();
+    std::fs::create_dir(&consumer_root).unwrap();
+    std::fs::write(consumer_root.join("origin.txt"), b"paired workspace").unwrap();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", origin.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -54,7 +59,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         ("desktop.device_policy.v1".into(), "1".into()),
         (json!({
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
-            "ceilings":{"tcp-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}}
+            "ceilings":{
+                "tcp-provider":{"write":true,"exec":true,"gui":false,"egress":true,"codex_login":false},
+                "tcp-consumer":{"write":true,"exec":true,"gui":false,"egress":false,"codex_login":false}
+            }
         }), 1),
     );
     let principal = |id, scopes: &[&str]| {
@@ -65,7 +73,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let routes = NativeRoutes::with_store(store.clone());
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&directory.0);
     let _resource_listener =
         tofu_front_host::resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
             pid == std::process::id()
@@ -120,20 +128,24 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let provider_config = directory.0.join("provider.json");
     std::fs::write(
         &provider_config,
-        json!({"agent_id":"tcp-provider"}).to_string(),
+        json!({"agent_id":"tcp-provider",
+            "share_roots":[{"name":"files", "path":provider_root, "filesystem_id":"provider-volume"}]
+        }).to_string(),
     )
     .unwrap();
-    let offer = Command::new(&binary)
-        .args(["config", "share-tcp", "fixture", &endpoint, "--json"])
-        .env("TOFU_DESKTOP_CONFIG", &provider_config)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        offer.status.success(),
-        "{}",
-        String::from_utf8_lossy(&offer.stderr)
-    );
+    for id in ["fixture", "home-only"] {
+        let offer = Command::new(&binary)
+            .args(["config", "share-tcp", id, &endpoint, "--json"])
+            .env("TOFU_DESKTOP_CONFIG", &provider_config)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            offer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&offer.stderr)
+        );
+    }
     let log_path = directory.0.join("provider.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut provider = Command::new(&binary)
@@ -143,6 +155,8 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
             "--bridge-token",
             "tcp-provider-token",
             "--allow-egress",
+            "--allow-write",
+            "--allow-exec",
         ])
         .env("TOFU_DESKTOP_CONFIG", &provider_config)
         .env("no_proxy", "127.0.0.1")
@@ -242,12 +256,13 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let consumer_config = directory.0.join("consumer.json");
     std::fs::write(&consumer_config, json!({
         "agent_id":"tcp-consumer",
+        "share_roots":[{"name":"files","path":consumer_root,"filesystem_id":"consumer-volume"}],
         "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"tcp-consumer-token"}]
     }).to_string()).unwrap();
     let consumer_log_path = directory.0.join("consumer.log");
     let mut consumer = Command::new(&binary)
         .args(["forward", "tofu://service/fixture"])
-        .env("TOFU_DESKTOP_CONFIG", consumer_config)
+        .env("TOFU_DESKTOP_CONFIG", &consumer_config)
         .env("no_proxy", "127.0.0.1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -292,6 +307,84 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         .unwrap()
         .unwrap();
     assert_eq!(tail, b"done");
+
+    let consumer_node_log = directory.0.join("consumer-node.log");
+    let log = std::fs::File::create(&consumer_node_log).unwrap();
+    let mut consumer_node = Command::new(&binary)
+        .args([
+            "--server",
+            &home,
+            "--bridge-token",
+            "tcp-consumer-token",
+            "--allow-write",
+            "--allow-exec",
+        ])
+        .env("TOFU_DESKTOP_CONFIG", &consumer_config)
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if store.records.lock().unwrap().contains_key(&(
+                "desktop.resource_manifest.v1".into(),
+                "1:tcp-consumer".into(),
+            )) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(&consumer_node_log).unwrap()));
+
+    let workspace = fixture_change(address, &owner, json!({
+        "operation":"register_workspace", "name":"Consumer project", "workspace_root":consumer_root,
+        "workspace_write":true, "workspace_exec":true,
+        "native":{"node_id":"tcp-consumer", "root_id":"tcp-consumer.files", "filesystem_id":"consumer-volume"}
+    })).await;
+    let workspace = workspace["data"]["preview"]["workspace_id"]
+        .as_str()
+        .unwrap();
+    let destination = fixture_change(address, &owner, json!({
+        "operation":"register_workspace", "name":"Provider project", "workspace_root":provider_root,
+        "workspace_write":true, "workspace_exec":true,
+        "native":{"node_id":"tcp-provider", "root_id":"tcp-provider.files", "filesystem_id":"provider-volume"}
+    })).await;
+    let resource = destination["data"]["preview"]["resource_id"]
+        .as_str()
+        .unwrap();
+    fixture_change(address, &owner, json!({
+        "operation":"share_tcp_service", "service_id":"home-only", "endpoint":endpoint, "audience":"home_commands"
+    })).await;
+
+    let cwd = format!("tofu://workspace/{workspace}/files/");
+    let refused = workspace_command(&directory.0, &cwd, "home-only", "touch should-not-run").await;
+    assert!(
+        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail }
+        if detail.contains("not approved for commands on node tcp-consumer"))
+    );
+    assert!(!consumer_root.join("should-not-run").exists());
+
+    check_workspace_tcp(&directory.0, &cwd, "tcp-consumer").await;
+    stop_workspace_tcp(&directory.0, &cwd, &consumer_root).await;
+    fixture_change(
+        address,
+        &owner,
+        json!({
+            "operation":"move_workspace", "workspace_id":workspace, "target_resource_id":resource,
+        }),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(provider_root.join("origin.txt")).unwrap(),
+        b"paired workspace"
+    );
+    check_workspace_tcp(&directory.0, &cwd, "tcp-provider").await;
+    consumer_node.kill().await.unwrap();
 
     let mut active = timeout(Duration::from_secs(15), exchange(local, b"keep"))
         .await
@@ -360,4 +453,123 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     stop.send(()).unwrap();
     front.await.unwrap();
     server.abort();
+}
+
+async fn fixture_change(
+    address: std::net::SocketAddr,
+    owner: &[(&str, &str)],
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let reviews = "/api/v4/resources/changes";
+    let (status, _, draft) =
+        send_raw(address, "POST", reviews, owner, body.to_string().as_bytes()).await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!(
+        "{reviews}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, applied) = send_raw(address, "POST", &confirm, owner, b"{}").await;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied", "{applied}");
+    draft
+}
+
+async fn workspace_command(
+    data: &std::path::Path,
+    cwd: &str,
+    service: &str,
+    command: &str,
+) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
+    use tofu_resource_fabric::{
+        command_services::CommandServices, network::relay_socket,
+        workspace_execution::WorkspaceExecRequest,
+    };
+    let services = CommandServices::from_tool(Some(
+        &json!({"SERVICE_ADDR":format!("tofu://service/{service}")}),
+    ))
+    .unwrap();
+    let request = WorkspaceExecRequest {
+        uri: cwd.into(),
+        command: command.into(),
+        timeout_seconds: Some(15.0),
+        services,
+    };
+    let data = data.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let control = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
+        relay_socket::request_workspace_exec(control, 1, &request).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn check_workspace_tcp(data: &std::path::Path, cwd: &str, expected_node: &str) {
+    use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
+    let script = r#"bash -ec 'IFS=: read -r host port <<< "$SERVICE_ADDR"; exec 3<>"/dev/tcp/$host/$port"; IFS= read -r -N 5 hello <&3; printf work >&3; IFS= read -r -N 4 echo <&3; printf "%s %s %s\n" "$hello" "$echo" "$SERVICE_ADDR"'"#;
+    let result = workspace_command(data, cwd, "fixture", script).await;
+    let WorkspaceExecReply::Finished { node, output } = result else {
+        panic!("Workspace service command failed: {result:?}");
+    };
+    assert_eq!(node.as_str(), expected_node);
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let address: std::net::SocketAddr = output
+        .stdout
+        .trim()
+        .strip_prefix("ready work ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(address.ip().is_loopback());
+    assert!(TcpStream::connect(address).await.is_err());
+}
+
+async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &std::path::Path) {
+    use std::io::Write;
+    use tofu_resource_fabric::{
+        command_services::CommandServices,
+        network::relay_socket::{self, WORKSPACE_EXEC_STOP},
+        workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
+    };
+    let services =
+        CommandServices::from_tool(Some(&json!({"SERVICE_ADDR":"tofu://service/fixture"})))
+            .unwrap();
+    let script = r#"bash -ec 'IFS=: read -r host port <<< "$SERVICE_ADDR"; exec 3<>"/dev/tcp/$host/$port"; IFS= read -r -N 5 hello <&3; printf work >&3; IFS= read -r -N 4 echo <&3; printf "%s" "$SERVICE_ADDR" > active-port; sleep 30; touch after-stop'"#;
+    let req = WorkspaceExecRequest {
+        uri: cwd.into(),
+        command: script.into(),
+        timeout_seconds: Some(45.0),
+        services,
+    };
+    let mut control = relay_socket::connect(data, Duration::from_secs(20)).unwrap();
+    relay_socket::send_workspace_exec(&mut control, 1, &req).unwrap();
+    let reader = control.try_clone().unwrap();
+    let reply =
+        tokio::task::spawn_blocking(move || relay_socket::receive_workspace_exec(reader).unwrap());
+    let socket = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(address) = std::fs::read_to_string(workspace_root.join("active-port")) {
+                if let Ok(socket) = address.parse::<std::net::SocketAddr>() {
+                    break socket;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("The command exchanged data before publishing its port.");
+    control.write_all(&[WORKSPACE_EXEC_STOP]).unwrap();
+    let reply = timeout(Duration::from_secs(15), reply)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        match &reply {
+            WorkspaceExecReply::Stopped { entered: true } => true,
+            WorkspaceExecReply::Finished { output, .. } => output.cancelled,
+            _ => false,
+        },
+        "{reply:?}"
+    );
+    assert!(TcpStream::connect(socket).await.is_err());
+    assert!(!workspace_root.join("after-stop").exists());
 }

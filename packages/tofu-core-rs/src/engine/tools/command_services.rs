@@ -5,7 +5,7 @@ use super::web::HomeResourceEndpoint;
 use crate::engine::cancel::CancelToken;
 use serde_json::Value;
 use std::{collections::BTreeMap, io, time::Duration};
-use tofu_resource_fabric::{network::http_service::parse_address, ServiceId};
+use tofu_resource_fabric::command_services::CommandServices;
 
 pub(in crate::engine) struct CommandServiceLease {
     #[cfg(target_os = "linux")]
@@ -19,10 +19,7 @@ pub(super) fn bind(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> io::Result<Option<CommandServiceLease>> {
-    let Some(requested) = requested else {
-        return Ok(None);
-    };
-    let assignments = parse(requested, environment)?;
+    let assignments = CommandServices::from_tool(requested)?;
     if assignments.is_empty() {
         return Ok(None);
     }
@@ -35,47 +32,15 @@ pub(super) fn bind(
     bind_home(assignments, environment, home, timeout, cancel).map(Some)
 }
 
-fn parse(
-    requested: &Value,
-    environment: &BTreeMap<String, String>,
-) -> io::Result<BTreeMap<ServiceId, Vec<String>>> {
-    let Some(requested) = requested.as_object() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Map command environment names to tofu://service addresses.",
-        ));
-    };
-    let mut assignments = BTreeMap::<_, Vec<_>>::new();
-    for (name, address) in requested {
-        let mut characters = name.bytes();
-        let valid_name = characters
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
-            && characters.all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
-        if !valid_name || environment.contains_key(name) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                format!("Use a distinct shell environment name for each service binding. Invalid name {name:?}.")));
-        }
-        let id = address.as_str().and_then(parse_address).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Provide a tofu://service address for {name}."),
-            )
-        })?;
-        assignments.entry(id).or_default().push(name.clone());
-    }
-    Ok(assignments)
-}
-
 #[cfg(target_os = "linux")]
 fn bind_home(
-    assignments: BTreeMap<ServiceId, Vec<String>>,
+    assignments: CommandServices,
     environment: &mut BTreeMap<String, String>,
     home: &HomeResourceEndpoint,
     timeout: Duration,
     cancel: &CancelToken,
 ) -> io::Result<CommandServiceLease> {
-    use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
+    use std::net::Shutdown;
     use tofu_resource_fabric::network::relay_socket;
 
     let mut control = relay_socket::connect(&home.data_dir, timeout)
@@ -84,20 +49,15 @@ fn bind_home(
     let _cancel = cancel.on_cancel(move || {
         let _ = interrupt.shutdown(Shutdown::Both);
     });
-    let ids: Vec<_> = assignments.keys().cloned().collect();
+    let ids: Vec<_> = assignments.service_ids().into_iter().collect();
     let ports = relay_socket::request_command_tcp_ports(&mut control, home.owner, &ids)?;
-    for (names, port) in assignments.into_values().zip(ports) {
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).to_string();
-        for name in names {
-            environment.insert(name, address.clone());
-        }
-    }
+    assignments.add_environment(environment, &ids.into_iter().zip(ports).collect())?;
     Ok(CommandServiceLease { _control: control })
 }
 
 #[cfg(not(target_os = "linux"))]
 fn bind_home(
-    _: BTreeMap<ServiceId, Vec<String>>,
+    _: CommandServices,
     _: &mut BTreeMap<String, String>,
     _: &HomeResourceEndpoint,
     _: Duration,

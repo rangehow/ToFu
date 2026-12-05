@@ -21,6 +21,7 @@ pub const UPLOAD_FEATURE: &str = "workspace_file_upload";
 pub const UPLOAD_FILE: &str = "resource_workspace_upload_file";
 pub const SEAL_MUTATION: &str = "resource_workspace_seal_mutation";
 pub const EXEC_FEATURE: &str = "workspace_exec";
+pub const EXEC_SERVICES_FEATURE: &str = "workspace_exec_services";
 pub const EXECUTE: &str = "resource_workspace_execute";
 pub const EXEC_CANCEL_FEATURE: &str = "workspace_exec_cancel";
 pub const CANCEL_EXECUTION: &str = "resource_workspace_cancel_execution";

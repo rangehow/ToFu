@@ -224,10 +224,13 @@ survey, evaluated ideas, terminal record and list index together. Existing
 artifacts with identical content can be acknowledged again. An artifact
 conflict or stale record version rolls back the entire transaction.
 
-NativeDB and the SQL authority can settle a manuscript when shared kernel
-evidence proves the original executor exited on its recorded host, the first
-response carries a matching native Responses final-answer item with no tool
-calls, and the original request, usage and workspace revision are verified.
+`POST /api/v4/research/actions/{task_id}/resume` can settle an owned manuscript
+on TofuDB or SQLite. Recovery requires the original executor to have exited
+on its recorded host, the first response to carry a matching native Responses
+final-answer item with no tool calls, and verification of the original request,
+usage and workspace revision.
+Both authorities recheck the executor identity and the response digest in the
+original usage receipt while committing the workspace and terminal together.
 Retained reasoning items before the final answer are permitted and stay out
 of the recovered result.
 Recovery verifies the visible root answer against the concatenated native text
@@ -236,7 +239,6 @@ require the resident continuation owner.
 Disabled capabilities and bindings for other actions do not block recovery.
 The no-tool settlement path requires the recovered action to have no enabled
 applicable capability.
-The workspace update and normal action terminal result share one transaction.
 The original accounting is retained without a further model call. Actions
 with unfinished model calls, tool effects or later rounds require their
 resident continuation owner.

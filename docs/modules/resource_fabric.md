@@ -356,18 +356,25 @@ The provider checks the offer on every dial. A new local connection resolves
 the current placement again. The listener binds to loopback and accepts
 local programs that connect to the chosen port.
 
-For a command running on a personal Linux Home, `run_command.services` maps
-shell environment names to already approved service addresses. For example,
-`{"DATABASE_ADDR":"tofu://service/db"}` makes `$DATABASE_ADDR` the
-temporary loopback `host:port` for the command's normal database client.
-The authenticated resident process opens those bindings before starting
-the command. Repeated references to the same service share one listener.
-Every new connection uses current placement, and the full stream uses the
-same revocation and egress rules as a paired connection. The listener and
-its tunnels close when the command exits, including a command handed off
-to the background tracker. Other local programs can connect to an active
-loopback address during that lifetime, as shown in the review. Application
-protocol authentication stays with the application.
+`run_command.services` maps shell environment names to approved service
+addresses on a personal Linux Home or a paired Linux workspace node.
+`{"DATABASE_ADDR":"tofu://service/db"}` makes `$DATABASE_ADDR` the temporary
+loopback `host:port` for the command's normal database client. A logical
+workspace keeps the same service address after a move. Home checks the
+audience for the workspace's current execution node before dispatching.
+Workspace commands use the paired-node audience and require the node's
+`workspace_exec_services` capability. Commands with no bindings can still
+run on nodes that only advertise `workspace_exec`.
+
+The authenticated resident process binds one listener per unique service
+before launching the command. Each connection resolves current placement
+and uses the same credential-bound relay, including when the workspace
+runs on the serving node. Current grants and egress rules govern active
+connections. The listener and its tunnels close at command exit or stop,
+including for a Home command handed off to the background tracker. Other
+local programs can connect to an active loopback address during that
+lifetime, as shown in the review. Application protocol authentication
+stays with the application.
 
 **Alternatives considered.** A destination supplied by the application
 would require a proxy authorization policy broader than the reviewed
@@ -516,6 +523,8 @@ after the node's terminal receipt. Older nodes can fence commands that have
 yet to start. An admitted command on an older node settles at exit or its
 configured deadline.
 Relative project directories continue through the Home command runtime.
+Commands can take approved [named TCP services](#named-tcp-services) with
+the same `services` argument on Home and paired workspace nodes.
 
 Execution uses the same per-binding sequence and lock as remote writes.
 The node records entry before spawning and records settlement after the
@@ -949,10 +958,13 @@ node's manifest, stale delta, and a different credential's poll. The
 `workspace_ssh` integration test uses a loopback SSH server with an ephemeral
 key and verifies Home↔SSH and SSH↔SSH copy, replay, and target preservation.
 The native route fixture launches a real paired POSIX client and moves a
-3 MiB file in both directions, including a rollback. Authentic Google Colab
-execution is a separate runtime exercise. The
-workspace migration fixture copies binary files on disk and tests lost-reply
-recovery, conflicting rollback, and a successful rollback.
+3 MiB file in both directions, including a rollback. The paired TCP
+fixture uses one approved service address before and after a workspace
+move, checks the execution node's audience, and checks that exit and stop
+close the temporary listener. Authentic Google Colab execution is a
+separate runtime exercise. The workspace migration fixture copies binary
+files on disk and tests lost-reply recovery, conflicting rollback, and a
+successful rollback.
 
 ## Alternatives considered
 

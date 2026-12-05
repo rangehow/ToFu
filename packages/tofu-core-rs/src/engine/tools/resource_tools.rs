@@ -17,7 +17,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. For a TCP service approved for Home commands, map an environment name to its address in run_command services. For a paired node use tofu node forward and the same address. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -65,16 +65,11 @@ impl ProductionToolPort {
         args: &Value,
         cancel: &super::super::cancel::CancelToken,
     ) -> ToolRun {
-        if args.get("services").is_some_and(|services| !services.as_object().is_some_and(Map::is_empty)) {
-            return ToolRun::RefusedBeforeEntry {
-                reason: "This command runs on a paired workspace node. Service bindings in run_command require a Home command.".into(),
-            };
-        }
         #[cfg(target_os = "linux")]
         {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
-                network::relay_socket,
+                command_services::CommandServices, network::relay_socket,
                 workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
             };
 
@@ -88,7 +83,12 @@ impl ProductionToolPort {
             if args["env"].as_object().is_some_and(|env| !env.is_empty()) {
                 return refuse("Registered commands use the node's execution environment. The env argument is available for local commands.");
             }
+            let services = match CommandServices::from_tool(args.get("services")) {
+                Ok(services) => services,
+                Err(error) => return refuse(&error.to_string()),
+            };
             let request = WorkspaceExecRequest {
+                services,
                 uri: args["cwd"].as_str().unwrap_or_default().into(),
                 command: command.into(),
                 timeout_seconds: super::command::requested_timeout(args, self.default_command_timeout)
@@ -316,7 +316,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for paired clients, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]

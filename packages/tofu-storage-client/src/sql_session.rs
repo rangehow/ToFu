@@ -1062,8 +1062,12 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Research workspace request escaped the configured scope"));
         }
         if operation == "research.workspace.put" {
-            let analysis = payload.get("expected_revision").is_some_and(|selector| selector == "research-analysis-resume/v1");
-            let revision_field = if analysis { "analysis_expected_revision" } else { "expected_revision" };
+            let settlement = match payload.get("expected_revision").and_then(Value::as_str) {
+                Some("research-analysis-resume/v1") => Some(("analysis_expected_revision", "analysis_settlement", "analyze")),
+                Some("research-manuscript-resume/v1") => Some(("manuscript_expected_revision", "manuscript_settlement", "manuscript")),
+                _ => None,
+            };
+            let revision_field = settlement.map_or("expected_revision", |(field, _, _)| field);
             let revision = payload.get(revision_field).and_then(Value::as_u64);
             let updated_at = payload.get("updated_at").and_then(Value::as_u64);
             let ordinary_workspace = payload.get("workspace").is_some_and(|workspace| {
@@ -1072,13 +1076,13 @@ impl SessionTransport for SqlSession {
                     && workspace["updated_at"].as_u64() == updated_at
                     && workspace.get("lang") == payload.get("lang")
             });
-            let exact_payload = if analysis {
-                payload.len() == 8 && payload.get("analysis_settlement").is_some_and(|settlement| {
-                    settlement["terminal"]["action"] == "analyze"
+            let exact_payload = if let Some((_, field, action)) = settlement {
+                payload.len() == 8 && payload.get(field).is_some_and(|settlement| {
+                    settlement["terminal"]["action"] == action
                         && settlement["terminal"]["user_id"].as_u64() == Some(self.owner)
                         && settlement["terminal"]["status"] == "done"
                         && payload.get("workspace") == settlement["terminal"]["result"].get("workspace")
-                        && settlement["evidence"].is_object()
+                        && (action != "analyze" || settlement["evidence"].is_object())
                 })
             } else {
                 payload.len() == 6

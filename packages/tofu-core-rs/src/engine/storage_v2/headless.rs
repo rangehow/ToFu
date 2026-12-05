@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tofu_contracts::headless_client_sqlite as client_tools;
+pub use tofu_contracts::headless_client_sqlite::{owns_record as owns_sqlite_headless_tool_record, PaidRoute as PaidHeadlessRoute, PAID_CONTEXT};
 use tofu_orchestration::runner_policy::project_child_event;
 use tofu_storage_client::StorageV2Client;
 
@@ -301,6 +303,14 @@ impl DurableStore for HeadlessTaskStore {
     fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
         Ok(())
     }
+}
+
+pub fn paid_headless_round_id(owner: u64, task: &str, round: u32) -> Option<String> {
+    if !client_tools::is_task_id(task) || round == 0 {
+        return None;
+    }
+    let digest = Sha256::digest(format!("headless-client-tool-round:{task}:{round}"));
+    tofu_contracts::direct_model_pricing::direct_chat_request_id(owner, &format!("{digest:x}"))
 }
 
 fn protocol(message: &str) -> StoreError {

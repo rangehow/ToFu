@@ -12,7 +12,7 @@ pub(super) enum SqliteChatMode {
     Blocking,
     Streaming,
     FreeAgent,
-    ClientTools,
+    ClientTools { birth_nonce: Option<String> },
 }
 
 pub(crate) struct TaskJournal {
@@ -22,6 +22,7 @@ pub(crate) struct TaskJournal {
     record: Value,
     version: u64,
     next_sequence: u64,
+    birth_nonce: Option<String>,
 }
 
 impl TaskJournal {
@@ -44,6 +45,7 @@ impl TaskJournal {
             }),
             version: 0,
             next_sequence: 1,
+            birth_nonce: None,
         }
     }
 
@@ -54,7 +56,8 @@ impl TaskJournal {
             SqliteChatMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
-            SqliteChatMode::ClientTools => {
+            SqliteChatMode::ClientTools { birth_nonce } => {
+                self.birth_nonce = birth_nonce;
                 self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
             }
             SqliteChatMode::FreeAgent => {
@@ -102,7 +105,12 @@ impl TaskJournal {
         } else if record[headless_completion_sqlite::RECORD_SCOPE] == true {
             payload[headless_completion_sqlite::CHECKPOINT_SCOPE] = json!(true);
         }
-        let command_id = format!("headless-task:{}:{event_type}", self.task_id);
+        let command_id = match self.birth_nonce.as_ref().filter(|_| event_type == "start") {
+            // A distinct contender must hit the version-zero CAS even when its
+            // request bytes and timestamp match the first request exactly.
+            Some(nonce) => format!("headless-task:{}:{event_type}:{nonce}", self.task_id),
+            None => format!("headless-task:{}:{event_type}", self.task_id),
+        };
         let reply = self
             .command("task_results.checkpoint", payload, Some(command_id))
             .await?;

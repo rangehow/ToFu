@@ -1099,7 +1099,14 @@ impl TaskExecutionPort for NativeExecution {
     fn start_headless_client_task(&self, owner: i64, request: &Value) -> Result<(), TaskExecutionFailure> {
         let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let mut task = to_start_request(owner, request)?;
+        let mut route = request.clone();
+        let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
+        let paid = route.as_object_mut().and_then(|fields| fields.remove(paid_scope));
+        let mut task = to_start_request(owner, &route)?;
+        if let Some(paid) = paid {
+            task.context[paid_scope] = paid;
+            task.auto_turn_retry_max = 0;
+        }
         let checkpoint = request.get("checkpoint").filter(|value| value.is_object())
             .ok_or_else(|| invalid("checkpoint", "Expected the accepted headless task checkpoint."))?;
         task.context["headlessCheckpoint"] = checkpoint.clone();
@@ -1352,7 +1359,8 @@ fn to_start_request(
     owner_user_id: u64,
     body: &Value,
 ) -> Result<StartRequest, TaskExecutionFailure> {
-    if body.get("headlessCheckpoint").is_some() {
+    if body.get("headlessCheckpoint").is_some()
+        || body.get(tofu_core_rs::engine::storage_v2::PAID_CONTEXT).is_some() {
         return Err(invalid("headlessCheckpoint", "Only the agent route can admit a headless task."));
     }
     let kind = body

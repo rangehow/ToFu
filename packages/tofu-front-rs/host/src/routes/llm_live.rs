@@ -1097,7 +1097,7 @@ async fn handle_agent_run(
     } else {
         "agent_"
     };
-    let task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
+    let mut task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
     if let Some(tools) = client_tools {
         let target = if sqlite_client_tools {
             let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
@@ -1114,10 +1114,34 @@ async fn handle_agent_run(
                 Ok(None) => return v4_bad_request(method, "SQLite client tools require a structured model selection.", path, request_id),
                 Err(detail) => return v4_bad_request(method, detail, path, request_id),
             };
-            match super::http_client::resolve_owner_free_local_chat_selection(routes, owner_id, &tenant, &selection).await {
-                Ok(target) => client_task::Provider::SqliteFreeClientTools(target),
+            let target = match super::http_client::resolve_owner_direct_chat_target(
+                routes, owner_id, &tenant, None, None, Some(&selection), direct_chat_billing::has_wallet(ctx),
+            ).await {
+                Ok(target) => target,
                 Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
-            }
+            };
+            let birth_nonce = if target.paid_chat.is_some() || headers.contains_key("idempotency-key") {
+                match direct_chat_billing::sqlite_headless_birth(owner_id, ctx, headers) {
+                    Ok((id, nonce)) => {
+                        task_id = id;
+                        Some(nonce)
+                    }
+                    Err(error) => return super::v4_problem(
+                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    ),
+                }
+            } else { None };
+            let billing = if let Some(offer) = &target.paid_chat {
+                let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
+                if output == 0 {
+                    return v4_bad_request(method, "max_tokens must be positive.", path, request_id);
+                }
+                let Some(paid) = direct_chat_billing::paid_headless_route(routes, ctx, owner_id, &target, offer, output) else {
+                    return v4_service_unavailable(method, "The native wallet owner cannot admit this request.", path, request_id);
+                };
+                Some(Box::new(paid))
+            } else { None };
+            client_task::Provider::SqliteClientTools { target, billing, birth_nonce }
         } else {
             match obj.get("model").and_then(Value::as_object) {
                 Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {

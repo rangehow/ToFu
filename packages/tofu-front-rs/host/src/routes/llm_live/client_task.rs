@@ -1,6 +1,7 @@
 //! Admit an authenticated headless tool task and expose its durable stream.
 
 use super::*;
+use tofu_contracts::headless_client_sqlite::{PaidRoute, PAID_CONTEXT};
 use crate::routes::{execution::TaskExecutionFailure, tasks::handle_task_stream, v4_problem};
 
 pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Response<BoxBody> {
@@ -24,7 +25,11 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
 
 pub(super) enum Provider<'a> {
     Direct(ResolvedProviderTarget),
-    SqliteFreeClientTools(ResolvedProviderTarget),
+    SqliteClientTools {
+        target: ResolvedProviderTarget,
+        billing: Option<Box<PaidRoute>>,
+        birth_nonce: Option<String>,
+    },
     OwnerRoute { model: &'a str, selection: Value },
 }
 
@@ -100,7 +105,7 @@ pub(super) async fn start(
         messages.insert(0, json!({"role": "system", "content": system}));
     }
     let (model, provider_id, mut provider, route) = match &target {
-        Provider::Direct(target) | Provider::SqliteFreeClientTools(target) => (
+        Provider::Direct(target) | Provider::SqliteClientTools { target, .. } => (
             target.model_id.as_str(),
             Some(target.provider_id.as_str()),
             json!({
@@ -116,8 +121,14 @@ pub(super) async fn start(
             selection.clone(),
         ),
     };
+    let (mode, paid_route) = match &target {
+        Provider::SqliteClientTools { billing, birth_nonce, .. } => (
+            Some(SqliteChatMode::ClientTools { birth_nonce: birth_nonce.clone() }), billing.as_deref(),
+        ),
+        _ => (None, None),
+    };
     provider["temperature"] = json!(temperature);
-    provider["maxTokens"] = json!(max_tokens);
+    provider["maxTokens"] = json!(paid_route.map(|paid| paid.price.output_tokens).or(max_tokens));
     provider["tools"] = tools.clone();
     let mut journal = match persist_task_upsert(
         &routes.store_arc(),
@@ -127,7 +138,7 @@ pub(super) async fn start(
         model,
         &messages,
         provider_id,
-        matches!(&target, Provider::SqliteFreeClientTools(_)).then_some(SqliteChatMode::ClientTools),
+        mode,
     )
     .await
     {
@@ -135,12 +146,15 @@ pub(super) async fn start(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    let request = json!({
+    let mut request = json!({
         "kind": "native-turn", "taskId": task_id, "conversationId": task_id,
         "turnId": task_id, "attemptId": task_id, "model": model,
         "messages": messages, "provider": provider, "headlessRoute": route,
         "checkpoint": journal.checkpoint_receipt(),
     });
+    if let Some(paid_route) = paid_route {
+        request[PAID_CONTEXT] = json!(paid_route);
+    }
     let started =
         tokio::task::spawn_blocking(move || execution.start_headless_client_task(owner, &request))
             .await

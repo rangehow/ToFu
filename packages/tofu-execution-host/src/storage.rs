@@ -29,7 +29,7 @@ use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
 use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use tofu_core_rs::engine::serve::LiveProjection;
 use tofu_core_rs::engine::storage_v2::{
-    CheckpointArchive, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
+    CheckpointArchive, PaidHeadlessRoute, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
     StorageV2DurableStore,
 };
 use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort};
@@ -41,6 +41,10 @@ use crate::error::HostError;
 use crate::ops::StartRequest;
 
 mod headless;
+
+type NativeStreamingProvider = ResilientStreamingProvider<Arc<HttpStreamingTransport>>;
+pub type HeadlessRoundSettlement = Box<dyn FnOnce(Value) -> Result<(), String> + Send>;
+pub type PaidHeadlessAdmitter = dyn Fn(&PaidHeadlessRoute, &str) -> Result<HeadlessRoundSettlement, String> + Send + Sync;
 
 /// Composition defaults for the native engine factory.
 #[derive(Clone, Default)]
@@ -65,6 +69,7 @@ pub struct NativeEnginePortsFactory {
     search: Option<SearchHosts>,
     public_page_data_dir: Option<PathBuf>,
     model_routing_config_dir: Option<PathBuf>,
+    paid_headless_admitter: Option<Arc<PaidHeadlessAdmitter>>,
 }
 
 struct SearchHosts {
@@ -84,6 +89,7 @@ impl NativeEnginePortsFactory {
             search: None,
             public_page_data_dir: None,
             model_routing_config_dir: None,
+            paid_headless_admitter: None,
         }
     }
 
@@ -103,6 +109,11 @@ impl NativeEnginePortsFactory {
 
     pub fn with_model_routing_config_dir(mut self, config_dir: PathBuf) -> Self {
         self.model_routing_config_dir = Some(config_dir);
+        self
+    }
+
+    pub fn with_paid_headless_admitter(mut self, admit: Arc<PaidHeadlessAdmitter>) -> Self {
+        self.paid_headless_admitter = Some(admit);
         self
     }
 
@@ -181,6 +192,7 @@ impl NativeEnginePortsFactory {
             })
         });
         self.provider_with_owner_route(task, owner_route.or(dispatch_route.as_ref()), true)
+            .map(|provider| Arc::new(provider) as Arc<_>)
     }
 
     /// Resolve an authenticated domain's model round through the shared provider.
@@ -215,7 +227,7 @@ impl NativeEnginePortsFactory {
             &task,
             self.config.storage_client.is_some().then_some(&selection),
             false,
-        )
+        ).map(|provider| Arc::new(provider) as Arc<_>)
     }
 
     fn provider_with_owner_route(
@@ -223,7 +235,7 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
         advertise_resource_tools: bool,
-    ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
+    ) -> Result<NativeStreamingProvider, HostError> {
         let provider = task
             .context
             .get("provider")
@@ -384,7 +396,7 @@ impl NativeEnginePortsFactory {
                 .map(|(name, schema)| json!({"type":"function","function":{"name":name,"parameters":schema}}))
                 .collect());
         }
-        Ok(Arc::new(ResilientStreamingProvider {
+        Ok(ResilientStreamingProvider {
             routes,
             transport,
             retry: RetryBackoffConfig::default(),
@@ -396,7 +408,7 @@ impl NativeEnginePortsFactory {
             trace_id: format!("native-{}", task.identity.attempt_id),
             sleep_fn: None,
             circuit_breaker: None,
-        }))
+        })
     }
 
     fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {

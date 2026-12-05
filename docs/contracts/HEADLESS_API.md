@@ -911,11 +911,16 @@ uses the existing direct route selector on TofuDB. On SQLite, client tools
 require the sidecar's owner-scoped client-tool capability and a standalone
 request with no tenant or conversation label. SQLite requires a structured
 selection that resolves to a local identity on a loopback provider with
-explicit zero USD rates for input, output, cache reads, and cache writes. The
-session keeps that exact provider deployment for subsequent rounds. Paid or
-unpriced routes are refused before dispatch. The stored terminal result and
-ordered events remain replayable after the API restarts. A pending client
-interaction requires its live execution process on both authorities.
+explicit USD rates for input, output, cache reads, and cache writes. Paid
+OpenAI Chat Completions require an authenticated wallet and enabled billing.
+The session keeps the selected deployment and revalidates its exact price
+before authorizing each physical request. Each verified round settles before
+the next client-tool handoff or successful terminal event. If actual usage
+cannot be established, the task reports `billing_pending_usage` and the
+wallet retains that round’s hold. Reusing the same `Idempotency-Key` returns
+409 without restarting an admitted task. Terminal results and ordered events
+remain available after restart. Pending client interactions require their
+live execution process on both authorities.
 
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|
@@ -1536,9 +1541,8 @@ For native paid OpenAI Chat streams, the raw usage object must accompany an
 explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
 usage, a provider error, or data after that marker leave usage unresolved.
 Resident stream reports expose the same evidence for a single physical call.
-SQLite client-tool Agent sessions still require an explicitly zero-price
-route. Their resident execution needs a wallet admission and settlement for
-each physical model request before paid routes can be admitted.
+Paid SQLite client-tool Agent sessions use an independent wallet receipt for
+each model round, tied to the same durable task identity.
 Price conversion, component sums, margin and reserve estimates reject invalid
 values or charges outside the signed microcredit range before writing a hold
 or invoice.

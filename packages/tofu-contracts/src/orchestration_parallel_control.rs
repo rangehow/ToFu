@@ -1,30 +1,42 @@
-//! Shared proof of one deterministic fork/join with passive control branches.
+//! Shared proof of disjoint sequential fork/join regions with passive control branches.
 //!
 //! The execution planner and durable completion authorities use the same
 //! authored topology, start context, merge semantics, and replay event.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
 pub struct ParallelControl<'a> {
     pub start_id: &'a str,
-    pub fork: PassiveFork<'a>,
+    pub stages: Vec<PassiveForkStage<'a>>,
     start: &'a Value,
 }
 
+pub struct PassiveForkStage<'a> {
+    pub fork: PassiveFork<'a>,
+    pub boundary: &'a str,
+}
+
 impl ParallelControl<'_> {
-    pub fn event(&self) -> Value {
-        self.fork.event()
+    pub fn events(&self) -> impl Iterator<Item = Value> + '_ {
+        self.stages.iter().map(|stage| stage.fork.event())
     }
 
-    pub fn final_context(&self, input: &str) -> String {
-        self.fork.merge_context(start_context(input, self.start))
+    pub fn context_fits(&self, context: &str) -> bool {
+        self.stages.len() == 1 || repeated_context_fits(context, self.copies())
     }
 
     pub fn matches_final(&self, input: &str, stored: &str) -> bool {
-        self.fork
-            .matches_context(start_context(input, self.start), stored)
+        let context = start_context(input, self.start);
+        self.context_fits(context) && matches_context_copies(context, self.copies(), stored)
+    }
+
+    fn copies(&self) -> Option<usize> {
+        self.stages.iter().try_fold(1_usize, |copies, stage| {
+            copies.checked_mul(stage.fork.repeated_copies(1)?)
+        })
     }
 }
 
@@ -55,22 +67,38 @@ impl PassiveFork<'_> {
         iterations: u32,
         stored: &str,
     ) -> bool {
-        if context.is_empty() {
-            return stored.is_empty();
-        }
-        let Some(copies) = self.repeated_copies(iterations) else {
-            return false;
-        };
-        merged_parts(context, std::iter::repeat_n(context, copies - 1))
-            .try_fold(stored, |rest, part| rest.strip_prefix(part))
-            == Some("")
+        matches_context_copies(context, self.repeated_copies(iterations), stored)
     }
 
     pub fn matches_context(&self, context: &str, stored: &str) -> bool {
-        merged_parts(context, std::iter::repeat_n(context, self.branches.len()))
-            .try_fold(stored, |rest, part| rest.strip_prefix(part))
-            == Some("")
+        self.matches_repeated_context(context, 1, stored)
     }
+}
+
+fn matches_context_copies(context: &str, copies: Option<usize>, stored: &str) -> bool {
+    if context.is_empty() {
+        return stored.is_empty();
+    }
+    let Some(copies) = copies else {
+        return false;
+    };
+    merged_parts(context, std::iter::repeat_n(context, copies - 1))
+        .try_fold(stored, |rest, part| rest.strip_prefix(part))
+        == Some("")
+}
+
+/// Check the escaped final field against the existing Run state envelope
+/// before allocating any of the merged contexts.
+pub(crate) fn repeated_context_fits(context: &str, copies: Option<usize>) -> bool {
+    if context.is_empty() {
+        return true;
+    }
+    let quoted = serde_json::to_string(context).expect("strings serialize");
+    let escaped_bytes = quoted.len() - 2;
+    copies
+        .and_then(|copies| (escaped_bytes + 4).checked_mul(copies))
+        // Remove one escaped separator and restore the surrounding quotes.
+        .is_some_and(|bytes| bytes - 2 < maximum_run_state_bytes())
 }
 
 pub fn start_context<'a>(input: &'a str, start: &'a Value) -> &'a str {
@@ -103,7 +131,7 @@ fn merged_parts<'a>(
 
 pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a>> {
     let mut by_id = HashMap::new();
-    let (mut start, mut fork, mut stop) = (None, None, None);
+    let (mut start, mut stop) = (None, None);
     for node in definition.get("nodes")?.as_array()? {
         let id = node["id"].as_str().filter(|id| !id.is_empty())?;
         if node["type"] != "control" || by_id.insert(id, node).is_some() {
@@ -111,13 +139,12 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
         }
         match node["kind"].as_str()? {
             "start" if start.replace(id).is_none() => {}
-            "parallel" if fork.replace(id).is_none() => {}
             "stop" if stop.replace(id).is_none() => {}
-            "barrier" => {}
+            "barrier" | "parallel" => {}
             _ => return None,
         }
     }
-    let (start, fork, stop) = (start?, fork?, stop?);
+    let (start, stop) = (start?, stop?);
     let mut edges = HashSet::new();
     let mut forward: HashMap<&str, Vec<&str>> = HashMap::new();
     for edge in definition.get("edges")?.as_array()? {
@@ -130,19 +157,29 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
     if forward.contains_key(stop) {
         return None;
     }
-    let prefix = linear_path(&forward, start, fork)?;
-    let (fork, mut visited) = fork_region(&by_id, &forward, fork, stop)?;
-    for id in prefix.into_iter().take_while(|id| *id != fork.fork_id) {
-        if !visited.insert(id) {
+    let is_boundary = |id: &str| id == stop || by_id[id]["kind"] == "parallel";
+    let mut prefix = linear_path(&forward, start, is_boundary)?;
+    let mut current = prefix.pop()?;
+    let mut visited: HashSet<_> = prefix.into_iter().collect();
+    let mut stages = Vec::new();
+    while current != stop {
+        let first_arm = *forward.get(current)?.first()?;
+        let boundary = *linear_path(&forward, first_arm, is_boundary)?.last()?;
+        let (fork, mut region) = fork_region(&by_id, &forward, current, boundary)?;
+        // The boundary starts the next region and is checked with that region.
+        region.remove(boundary);
+        if region.into_iter().any(|id| !visited.insert(id)) {
             return None;
         }
+        stages.push(PassiveForkStage { fork, boundary });
+        current = boundary;
     }
-    if visited.len() != by_id.len() {
+    if stages.is_empty() || !visited.insert(stop) || visited.len() != by_id.len() {
         return None;
     }
     Some(ParallelControl {
         start_id: start,
-        fork,
+        stages,
         start: by_id[start],
     })
 }
@@ -150,13 +187,13 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
 fn linear_path<'a>(
     forward: &HashMap<&'a str, Vec<&'a str>>,
     mut id: &'a str,
-    target: &str,
+    is_target: impl Fn(&str) -> bool,
 ) -> Option<Vec<&'a str>> {
     let mut path = Vec::new();
     let mut seen = HashSet::new();
     while seen.insert(id) {
         path.push(id);
-        if id == target {
+        if is_target(id) {
             return Some(path);
         }
         let [next] = forward.get(id)?.as_slice() else {
@@ -181,7 +218,7 @@ pub(crate) fn fork_region<'a>(
     }
     let paths = branches
         .iter()
-        .map(|entry| linear_path(forward, entry, end))
+        .map(|entry| linear_path(forward, entry, |id| id == end))
         .collect::<Option<Vec<_>>>()?;
     let (first, rest) = paths.split_first()?;
     let join = first
@@ -201,7 +238,7 @@ pub(crate) fn fork_region<'a>(
             }
         }
     }
-    for id in linear_path(forward, join, end)? {
+    for id in linear_path(forward, join, |id| id == end)? {
         if !visited.insert(id) {
             return None;
         }
@@ -212,4 +249,20 @@ pub(crate) fn fork_region<'a>(
         branches: branches.clone(),
     };
     Some((fork, visited))
+}
+
+fn maximum_run_state_bytes() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../contracts/tofudb_ir_v1.json"))
+                .expect("valid storage contract");
+        contract["logicalTables"]
+            .as_array()
+            .expect("storage logical tables")
+            .iter()
+            .find(|table| table["name"] == "orchestration_runs")
+            .and_then(|table| table["maximumRunStateBytes"].as_u64())
+            .expect("orchestration run state byte limit") as usize
+    })
 }

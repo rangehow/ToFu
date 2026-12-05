@@ -9,8 +9,10 @@
 //! `html` (`html.parser`/BeautifulSoup tree and the extractor's document
 //! assembly), and `rerank` (the pure text-representation and entity/domain
 //! diversity helpers after BM25). `pyurl`/`pyre` reproduce the CPython library
-//! behaviour those owners depend on. Kernels are single-threaded; callers own
-//! concurrency.
+//! behaviour those owners depend on. `evidence` is a native-only coverage
+//! owner (no Python oracle): it turns extracted text into exact passages,
+//! per-facet coverage, gaps and conservative value conflicts. Kernels are
+//! single-threaded; callers own concurrency.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +23,7 @@ pub mod citations;
 pub mod core;
 pub mod dedup;
 pub mod engine_ops;
+pub mod evidence;
 pub mod fetch_ops;
 pub mod formatting;
 pub mod fusion;

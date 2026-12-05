@@ -1,0 +1,115 @@
+//! Serve an already queued original image from its immutable published artifact.
+
+use super::{knowledge_batch_upload::json_response, *};
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+const OUTBOX: &str = "ob1234567890abcdef1234567890abcdef";
+const OTHER_OUTBOX: &str = "obfedcba0987654321fedcba0987654321";
+const CONVERSATION: &str = "channel-image-attachment-conversation";
+const ARTIFACT: &str = "channel-published-original-image";
+const PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR412P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC";
+const PNG_SHA: &str = "4baa48551652c78c81ac1ef6da7850670b04d5bf506d8ac2cba0fbffedebeb59";
+
+#[test]
+fn sqlite_channel_downloads_a_published_outbox_image() {
+    let root = scratch("sqlite-outbox-published-image");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    sidecar.seed("record.put", outbox(2, OTHER_OUTBOX), OTHER_OUTBOX);
+    let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
+    verify(root, connection, |op, payload, receipt| {
+        sidecar.seed(op, payload, receipt)
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_channel_downloads_a_published_outbox_image() {
+    let root = scratch("tofudb-outbox-published-image");
+    let config = |daemon: &RunningServer, owner| {
+        json!({"host":"127.0.0.1",
+        "port":daemon.address.port(),"token":TOKEN,"ownerId":owner,"tenantId":1})
+    };
+    {
+        let foreign = start_native_authority_for_owner(&root, 2, false);
+        let client = swarm_dispatch::connect_authority(&root, &config(&foreign, 2));
+        client
+            .command(
+                "record.put",
+                outbox(2, OTHER_OUTBOX).as_object(),
+                Some(OTHER_OUTBOX),
+                None,
+            )
+            .unwrap();
+    }
+    let daemon = serve_native_authority_for_owner(&root, 1, false);
+    let connection = config(&daemon, 1);
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify(root, connection, |op, payload, receipt| {
+        client
+            .command(op, payload.as_object(), Some(receipt), None)
+            .unwrap()
+    });
+}
+
+fn outbox(owner: u64, id: &str) -> Value {
+    let original = json!({"name":"response.png","type":"image/png","size":69,"kind":"image",
+        "sha256":PNG_SHA,"source":{"artifact":ARTIFACT,"store":"asset","conversationId":CONVERSATION}});
+    let mut changed = original.clone();
+    changed["sha256"] = json!("0".repeat(64));
+    let mut other_conversation = original.clone();
+    other_conversation["source"]["conversationId"] = json!("a-different-conversation");
+    json!({"namespace":"channels.v1","user_id":owner,"key":format!("u{owner}/outbox/{id}"),
+        "expected_version":0,"value":{"id":id,"attachments":[original,changed,other_conversation]}})
+}
+
+fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> Value) {
+    seed(
+        "conversation.create",
+        json!({"conv_id":CONVERSATION,"user_id":1}),
+        CONVERSATION,
+    );
+    let stored_envelope = json!({"version":1,"data":PNG_BASE64}).to_string();
+    let result = seed(
+        "artifact.create",
+        json!({
+            "user_id":1,"artifact_id":ARTIFACT,"conv_id":CONVERSATION,"source":"response_asset",
+            "format":"markdown","title":"Published original","content":stored_envelope,
+            "meta":{"responseAsset":{"version":1,"ownerUserId":1,"alt":"Published original",
+                "mime":"image/png","width":1,"height":1,"sizeBytes":69,"sha256":PNG_SHA}},
+        }),
+        ARTIFACT,
+    );
+    assert_eq!(result["artifact"]["id"], ARTIFACT);
+    seed("record.put", outbox(1, OUTBOX), OUTBOX);
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let attachment = |item, index| format!("/api/v4/channels/outbox/{item}/attachments/{index}");
+    let response = request_with_body_bytes(server.address, "GET", &attachment(OUTBOX, 0), None, "");
+    let split = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap();
+    let headers = std::str::from_utf8(&response[..split])
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(headers.starts_with("http/1.1 200 "), "{headers}");
+    assert!(headers.contains("content-type: image/png"));
+    assert!(headers.contains("content-length: 69"));
+    assert!(headers.contains("cache-control: private, no-store"));
+    assert!(headers.contains("x-content-type-options: nosniff"));
+    assert_eq!(&response[split + 4..], STANDARD.decode(PNG_BASE64).unwrap());
+
+    let head = request(server.address, "HEAD", &attachment(OUTBOX, 0));
+    assert!(head.to_ascii_lowercase().contains("content-length: 69"));
+    assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
+    let changed = json_response(&get(server.address, &attachment(OUTBOX, 1)), 409);
+    assert_eq!(changed["code"], "attachment_changed");
+    let mismatched = json_response(&get(server.address, &attachment(OUTBOX, 2)), 409);
+    assert_eq!(mismatched["code"], "attachment_not_found");
+    let foreign = json_response(&get(server.address, &attachment(OTHER_OUTBOX, 0)), 404);
+    assert_eq!(foreign["code"], "not_found");
+}

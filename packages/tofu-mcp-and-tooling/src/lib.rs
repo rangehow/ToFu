@@ -216,6 +216,23 @@ mod tests {
             json!({"github_batch_path": "/tmp/gh-batch"}),
         );
         assert!(cat.as_array().is_some_and(|a| a.len() >= 45));
+        let overleaf = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["id"] == "overleaf")
+            .unwrap();
+        assert_eq!(overleaf["command"], json!("uvx"));
+        assert_eq!(
+            overleaf["args"],
+            json!([
+                "--exclude-newer-package",
+                "overleaf-mcp-plus=false",
+                "--from",
+                "overleaf-mcp-plus[compile]==0.3.2",
+                "overleaf-mcp"
+            ])
+        );
 
         let mig = call(
             &mut state,
@@ -230,10 +247,34 @@ mod tests {
             }),
         );
         assert_eq!(mig["changed"], json!(true));
+        assert_eq!(mig["config"]["overleaf"]["command"], json!("uvx"));
         assert_eq!(
-            mig["config"]["overleaf"]["command"],
-            json!("tofu-overleaf-mcp")
+            mig["config"]["overleaf"]["args"],
+            json!([
+                "--exclude-newer-package",
+                "overleaf-mcp-plus=false",
+                "--from",
+                "overleaf-mcp-plus[compile]==0.3.2",
+                "overleaf-mcp"
+            ])
         );
+        let repaired = call(
+            &mut state,
+            "mcp_migrate_stale_entries",
+            json!({
+                "config": {
+                    "overleaf": {"command": "tofu-overleaf-mcp", "args": []}
+                }
+            }),
+        );
+        assert_eq!(repaired["changed"], json!(true));
+        assert_eq!(repaired["config"]["overleaf"], mig["config"]["overleaf"]);
+        let again = call(
+            &mut state,
+            "mcp_migrate_stale_entries",
+            json!({"config": mig["config"]}),
+        );
+        assert_eq!(again["changed"], json!(false));
 
         // Version comparison (including Unicode digits & arbitrary-precision integers)
         assert_eq!(

@@ -310,13 +310,16 @@ Unverified builds remain readable with source following disabled.
 
 ## Overleaf artifact producer
 
-`packages/tofu-overleaf-mcp/` is an independently installable MCP extension of
-`overleaf-mcp-plus[compile]==0.3.2`. Its `tofu-overleaf-mcp` stdio entry point
-preserves upstream project tools and adds schema-described build/read/release
-tools from the paper-build contract. The default application launcher uses this
-repository-owned source through the existing isolated uv runner and preparation
-stage. Exact previously shipped launch commands migrate while preserving
-credentials, disabled tools and server enablement. Custom commands stay intact.
+The built-in MCP catalog launches the maintained upstream
+`overleaf-mcp-plus[compile]==0.3.2` stdio server through `uvx`. The launch
+includes `--exclude-newer-package overleaf-mcp-plus=false` so the reviewed
+exact pin is exempt from the supply cutoff while transitive requirements keep
+it. The repository-local Python wrapper that added paper-build MCP tools was
+retired with the Python tree; host-side Overleaf selection, capability
+validation and chunk planning remain in `packages/tofu-paper/`. Previously
+shipped Overleaf launch commands, including the retired `tofu-overleaf-mcp`
+wrapper, migrate to this argv while preserving credentials, disabled tools and
+server enablement. Custom commands stay intact.
 
 `POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;

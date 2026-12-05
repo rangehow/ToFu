@@ -1418,8 +1418,14 @@
     "description": "Overleaf LaTeX projects: CRUD, compile, PDF, history, diff.",
     "icon": "<img src=\"static/icons/mcp/overleaf.svg\" alt=\"Overleaf\">",
     "category": "Science & Research",
-    "command": "tofu-overleaf-mcp",
-    "args": [],
+    "command": "uvx",
+    "args": [
+      "--exclude-newer-package",
+      "overleaf-mcp-plus=false",
+      "--from",
+      "overleaf-mcp-plus[compile]==0.3.2",
+      "overleaf-mcp"
+    ],
     "env_specs": [
       {
         "key": "OVERLEAF_SESSION",

@@ -137,6 +137,13 @@ Verified live on 2026-12-04:
 - End-to-end service startup was not re-verified after the deletion; the owner
   deferred service availability for this migration.
 - At the retirement checkpoint, the legacy installer still invoked removed
-  Python entrypoints. The current installer builds the locked Rust workspace
-  locally and uses the native manager, storage initializer and readiness probe.
-  The maintained procedure is in [the installation guide](../../INSTALL.md).
+  Python entrypoints. The current installer verifies and installs a prebuilt
+  runtime bundle when one exists for the platform and otherwise builds the
+  locked Rust workspace locally; both paths use the native manager, storage
+  initializer and readiness probe. Prebuilt roots are marked with
+  `.tofu-prebuilt` so reruns refresh the bundle instead of forcing a source
+  build, and receipts report `source: prebuilt|source`.
+  `.github/workflows/release.yml` builds the Vite artifact with Node 22.12,
+  runs `make build-native`, stages the runtime checkout, and publishes
+  `tofu-<os>-<arch>.tar.gz` plus its SHA-256 on a `v<VERSION>` tag. The
+  maintained procedure is in [the installation guide](../../INSTALL.md).

@@ -124,6 +124,13 @@ fn inspection_status(body: &Value) -> u64 {
     body["status"].as_u64().unwrap_or(200)
 }
 
+fn conversation_task_request_count(body: &Value, task_id: &str) -> Option<u64> {
+    body["data"]["tasks"].as_array()?
+        .iter()
+        .find(|entry| entry["taskId"] == task_id)?["requestCount"]
+        .as_u64()
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
@@ -231,6 +238,19 @@ fn exercise(
 
     let inspector_list_path = format!("{path}/requests");
     let inspector_path = format!("{inspector_list_path}/1");
+    let conversation_tasks_path = format!("/api/v4/tasks/by-conv/{CONVERSATION}");
+    let live_conversation_tasks = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &conversation_tasks_path, "", None, &[401]);
+        let first_page = app.request_one_of(
+            "GET", &conversation_tasks_path, TOKEN, None, &[200, 404, 501, 503],
+        );
+        let before = now_unix_ms().saturating_add(1);
+        let cursor_page = app.request_one_of(
+            "GET", &format!("{conversation_tasks_path}?before={before}"), TOKEN, None,
+            &[200, 404, 501, 503],
+        );
+        [first_page, cursor_page]
+    });
     let live_inspection_list = matches!(exit, Exit::Completed).then(|| {
         app.request_with_auth("GET", &inspector_list_path, "", None, &[401]);
         app.request_one_of("GET", &inspector_list_path, TOKEN, None, &[200, 404, 503])
@@ -416,6 +436,7 @@ fn exercise(
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &inspector_list_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &conversation_tasks_path, FOREIGN_TOKEN, None, 404);
         let foreign_rounds = foreign
             .query(
                 "event.list",
@@ -499,6 +520,18 @@ fn exercise(
         &[200, 404, 503],
     );
     let live_inspection_list = live_inspection_list.unwrap();
+    let settled_conversation_tasks = reopened.request_one_of(
+        "GET", &conversation_tasks_path, TOKEN, None, &[200, 404, 501, 503],
+    );
+    let [first_page, cursor_page] = live_conversation_tasks.unwrap();
+    assert_eq!(
+        [first_page, cursor_page, settled_conversation_tasks].map(|body| (
+            inspection_status(&body),
+            conversation_task_request_count(&body, task_id),
+        )),
+        [(200, Some(1)); 3],
+        "owned native conversation request counts on the live first page, live cursor page and cold read"
+    );
     assert_eq!(
         (
             inspection_status(&live_inspection_list),
@@ -614,6 +647,8 @@ fn exercise(
     assert_ne!(successor["projection"]["content"], content);
     let predecessor_list = reopened.request("GET", &inspector_list_path, TOKEN, None, 200);
     assert!(predecessor_list["data"] == settled_inspection_list["data"]);
+    let conversation_tasks = reopened.request("GET", &conversation_tasks_path, TOKEN, None, 200);
+    assert_eq!(conversation_task_request_count(&conversation_tasks, task_id), Some(1));
     let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
     let successor_list = reopened.request(
         "GET",
@@ -700,6 +735,9 @@ fn exercise_tofudb(exit: Exit) {
         let path = format!("/api/v4/tasks/{task_id}/requests");
         foreign_http.request("GET", &path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &format!("{path}/1"), FOREIGN_TOKEN, None, 404);
+        foreign_http.request(
+            "GET", &format!("/api/v4/tasks/by-conv/{CONVERSATION}"), FOREIGN_TOKEN, None, 404,
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

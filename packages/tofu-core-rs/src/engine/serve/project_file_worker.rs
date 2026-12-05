@@ -15,7 +15,8 @@ use tofu_project::{
     error::ProjectError,
     git_lanes_engine::{
         create_assignment_writer, integration_project_root, integration_writer, lanes_head_commit,
-        prepare_integration_checkpoint, prepare_managed_folder, ManagedFolderOptions,
+        managed_references, prepare_integration_checkpoint, prepare_managed_folder,
+        ManagedFolderOptions, ManagedReferences,
     },
 };
 
@@ -33,6 +34,7 @@ pub(super) struct FileWorker<'a> {
     brief: String,
     limits: FileGrantLimits,
     checkout: PathBuf,
+    references: Option<ManagedReferences>,
     safe_work: String,
     tools: Mutex<HashSet<String>>,
 }
@@ -93,6 +95,7 @@ impl<'a> FileWorker<'a> {
                 .to_owned(),
             limits,
             checkout: PathBuf::new(),
+            references: None,
             safe_work,
             tools: Mutex::new(HashSet::new()),
         };
@@ -152,6 +155,7 @@ impl<'a> FileWorker<'a> {
         if git.checkout != checkout || workspace["base_sha"] != git.head {
             return Err("Project file workspace base changed".into());
         }
+        worker.references = managed_references(root).map_err(|error| error.to_string())?;
         worker.checkout = git.checkout;
         Ok(worker)
     }
@@ -332,7 +336,12 @@ impl<'a> FileWorker<'a> {
             |changed| {
                 if changed
                     .iter()
-                    .all(|name| scope_relative_allowed(&json!(name), paths, false))
+                    .all(|name| {
+                        scope_relative_allowed(&json!(name), paths, false)
+                            && self.references.as_ref().is_none_or(|references| {
+                                !references.overlaps_mutation(Path::new(name))
+                            })
+                    })
                 {
                     Ok(())
                 } else {
@@ -404,6 +413,7 @@ impl ToolPort for FileWorker<'_> {
             call,
             &self.profile,
             &self.checkout,
+            self.references.as_ref(),
             || self.check_live().map_err(io::Error::other),
             cancel,
         );

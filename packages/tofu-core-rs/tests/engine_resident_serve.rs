@@ -2675,6 +2675,85 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 }
 
 #[test]
+fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
+    let root = unique_test_dir("explicit-background");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage = root.join("storage.json");
+    db.write_storage_config(&storage);
+    let control = root.join("control.json");
+    let (resumed_tx, resumed_rx) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let result = request["messages"].as_array().unwrap().iter()
+            .find(|message| message["role"] == "tool");
+        let payload = if let Some(result) = result {
+            let _ = resumed_tx.send(result["content"].clone());
+            sse_text("Command accepted.") + &sse_finish("stop")
+        } else {
+            let args = json!({
+                "command": "touch background-started; until test -f background-release; do sleep .05; done; printf captured-stdout; printf captured-stderr >&2; exit 7",
+                "background": true,
+            });
+            sse_tool_call("explicit-background", "run_command", &args.to_string())
+                + &sse_finish("tool_calls")
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage, &data, &control, &provider.base_url(), "explicit-background", root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let conversation = "conv-explicit-background";
+    let (turn, _, _) = enqueue_turn(
+        &client, conversation, "Run the detached command.",
+        json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+        "explicit-background",
+    );
+    CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+
+    let pending = resumed_rx.recv_timeout(WATCHDOG).expect("command receipt before gate opened");
+    let pending = pending.as_str().unwrap();
+    assert!(pending.contains("\"exitCode\":\"background\""), "{pending}");
+    let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
+    assert!(command_id.starts_with("bg_"));
+    wait_until("real subprocess reached the gate", || data.join("background-started").is_file().then_some(()));
+    wait_until("original Turn settled while the child remained gated", || {
+        let document = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+        (document["status"] == "completed").then_some(())
+    });
+    let list = |client: &StorageV2Client| {
+        let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
+        client.query("queue.list", scope.as_object(), None, None).unwrap()
+    };
+    let empty = list(&client);
+    assert_eq!(empty["items"], json!([]), "{empty}");
+    fs::write(data.join("background-release"), []).unwrap();
+    let queued = wait_until("actual background command output", || {
+        let result = list(&client);
+        result["items"].as_array()?.first().cloned()
+    });
+    let completion = &queued["backgroundCommand"];
+    assert_eq!(completion["commandId"], command_id);
+    assert_eq!(completion["exitCode"], 7);
+    assert_eq!(completion["timedOut"], false);
+    let result = completion["resultPreview"].as_str().unwrap();
+    assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
+    assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
+
+    child.terminate_and_expect_clean_exit();
+    drop(client);
+    let db = IsolatedTofuDb::open_or_init(db.shutdown());
+    assert_eq!(list(&db.client())["items"], json!([queued]));
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn split_resident_stdin_reaches_the_command_and_model() {
     let root = unique_test_dir("split-stdin");

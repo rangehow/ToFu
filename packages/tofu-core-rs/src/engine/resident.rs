@@ -124,7 +124,7 @@ const RESPONSE_FIELDS: [&str; 4] = ["format", "requestId", "result", "error"];
 
 const MANUAL_DETECT_FIELDS: [&str; 4] = ["conversation_id", "turn_id", "attempt_id", "schedule_id"];
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -371,6 +371,7 @@ pub struct BackgroundCommandHandle {
     pub pid: u32,
     pub started_at_ms: u64,
     running: Arc<AtomicBool>,
+    reaped: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
     reaper: Mutex<Option<JoinHandle<()>>>,
 }
@@ -385,26 +386,50 @@ impl BackgroundCommandHandle {
         command_id: String,
         command: String,
         pid: u32,
-        mut child: Child,
+        child: Child,
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
     ) -> Arc<Self> {
+        Self::spawn_tracker_with_completion(
+            owner_user_id, task_id, command_id, command, pid, child, stdout_handle, stderr_handle,
+            services, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_tracker_with_completion(
+        owner_user_id: u64,
+        task_id: String,
+        command_id: String,
+        command: String,
+        pid: u32,
+        mut child: Child,
+        stdout_handle: Option<JoinHandle<String>>,
+        stderr_handle: Option<JoinHandle<String>>,
+        services: Option<super::tools::command_services::CommandServiceLease>,
+        completion: Option<super::tools::command_background::Completion>,
+    ) -> Arc<Self> {
         let running = Arc::new(AtomicBool::new(true));
+        let reaped = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
         let run_flag = Arc::clone(&running);
+        let reaped_flag = Arc::clone(&reaped);
         let code_slot = Arc::clone(&exit_code);
         let reaper = thread::spawn(move || {
-            let status = child.wait().ok();
+            let (status, timed_out) = match completion.as_ref() {
+                Some(completion) => completion.wait_for_exit(&mut child),
+                None => (child.wait().ok(), false),
+            };
             drop(services);
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
+            let stdout = stdout_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
+            let stderr = stderr_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
             *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = status.and_then(|s| s.code());
             run_flag.store(false, Ordering::SeqCst);
+            if let Some(completion) = completion {
+                completion.publish(status, timed_out, stdout, stderr);
+            }
+            reaped_flag.store(true, Ordering::SeqCst);
         });
         Arc::new(Self {
             owner_user_id,
@@ -414,6 +439,7 @@ impl BackgroundCommandHandle {
             pid,
             started_at_ms: now_unix_ms(),
             running,
+            reaped,
             exit_code,
             reaper: Mutex::new(Some(reaper)),
         })
@@ -817,8 +843,29 @@ impl ActiveTurnRegistry {
             .background_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        bg.retain(|_, existing| existing.is_running());
+        bg.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
         bg.insert(handle.command_id.clone(), handle);
+    }
+
+    pub(super) fn register_direct_background_command(
+        &self, owner: u64, task: &str, conversation: &str,
+        launch_tracker: impl FnOnce() -> Arc<BackgroundCommandHandle>,
+    ) -> bool {
+        let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if !turns.get(task).is_some_and(|turn| {
+            turn.owner_user_id == owner && turn.conversation_id == conversation
+                && !turn.cancel.is_cancelled()
+        }) {
+            return false;
+        }
+        self.register_background_command(launch_tracker());
+        true
+    }
+
+    pub(super) fn owns_active_conversation(&self, owner: u64, task: &str, conversation: &str) -> bool {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+            .is_some_and(|turn| turn.owner_user_id == owner
+                && turn.conversation_id == conversation && !turn.cancel.is_cancelled())
     }
 
     /// Whether a Turn still owns a foreground or background command. A

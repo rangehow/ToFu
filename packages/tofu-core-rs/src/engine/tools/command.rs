@@ -298,7 +298,7 @@ pub(crate) fn apply_child_work_process_isolation() -> std::io::Result<()> {
 
 /// Signal the child's entire process group (`-pgid`) and reap cleanly.
 #[cfg(unix)]
-fn reap_process_group(
+pub(super) fn reap_process_group(
     child: &mut Child,
     pgid: libc::pid_t,
 ) -> std::io::Result<std::process::ExitStatus> {
@@ -332,17 +332,18 @@ fn reap_process_group(
 /// process-group reaping, orthogonal outcome reporting, and optional live
 /// `command_control_v1` handoff support.
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
-    execute_shell(spec, cancel, None)
+    execute_shell(spec, cancel, None, None)
 }
 
 fn execute_shell(
     spec: &CommandSpec,
     cancel: &CancelToken,
     services: Option<super::command_services::CommandServiceLease>,
+    background: Option<super::command_background::Delivery>,
 ) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(&spec.command);
-    execute_prepared_command(&mut command, spec, cancel, false, services)
+    execute_prepared_command_with_background(&mut command, spec, cancel, false, services, background)
 }
 
 /// Run one configured Git project gate with literal arguments.
@@ -578,7 +579,18 @@ fn execute_prepared_command(
     spec: &CommandSpec,
     cancel: &CancelToken,
     clean_git_environment: bool,
+    services: Option<super::command_services::CommandServiceLease>,
+) -> CommandOutcome {
+    execute_prepared_command_with_background(cmd, spec, cancel, clean_git_environment, services, None)
+}
+
+fn execute_prepared_command_with_background(
+    cmd: &mut Command,
+    spec: &CommandSpec,
+    cancel: &CancelToken,
+    clean_git_environment: bool,
     mut services: Option<super::command_services::CommandServiceLease>,
+    background: Option<super::command_background::Delivery>,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -622,7 +634,7 @@ fn execute_prepared_command(
 
     let events = spec.registry.as_ref().and_then(|registry| {
         registry.command_events(spec.owner_user_id, &spec.task_id, &spec.tool_call_id)
-    }).filter(|_| cfg!(target_os = "linux"));
+    }).filter(|_| background.is_none() && cfg!(target_os = "linux"));
     let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
     let stderr_prompt = stdout_prompt.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
     cmd.current_dir(&spec.cwd)
@@ -665,6 +677,9 @@ fn execute_prepared_command(
     let stderr_preview = stderr_prompt.clone();
     let stdout_handle = child.stdout.take().map(|pipe| spawn_pipe_drainer(pipe, stdout_preview));
     let stderr_handle = child.stderr.take().map(|pipe| spawn_pipe_drainer(pipe, stderr_preview));
+    if let Some(delivery) = background {
+        return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
+    }
     #[cfg(target_os = "linux")]
     let mut input = child.stdin.take().and_then(|pipe| super::command_stdin::CommandInput::start(pipe, pid).ok());
 
@@ -944,6 +959,30 @@ pub fn tool_run_command(
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
+    tool_run_command_with_background(
+        workspace, owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
+        home_resources, resource_timeout, args, cancel, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tool_run_command_with_background(
+    workspace: &Path,
+    owner_user_id: u64,
+    task_id: &str,
+    tool_call_id: &str,
+    registry: Option<Arc<ActiveTurnRegistry>>,
+    default_timeout: Option<Duration>,
+    scratch_env: Option<[(&'static str, String); 3]>,
+    home_resources: Option<&super::web::HomeResourceEndpoint>,
+    resource_timeout: Duration,
+    args: &Value,
+    cancel: &CancelToken,
+    background: Option<super::command_background::Delivery>,
+) -> ToolRun {
+    if args["background"] == true && background.is_none() {
+        return super::command_background::missing_destination();
+    }
     let Some(command) = requested_command(args)
     else {
         return ToolRun::Finished {
@@ -1011,11 +1050,16 @@ pub fn tool_run_command(
         registry,
     };
 
-    let outcome = execute_shell(&spec, cancel, services);
+    let directly_backgrounded = background.is_some();
+    let outcome = execute_shell(&spec, cancel, services, background);
     if outcome.cancelled && cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }
     let mut output = outcome.format_tool_output(command);
+    if directly_backgrounded && outcome.backgrounded {
+        let pending = json!({"exitCode":"background","commandId":outcome.background_command_id});
+        output.push_str(&format!("\n[outcome: {pending}]"));
+    }
     if outcome.cancelled {
         output.push_str("\n[Command interrupted by user]");
     }

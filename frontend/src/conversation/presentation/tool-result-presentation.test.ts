@@ -150,6 +150,34 @@ it('shows each distinct workspace and service review from one preflight', () => 
   });
 });
 
+it('renders Home-only public read reviews alongside successful batch output', () => {
+  const endpoint = 'https://example.com/missing';
+  const request = { operation: 'share_public_page', endpoint, follow_delegated_providers: true };
+  const review = { state: 'approval_required', reason: 'share_missing', target: endpoint, consumer: 'home', review_request: request };
+  const result = { code: 'public_web_approval_required', state: 'approval_required',
+    service_reviews: [review, review], output: 'An independently fetched passage.' };
+  const round = { toolName: 'web_fetch', status: 'done', roundNum: 1, toolContent: JSON.stringify(result) };
+  const selector = '[data-tool-resource-review]';
+  inspect(presentation.renderGenericResultHtml(round, {}, header), document => {
+    const buttons = document.querySelectorAll(selector);
+    expect(buttons).toHaveLength(1);
+    expect(JSON.parse(buttons[0].getAttribute('data-tool-resource-review') || 'null')).toEqual(request);
+    expect(document.querySelector('.ptool-result-body')?.textContent).toContain(result.output);
+    expect(document.querySelector('.ptool-result-body')?.textContent).not.toContain('service_reviews');
+  });
+  for (const other of [
+    { ...round, toolName: 'web_search' },
+    { ...round, status: 'running' },
+    { ...round, toolContent: 'URL: https://example.com/\n\n' + round.toolContent },
+    { ...round, toolContent: JSON.stringify({ ...result, service_reviews: [{ ...review, consumer: 'paired' }] }) },
+    { ...round, toolContent: JSON.stringify({ ...result, service_reviews: [{ ...review, review_request: { ...request, paired_nodes: true } }] }) },
+  ]) {
+    inspect(presentation.renderGenericResultHtml(other, {}, header), document => {
+      expect(document.querySelector(selector)).toBeNull();
+    });
+  }
+});
+
 it('offers declared service reviews only when the command was refused before entry', () => {
   const page = 'https://example.com/required';
   const request = { operation: 'share_public_page', endpoint: page, follow_delegated_providers: true };

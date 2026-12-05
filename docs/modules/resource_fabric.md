@@ -336,6 +336,30 @@ The destination can be in the current project or use a logical workspace
 address. A destination directory must already exist. Replacing a file
 requires requesting an overwrite.
 
+**Problem.** A failed preview or download could leave the owner with a
+connection error even when approving that page would make a paired route
+eligible. A cached preview's local HTTP validators also skipped the shared
+route and could return older text when a fresh copy was available.
+
+**Decision.** After a direct connection fails, the private Home resource
+control can return an exact-page review for a failed preview or download.
+It uses the existing placement policy to evaluate the proposed Home-only
+grant against current delegating nodes before offering it. This evaluation
+sends no request to the site and creates no draft. Approved but unavailable
+routes and policy denials keep their existing failure behavior. The preview
+still uses cached or recovered evidence when available. Its local cache
+validators stay on the direct route, while the approved shared route sends
+an unconditional read. In ordinary chat, a batch preview retains successful
+pages and shows one review per distinct unresolved page. A download
+awaiting approval publishes no destination file. The existing conversation
+approval dialog settles the grant before a later read can use it.
+
+**Alternatives considered.** Asking the model to query placement after
+every failed fetch repeats the lookup, and can focus it on the original URL
+when a redirect is what requires approval. Offering a draft without a live
+delegation would tie ordinary connection errors to actions unlikely to
+restore the read.
+
 ### Named HTTP services
 
 **Problem.** An HTTP endpoint can exist only on a paired node's loopback or

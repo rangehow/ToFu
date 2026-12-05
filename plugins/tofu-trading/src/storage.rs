@@ -1,20 +1,16 @@
 //! Owner-bound access to the existing trading manifest and row identities.
 //! All operations go through the host's selected storage authority.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::sync::Arc;
 use tofu_storage_client::contract::{
-    trading_key_in_owner_scope, trading_owned_table, trading_owner_prefix,
+    trading_key_in_owner_scope, trading_owned_table, trading_owner_prefix, trading_row_key,
     trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST, TRADING_PUT,
 };
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 const ROW_SCHEMA_VERSION: u64 = 1;
-// The retained manifest uses the v1 plugin primary-key limit.
-const MAX_KEY_BYTES: usize = 512;
 
 #[derive(Debug)]
 pub enum RepositoryError {
@@ -225,11 +221,8 @@ impl TradingRepository {
         {
             return Err(RepositoryError::InvalidScope);
         }
-        let columns = spec["legacy_columns"]
-            .as_array()
-            .ok_or(RepositoryError::InvalidReceipt)?;
         let mut row = Map::new();
-        for field in columns {
+        for field in spec.columns {
             let column = field.as_str().ok_or(RepositoryError::InvalidReceipt)?;
             let value = if column == "user_id" {
                 json!(owner)
@@ -238,7 +231,7 @@ impl TradingRepository {
             };
             row.insert(column.to_owned(), value);
         }
-        let key = row_key(owner, table, &primary_values(spec, &row)?)?;
+        let key = row_key(owner, table, &primary_values(spec.primary_key, &row)?)?;
         let payload = json!({
             "document": {"key": key, "logical_table": table, "owner_user_id": owner,
                 "row": row, "source": "runtime", "schema_version": ROW_SCHEMA_VERSION},
@@ -265,7 +258,7 @@ impl TradingRepository {
             .as_u64()
             .filter(|&version| version > 0)
             .ok_or(RepositoryError::InvalidReceipt)?;
-        let key = row_key(owner, table, &primary_values(spec, row)?)
+        let key = row_key(owner, table, &primary_values(spec.primary_key, row)?)
             .map_err(|_| RepositoryError::InvalidReceipt)?;
         if document["logical_table"] != table
             || document["key"] != key
@@ -294,31 +287,17 @@ fn check_write_receipt(row: &StoredRow, receipt: &Value) -> Result<(), Repositor
 
 /// Encode the retired repository's Python/SQLite primary-key format exactly.
 pub fn row_key(owner: u64, table: &str, primary: &[Value]) -> Result<String, RepositoryError> {
-    let prefix = trading_owner_prefix(owner, table).ok_or(RepositoryError::InvalidScope)?;
-    let spec = trading_owned_table(table).ok_or(RepositoryError::InvalidScope)?;
-    let width = spec["legacy_order_by"]
-        .as_array()
-        .ok_or(RepositoryError::InvalidReceipt)?
-        .len();
-    if primary.len() != width
-        || primary
-            .iter()
-            .any(|value| !value.is_string() && !value.is_i64())
-    {
-        return Err(RepositoryError::InvalidIdentity);
+    if owner == 0 || trading_owned_table(table).is_none() {
+        return Err(RepositoryError::InvalidScope);
     }
-    let packed = serde_json::to_vec(primary).map_err(|_| RepositoryError::InvalidIdentity)?;
-    let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RepositoryError::InvalidIdentity);
-    }
-    Ok(key)
+    trading_row_key(owner, table, primary).ok_or(RepositoryError::InvalidIdentity)
 }
 
-fn primary_values(spec: &Value, row: &Map<String, Value>) -> Result<Vec<Value>, RepositoryError> {
-    spec["legacy_order_by"]
-        .as_array()
-        .ok_or(RepositoryError::InvalidReceipt)?
+fn primary_values(
+    fields: &[Value],
+    row: &Map<String, Value>,
+) -> Result<Vec<Value>, RepositoryError> {
+    fields
         .iter()
         .map(|field| {
             let name = field.as_str().ok_or(RepositoryError::InvalidReceipt)?;

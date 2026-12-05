@@ -4,6 +4,7 @@ use super::*;
 
 mod clock;
 mod event;
+mod responsibility;
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
 use tofu_business_domains::automations::{
@@ -111,7 +112,7 @@ fn run(
     let actions = actual["actions"]
         .as_object()
         .ok_or("Automation action contracts are missing")?;
-    if actions.keys().any(|action| action != "task.show_time")
+    if actions.keys().any(|action| !matches!(action.as_str(), "task.show_time" | responsibility::ACTION))
         && actual["deadlineAt"]
             .as_f64()
             .is_some_and(|deadline| deadline > now_secs())
@@ -123,6 +124,7 @@ fn run(
     let bound = bind_fence_op(&json!({"run":actual,"fence":controller.fence,"now":now_secs()}))
         .map_err(|error| error.message)?;
     row = controller.advance(&row, bound)?;
+    let mut cursor = Value::Null;
 
     while !ctx.shutdown.load(Ordering::SeqCst)
         && cancel.reason().as_deref() != Some("worker_lease_lost")
@@ -130,6 +132,19 @@ fn run(
         let actual = &row["value"];
         if controller.complete_if_terminal(actual) {
             return Ok(());
+        }
+        if responsibility::has_effect(actual) {
+            let next = responsibility::progress(&controller, actual, cancel)?;
+            if let Some(next) = next.filter(|next| next != actual) {
+                row = controller.advance(&row, next)?;
+            } else {
+                let reply = ctx.client.conversation_watch(cursor, now_unix_ms() + ACTION_WAIT_MS, None)
+                    .map_err(|error| error.message)?;
+                cursor = reply["cursor"].clone();
+                row = ctx.client.query("record.get", lookup.as_object(), None, None)
+                    .map_err(|error| error.message)?;
+            }
+            continue;
         }
         let now = now_secs();
         let prepared = if worker_cancellation_requested(job) && actual["cancelCommand"].is_null() {
@@ -152,6 +167,9 @@ fn run(
             }
             return Ok(());
         };
+        if step_id == responsibility::STEP && responsibility::has_effect(&row["value"]) {
+            continue;
+        }
         let settled = controller.perform(&row["value"], step_id)?;
         row = controller.advance(&row, settled)?;
     }

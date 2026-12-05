@@ -434,6 +434,30 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "responsibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["project_path", "expected_version", "binding_revision", "command_id", "principal", "request"],
+          "properties": {
+            "project_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "expected_version": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "binding_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "command_id": {"type": "string", "minLength": 1, "maxLength": 256},
+            "principal": {"type": "object"},
+            "request": {"type": "object"}
+          }
+        },
+        "responsibility_control": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["project_path", "expected_version", "expected_revision", "target"],
+          "properties": {
+            "project_path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "expected_version": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "expected_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+            "target": {"enum": ["paused", "cancelled", "disabled"]}
+          }
         }
       },
       "allOf": [

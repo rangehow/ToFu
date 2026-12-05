@@ -101,28 +101,14 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
     };
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
     require_owner_publication_claim(session, &request.attempt_id, &task_id, owner_id, &request.worker_claim)?;
-    let Some(current) = session.fetch_one(
-        "SELECT a.config_json, c.settings_json FROM storage_generation_attempts a \
-         JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
-         JOIN storage_conversations c ON c.id=t.conversation_id AND c.user_id=t.user_id \
-         WHERE t.user_id=? AND t.conversation_id=? AND t.turn_id=? AND t.current_attempt_id=? \
-         AND a.attempt_id=t.current_attempt_id AND a.task_id=? AND a.status='running' \
-         AND a.queue_state='' AND t.status='running' AND t.lane_id='main'",
-        &params![
-            owner_id,
-            request.conversation_id.as_str(),
-            request.turn_id.as_str(),
-            request.attempt_id.as_str(),
-            task_id.as_str()
-        ],
+    let Some((config, settings, _)) = crate::ops::turns::current_main_attempt(
+        session, owner_id, &request.conversation_id, &request.turn_id, &request.attempt_id, &task_id,
     )?
     else {
         return fail("database_conflict", "Desktop wait requires the current running conversation attempt");
     };
     use waits::RegistrationRecord::{Get, Online, Put};
 
-    let settings = load(current.get("settings_json"))?;
-    let config = load(current.get("config_json"))?;
     if !settings.as_object().is_some_and(|settings| request.permits_conversation(settings, &config)) {
         return fail("database_forbidden", "Desktop wait requires a conversation with its own desktop capability");
     }

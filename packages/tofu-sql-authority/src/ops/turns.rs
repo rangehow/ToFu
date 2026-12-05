@@ -30,7 +30,7 @@ mod taskevents;
 mod trace;
 mod visible;
 mod worker;
-pub(crate) use worker::require_owner_publication_claim;
+pub(crate) use worker::{current_main_attempt, require_owner_publication_claim};
 pub(crate) use write::lane_has_live_attempt;
 mod write;
 

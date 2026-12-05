@@ -1,11 +1,106 @@
 //! Shared typed arguments and public tool output for owner-scoped timer controls.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
 pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";
 pub const EVALUATION_WORKER_LEASE_MS: u64 = 60_000;
+pub const CREATE_NAME: &str = "timer_create";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiteralTimerArguments {
+    pub condition_command: String,
+    pub continuation_message: String,
+    pub max_polls: Option<i64>,
+}
+
+impl LiteralTimerArguments {
+    pub fn valid(&self) -> bool {
+        matches!(self.condition_command.as_str(), "true" | "false")
+            && !self.continuation_message.trim().is_empty()
+            && self.continuation_message.chars().count() <= 20_000
+            && self.max_polls.is_none_or(|count| count >= 0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiteralTimerCreation {
+    pub timer_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub worker_claim: Value,
+    pub arguments: LiteralTimerArguments,
+}
+
+impl LiteralTimerCreation {
+    pub fn valid(&self) -> bool {
+        self.arguments.valid()
+            && !self.timer_id.is_empty() && self.timer_id.chars().count() <= 128
+            && [&self.conversation_id, &self.turn_id, &self.attempt_id]
+                .iter().all(|id| !id.is_empty() && id.chars().count() <= 256)
+    }
+
+    pub fn task_id(&self) -> String {
+        format!("conversation-attempt:{}", self.attempt_id)
+    }
+
+    pub fn storage_fields(&self, owner: u64, now: &str) -> Value {
+        json!({
+            "timer_id":self.timer_id, "user_id":owner, "conv_id":self.conversation_id,
+            "source_task_id":self.task_id(), "condition_kind":"code",
+            "condition_command":self.arguments.condition_command,
+            "continuation_message":self.arguments.continuation_message,
+            "max_polls":self.arguments.max_polls.unwrap_or(120),
+            "created_at":now, "updated_at":now, "origin":"background",
+        })
+    }
+}
+
+pub fn permits_literal_creation(config: &Value) -> bool {
+    config["schedulerEnabled"] == true
+        && config["plan_mode"] != true
+        && config["planMode"] != true
+        && ["dagNodeId", "dag_node_id"].iter().all(|key| {
+            config[*key].as_str().is_none_or(|id| id.trim().is_empty())
+        })
+        && config.get("sessionRole").or_else(|| config.get("session_role"))
+            .and_then(Value::as_str)
+            .is_none_or(|role| role.trim().is_empty() || role.eq_ignore_ascii_case("unspecified"))
+        && config["_projectDispatchAdmission"].is_null()
+        && config["project_remote"].is_null()
+}
+
+pub fn permits_literal_conversation(conversation: &str, settings: &Value) -> bool {
+    settings.is_object()
+        && !conversation.starts_with("worker-")
+        && !conversation.starts_with("coordinator-")
+        && ["projectRole", "conversationRole", "workerBinding", "workerId", "coordinatorId", "project_remote"]
+            .iter().all(|key| settings[*key].is_null())
+}
+
+pub fn create_specification() -> Value {
+    json!({
+        "type":"function",
+        "function":{
+            "name":CREATE_NAME,
+            "description":"Save a literal timer for this conversation. The user can run Check on demand; this tool does not start automatic polling.",
+            "parameters":{
+                "type":"object",
+                "properties":{
+                    "condition_command":{"type":"string","enum":["true","false"]},
+                    "continuation_message":{"type":"string"},
+                    "max_polls":{"type":"integer","minimum":0,"default":120},
+                },
+                "required":["condition_command","continuation_message"],
+                "additionalProperties":false,
+            },
+        },
+    })
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

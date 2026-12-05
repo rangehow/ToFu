@@ -562,6 +562,11 @@ pub enum Request {
         document: Map<String, Value>,
         updated_at_ms: u64,
     },
+    CreateLiteral {
+        creation: tofu_contracts::timer_management::LiteralTimerCreation,
+        document: Map<String, Value>,
+        updated_at_ms: u64,
+    },
     Get {
         timer_id: String,
     },
@@ -633,6 +638,7 @@ impl Request {
         matches!(
             self,
             Self::Create { .. }
+                | Self::CreateLiteral { .. }
                 | Self::Cancel { .. }
                 | Self::Update { .. }
                 | Self::Deliver { .. }
@@ -656,6 +662,13 @@ impl Request {
                 }
                 validate_document(document, owner, timer_id)?;
                 timer_id.len() + serde_json::to_vec(document).map_or(0, |raw| raw.len())
+            }
+            Self::CreateLiteral { creation, document, updated_at_ms }
+                if *updated_at_ms > 0 && creation.valid() =>
+            {
+                validate_document(document, owner, &creation.timer_id)?;
+                serde_json::to_vec(creation).map_or(0, |raw| raw.len())
+                    + serde_json::to_vec(document).map_or(0, |raw| raw.len())
             }
             Self::Get { timer_id } => timer_id.len(),
             Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
@@ -749,6 +762,7 @@ impl Request {
 
     fn timer_id(&self) -> Option<&str> {
         match self {
+            Self::CreateLiteral { creation, .. } => Some(&creation.timer_id),
             Self::Create { timer_id, .. }
             | Self::Get { timer_id }
             | Self::Cancel { timer_id, .. }
@@ -890,6 +904,33 @@ pub(crate) fn execute(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     match request {
+        Request::CreateLiteral { creation, document, updated_at_ms } => {
+            use tofu_contracts::timer_management::{permits_literal_conversation, permits_literal_creation};
+            let task_id = creation.task_id();
+            let proof = crate::worker_job::PublicationClaim::parse(Some(&creation.worker_claim))?;
+            crate::worker_job::require_conversation_publication_claim(
+                database, tx, &creation.attempt_id, &task_id, proof.as_ref(), false, false,
+            )?;
+            let refused = || crate::semantic_executor::conflict_fence(
+                "Timer creation requires the current owner conversation attempt",
+            );
+            let config = crate::turn::current_main_attempt_config(
+                database, tx, &creation.conversation_id, &creation.turn_id,
+                &creation.attempt_id, &task_id, Some("conversation_executor"),
+            )?.ok_or_else(refused)?;
+            let (_, settings) = crate::conversation_header::sync_header(
+                database, tx, &creation.conversation_id,
+            )?.ok_or_else(refused)?;
+            if !permits_literal_creation(&config)
+                || !permits_literal_conversation(&creation.conversation_id, &Value::Object(settings))
+            {
+                return Err(refused());
+            }
+            execute(database, tx, &Request::Create {
+                timer_id: creation.timer_id.clone(), document: document.clone(),
+                updated_at_ms: *updated_at_ms,
+            })
+        }
         Request::Create {
             timer_id,
             document,

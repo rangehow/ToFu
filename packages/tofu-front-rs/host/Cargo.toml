@@ -43,6 +43,7 @@ tofu-llm = { path = "../../tofu-llm" }
 tofu-oauth = { path = "../../tofu-oauth" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
+tofu-memory = { path = "../../tofu-memory" }
 tempfile = "3"
 rustix = { version = "1", features = ["fs", "process"] }
 tofu-tasks-handlers = { path = "../../tofu-tasks-handlers" }

@@ -14,19 +14,21 @@ fn exercise_due(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &st
     let storage = owned_client(&root, &connection);
     let older = "2000-12-04T09:00:00";
     let future = "2099-12-04T09:00:00Z";
-    let create = |id: &str, owner, command: &str, created: &str, max_polls| {
+    let conversation = |id: &str| {
         let conv = format!("due-{id}");
         seed(
             "conversation.create",
             json!({
-                "conv_id":conv,"user_id":owner,"settings":{"model":"gpt-4.1"},
+                "conv_id":conv,"user_id":1,"settings":{"model":"gpt-4.1"},
             }),
             &conv,
         );
+    };
+    let create = |id: &str, command: &str, created: &str, max_polls| {
         seed(
             "timer.create",
             json!({
-                "timer_id":id,"user_id":owner,"conv_id":conv,
+                "timer_id":id,"user_id":1,"conv_id":format!("due-{id}"),
                 "condition_kind":"code","condition_command":command,
                 "continuation_message":"Timer auto-delivery fixture","max_polls":max_polls,
                 "poll_interval":10,"created_at":created,"updated_at":created,
@@ -34,10 +36,17 @@ fn exercise_due(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &st
             id,
         );
     };
-    create("old-ready", 1, "true", older, 1);
-    create("repeat-wait", 1, "false", older, 2);
-    create("future", 1, "true", future, 1);
-    create("compound", 1, "true;false", older, 1);
+    for id in [
+        "old-ready",
+        "repeat-wait",
+        "new-ready",
+        "future",
+        "compound",
+    ] {
+        conversation(id);
+    }
+    create("future", "true", future, 1);
+    create("compound", "true;false", older, 1);
 
     let start = || {
         start_server_at_connection(root.clone(), connection.clone(), |_, command| {
@@ -72,12 +81,23 @@ fn exercise_due(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &st
     };
     let server = start();
     super::timer_recovery::wait_for_timer_recovery(&server);
-    let initial_ready = status(&server, "old-ready");
-    assert_eq!(initial_ready["timer"]["status"], "triggered");
-    assert_eq!(initial_ready["timer"]["poll_count"], 1);
-    let initial_wait = status(&server, "repeat-wait");
-    assert_eq!(initial_wait["timer"]["status"], "active");
-    assert_eq!(initial_wait["timer"]["poll_count"], 1);
+    // No near-term deadline or other commit can wake this wait.
+    create("new-ready", "true", older, 1);
+    let awakened = wait(&server, "new-ready", |data| {
+        data["timer"]["status"] == "triggered"
+    });
+    let job = storage
+        .query(
+            "worker_job.get",
+            json!({
+                "task_id":awakened["timer"]["execution_task_id"],"user_id":1,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(job["payload"]["conversationId"], "due-new-ready");
     assert_eq!(status(&server, "compound")["timer"]["poll_count"], 0);
     assert_eq!(status(&server, "future")["timer"]["poll_count"], 0);
     let early = json!({
@@ -111,28 +131,19 @@ fn exercise_due(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &st
         .unwrap();
     assert_eq!(reply["outcome"], "inactive");
 
-    // This definition arrives after the server went idle, with a deadline already passed.
-    create("new-ready", 1, "true", older, 1);
-    let awakened = wait(&server, "new-ready", |data| {
-        data["timer"]["status"] == "triggered"
-    });
-    let job = storage
-        .query(
-            "worker_job.get",
-            json!({
-                "task_id":awakened["timer"]["execution_task_id"],"user_id":1,
-            })
-            .as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(job["payload"]["conversationId"], "due-new-ready");
     drop(server);
 
+    create("old-ready", "true", older, 1);
+    create("repeat-wait", "false", older, 2);
     let restarted = start();
     super::timer_recovery::wait_for_timer_recovery(&restarted);
-    assert_eq!(status(&restarted, "old-ready"), initial_ready);
+    assert_eq!(status(&restarted, "new-ready"), awakened);
+    let initial_ready = status(&restarted, "old-ready");
+    assert_eq!(initial_ready["timer"]["status"], "triggered");
+    assert_eq!(initial_ready["timer"]["poll_count"], 1);
+    let initial_wait = status(&restarted, "repeat-wait");
+    assert_eq!(initial_wait["timer"]["status"], "active");
+    assert_eq!(initial_wait["timer"]["poll_count"], 1);
     let repeat = wait(&restarted, "repeat-wait", |data| {
         data["timer"]["poll_count"] == 2
     });

@@ -27,12 +27,13 @@ ANDROID_HOME=/path/to/android-sdk android/native/build-proot.sh [BUILD_DIR]
   `BUILD_DIR/work/` the build tree and logs (`talloc.log`, `proot.log`).
 - Needs the NDK installed side by side as `$ANDROID_HOME/ndk/27.3.13750724`
   (`sdkmanager "ndk;27.3.13750724"`), plus `curl`, `unzip`, `tar`, `patch`,
-  `make`, `python3` (talloc's waf) and GNU awk (proot's
+  `make`, Cargo with the locked ops-tool dependencies available,
+  `python3` (talloc's waf) and GNU awk (proot's
   `src/loader/loader-info.awk` uses gawk extensions; mawk fails).
 - The API level is the app's `minSdk`, read from `android/app/build.gradle.kts`
   (26 today), and is checked in the ELF note of `libproot.so`.
 - Every build starts from a fresh `work/` tree and ends by running
-  `check_proot.py`; a failing check fails the build and removes `jniLibs/`, so
+  the Rust verifier; a failing check fails the build and removes `jniLibs/`, so
   the directory only ever holds checked files.
 - The app consumes the output by adding `BUILD_DIR/jniLibs` as a `jniLibs`
   source directory through a Gradle property (owned by the app-side lane), with
@@ -160,8 +161,16 @@ These follow from `src/tracee/event.c` and `src/tracee/tracee.c`:
 
 ## Verification
 
-`python3 android/native/check_proot.py [BUILD_DIR]` (also run by the build)
-checks, with the pinned NDK's `llvm-readelf`:
+The build runs the Rust verifier with the pinned NDK's `llvm-readelf`.
+To check an existing build from the repository root, use the same CLI.
+
+```sh
+cargo run --locked --offline --manifest-path packages/tofu-ops-tools/Cargo.toml \
+  --bin tofu-ops-tools-cli -- android-check-proot android/native
+```
+
+Pass an optional build directory after `android/native` to override the default
+`android/native/build`. The verifier checks the following.
 
 - both files are ELF64 little-endian AArch64, with every `PT_LOAD` aligned to at
   least 0x4000 and its offset and address congruent modulo 0x4000, and no glibc
@@ -175,8 +184,8 @@ checks, with the pinned NDK's `llvm-readelf`:
   `PT_DYNAMIC`;
 - `licenses/GPL-3.0.txt` matches its pin.
 
-`tests/mobile/test_android_native_proot.py` checks the checker itself against
-synthetic `llvm-readelf` output and keeps the committed pins consistent.
+The `tofu-ops-tools` Cargo tests verify the ELF rules with synthetic
+`llvm-readelf` output.
 
 Result on 2026-11-05 (NDK r27d on x86_64 Linux): four builds in different
 directories, one of them inside a Git repository, were byte-identical. Builds on

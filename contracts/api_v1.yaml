@@ -91248,10 +91248,10 @@ paths:
       tags:
       - system
       summary: Switch the storage backend
-      description: 'Body: {backend: ''tofudb''|''sqlite'', migrate?: bool}. Persists TOFU_PERSONAL_STORAGE_BACKEND
-        to the project .env and answers restartRequired; the client then runs the approval-gated /api/v1/update/restart
-        flow. sqlite→tofudb with migrate=true first runs the certified offline import as a background
-        job (poll /api/v1/database/migration). Existing data is never deleted by a switch.'
+      description: 'Body: {backend: ''tofudb''|''sqlite'', migrate?: bool}. The native handler
+        returns HTTP 409 with database_backend_switch_unavailable for a valid request to change
+        the selected authority. The selected backend, connection file and approval state stay
+        intact. A request for the active backend returns already_active.'
       parameters: []
       responses:
         '200':
@@ -91297,6 +91297,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The backend is already active, migration is in progress, or native switching is unavailable.
           content:
             application/problem+json:
               schema:

@@ -15,9 +15,13 @@ Chromium, then runs the same Vite build and Chromium canary.
 The Python wrappers and parity oracles described below were retired on
 2026-12-04. The current process and storage recovery tests are exposed by
 `make test-chaos`; the HTTP and SSE suites are exposed by `make test-api`.
-The native DAG HTTP fixture starts its loopback provider's request window after
-the server is ready to receive the DAG. It checks two Worker requests, one
-Coordinator request and both durable Worker outcomes.
+The native DAG HTTP fixture keeps its loopback provider available while it
+observes each Worker completion and the Coordinator wake. It checks two Worker
+requests, one Coordinator request and both durable Worker outcomes.
+When replaying a pinned `storage_backed_route` executable, set
+`TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
+existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.
+Record the executables' hashes before and after the run.
 
 Owner: the owning crate and its Cargo invocation. The local source-bound
 post-build parity runner is `scripts/local_rust_parity.py` (specification:
@@ -55,6 +59,8 @@ that return a 5xx response. A panic in the fixture record store invalidates
 the response counts. FrontHost mounts the two conversation streams
 outside this fixture. End-to-end coverage comes from authorized HTTP cases
 that exercise the real resident and selected storage authority.
+Checkpoint HTTP fixtures wait for the resident's `execution.ready` event
+and matching process state before timing guidance or continuation.
 
 ## Legacy compatibility and local source-bound post-build oracles
 

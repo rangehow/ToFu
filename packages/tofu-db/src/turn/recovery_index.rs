@@ -47,7 +47,7 @@ pub(super) fn pending_steer_record(
     images: &[Value],
     author: Option<&Value>,
 ) -> Value {
-    let mut preview = json!({"text": text.chars().take(1200).collect::<String>()});
+    let mut preview = json!({"text": text.chars().take(tofu_contracts::turn_steer::PREVIEW_CHARS).collect::<String>()});
     if !images.is_empty() {
         preview
             .as_object_mut()

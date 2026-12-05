@@ -7,6 +7,8 @@ use serde_json::{json, Map, Value};
 
 const COMMITTED_STEER_RECORDS: &str = "_userSteerInjects";
 pub const BLOCK_PREFIX: &str = "injection:user-steer:";
+/// Stored steer records carry at most this much preview text.
+pub const PREVIEW_CHARS: usize = 1200;
 
 /// Private receipt added to the Worker event that closes an accepted provider round.
 #[derive(Clone, Debug, Deserialize, Serialize)]

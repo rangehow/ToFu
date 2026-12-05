@@ -359,6 +359,79 @@ fn verify_working_fact_citation(address: SocketAddr) {
     assert_eq!(consumers["data"]["consumers"], json!([]));
 }
 
+fn verify_working_fact_criteria(address: SocketAddr) {
+    let endpoint = "/api/v4/conversations/owner-conversation/working-facts";
+    let post = |path, value: Value, status| {
+        json_response(
+            &request_with_body(address, "POST", path, None, &value.to_string()),
+            status,
+        )
+    };
+    let quote = "保留原始标题";
+    let current_criteria = json!([{"id":"retain-title","kind":"requirement","text":quote}]);
+    for (revision, review, target, target_kind) in [
+        (
+            1,
+            "/api/v4/artifacts/owner-artifact/review",
+            "owner-artifact",
+            None,
+        ),
+        (
+            2,
+            "/api/v4/conversations/owner-conversation/turns/owner-source/review",
+            "owner-source",
+            Some("turn"),
+        ),
+    ] {
+        let requirements = |revision, criteria| {
+            let mut request = json!({
+                "action":"requirements","requirementsRevision":revision,
+                "objective":"Verify cited requirements","criteria":criteria,
+            });
+            if target_kind == Some("turn") {
+                request["outputs"] = json!([]);
+            }
+            post(review, request, 200)
+        };
+        let first = requirements(0, current_criteria.clone());
+        let digest = first["data"]["criteria"][0]["digest"].as_str().unwrap();
+        let citation = |text: &str| {
+            let mut source = json!({
+                "kind":"criterion","id":target,"criterionId":"retain-title",
+                "version":digest,"quote":text,
+            });
+            if let Some(kind) = target_kind {
+                source["targetKind"] = json!(kind);
+            }
+            json!({
+                "action":"record","revision":revision,"kind":"observation",
+                "text":text,"sources":[source],
+            })
+        };
+        post(endpoint, citation("原始标题"), 400);
+        let accepted = post(endpoint, citation(quote), 200);
+        let fact_id = &accepted["data"]["facts"][0]["id"];
+        assert_eq!(accepted["data"]["facts"][0]["status"], "observed");
+
+        let current_source_state = || {
+            let facts = json_response(&get(address, endpoint), 200);
+            let selected = facts["data"]["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| &row["id"] == fact_id)
+                .unwrap();
+            assert_eq!(selected["status"], "stale");
+            selected["reasons"].clone()
+        };
+        requirements(1, json!([]));
+        assert_eq!(current_source_state(), json!(["criterion_removed"]));
+        let restored = requirements(2, current_criteria.clone());
+        assert_ne!(restored["data"]["criteria"][0]["digest"], digest);
+        assert_eq!(current_source_state(), json!(["source_version_changed"]));
+    }
+}
+
 fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Path>) {
     let browser_cache = root.join("pdf-browser-cache");
     if let Some(browser) = browser {
@@ -395,6 +468,7 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
         },
     );
     verify_working_fact_citation(server.address);
+    verify_working_fact_criteria(server.address);
     let private_files = json_response(
         &get(
             server.address,

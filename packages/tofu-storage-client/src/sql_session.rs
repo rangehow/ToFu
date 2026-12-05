@@ -1350,6 +1350,16 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
+        let acceptance_kind = if tofu_db::acceptance_records::owns(payload) {
+            let Some((kind, _)) = tofu_db::acceptance_records::sqlite_scope(
+                self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+            ) else {
+                return Ok(refusal("database_forbidden", "Review record escaped its owner or target"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let automation_kind = if automation::owns_operation(operation, payload) {
             if !self.automation_execution {
                 return Ok(refusal("database_unsupported", "SQL Sidecar automation authority is unavailable"));
@@ -1382,6 +1392,8 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if working_facts_kind.is_some() {
             working_facts_kind
+        } else if acceptance_kind.is_some() {
+            acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() {
@@ -1506,7 +1518,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1553,6 +1565,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && working_facts_kind.is_none()
+                && acceptance_kind.is_none()
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
                 && project_coordination_read != Some(true)

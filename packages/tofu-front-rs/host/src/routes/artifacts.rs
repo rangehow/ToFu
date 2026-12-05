@@ -33,7 +33,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-const ARTIFACT_REVIEW_NAMESPACE: &str = "artifact_review_v1";
+use tofu_contracts::acceptance_records::ARTIFACT as ARTIFACT_REVIEW_NAMESPACE;
 pub type PresentationPageHtml =
     dyn Fn(&[u8], usize) -> std::io::Result<(String, u32, u32)> + Send + Sync;
 const ARTIFACT_REVIEW_COMMAND_FIELDS: &[&str] = &[

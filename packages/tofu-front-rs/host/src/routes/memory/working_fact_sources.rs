@@ -80,12 +80,15 @@ fn source_key(source: &Value) -> Option<(Target, &str)> {
         "artifact" if fields.len() == 4 => (Target::Artifact, &policy().artifact),
         "criterion" => {
             let criterion_id = source["criterionId"].as_str()?;
-            if criterion_id.is_empty() || criterion_id.chars().count() > policy().criterion_id_chars {
+            if criterion_id.is_empty() || criterion_id.chars().count() > policy().criterion_id_chars
+            {
                 return None;
             }
             let target = match fields.get("targetKind") {
                 None if fields.len() == 5 => Target::ArtifactCriterion,
-                Some(value) if fields.len() == 6 && value == "artifact" => Target::ArtifactCriterion,
+                Some(value) if fields.len() == 6 && value == "artifact" => {
+                    Target::ArtifactCriterion
+                }
                 Some(value) if fields.len() == 6 && value == "turn" => Target::TurnCriterion,
                 _ => return None,
             };
@@ -95,8 +98,10 @@ fn source_key(source: &Value) -> Option<(Target, &str)> {
     };
     let id = source["id"].as_str()?;
     let quote = source["quote"].as_str()?;
-    if id.is_empty() || id.chars().count() > bounds.id_chars
-        || quote.is_empty() || quote.chars().count() > bounds.quote_chars
+    if id.is_empty()
+        || id.chars().count() > bounds.id_chars
+        || quote.is_empty()
+        || quote.chars().count() > bounds.quote_chars
         || digest(&source["version"]).is_none()
     {
         return None;
@@ -130,11 +135,19 @@ async fn read_artifact(
 ) -> Result<Option<Evidence>, RouteStorageError> {
     let payload = json!({"user_id":owner,"artifact_id":id,"include_content":include_content});
     let row = match routes
-        .query("artifact.get", payload.as_object().expect("artifact request").clone())
+        .query(
+            "artifact.get",
+            payload.as_object().expect("artifact request").clone(),
+        )
         .await
     {
         Ok(row) => row,
-        Err(error) if matches!(error.code.as_str(), "database_forbidden" | "database_not_found") => {
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "database_forbidden" | "database_not_found"
+            ) =>
+        {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -149,7 +162,10 @@ async fn read_artifact(
         .as_str()
         .filter(|text| include_content && sha256_hex(text.as_bytes()) == version)
         .map(str::to_owned);
-    Ok(Some(Evidence::Artifact(Artifact { version: version.to_owned(), content })))
+    Ok(Some(Evidence::Artifact(Artifact {
+        version: version.to_owned(),
+        content,
+    })))
 }
 
 async fn read_criteria(
@@ -176,7 +192,10 @@ async fn read_criteria(
             Ok(Some(Evidence::Criteria(rows)))
         }
         Err(ReviewError::Storage(error))
-            if !matches!(error.code.as_str(), "database_forbidden" | "database_not_found") =>
+            if !matches!(
+                error.code.as_str(),
+                "database_forbidden" | "database_not_found"
+            ) =>
         {
             Err(error)
         }
@@ -213,7 +232,9 @@ impl QuotedSources {
             let mut found = BTreeMap::new();
             for ((target, id), capture) in selection {
                 let evidence = match target {
-                    Target::Artifact => read_artifact(routes, owner, conversation, id, capture).await?,
+                    Target::Artifact => {
+                        read_artifact(routes, owner, conversation, id, capture).await?
+                    }
                     _ => read_criteria(routes, owner, tenant, conversation, target, id).await?,
                 };
                 if let Some(evidence) = evidence {

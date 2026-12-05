@@ -356,7 +356,18 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            None
+            // The retired Python paper scheduler owned admission, compilation,
+            // artifact retention and receipt publication. No Rust replacement
+            // is composed yet, so fail closed instead of falling through to a
+            // misleading 404.
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "paper_runtime_unavailable",
+                "This paper build action needs the resident paper runtime",
+                path,
+                request_id,
+            ))
         }
         PaperBuildExtRoute::BuildDetach(_task_id) => {
             let parsed =

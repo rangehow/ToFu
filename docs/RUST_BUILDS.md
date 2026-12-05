@@ -8,10 +8,13 @@ the production Vite graph. The Cargo commands use committed lockfiles and
 offline resolution. On a fresh runner, hydrate each owning manifest with
 `cargo fetch --locked --manifest-path <manifest>` first.
 
-The resident recovery target (`make test-engine-recovery`) launches several
-native processes per test. It runs libtest with `RUST_TEST_THREADS=8` so fixture
-concurrency stays within the suite's fixed deadlines on many-core hosts; that
-bound applies only to the test harness, never to product execution.
+The composed server and resident recovery targets (`make test-server` and
+`make test-engine-recovery`) launch several native processes per test. They set
+`RUST_TEST_THREADS=8` to keep fixture concurrency within the suites' fixed
+deadlines on many-core hosts. This setting belongs to the test harness.
+The front-host readiness test builds a private shell fixture and checks both
+missing and present entry assets. The frontend target checks the real Vite
+bundle separately.
 
 The Docker build pins the Rust toolchain and builds the note registry in
 the Rust stage. The frontend stage installs locked Node dependencies and

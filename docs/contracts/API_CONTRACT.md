@@ -1430,6 +1430,16 @@ rejected:** keeping every ended run's session rows (unbounded growth, and the
 conversation key still names only one session); settling unknown launches by
 age (a guess, and a slow run would read finished).
 
+Both Rust routes read the resident registry through the authenticated control
+socket. A scoped live response includes the registered run and its roster.
+A conversation Worker or a pending saved spawn assignment alone gives no
+live Swarm evidence. The Rust spawn tool still persists pending assignments
+without scheduling a resident Swarm driver. Live tool timelines require
+that driver and its worker logs.
+SQLite status reads authenticate the stored owner before returning either the
+session header or its exact page cut. Older run results keep the same
+owner, conversation and agent checks.
+
 Swarm mailbox receipt timestamps (`submittedAt`, `inputInjectedAt`,
 `inputConfirmedAt`) are Unix epoch **milliseconds**, including numeric-string
 representations; lifecycle times such as `created_at` remain seconds.

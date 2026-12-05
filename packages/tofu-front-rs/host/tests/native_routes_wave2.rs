@@ -1542,7 +1542,7 @@ async fn projects_routes_cover_all_twelve_endpoints_and_isolation() {
 // ── 3. Swarm domain (3 endpoints) ────────────────────────────────────
 
 #[tokio::test]
-async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
+async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
     let store = Wave2MockStore::new();
     store.swarm_sessions.lock().unwrap().insert(
         "sw-1".to_owned(),
@@ -1676,7 +1676,7 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
 
     assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Live worker job triggers clean proxy fallthrough for an active/unpersisted swarm
+    // An active conversation Worker does not prove a live Swarm session.
     store.active_workers.lock().unwrap().push(json!({
         "taskId": "sw-live",
         "conversationId": "conv-live",
@@ -1685,8 +1685,9 @@ async fn swarm_routes_cover_config_status_agents_alias_and_fallthrough() {
     }));
     let live = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-live", &h1, &[]).await;
     assert_eq!(live.status, 200);
-    assert_eq!(live.json()["proxied"], true);
-    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(live.json()["data"]["known"], false);
+    assert!(live.json()["data"].get("agents").is_none());
+    assert_eq!(host.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── 4. Knowledge domain (4 endpoints) ────────────────────────────────

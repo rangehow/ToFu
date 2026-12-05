@@ -630,7 +630,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
                 downloads += 1;
-                if downloads == 2 + 2 * usize::from(follows_delegation) { break; }
+                if downloads == 2 + 2 * usize::from(follows_delegation) + usize::from(named) { break; }
             }
         }
     });
@@ -651,7 +651,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
             "ceilings":{
                 "file-provider":{"write":follows_delegation,"exec":follows_delegation,"gui":false,"egress":true,"codex_login":false},
-                "file-replacement":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}
+                "file-replacement":{"write":named,"exec":named,"gui":false,"egress":true,"codex_login":false}
             }
         }), 1),
     );
@@ -819,17 +819,20 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }
 
     let mut replacement = None;
+    let replacement_root = directory.0.join("replacement-workspace");
     if named {
+        std::fs::create_dir(&replacement_root).unwrap();
         let config = directory.0.join("replacement.json");
         std::fs::write(&config, json!({
             "agent_id":"file-replacement",
+            "share_roots":[{"name":"files","path":replacement_root,"filesystem_id":"replacement-files"}],
             "resource_fabric":{"exported_services":[{
                 "service_id":id, "target":replacement_service.target(),
                 "protocol":"http", "bridge_kind":"service_relay"
             }]}
         }).to_string()).unwrap();
         replacement = Some(Command::new(&binary)
-            .args(["--server", &home, "--bridge-token", "file-replacement-token", "--allow-egress"])
+            .args(["--server", &home, "--bridge-token", "file-replacement-token", "--allow-egress", "--allow-write", "--allow-exec"])
             .env("TOFU_DESKTOP_CONFIG", &config)
             .env("no_proxy", "127.0.0.1")
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -852,6 +855,33 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
         assert_eq!(status, 200, "{receipt}");
         assert_eq!(receipt["data"]["state"], "applied");
+    }
+
+    let named_inputs = json!({"workspace":"Replacement downloads", "services":{"DOWNLOAD_URL":url}});
+    if named {
+        fixture_change(address, &admin, json!({
+            "operation":"register_workspace","name":"Replacement downloads","workspace_root":replacement_root,
+            "workspace_write":true,"workspace_exec":true,
+            "native":{"node_id":"file-replacement","root_id":"file-replacement.files","filesystem_id":"replacement-files"}
+        })).await;
+        let mut plan_input = named_inputs.clone();
+        plan_input["execute"] = true.into();
+        let plan = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert_eq!(plan["execution"]["node"], "file-replacement");
+        assert_eq!(plan["execution"]["run_command"]["services"], named_inputs["services"]);
+        let result = workspace_command(&directory.0, &named_inputs, r#"
+            if curl --noproxy '*' --fail --silent -o ignored.bin "${DOWNLOAD_URL}/other"; then exit 2; fi
+            curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
+                printf '%s' "$DOWNLOAD_URL"
+        "#).await;
+        let WorkspaceExecReply::Finished { node, output } = result else {
+            panic!("Could not read the named file on the replacement node: {result:?}");
+        };
+        assert_eq!(node.as_str(), "file-replacement");
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert_eq!(std::fs::read(replacement_root.join("shared.bin")).unwrap(), bytes);
+        let local = output.stdout.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        assert!(tokio::net::TcpStream::connect(local).await.is_err());
     }
 
     let consumer_config = directory.0.join("consumer.json");
@@ -896,6 +926,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let stream = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
         let (head, mut body) = if named {
             let id = ServiceId::parse("files").unwrap();
+            let services = tofu_resource_fabric::command_services::CommandServices::from_tool(
+                Some(&json!({"FILE_URL":tofu_resource_fabric::network::http_service::address(&id)})),
+            ).unwrap();
+            let mut control = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
+            let ports = relay_socket::request_command_network(&mut control, 1, &services).unwrap();
+            assert!(ports.http.contains(&id));
+            assert!(ports.tcp.is_empty());
             relay_socket::request_http_service(stream, 1, &id)
         } else {
             let page = PublicPage::parse(public_file).unwrap();
@@ -957,6 +994,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+            if detail.contains("is not approved for commands")));
+        assert!(!replacement_root.join("unexpected-execution").exists());
     }
     if follows_delegation {
         let revoke = json!({"operation":"revoke_public_site","endpoint":site});

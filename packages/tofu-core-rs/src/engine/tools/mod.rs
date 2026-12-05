@@ -1292,9 +1292,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn home_command_binds_named_services_once_and_releases_at_exit() {
+        use std::collections::BTreeMap;
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
-        use tofu_resource_fabric::network::relay_socket::{socket_address, HOME_COMMAND_TCP_FRAME};
+        use tofu_resource_fabric::{
+            network::relay_socket::{socket_address, CommandNetworkPorts, COMMAND_NETWORK_FRAME},
+            ServiceId,
+        };
 
         let root = temp_workspace("home-command-tcp");
         let listener = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
@@ -1318,10 +1322,13 @@ mod tests {
             assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
             let mut payload = vec![0; usize::from(u16::from_be_bytes(prefix[8..].try_into().unwrap()))];
             socket.read_exact(&mut payload).unwrap();
-            assert_eq!(payload[0], HOME_COMMAND_TCP_FRAME);
-            assert_eq!(serde_json::from_slice::<Value>(&payload[1..]).unwrap(), json!(["db"]));
-            socket.write_all(&[0]).unwrap();
-            socket.write_all(&12345u16.to_be_bytes()).unwrap();
+            assert_eq!(payload[0], COMMAND_NETWORK_FRAME);
+            assert_eq!(serde_json::from_slice::<Value>(&payload[1..]).unwrap(), json!({"ids":["db"],"pages":[]}));
+            let reply = CommandNetworkPorts {
+                http: Default::default(),
+                tcp: BTreeMap::from([(ServiceId::parse("db").unwrap(), 12345)]),
+            };
+            socket.write_all(&reply.encode().unwrap()).unwrap();
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
         });
         assert!(matches!(port.run(&call, &cancel), ToolRun::Finished {output, is_error: false}

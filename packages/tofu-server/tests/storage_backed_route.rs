@@ -54,6 +54,8 @@ mod project_lead_deliverables;
 mod conversation_wire;
 #[path = "support/database_backend.rs"]
 mod database_backend;
+#[path = "support/swarm_status.rs"]
+mod swarm_status;
 #[path = "support/router_reads.rs"]
 mod router_reads;
 #[path = "support/myday_sqlite.rs"]
@@ -135,6 +137,8 @@ mod automation_action_approval;
 #[cfg(target_os = "linux")]
 #[path = "support/resident_background_activity.rs"]
 mod resident_background_activity;
+#[path = "support/skill_package_metadata.rs"]
+mod skill_package_metadata;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

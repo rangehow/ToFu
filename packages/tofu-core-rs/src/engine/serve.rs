@@ -277,8 +277,11 @@ fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>) -> bool {
 
 fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
     let exe = std::env::current_exe().ok()?;
-    let mut file = File::open(exe).ok()?;
-    let mut hasher = Sha256::new();
+    fingerprint_binary(File::open(exe).ok()?)
+}
+
+fn fingerprint_binary(mut file: impl Read) -> Option<RetainedSourceFingerprint> {
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 16384];
     loop {
         let n = file.read(&mut buf).ok()?;
@@ -288,7 +291,8 @@ fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
         hasher.update(&buf[..n]);
     }
     let hex: String = hasher
-        .finalize()
+        .finish()
+        .as_ref()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -296,6 +300,22 @@ fn compute_self_binary_fingerprint() -> Option<RetainedSourceFingerprint> {
         source_sha256: hex,
         source_files: 1,
     })
+}
+
+#[cfg(test)]
+mod source_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn retained_source_fingerprint_hashes_every_byte() {
+        let bytes = b"resident fingerprint evidence\n".repeat(1501);
+        let fingerprint = fingerprint_binary(bytes.as_slice()).unwrap();
+        assert_eq!(fingerprint.source_files, 1);
+        assert_eq!(
+            fingerprint.source_sha256,
+            format!("{:x}", Sha256::digest(&bytes)),
+        );
+    }
 }
 
 /// Read an existing manager-published `tofu.execution-service/v1` record if

@@ -11,8 +11,7 @@ On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
 The test uses a mock storage authority and generic request bodies. A valid
 error response satisfies the routing assertion. Behavioral parity requires
 operation-specific evidence for persistence, authorization, execution and
-recovery where applicable. For example, My Day goal decomposition still
-needs to connect its model call and suggestion persistence.
+recovery where applicable.
 
 On source revision `f559659e8`, the local `tofu-server` release suite passed
 180 storage-backed HTTP cases, with the internal resident child fixture

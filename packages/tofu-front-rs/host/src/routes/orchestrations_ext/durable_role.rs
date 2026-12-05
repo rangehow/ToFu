@@ -1,6 +1,7 @@
 //! Admission and cancellation for the resident's owner-scoped text role jobs.
 
 use super::*;
+use crate::routes::execution::{DurableJobAvailability, DurableOrchestrationRole};
 use tofu_orchestration::engine_runtime::{TextRoleChain, TextRoleFlow};
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
@@ -43,26 +44,33 @@ pub(super) async fn start(
         return None;
     }
     let execution = routes.task_execution()?.clone();
-    let version = match &plan {
-        RolePlan::Checklist(chain) if chain.has_branches() => 5,
-        RolePlan::Checklist(_) => 4,
-        RolePlan::Single(_) => 1,
-        RolePlan::Chain(chain) if chain.has_branches() => 3,
-        RolePlan::Chain(_) => 2,
+    use DurableOrchestrationRole::*;
+    let (role, version) = match &plan {
+        RolePlan::Checklist(chain) if chain.has_branches() => (FirstEdgeChecklist, 5),
+        RolePlan::Checklist(_) => (Checklist, 4),
+        RolePlan::Single(_) => (Single, 1),
+        RolePlan::Chain(chain) if chain.has_branches() => (FirstEdgeBranch, 3),
+        RolePlan::Chain(_) => (LinearChain, 2),
     };
-    if !tokio::task::spawn_blocking(move || {
-        match version {
-            5 => execution.supports_durable_orchestration_first_edge_checklist(owner),
-            4 => execution.supports_durable_orchestration_checklist_role(owner),
-            3 => execution.supports_durable_orchestration_first_edge_branch(owner),
-            2 => execution.supports_durable_orchestration_role_chain(owner),
-            _ => execution.supports_durable_orchestration_role(owner),
-        }
+    let availability = tokio::task::spawn_blocking(move || {
+        execution.orchestration_worker_availability(owner, role)
     })
-        .await
-        .unwrap_or(false)
-    {
-        return None;
+    .await
+    .unwrap_or(DurableJobAvailability::ProbeUnavailable);
+    match availability {
+        DurableJobAvailability::Available => {}
+        DurableJobAvailability::Unsupported => return None,
+        DurableJobAvailability::ProbeUnavailable => {
+            return Some(crate::routes::v4_problem(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "Could not verify the resident orchestration worker.",
+                path,
+                request_id,
+            ));
+        }
     }
     let Ok(random) = random_hex(16) else {
         return Some(v4_internal_error(

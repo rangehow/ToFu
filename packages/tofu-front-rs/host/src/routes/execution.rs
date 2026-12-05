@@ -109,6 +109,30 @@ pub enum DurableJobAvailability {
     ProbeUnavailable,
 }
 
+/// The admitted native graph subset whose Worker availability is required.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurableOrchestrationRole {
+    Single,
+    LinearChain,
+    FirstEdgeBranch,
+    Checklist,
+    FirstEdgeChecklist,
+}
+
+impl DurableOrchestrationRole {
+    pub fn worker_kind(self) -> &'static str {
+        use tofu_contracts::orchestration_role_chain as chain;
+
+        match self {
+            Self::Single => "orchestration-text-role",
+            Self::LinearChain => chain::JOB_KIND,
+            Self::FirstEdgeBranch => chain::FIRST_EDGE_JOB_KIND,
+            Self::Checklist => chain::CHECKLIST_JOB_KIND,
+            Self::FirstEdgeChecklist => chain::FIRST_EDGE_CHECKLIST_JOB_KIND,
+        }
+    }
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
@@ -119,8 +143,12 @@ pub trait TaskExecutionPort: Send + Sync {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
 
-    fn supports_durable_orchestration_role(&self, _owner: i64) -> bool {
-        false
+    fn orchestration_worker_availability(
+        &self,
+        _owner: i64,
+        _role: DurableOrchestrationRole,
+    ) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
     }
 
     fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
@@ -135,22 +163,6 @@ pub trait TaskExecutionPort: Send + Sync {
 
     fn survey_worker_availability(&self, _owner: i64, _job_kind: &str) -> DurableJobAvailability {
         DurableJobAvailability::Unsupported
-    }
-
-    fn supports_durable_orchestration_role_chain(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_orchestration_first_edge_branch(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_orchestration_checklist_role(&self, _owner: i64) -> bool {
-        false
-    }
-
-    fn supports_durable_orchestration_first_edge_checklist(&self, _owner: i64) -> bool {
-        false
     }
 
     fn compact_idle_conversation(

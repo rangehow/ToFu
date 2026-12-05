@@ -787,12 +787,16 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let center = &catalog["data"]["resource_center"];
         assert!(center["network_resources"].is_null());
         assert_eq!(center["discovered"]["services"], json!([{
-            "id":"files", "address":url, "providers":[{"node_id":"file-provider","protocol":"http"}]
+            "id":"files", "address":url, "reviewable":true, "providers":[{"node_id":"file-provider","protocol":"http"}]
         }]));
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
-        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true})
+        let wrong_offer = json!({"operation":"share_named_service","service_id":url,
+            "offer":{"node_id":"file-provider","protocol":"tcp"}});
+        assert_eq!(send_raw(address, "POST", reviews, &admin, wrong_offer.to_string().as_bytes()).await.0, 400);
+        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true,
+            "offer":{"node_id":"file-provider","protocol":"http"}})
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };

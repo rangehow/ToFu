@@ -131,6 +131,10 @@ impl WorkingView {
             {
                 return None;
             }
+            before = Some(row["turnId"].as_str()?);
+            if tofu_contracts::coordinator_report::is_report_turn(row) {
+                continue;
+            }
             let projection = row["projection"].as_object()?;
             if [
                 "attachments",
@@ -154,7 +158,6 @@ impl WorkingView {
             if content.is_empty() {
                 return None;
             }
-            before = Some(row["turnId"].as_str()?);
             messages.push(Message::text(role, content));
         }
         if target["parentTurnId"].as_str() != before

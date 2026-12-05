@@ -203,7 +203,15 @@ fn pause_before_command(
 ) -> bool {
     let mut pending = pause.lock().unwrap();
     let current = pending.as_ref().is_some_and(|fault| {
-        operation == fault.operation && fault.kind.is_none_or(|kind| payload["kind"] == kind)
+        operation == fault.operation && fault.kind.is_none_or(|kind| {
+            payload["kind"] == kind || (
+                operation == "turn.event.record_batch"
+                    && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
+                        let event = &entry["task_event"]["event"];
+                        event["type"] == "round_end" && event["reason"] == kind
+                    }))
+            )
+        })
     }).then(|| pending.take()).flatten();
     drop(pending);
     if let Some(fault) = current {

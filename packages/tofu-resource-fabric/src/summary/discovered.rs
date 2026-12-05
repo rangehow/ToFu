@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    access::AccessKind, changes::named_service_protocols, domain::Inventory,
+    access::AccessKind, changes::named_service_offers, domain::Inventory,
     network::http_service::address, registered::declared_workspace_roots, NodeId, ResourceId,
     ServiceId,
 };
@@ -34,6 +34,8 @@ pub struct NamedServiceOffer {
     pub id: ServiceId,
     pub address: String,
     pub providers: Vec<ServiceOfferProvider>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub struct NamedServiceOffer {
 pub struct ServiceOfferProvider {
     pub node_id: NodeId,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewable: bool,
 }
 
 impl DiscoveredResources {
@@ -79,7 +83,7 @@ impl DiscoveredResources {
 
 pub fn discovered_resources(inventory: &Inventory, now: f64) -> DiscoveredResources {
     let mut workspaces = Vec::new();
-    let mut named: BTreeMap<ServiceId, BTreeSet<ServiceOfferProvider>> = BTreeMap::new();
+    let mut named: BTreeMap<ServiceId, BTreeMap<(NodeId, String), BTreeSet<String>>> = BTreeMap::new();
     for node in &inventory.nodes {
         if !node
             .access
@@ -105,22 +109,28 @@ pub fn discovered_resources(inventory: &Inventory, now: f64) -> DiscoveredResour
                 name: root.name.clone().unwrap_or_else(|| root.id.to_string()),
             });
         }
-        for (id, protocol) in named_service_protocols(manifest) {
+        for (id, protocol, endpoint) in named_service_offers(manifest, true) {
             named
                 .entry(id.clone())
                 .or_default()
-                .insert(ServiceOfferProvider {
-                    node_id: node.id.clone(),
-                    protocol: protocol.into(),
-                });
+                .entry((node.id.clone(), protocol.into()))
+                .or_default()
+                .insert(endpoint);
         }
     }
     let services = named
         .into_iter()
-        .map(|(id, providers)| NamedServiceOffer {
-            address: address(&id),
-            id,
-            providers: providers.into_iter().collect(),
+        .map(|(id, providers)| {
+            let first = providers.values().flatten().next().expect("offer group contains a destination");
+            let reviewable = providers.values().flatten().all(|endpoint| endpoint == first);
+            NamedServiceOffer {
+                address: address(&id),
+                id,
+                providers: providers.into_iter().map(|((node_id, protocol), endpoints)| {
+                    ServiceOfferProvider { node_id, protocol, reviewable: !reviewable && endpoints.len() == 1 }
+                }).collect(),
+                reviewable,
+            }
         })
         .collect();
     DiscoveredResources {
@@ -174,7 +184,10 @@ mod tests {
                     "protocol":{"bridge_version":1,"features":{"workspace_transfer":1}},
                     "inventory":{"generation":1,"discovery_state":"complete","discovery_source":"native","collected_at":collected,"ttl_seconds":30},
                     "storage":{"roots":[{"id":"first","name":"Reports","path":"/private/reports","access":"read_only","filesystem_id":"disk"}]},
-                    "network":{"exported_services":[service,second]}
+                    "network":{"exported_services":[service,second,
+                        {"service_id":"shared","target":"http-service:shared:http://private.test/shared","protocol":"http","bridge_kind":"service_relay"},
+                        {"service_id":"api","target":format!("http-service:api:http://private.test/{node}"),"protocol":"http","bridge_kind":"service_relay"}
+                    ]}
                 })).unwrap()
             }).collect();
         let cfg = ChangeIntent::RegisterWorkspace {
@@ -205,14 +218,22 @@ mod tests {
         );
         assert_eq!(
             value["services"],
-            json!([{"id":"reports","address":"tofu://service/reports","providers":[
-                {"node_id":"archive","protocol":"tcp"}, {"node_id":"build","protocol":"http"}
-            ]}])
+            json!([
+                {"id":"api","address":"tofu://service/api","providers":[
+                    {"node_id":"archive","protocol":"http","reviewable":true}, {"node_id":"build","protocol":"http","reviewable":true}
+                ]},
+                {"id":"reports","address":"tofu://service/reports","providers":[
+                    {"node_id":"archive","protocol":"tcp"}, {"node_id":"build","protocol":"http"}
+                ]},
+                {"id":"shared","address":"tofu://service/shared","reviewable":true,"providers":[
+                    {"node_id":"archive","protocol":"http"}, {"node_id":"build","protocol":"http"}
+                ]}
+            ])
         );
         assert!(!value.to_string().contains("private"));
         discovered.filter(&inventory, "archive node");
         assert_eq!(discovered.workspaces.len(), 1);
-        assert_eq!(discovered.services.len(), 1);
+        assert_eq!(discovered.services.len(), 3);
         discovered.filter(&inventory, "undiscovered");
         assert!(discovered.is_empty());
     }

@@ -740,7 +740,7 @@ impl PgBackend {
                             command_key.clone(),
                             operation_name,
                             request_digest.clone(),
-                            SqlValue::Blob(receipt::encode_receipt_response(&response)),
+                            SqlValue::Blob(receipt::encode_receipt_response(operation_name, &response)),
                             now_ms()
                         ],
                     )?;

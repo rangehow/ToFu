@@ -9,6 +9,7 @@ use crate::{autostart, config, host_identity, links, log, pairing, post_install,
 use serde_json::{json, Map, Value};
 use std::process::ExitCode;
 use std::time::Duration;
+use tofu_resource_fabric::network::public_page::{PublicWebScope, PublicWebShare};
 
 /// The packaged app's process capability for its own server, handed over by
 /// the launcher (`lib/desktop_wire/process_agent_token.py`).
@@ -19,7 +20,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL>] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL>] [--json]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
@@ -458,7 +459,7 @@ enum ConfigAction {
     },
     ListServices,
     RemoveService(String),
-    SharePage { url: String, shared: bool },
+    ShareWeb { url: String, scope: PublicWebScope, shared: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -470,7 +471,7 @@ struct ConfigArgs {
     platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL>] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL>] [--json]
   show                              print the node config snapshot
   identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
   attachments [--raw]               list this host's joined servers (--raw includes secrets)
@@ -486,7 +487,9 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
   list-services                     list this host's joined servers (secrets omitted)
   remove-service <ATTACHMENT_ID>    forget one joined server of this host
   share-page <URL>                   offer a public page to authorized Homes
-  unshare-page <URL>                 withdraw the public page";
+  unshare-page <URL>                 withdraw the public page
+  share-site <URL>                   offer public pages on the same scheme, host and port
+  unshare-site <URL>                 withdraw that site";
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
@@ -636,11 +639,15 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             ConfigAction::RemoveService(positional[1].trim().to_string())
         }
-        action @ ("share-page" | "unshare-page") => {
+        action @ ("share-page" | "unshare-page" | "share-site" | "unshare-site") => {
             if has_perm_flags || positional.len() != 2 {
                 return Err(format!("config {action} requires one public page URL"));
             }
-            ConfigAction::SharePage { url: positional[1].clone(), shared: action == "share-page" }
+            ConfigAction::ShareWeb {
+                url: positional[1].clone(),
+                scope: if action.ends_with("-site") { PublicWebScope::Site } else { PublicWebScope::Page },
+                shared: action.starts_with("share-"),
+            }
         }
         other => return Err(format!("unknown config action: {other:?}")),
     };
@@ -1010,18 +1017,23 @@ fn config_main(argv: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        ConfigAction::SharePage { url, shared } => {
-            use tofu_resource_fabric::network::public_page::PublicPage;
-            let action = if shared { "share-page" } else { "unshare-page" };
-            let Some(page) = PublicPage::parse(&url) else {
+        ConfigAction::ShareWeb { url, scope, shared } => {
+            let action = match (scope, shared) {
+                (PublicWebScope::Page, true) => "share-page",
+                (PublicWebScope::Page, false) => "unshare-page",
+                (PublicWebScope::Site, true) => "share-site",
+                (PublicWebScope::Site, false) => "unshare-site",
+            };
+            let Some(share) = PublicWebShare::parse(&url, scope) else {
                 return config_error(args.json, action, "invalid_url", "Use a public HTTP(S) page URL without credentials, a query, or a fragment.");
             };
-            match config::set_public_page_shared(&page, shared) {
+            let endpoint = share.page().target();
+            match config::set_public_web_shared(&share, shared) {
                 Ok(changed) => {
                     if args.json {
-                        println!("{}", json!({"url":page.target(),"shared":shared,"changed":changed}));
+                        println!("{}", json!({"url":endpoint,"shared":shared,"changed":changed}));
                     } else {
-                        println!("{} {}", if shared { "Shared" } else { "Withdrew" }, page.target());
+                        println!("{} {}", if shared { "Shared" } else { "Withdrew" }, endpoint);
                     }
                     ExitCode::SUCCESS
                 }

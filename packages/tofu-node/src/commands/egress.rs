@@ -429,8 +429,11 @@ pub(super) fn adapter_auth_files(
 }
 
 /// Read one node-local webpage export with the node's ordinary route.
-fn public_page_request(params: &Value) -> Value {
-    use tofu_resource_fabric::network::public_page::PublicPage;
+fn public_page_request(
+    params: &Value,
+    scope: tofu_resource_fabric::network::public_page::PublicWebScope,
+) -> Value {
+    use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare};
 
     if params["method"] != "GET" {
         return json!({"error": "Webpage exports only support GET"});
@@ -438,8 +441,11 @@ fn public_page_request(params: &Value) -> Value {
     let Some(page) = params["url"].as_str().and_then(PublicPage::parse) else {
         return json!({"error": "Invalid public webpage"});
     };
-    if !crate::inventory::network::public_page_exports(&crate::config::load()).contains(&page) {
-        return json!({"error": "This webpage is not shared by the node"});
+    let share = PublicWebShare::for_request(page.clone(), scope);
+    if !share.is_some_and(|share| {
+        crate::inventory::network::public_web_exports(&crate::config::load()).contains(&share)
+    }) {
+        return json!({"error": "This webpage is not shared by the node at the requested scope"});
     }
     let timeout = match timeout_seconds(params, 30_000, 1.0, 60.0) {
         Ok(seconds) => Duration::from_secs_f64(seconds),
@@ -484,8 +490,12 @@ fn public_page_response(response: ureq::Response) -> Option<Value> {
 
 /// One HTTP request for the server. Transport failures report status zero.
 pub fn egress_http(params: &Value) -> Value {
-    if params["target"] == tofu_resource_fabric::network::public_page::FEATURE {
-        return public_page_request(params);
+    use tofu_resource_fabric::network::public_page::{PublicWebScope, FEATURE, SITE_FEATURE};
+
+    match params["target"].as_str() {
+        Some(FEATURE) => return public_page_request(params, PublicWebScope::Page),
+        Some(SITE_FEATURE) => return public_page_request(params, PublicWebScope::Site),
+        _ => {}
     }
     let url = text(params, "url", "");
     let target = text(params, "target", "subscription");

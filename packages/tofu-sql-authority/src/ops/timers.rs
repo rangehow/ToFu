@@ -78,6 +78,9 @@ fn columns() -> String {
 }
 
 fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(transport) = payload.get("model_transport") {
+        return model_transport::recover(session, payload, transport);
+    }
     use tofu_contracts::timer_management::{
         matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
     };

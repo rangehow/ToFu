@@ -27,6 +27,14 @@ export function createFabricPanelState(): FabricPanelState {
   return { tab: 'nodes', selectedNodeId: null, sshFormOpen: false, busyAction: null };
 }
 
+function networkTargetLabel(target: string): string {
+  // Resource Fabric uses a separate identity for origin-scoped evidence.
+  const sitePrefix = 'public-site:';
+  return target.startsWith(sitePrefix)
+    ? `${t('devicesPage.change.publicSiteUrl')} · ${target.slice(sitePrefix.length)}`
+    : target;
+}
+
 function reachabilityBadgeClass(state: FabricReachabilityState): string {
   switch (state) {
     case 'reachable': return 'ui-badge ui-badge--success';
@@ -151,7 +159,7 @@ function renderNodeDetail(
     const list = el('ul', 'devices-fabric__kv-list');
     for (const cell of reach) {
       const li = el('li', 'devices-fabric__kv');
-      const target = el('code', '', cell.target);
+      const target = el('code', '', networkTargetLabel(cell.target));
       const badge = el('span', reachabilityBadgeClass(cell.state), reachabilityLabel(cell.state));
       li.append(target, badge);
       list.append(li);
@@ -168,7 +176,7 @@ function renderNodeDetail(
     for (const exp of shared) {
       const li = el('li', 'devices-fabric__kv');
       li.append(
-        el('span', '', `${exp.target} (${exp.provider_node_id})`),
+        el('span', '', `${networkTargetLabel(exp.target)} (${exp.provider_node_id})`),
         el('span', exp.authorized ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
           exp.authorized ? t('devicesPage.fabric.authorized') : t('devicesPage.fabric.authPending')),
       );
@@ -303,7 +311,7 @@ function renderNetworkAndServicesTab(center: FabricResourceCenter): HTMLElement 
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     hr.append(el('th', '', t('devicesPage.fabric.tab.nodes')));
-    for (const target of matrix.targets) hr.append(el('th', '', target));
+    for (const target of matrix.targets) hr.append(el('th', '', networkTargetLabel(target)));
     thead.append(hr);
     table.append(thead);
     const tbody = document.createElement('tbody');
@@ -331,7 +339,7 @@ function renderNetworkAndServicesTab(center: FabricResourceCenter): HTMLElement 
     for (const exp of exports) {
       const li = el('li', 'devices-fabric__kv');
       li.append(
-        el('span', '', `${exp.target} ← ${exp.provider_node_id} (${exp.bridge_kind})`),
+        el('span', '', `${networkTargetLabel(exp.target)} ← ${exp.provider_node_id} (${exp.bridge_kind})`),
         el('span', exp.authorized ? 'ui-badge ui-badge--success' : 'ui-badge ui-badge--warning',
           exp.authorized ? t('devicesPage.fabric.authorized') : t('devicesPage.fabric.authPending')),
       );

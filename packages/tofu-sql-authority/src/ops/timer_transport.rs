@@ -1,4 +1,4 @@
-//! One-time paid timer provider entry and exact wallet cancellation.
+//! One-time paid timer provider entry and durable provider observation.
 
 use serde_json::{json, Value};
 use tofu_contracts::timer_management::{
@@ -8,7 +8,7 @@ use tofu_contracts::timer_management::{
 use super::{columns, fail, params, timer_document, timer_id, timer_owner, OpResult, Payload, Session};
 use crate::ops::{billing, core::records, worker_jobs};
 
-pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Value) -> OpResult<Value> {
+fn parse(payload: &Payload, transport: &Value) -> OpResult<(i64, String, ModelTransportRequest)> {
     let owner = timer_owner(payload)?;
     let timer_id = timer_id(payload)?;
     let request = serde_json::from_value::<ModelTransportRequest>(transport.clone()).ok();
@@ -18,9 +18,43 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport")) {
         return fail("database_protocol_error", "Conflicting timer transport fields");
     }
+    Ok((owner, timer_id, request))
+}
+
+pub(super) fn recover(session: &Session<'_>, payload: &Payload, transport: &Value) -> OpResult<Value> {
+    let (owner, _, request) = parse(payload, transport)?;
+    if request.action != ModelTransportAction::RecoverObservation {
+        return fail("database_protocol_error", "Expected timer model observation query");
+    }
+    let (_, observation) = read_observation(session, owner, &request)?;
+    Ok(if observation.is_null() {
+        json!({"outcome":"no_observation"})
+    } else {
+        json!({"outcome":"observed","observation":observation["value"]["observation"]})
+    })
+}
+
+fn read_observation(session: &Session<'_>, owner: i64, request: &ModelTransportRequest) -> OpResult<(String, Value)> {
+    let payer = request.evaluation.payer.as_ref().unwrap();
+    let key = format!("{owner}:{}", request.observation_key(payer));
+    let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,"key":key});
+    let observation = records::record_get_owned(session, read.as_object().unwrap())?;
+    if !observation.is_null() && !request.observation_matches(payer, &observation["value"]) {
+        return fail("database_conflict", "Timer model observation belongs to a different Worker claim");
+    }
+    Ok((key, observation))
+}
+
+pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Value) -> OpResult<Value> {
+    let (owner, timer_id, request) = parse(payload, transport)?;
+    if request.action == ModelTransportAction::RecoverObservation {
+        return fail("database_protocol_error", "Timer model observation recovery requires a query");
+    }
     let evaluation = &request.evaluation;
     let payer = evaluation.payer.as_ref().unwrap();
     session.lock_key("timer", &timer_id);
+    let (observation_key, observation) = read_observation(session, owner, &request)?;
+    let receipt = &observation["value"];
     let row = session.fetch_one_for_update(
         &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
         &params![&timer_id, owner],
@@ -29,8 +63,10 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         return fail("database_conflict", "Timer model transport target is missing");
     };
     let timer = timer_document(&row)?;
-    let cancelling = request.action == ModelTransportAction::CancelUnstarted;
-    let valid_status = if cancelling {
+    let observing = request.action == ModelTransportAction::Observe;
+    let cancelled_lease =
+        request.action == ModelTransportAction::CancelUnstarted || (observing && timer["status"] == "cancelled");
+    let valid_status = if cancelled_lease {
         timer["status"] == "cancelled" && timer["poll_count"] == evaluation.poll_count
     } else {
         evaluation_refusal(&timer, evaluation.poll_count).is_none()
@@ -39,7 +75,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         return fail("database_conflict", "Timer model transport frontier changed");
     }
     let claim = &evaluation.worker_claim;
-    if worker_jobs::timer_model_transport_cursor(session, owner, &timer_id, evaluation, cancelling)?
+    if worker_jobs::timer_model_transport_cursor(session, owner, &timer_id, evaluation, cancelled_lease)?
         != claim.fencing_token
     {
         return fail("database_conflict", "Worker did not admit this paid model evaluation");
@@ -59,8 +95,25 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
         });
         records::record_put_owned(session, record.as_object().unwrap())
     };
-    let outcome = if cancelling {
-        let outcome = if !previous.is_null() || !gated {
+    let outcome = if observing {
+        if previous.is_null() || !gated {
+            return fail("database_conflict", "Timer model transport was never entered");
+        }
+        let record = request.observation_record(payer);
+        if observation.is_null() {
+            let write = json!({
+                "namespace":MODEL_TRANSPORT_NAMESPACE,"key":observation_key,
+                "value":record,"expected_version":0,
+            });
+            records::record_put_owned(session, write.as_object().unwrap())?;
+        } else if receipt != &record {
+            return fail("database_conflict", "Timer model observation was already recorded");
+        }
+        "observed"
+    } else if cancelled_lease {
+        let outcome = if !observation.is_null() {
+            "usage_recorded"
+        } else if !previous.is_null() || !gated {
             "pending_usage"
         } else {
             billing::settle_unstarted_model_check(session, owner, payer, held)?;

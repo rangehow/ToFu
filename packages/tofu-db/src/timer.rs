@@ -606,6 +606,10 @@ pub enum Request {
         request: tofu_contracts::timer_management::ModelTransportRequest,
         updated_at_ms: u64,
     },
+    ReadModelObservation {
+        timer_id: String,
+        request: tofu_contracts::timer_management::ModelTransportRequest,
+    },
     LiteralCheck {
         timer_id: String,
         request: tofu_contracts::timer_management::LiteralCheck,
@@ -701,7 +705,15 @@ impl Request {
                 timer_id.len() + admission.worker_claim.worker_id.len()
             }
             Self::ModelTransport { timer_id, request, updated_at_ms }
-                if *updated_at_ms != 0 && request.valid(owner, timer_id) =>
+                if *updated_at_ms != 0
+                    && request.action != tofu_contracts::timer_management::ModelTransportAction::RecoverObservation
+                    && request.valid(owner, timer_id) =>
+            {
+                timer_id.len() + request.evaluation.worker_claim.worker_id.len()
+            }
+            Self::ReadModelObservation { timer_id, request }
+                if request.action == tofu_contracts::timer_management::ModelTransportAction::RecoverObservation
+                    && request.valid(owner, timer_id) =>
             {
                 timer_id.len() + request.evaluation.worker_claim.worker_id.len()
             }
@@ -801,6 +813,7 @@ impl Request {
             | Self::Deliver { timer_id, .. }
             | Self::AdmitEvaluation { timer_id, .. }
             | Self::ModelTransport { timer_id, .. }
+            | Self::ReadModelObservation { timer_id, .. }
             | Self::LiteralCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
@@ -1024,6 +1037,7 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("timer get response cannot be encoded"))
             })
             .transpose(),
+        Request::ReadModelObservation { request, .. } => model_transport::recover(database, tx, request),
         Request::AdmitEvaluation { timer_id, admission, updated_at_ms } => {
             let outcome = match read_document(database, tx, timer_id)? {
                 None => "missing",

@@ -12,6 +12,8 @@ use std::time::SystemTime;
 use http::StatusCode;
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
+pub use tofu_contracts::direct_model_pricing;
+pub use tofu_contracts::research_protocol_draft as research_draft_contract;
 
 /// A typed refusal from the composed execution owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +68,16 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 pub struct CompactionBilling {
     pub wallet: String,
     pub margin: f64,
+}
+
+pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
+    tofu_research::json_util::canonical_digest(&Value::Array(messages.to_vec()))
+}
+
+pub struct ResearchDraftRequest {
+    pub messages: Vec<Value>,
+    pub scope: research_draft_contract::DraftScope,
+    pub billing: Option<CompactionBilling>,
 }
 
 type CodexHeaderFuture =
@@ -137,6 +149,12 @@ pub trait TaskExecutionPort: Send + Sync {
         _role: DurableOrchestrationRole,
     ) -> DurableJobAvailability {
         DurableJobAvailability::Unsupported
+    }
+
+    fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
+            "research_draft_worker_unavailable", "Research protocol draft",
+            "The native Research protocol model owner is unavailable"))
     }
 
     fn supports_durable_research_review(&self, _owner: i64) -> bool {

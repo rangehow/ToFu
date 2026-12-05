@@ -25,6 +25,9 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     let text = |field: &str| payload.get(field).and_then(Value::as_str);
     match operation {
         "record.get" | "record.put" => {
+            if text("namespace") == Some(tofu_contracts::research_protocol_draft::NAMESPACE) {
+                return crate::native_research_protocol::authorize_record(session, operation, payload, owner);
+            }
             let owner_prefix = format!("{owner}:");
             let owned = text("namespace") == Some(RECORD_NAMESPACE)
                 && text("key").and_then(|key| key.strip_prefix(&owner_prefix)).is_some_and(is_digest)
@@ -52,9 +55,12 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     if operation == "tenant.user.get" || operation == "billing.wallet.get" {
         return Ok(());
     }
-    let Some(request) = text("ref_id").filter(|id| id.strip_prefix(REQUEST_PREFIX).is_some_and(is_digest)) else {
+    let Some(request) = text("ref_id") else { return forbidden() };
+    if tofu_contracts::research_protocol_draft::request_digest(request).is_some() {
+        crate::native_research_protocol::authorize_wallet(session, operation, payload, owner, wallet, request)?;
+    } else if !request.strip_prefix(REQUEST_PREFIX).is_some_and(is_digest) {
         return forbidden();
-    };
+    }
     let kind = text("kind").unwrap_or("");
     match operation {
         "billing.ledger.find" => {

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod selection;
+
 /// A path-independent stamp of names, file bytes, permissions and link targets.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

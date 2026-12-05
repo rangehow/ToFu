@@ -51,6 +51,9 @@ use tofu_storage_client::{
     StorageV2Client,
 };
 
+#[path = "support/workspace_move_selection.rs"]
+mod workspace_move_selection_tests;
+
 #[path = "support/colab_execution.rs"]
 mod colab_execution_tests;
 

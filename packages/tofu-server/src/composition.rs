@@ -200,6 +200,14 @@ pub fn compose_with_resident(
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
+    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        Some(port) => routes.with_restart_supervisor(port),
+        None => routes,
+    };
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
         config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
@@ -278,14 +286,6 @@ pub fn compose_with_resident(
         push_secret: None,
         push_bridge: None,
         proxy_secret: config.proxy_secret.clone(),
-    };
-    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-    {
-        Some(port) => routes.with_restart_supervisor(port),
-        None => routes,
     };
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host

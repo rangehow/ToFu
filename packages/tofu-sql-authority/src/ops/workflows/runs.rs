@@ -145,7 +145,8 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         let Some(final_text) = completed["final"].as_str() else {
             return protocol("completed control flow requires a final result");
         };
-        let Some(events) = completed_control_events(definition, &completed["events"]) else {
+        let input = text_or_empty(payload, "input");
+        let Some(events) = completed_control_events(definition, &input, final_text, &completed["events"]) else {
             return protocol("completed control flow requires its ordered events");
         };
         let finish = events.last().expect("validated control flow has a finish");

@@ -152,13 +152,20 @@ export function openResourceChange(
     const moving = intent.operation === 'move_workspace';
     body.append(el('h3', '', t(moving ? 'devicesPage.change.moveWorkspace' : 'devicesPage.change.rollbackWorkspace')));
     const rows: [string, string][] = [];
-    if (migration) {
+    const review = change.workspace_move_review;
+    if (review) {
+      rows.push(
+        [t('devicesPage.resources.workspace'), review.workspace_name],
+        [t('devicesPage.change.workspaceBinding'), review.address],
+        [t('devicesPage.change.workspaceSource'), review.source.name + ' · ' + review.source.path],
+        [t('devicesPage.change.workspaceTarget'), review.destination.name + ' · ' + review.destination.path],
+      );
+    } else if (migration) {
       rows.push(
         [t('devicesPage.resources.workspace'), migration.workspace_id],
         [t('devicesPage.change.workspaceBinding'), migration.alias],
         [t('devicesPage.change.workspaceSource'), migration.source_resource],
         [t('devicesPage.change.workspaceTarget'), migration.target_resource],
-        [t('devicesPage.change.workspaceBytes'), new Intl.NumberFormat(undefined, { style: 'unit', unit: 'byte' }).format(migration.version.bytes)],
       );
     } else if (moving) {
       rows.push([t('devicesPage.resources.workspace'), intent.workspace_id]);
@@ -166,6 +173,10 @@ export function openResourceChange(
       rows.push([t('devicesPage.change.workspaceTarget'), intent.target_resource_id]);
     } else {
       rows.push([t('devicesPage.change.workspaceMoveId'), intent.change_id]);
+    }
+    if (migration) {
+      const size = new Intl.NumberFormat(undefined, { style: 'unit', unit: 'byte' }).format(migration.version.bytes);
+      rows.push([t('devicesPage.change.workspaceBytes'), size]);
     }
     renderFacts(rows);
     if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);

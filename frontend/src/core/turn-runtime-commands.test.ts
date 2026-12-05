@@ -33,6 +33,17 @@ function snapshot(): ConversationSyncSnapshot {
     heartbeatIntervalMs: 15000, settings: {}, turns: [turn()], attempts: [], queueItems: [] };
 }
 
+it('accepts the engine settlement finish reason and usage', () => {
+  const record = turn();
+  record.settlement = assertConversationSyncSchema('TurnSettlement', {
+    outcome: 'failed', cause: 'ingested', finishReason: 'error',
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+  });
+  const decoded = assertConversationSyncSchema<TurnRecord>('TurnRecord', record);
+  expect(decoded.settlement.finishReason).toBe('error');
+  expect(decoded.settlement.usage).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+});
+
 function acknowledgement(withAttempt = false) {
   const acceptedTurn = turn(2);
   if (withAttempt) {

@@ -14142,6 +14142,17 @@ pub struct ApiMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMoveReviewRoot {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceChangeData {
     #[serde(rename = "id")]
     pub id: String,
@@ -14160,6 +14171,12 @@ pub struct ResourceChangeData {
     pub preview: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "can_confirm")]
     pub can_confirm: bool,
+    #[serde(
+        rename = "workspace_move_review",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_move_review: Option<ResourceChangeDataWorkspaceMoveReview>,
     #[serde(rename = "colab", default, skip_serializing_if = "Option::is_none")]
     pub colab: Option<ResourceChangeDataColab>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -14183,6 +14200,19 @@ pub enum ResourceChangeDataState {
     ColabOffered,
     #[serde(rename = "colab_failed")]
     ColabFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceChangeDataWorkspaceMoveReview {
+    #[serde(rename = "workspace_name")]
+    pub workspace_name: String,
+    #[serde(rename = "address")]
+    pub address: String,
+    #[serde(rename = "source")]
+    pub source: WorkspaceMoveReviewRoot,
+    #[serde(rename = "destination")]
+    pub destination: WorkspaceMoveReviewRoot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

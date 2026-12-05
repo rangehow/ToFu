@@ -485,6 +485,8 @@ export type ResourceChangeIntent =
   | { operation: 'revoke_public_page'; endpoint: string }
   | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
+  | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'revoke_http_service'; service_id: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
@@ -502,7 +504,7 @@ export interface ResourceChange {
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id?: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; address?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {

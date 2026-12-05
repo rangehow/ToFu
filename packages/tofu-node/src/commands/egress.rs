@@ -484,13 +484,27 @@ pub(crate) fn stream_public_page(
     if !valid_transfer_id(id) || credential.is_empty() {
         return Err("The paired link could not authorize the webpage stream.".into());
     }
-    let scope = match params["target"].as_str() {
+    use tofu_resource_fabric::network::http_service;
+    let service = params["target"] == http_service::FEATURE;
+    let response = if service {
+        let offer = params["url"].as_str().and_then(http_service::HttpService::from_target)
+            .filter(|offer| params["method"] == "GET"
+                && crate::inventory::network::http_services(&crate::config::load()).contains(offer))
+            .ok_or("The node does not offer this HTTP endpoint.")?;
+        crate::http::open_http_service_stream(&offer, PAGE_REQUEST_TIMEOUT)
+            .map_err(|_| "The node could not read the HTTP service.")?
+    } else {
+        let scope = match params["target"].as_str() {
         Some(FEATURE) => PublicWebScope::Page,
         Some(SITE_FEATURE) => PublicWebScope::Site,
         _ => return Err("Invalid webpage share scope.".into()),
+        };
+        open_public_page(params, scope, true)?
     };
-    let response = open_public_page(params, scope, true)?;
-    let head = public_page_head(&response).ok_or("Invalid public webpage response headers.")?;
+    let mut head = public_page_head(&response).ok_or("Invalid public webpage response headers.")?;
+    if service {
+        head.location = None;
+    }
     let prefix = head.encode().map_err(|_| "Invalid public webpage response headers.")?;
     let url = format!("{base}{STREAM_PREFIX}{id}");
     crate::http::put_paired_stream(
@@ -520,9 +534,15 @@ pub(crate) fn public_page_head(
 }
 
 pub(crate) fn public_page_response(response: ureq::Response) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
-    use tofu_resource_fabric::network::public_page::PublicPageReply;
-
     let head = public_page_head(&response)?;
+    read_page_response(head, response.into_reader())
+}
+
+pub(crate) fn read_page_response(
+    head: tofu_resource_fabric::network::public_page::PublicPageHead,
+    reader: impl Read,
+) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+    use tofu_resource_fabric::network::public_page::PublicPageReply;
     let mut reply = PublicPageReply {
         status: head.status,
         content_type: head.content_type,
@@ -535,8 +555,7 @@ pub(crate) fn public_page_response(response: ureq::Response) -> Option<tofu_reso
     let overhead = serde_json::to_vec(&reply).ok()?.len();
     let body_capacity = crate::poll::RESULT_TRANSPORT_BYTES.checked_sub(overhead)? / 4 * 3;
     let mut body = Vec::new();
-    response
-        .into_reader()
+    reader
         .take(body_capacity as u64 + 1)
         .read_to_end(&mut body)
         .ok()?;

@@ -66,6 +66,16 @@ export function openResourceChange(
       renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
       return;
     }
+    if (intent.operation === 'share_http_service' || intent.operation === 'revoke_http_service') {
+      const sharing = intent.operation === 'share_http_service';
+      body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareHttpService' : 'devicesPage.change.revokeHttpService')));
+      const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), current.preview.address ?? intent.service_id]];
+      if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
+      renderFacts(rows);
+      const summary = t(sharing ? 'devicesPage.change.shareHttpServiceReview' : 'devicesPage.change.revokeHttpServiceReview');
+      renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
+      return;
+    }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
       return;

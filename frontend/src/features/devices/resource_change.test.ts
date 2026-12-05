@@ -42,6 +42,31 @@ it('reviews a stored resource change before confirming and refreshes its applied
   }
 });
 
+it('shows the logical address, exact HTTP endpoint and paired audience before approval', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: {
+      address: 'tofu://service/builds',
+      intent: {
+        operation: 'share_http_service', service_id: 'builds',
+        endpoint: 'http://localhost:8080/artifacts/latest', paired_nodes: true,
+      },
+    },
+  };
+  const confirm = vi.fn();
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('tofu://service/builds'));
+    expect(document.body.textContent).toContain('http://localhost:8080/artifacts/latest');
+    expect(document.body.textContent).toContain(t('devicesPage.change.shareWithPairedNodes'));
+    expect(confirm).not.toHaveBeenCalled();
+  } finally {
+    close();
+  }
+});
+
 it('checks whether Colab can reuse a runtime and requires a click to submit paid creation', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',

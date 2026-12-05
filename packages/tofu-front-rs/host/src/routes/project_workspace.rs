@@ -31,7 +31,27 @@
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
 mod consultation;
+mod integration;
 pub(super) use consultation::{read_assignment_history, read_batch_receipt};
+
+pub(super) async fn resume_responsibility_publication(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    auth: &AuthContext,
+    row: &Value,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(command) = row["commandId"].as_str().and_then(|id| id.parse().ok()) else {
+        return v4_bad_request(method, "Invalid responsibility publication identity", path, request_id);
+    };
+    let Some(request) = row["view"]["request"].as_object() else {
+        return v4_bad_request(method, "Invalid responsibility publication request", path, request_id);
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", command);
+    consultation::responsibility::create(routes, method, path, &headers, auth, request.clone(), request_id).await
+}
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{
@@ -402,7 +422,7 @@ pub(crate) async fn handle(
             handle_project_upload_archive(method, path, headers, body, principal, request_id).await
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/integration/status") => {
-            handle_integration_status(method, path, query, principal, request_id)
+            Some(integration::status(routes, method, path, query, principal, request_id).await)
         }
         (
             &Method::POST,
@@ -1687,28 +1707,6 @@ async fn handle_project_upload_archive(
     }
 }
 
-fn handle_integration_status(
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let explicit = query_param(query, "path").unwrap_or_default();
-    if active_project_path_opt(&explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No project path is active",
-            path,
-            request_id,
-        ));
-    }
-    None
-}
-
 fn handle_integration_post(
     method: &Method,
     path: &str,
@@ -2022,6 +2020,12 @@ async fn handle_coordination_dispatch_post(
     if matches!(path, "/api/v4/project/coordination/scope-changes" | "/api/v4/project/coordination/scope-changes/retry") {
         return Some(consultation::scope_change::write(
             routes, method, path, headers, principal.expect("authenticated chat principal"), parsed, request_id,
+        ).await);
+    }
+    if path == "/api/v4/project/coordination/responsibilities" {
+        return Some(consultation::responsibility::create(
+            routes, method, path, headers, principal.expect("authenticated chat principal"),
+            parsed, request_id,
         ).await);
     }
     if matches!(path, "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches") {

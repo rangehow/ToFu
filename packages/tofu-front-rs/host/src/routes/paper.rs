@@ -19,7 +19,7 @@
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/script`
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}` (RAW conditional/Range)
 //! - `POST` `/api/v4/paper/translate/cache`
-//! - `POST` `/api/v4/paper/report/cache` (fast-path cache miss; falls through on hit for image/sibling projection)
+//! - `POST` `/api/v4/paper/report/cache` (owned exact-language report, siblings and local figure evidence)
 //! - `POST` `/api/v4/paper/library/prune-broken` (fast-path when no `< 2048` B stub exists on disk)
 //! - `POST` `/api/v4/paper/documents/overleaf/remove`
 //! - `POST` `/api/v4/paper/documents/research/open`
@@ -32,11 +32,6 @@
 //! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
 //! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (no-TTS fast-path)
 //! - `GET` / `HEAD` `/api/v4/paper/report/export` (`format=md` native; `html`/`pdf`/illustrated fall through)
-//!
-//! Dynamic fallthrough to Python:
-//! - Any library row whose PDF exists on disk with size `< 2048` bytes falls
-//!   through cleanly to Python so `validate_pdf_bytes` distinguishes valid tiny
-//!   PDFs from truncated upload stubs.
 
 use crate::auth::AuthContext;
 use crate::routes::conversations::decode_standard_base64;
@@ -59,6 +54,7 @@ use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const LIB_TITLE_CAP: usize = 500;
@@ -1275,9 +1271,43 @@ fn basename_str(raw: &str) -> String {
         .to_owned()
 }
 
-/// Evaluate ghost status of one projected paper row. Returns `None` if a small
-/// `< 2048`-byte PDF exists on disk and needs Python `validate_pdf_bytes`.
-fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> Option<bool> {
+#[derive(PartialEq, Eq)]
+enum PaperFileState {
+    Present,
+    Missing,
+    InvalidStub,
+    Unavailable,
+}
+
+fn paper_file_state(path: &Path) -> PaperFileState {
+    let on_error = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PaperFileState::Missing
+        } else {
+            PaperFileState::Unavailable
+        }
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => PaperFileState::Missing,
+        Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => PaperFileState::Present,
+        Ok(_) => {
+            let mut bytes = Vec::new();
+            let result = std::fs::File::open(path).and_then(|file| {
+                file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes)
+            });
+            match result {
+                Ok(_) if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
+                    || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) => PaperFileState::Present,
+                Ok(_) => PaperFileState::InvalidStub,
+                Err(err) => on_error(err),
+            }
+        }
+        Err(err) => on_error(err),
+    }
+}
+
+/// Classify one shelf row while keeping short valid PDFs visible.
+fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> bool {
     let fn_raw = paper
         .get("pdfFilename")
         .and_then(Value::as_str)
@@ -1289,24 +1319,16 @@ fn check_ghost_row(paper_root: &Path, paper: &Map<String, Value>) -> Option<bool
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        return Some(arxiv.is_empty());
+        return arxiv.is_empty();
     }
     let filename = basename_str(fn_raw);
     if filename.is_empty() {
-        return Some(true);
+        return true;
     }
-    let full_path = paper_root.join(&filename);
-    match std::fs::metadata(&full_path) {
-        Ok(meta) => {
-            if meta.len() < GHOST_PDF_MAX_STUB_BYTES {
-                None // Fall through to Python `validate_pdf_bytes`
-            } else {
-                Some(false)
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(true),
-        Err(_) => Some(false), // Transient stat error: never hide real paper
-    }
+    matches!(
+        paper_file_state(&paper_root.join(filename)),
+        PaperFileState::Missing | PaperFileState::InvalidStub
+    )
 }
 
 fn project_library_row(row: &Map<String, Value>, summary: bool) -> Map<String, Value> {
@@ -1421,7 +1443,7 @@ async fn handle_library_list(
             continue;
         };
         let projected = project_library_row(obj, summaries);
-        let is_ghost = check_ghost_row(&root, &projected)?;
+        let is_ghost = check_ghost_row(&root, &projected);
         if !is_ghost {
             papers.push(Value::Object(projected));
         }
@@ -1462,7 +1484,7 @@ async fn handle_library_get(
     let mut projected = project_library_row(&row, false);
     projected.remove("babelCache");
     let root = paper_dir(routes);
-    if check_ghost_row(&root, &projected)? {
+    if check_ghost_row(&root, &projected) {
         return Some(v4_not_found(method, "not_found", path, request_id));
     }
     Some(v4_conditional_read_response(
@@ -1488,6 +1510,11 @@ fn value_as_py_text(value: Option<&Value>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paper_library_receipt(action: &str, owner_id: i64) -> Result<String, String> {
+    let suffix = random_hex(16)?;
+    Ok(format!("paper-library-{action}:{owner_id}:{suffix}"))
+}
+
 async fn handle_library_put(
     routes: &NativeRoutes,
     raw_paper_id: &str,
@@ -1699,13 +1726,11 @@ async fn handle_library_put(
     put_payload.insert("created_at".to_owned(), Value::from(created_at));
     put_payload.insert("updated_at".to_owned(), Value::from(now));
 
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{now}"));
+    let Ok(receipt) = paper_library_receipt("put", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let saved = match routes
-        .command(
-            "paper.library.put",
-            put_payload,
-            Some(format!("paper-library-put:{owner_id}:{paper_id}:{suffix}")),
-        )
+        .command("paper.library.put", put_payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("saved").and_then(Value::as_bool) == Some(true),
@@ -1746,15 +1771,11 @@ async fn handle_library_delete(
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("id".to_owned(), Value::String(paper_id.to_owned()));
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let Ok(receipt) = paper_library_receipt("delete", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let deleted = match routes
-        .command(
-            "paper.library.delete",
-            payload,
-            Some(format!(
-                "paper-library-delete:{owner_id}:{paper_id}:{suffix}"
-            )),
-        )
+        .command("paper.library.delete", payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("deleted").and_then(Value::as_bool) == Some(true),
@@ -2337,28 +2358,245 @@ async fn handle_report_cache(
         phash = paper_text_hash(paper_text);
     }
 
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("paper_hash".to_owned(), Value::String(phash));
-    payload.insert("lang".to_owned(), Value::String(lang));
+    let cache = reopen_paper_report(routes, owner_id, &phash, &lang, None).await;
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &cache.unwrap_or_else(|| json!({"ok": false})),
+        request_id,
+    ))
+}
 
-    match routes.query("paper.report.get", payload).await {
-        Ok(Value::Object(row))
-            if row
-                .get("report")
-                .and_then(Value::as_str)
-                .is_some_and(|r| !r.is_empty()) =>
-        {
-            // Cache hit: delegate to Python for full image-manifest injection & sibling projection.
-            None
-        }
-        _ => Some(v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({"ok": false}),
-            request_id,
-        )),
+async fn reopen_paper_report(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    phash: &str,
+    preferred_lang: &str,
+    fallback_lang: Option<&str>,
+) -> Option<Value> {
+    use tofu_paper::{prompts_and_report::report_reopen_sibling_langs, review::parse_report_lang};
+
+    let groups = std::iter::once(preferred_lang)
+        .chain(fallback_lang)
+        .filter(|lang| !is_review_family(lang))
+        .map(|lang| {
+            let parsed = parse_report_lang(lang, None);
+            let ui_lang = parsed["ui_lang"].as_str().unwrap_or("en");
+            (lang.to_owned(), json!(report_reopen_sibling_langs(ui_lang)))
+        })
+        .collect();
+    let request = Map::from_iter([
+        ("user_id".into(), json!(owner_id)),
+        ("paper_hash".into(), json!(phash)),
+        ("preferred_lang".into(), json!(preferred_lang)),
+        ("fallback_lang".into(), json!(fallback_lang)),
+        ("sibling_langs_by_base".into(), Value::Object(groups)),
+    ]);
+    let bundle = routes.query("paper.report.reopen", request).await.ok()?;
+    let row = &bundle["report"];
+    let markdown = row["report"].as_str().filter(|report| !report.is_empty())?;
+    let lang = row["lang"].as_str()?;
+    if lang != preferred_lang && Some(lang) != fallback_lang {
+        return None;
     }
+    let review = is_review_family(lang);
+    let parsed = parse_report_lang(lang, None);
+    let ui_lang = parsed["ui_lang"].as_str().unwrap_or("en");
+    let sibling_languages = report_reopen_sibling_langs(ui_lang);
+
+    let images = if review {
+        Vec::new()
+    } else {
+        cached_report_images(routes, phash)
+    };
+    let projected = tofu_paper::prompts_and_report::inject_images_into_report(
+        markdown, &images, ui_lang, !review, !review,
+    );
+    let mut fallback_title = String::new();
+    if is_safe_hash_dir(phash)
+        && tofu_paper::prompts_and_report::extract_title_from_report(&projected).is_empty()
+    {
+        let request = Map::from_iter([
+            ("user_id".into(), json!(owner_id)),
+            ("paper_hash".into(), json!(phash)),
+            ("max_text_chars".into(), json!(0)),
+        ]);
+        if let Ok(row) = routes.query("paper.library.identity", request).await {
+            let title = row["title"].as_str().unwrap_or("").trim();
+            let arxiv = row["arxiv_id"]
+                .as_str()
+                .or_else(|| row["arxivId"].as_str())
+                .unwrap_or("")
+                .trim();
+            fallback_title = if !title.is_empty() {
+                title.to_owned()
+            } else if !arxiv.is_empty() {
+                format!("arXiv:{arxiv}")
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    let mut report = tofu_paper::prompts_and_report::ensure_title_heading_with_fallback(
+        &projected,
+        &fallback_title,
+    );
+    let mut meta = row["meta"]
+        .as_object()
+        .cloned()
+        .map_or(Value::Null, Value::Object);
+    let mut response = Map::new();
+    if let Some(siblings) = bundle["siblings"].as_array().filter(|_| !review) {
+        let find = |lang: &str| siblings.iter().find(|row| row["lang"] == lang);
+        let [insight_lang, termfill_lang, checkpoints_lang] = &sibling_languages;
+        if let Some(insight) = find(insight_lang) {
+            let section = insight["report"].as_str().unwrap_or("");
+            if !section.is_empty() && insight["meta"]["items"].is_object() {
+                response.insert(
+                    "insight".into(),
+                    json!({
+                        "items": insight["meta"]["items"],
+                        "baseline": insight["meta"]["baseline"],
+                        "usage": insight["meta"]["usage"],
+                        "markdown": section,
+                        "lang": ui_lang,
+                    }),
+                );
+            } else {
+                append_cached_report_section(&mut report, section);
+            }
+        }
+        if let Some(section) = find(termfill_lang)
+            .and_then(|termfill| termfill["report"].as_str())
+            .filter(|section| !section.trim().is_empty())
+        {
+            append_cached_report_section(&mut report, section);
+            if let Some(audit) = meta.get_mut("terminologyAudit") {
+                *audit = Value::Null;
+            }
+        }
+        if let Some(checkpoints) = find(checkpoints_lang)
+            .map(|row| &row["meta"]["items"])
+            .filter(|items| items.is_array())
+        {
+            response.insert(
+                "checkpoints".into(),
+                json!({"items":checkpoints,"lang":ui_lang}),
+            );
+        }
+    }
+
+    response.extend([
+        ("cached".into(), json!(true)),
+        ("report".into(), json!(report)),
+        ("paper_hash".into(), json!(phash)),
+        ("lang".into(), json!(lang)),
+        ("meta".into(), meta),
+    ]);
+    Some(Value::Object(response))
+}
+
+fn append_cached_report_section(report: &mut String, section: &str) {
+    let section = section.trim();
+    if let Some(heading) = section.lines().next() {
+        if !report.contains(heading.trim()) {
+            report.truncate(report.trim_end().len());
+            report.push_str("\n\n");
+            report.push_str(section);
+            report.push('\n');
+        }
+    }
+}
+
+fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
+    let Some((directory, images)) = cached_report_image_manifest(routes, phash) else {
+        return Vec::new();
+    };
+    let prefix = format!("/api/paper/images/{phash}/");
+    images
+        .into_iter()
+        .filter(|image| {
+            image["url"]
+                .as_str()
+                .and_then(|url| url.strip_prefix(&prefix))
+                .and_then(|name| cached_report_image(&directory, name))
+                .is_some()
+        })
+        .collect()
+}
+
+pub(crate) fn legacy_cached_report_image(
+    routes: &NativeRoutes,
+    phash: &str,
+    name: &str,
+) -> Option<PathBuf> {
+    let (directory, images) = cached_report_image_manifest(routes, phash)?;
+    let expected = format!("/api/paper/images/{phash}/{name}");
+    images
+        .iter()
+        .any(|image| image["url"] == expected)
+        .then_some(())?;
+    cached_report_image(&directory, name)
+}
+
+fn cached_report_image_manifest(
+    routes: &NativeRoutes,
+    phash: &str,
+) -> Option<(PathBuf, Vec<Value>)> {
+    let directory = cached_report_image_dir(routes, phash)?;
+    let path = directory.join("manifest.json");
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if manifest["version"] != 8
+        || manifest["complete"] != true
+        || manifest["selection"].get("max_images") != Some(&Value::Null)
+    {
+        return None;
+    }
+    match manifest.get_mut("images")?.take() {
+        Value::Array(images) => Some((directory, images)),
+        _ => None,
+    }
+}
+
+fn cached_report_image_dir(routes: &NativeRoutes, phash: &str) -> Option<PathBuf> {
+    if !is_safe_hash_dir(phash) {
+        return None;
+    }
+    let directory = routes
+        .uploads_dir()
+        .canonicalize()
+        .ok()?
+        .join("papers")
+        .join("images")
+        .join(phash);
+    (directory.canonicalize().ok()? == directory).then_some(directory)
+}
+
+fn cached_report_image(directory: &Path, name: &str) -> Option<PathBuf> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    let (number, page) = stem.strip_prefix("fig_")?.split_once("_p")?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(number) || !digits(page) {
+        return None;
+    }
+    let file = directory.join(name);
+    let metadata = std::fs::symlink_metadata(&file).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let signature: &[u8] = match extension {
+        "png" => b"\x89PNG\r\n\x1a\n",
+        "jpg" | "jpeg" => b"\xff\xd8\xff",
+        _ => return None,
+    };
+    let mut prefix = [0; 8];
+    let prefix = &mut prefix[..signature.len()];
+    std::fs::File::open(&file).ok()?.read_exact(prefix).ok()?;
+    (prefix == signature).then_some(file)
 }
 
 async fn handle_library_prune_broken(
@@ -2378,41 +2616,48 @@ async fn handle_library_prune_broken(
         Ok(_) => Vec::new(),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let paper_dir = routes.uploads_dir().join("papers");
-    let has_small_stub = tokio::task::spawn_blocking(move || {
-        for row in rows {
-            let fn_raw = row
-                .get("pdf_filename")
-                .or_else(|| row.get("pdfFilename"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if fn_raw.is_empty() {
-                continue;
+    let root = paper_dir(routes);
+    let observed = tokio::task::spawn_blocking(move || {
+        rows.into_iter().filter_map(|row| {
+            let id = row["id"].as_str()?.to_owned();
+            let pdf_filename = row["pdfFilename"].as_str()?;
+            let basename = Path::new(pdf_filename.trim()).file_name()?;
+            if paper_file_state(&root.join(basename)) != PaperFileState::InvalidStub {
+                return None;
             }
-            let Some(base) = Path::new(fn_raw).file_name() else {
-                continue;
+            let expected = tofu_contracts::paper_library::PaperReference {
+                pdf_filename: pdf_filename.to_owned(),
+                paper_hash: row["paperHash"].as_str()?.to_owned(),
+                updated_at: row["updatedAt"].as_u64()?,
             };
-            let full = paper_dir.join(base);
-            if let Ok(meta) = std::fs::metadata(&full) {
-                if meta.is_file() && meta.len() < GHOST_PDF_MAX_STUB_BYTES {
-                    return true;
-                }
-            }
-        }
-        false
+            Some((id, expected))
+        }).collect::<Vec<_>>()
     })
-    .await
-    .unwrap_or(true);
-
-    if has_small_stub {
-        // Delegate to Python for `validate_pdf_bytes` inspection & stub pruning.
-        return None;
+    .await;
+    let Ok(observed) = observed else {
+        return Some(v4_internal_error(method, "Paper library check failed", path, request_id));
+    };
+    let mut ids = Vec::new();
+    for (id, expected) in observed {
+        let payload = Map::from_iter([
+            ("user_id".to_owned(), Value::from(owner_id)),
+            ("id".to_owned(), Value::String(id.clone())),
+            ("expected_reference".to_owned(), json!(expected)),
+        ]);
+        let Ok(receipt) = paper_library_receipt("prune", owner_id) else {
+            return Some(v4_internal_error(method, "Paper cleanup receipt unavailable", path, request_id));
+        };
+        match routes.command("paper.library.delete", payload, Some(receipt)).await {
+            Ok(result) if result["deleted"] == true => ids.push(id),
+            Ok(result) if result["deleted"] == false => {}
+            Ok(_) => return Some(v4_internal_error(method, "Invalid paper cleanup result", path, request_id)),
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        }
     }
     Some(v4_json_response(
         method,
         StatusCode::OK,
-        &json!({"pruned": 0, "ids": []}),
+        &json!({"pruned": ids.len(), "ids": ids}),
         request_id,
     ))
 }
@@ -5800,29 +6045,20 @@ async fn handle_report_lookup(
         return None;
     }
     if include_cache {
-        let langs: Vec<&str> = match lang.as_str() {
-            "en" => vec!["en", "zh"],
-            "zh" => vec!["zh", "en"],
-            other => vec![other],
+        let fallback_lang = match lang.as_str() {
+            "en" => Some("zh"),
+            "zh" => Some("en"),
+            _ => None,
         };
-        for check_lang in langs {
-            let mut payload = Map::new();
-            payload.insert("user_id".to_owned(), Value::from(owner_id));
-            payload.insert("paper_hash".to_owned(), Value::String(phash.clone()));
-            payload.insert("lang".to_owned(), Value::String(check_lang.to_owned()));
-            match routes.query("paper.report.get", payload).await {
-                Ok(Value::Object(row))
-                    if row
-                        .get("report")
-                        .and_then(Value::as_str)
-                        .is_some_and(|r| !r.is_empty()) =>
-                {
-                    // Cache hit: delegate to Python for image-manifest injection & sibling projection.
-                    return None;
-                }
-                Ok(_) => {}
-                Err(_) => return None,
-            }
+        if let Some(report) =
+            reopen_paper_report(routes, owner_id, &phash, &lang, fallback_lang).await
+        {
+            return Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &report,
+                request_id,
+            ));
         }
     }
     Some(v4_json_response(

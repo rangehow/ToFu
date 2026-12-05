@@ -172,6 +172,20 @@ available via `config`, except the lanes that need a saved conversation
 (background commands, timers, local sub-agents; see "No saved
 conversation" below).
 
+The native blocking provider completion selects the configured owner model
+through the canonical routing catalog. It resolves the bound credential,
+deployment headers and provider wire model before dispatch. SQLite supports
+standalone blocking requests with no conversation label when its sidecar
+advertises the checkpoint capability. Admission and terminal settlement each
+commit the owned task row and its event together. A completed task's Proof
+and event replay remain available to its owner after an API restart. With the
+SQLite streaming capability, the same standalone task journal also tracks an
+OpenAI provider stream. Its ordered deltas and terminal event remain replayable
+if the caller disconnects. Stop acknowledges the stored cancellation request,
+and the relay settles the task as aborted. Cold replay retains the committed
+partial result and aborted event. Conversation-bound requests require separate
+storage support.
+
 **Body**
 
 ```jsonc
@@ -395,6 +409,11 @@ sync mode returns an HTTP error and stream mode emits an `error` object followed
 by `[DONE]`; neither mode fabricates `finish_reason: "stop"`. OpenAI- and
 Anthropic-compatible endpoints follow the same verdict, using their respective
 error channels instead of `stop` / `end_turn`.
+
+The native OpenAI-compatible provider relay requires an upstream `finish_reason`
+before marking its task complete. It commits the terminal checkpoint before
+forwarding the finish chunk. An HTTP success followed by EOF without that
+evidence settles as a task error.
 
 Problem: terminal compatibility projection drifted between the normal event path
 and a connection made after completion; late streams omitted finish metadata,
@@ -806,6 +825,11 @@ Authorization: Bearer tofu_live_…
   "timeout_s":  600
 }
 ```
+
+In the native server, headless routing and credential redaction resolve key
+material through the same configured `data_dir/config` directory as the HTTP
+model-routing owner. Static asset placement and the execution workspace do
+not select the key directory.
 
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are

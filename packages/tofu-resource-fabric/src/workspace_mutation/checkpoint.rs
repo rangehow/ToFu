@@ -2,6 +2,7 @@
 //! user files and never expires while the registered provider identity exists.
 
 use super::{FileMutation, MutationReceipt, MutationTicket, RemoteMutation};
+use crate::workspace_execution::{CommandOutput, WorkspaceExecResult};
 use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +22,8 @@ struct Checkpoint {
 fn update(
     directory: &Path,
     ticket: &MutationTicket,
-    operation: Option<impl FnOnce() -> MutationReceipt>,
+    entering: MutationReceipt,
+    operation: Option<impl FnOnce() -> io::Result<MutationReceipt>>,
 ) -> io::Result<MutationReceipt> {
     ticket.validate()?;
     match fs::DirBuilder::new().mode(0o700).create(directory) {
@@ -47,7 +49,16 @@ fn update(
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?;
-    flock(&lock, FlockOperation::LockExclusive)?;
+    let lock_operation = if operation.is_some() {
+        FlockOperation::LockExclusive
+    } else {
+        FlockOperation::NonBlockingLockExclusive
+    };
+    match flock(&lock, lock_operation) {
+        Ok(()) => {}
+        Err(error) if error == rustix::io::Errno::WOULDBLOCK => return Ok(MutationReceipt::Busy),
+        Err(error) => return Err(error.into()),
+    }
 
     let name = format!("{}.json", ticket.stream);
     match openat(
@@ -63,9 +74,18 @@ fn update(
             }
             let old: Checkpoint =
                 serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)?;
+            let mut receipt = old.receipt;
+            if let MutationReceipt::CommandRunning { boot } = &receipt {
+                if machine_boot().is_ok_and(|current| current != *boot) {
+                    receipt = MutationReceipt::Unknown;
+                } else {
+                    // A process can outlive its link or the device agent.
+                    return Ok(receipt);
+                }
+            }
             if old.sequence >= ticket.sequence {
                 return Ok(if old.sequence == ticket.sequence {
-                    old.receipt
+                    receipt
                 } else {
                     MutationReceipt::Unknown
                 });
@@ -103,8 +123,8 @@ fn update(
         save(MutationReceipt::NotStarted)?;
         return Ok(MutationReceipt::NotStarted);
     };
-    save(MutationReceipt::Unknown)?;
-    let receipt = operation();
+    save(entering)?;
+    let receipt = operation()?;
     save(receipt.clone())?;
     Ok(receipt)
 }
@@ -118,24 +138,76 @@ pub fn apply_remote_mutation(
     update(
         directory,
         &request.ticket,
-        Some(
-            || match crate::migration::mutate_file(root, &request.relative, operation) {
-                Ok(summary) => MutationReceipt::Applied { summary },
-                Err(error) => MutationReceipt::Refused {
-                    detail: error.to_string(),
+        MutationReceipt::Unknown,
+        Some(|| {
+            Ok(
+                match crate::migration::mutate_file(root, &request.relative, operation) {
+                    Ok(summary) => MutationReceipt::Applied { summary },
+                    Err(error) => MutationReceipt::Refused {
+                        detail: error.to_string(),
+                    },
                 },
-            },
-        ),
+            )
+        }),
     )
 }
 
 /// Wait for an entered attempt or atomically fence a request not yet received.
-/// Any successful return proves that this ticket cannot modify files later.
+/// A running-command receipt preserves the fence until the process settles.
 pub fn seal_remote_mutation(
     directory: &Path,
     ticket: &MutationTicket,
 ) -> io::Result<MutationReceipt> {
-    update(directory, ticket, None::<fn() -> MutationReceipt>)
+    update(
+        directory,
+        ticket,
+        MutationReceipt::Unknown,
+        None::<fn() -> io::Result<MutationReceipt>>,
+    )
+}
+
+fn machine_boot() -> io::Result<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let boot = boot.trim();
+    if boot.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(boot.to_owned())
+}
+
+/// Record entry before the supervisor starts. A missing supervisor terminal
+/// result keeps the process fence in place, including after an agent restart.
+pub fn execute_remote_command(
+    directory: &Path,
+    ticket: &MutationTicket,
+    stop_receipts: bool,
+    execute: impl FnOnce() -> io::Result<Result<Option<CommandOutput>, String>>,
+) -> io::Result<WorkspaceExecResult> {
+    let entering = MutationReceipt::CommandRunning {
+        boot: machine_boot()?,
+    };
+    let mut output = None;
+    let receipt = update(
+        directory,
+        ticket,
+        entering,
+        Some(|| {
+            Ok(match execute()? {
+                Ok(Some(result)) => {
+                    let cancelled = result.cancelled;
+                    output = Some(result);
+                    if stop_receipts && cancelled {
+                        MutationReceipt::CommandFinished { cancelled }
+                    } else {
+                        MutationReceipt::Applied { summary: "The command supervisor settled.".into() }
+                    }
+                }
+                Ok(None) => MutationReceipt::NotStarted,
+                Err(detail) => MutationReceipt::Refused { detail },
+            })
+        }),
+    )?;
+    Ok(WorkspaceExecResult { receipt, output })
 }
 
 #[cfg(test)]
@@ -203,6 +275,7 @@ mod tests {
             let _ = update(
                 &directory,
                 &ticket,
+                MutationReceipt::Unknown,
                 Some(|| panic!("worker stopped after entry")),
             );
         });
@@ -212,8 +285,64 @@ mod tests {
             MutationReceipt::Unknown
         );
         assert_eq!(
-            update(&directory, &ticket, Some(|| unreachable!())).unwrap(),
+            update(
+                &directory,
+                &ticket,
+                MutationReceipt::Unknown,
+                Some(|| unreachable!())
+            )
+            .unwrap(),
             MutationReceipt::Unknown
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_command_has_a_durable_terminal_receipt_without_output() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("receipts");
+        let ticket = MutationTicket { stream: "c".repeat(32), sequence: 1 };
+        let result = execute_remote_command(&directory, &ticket, true, || {
+            Ok(Ok(Some(CommandOutput {
+                stdout: "temporary output".into(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: false,
+                cancelled: true,
+                truncated: false,
+                error: None,
+            })))
+        }).unwrap();
+        assert_eq!(result.receipt, MutationReceipt::CommandFinished { cancelled: true });
+        assert!(result.output.is_some());
+        let replay = execute_remote_command(&directory, &ticket, true, || unreachable!()).unwrap();
+        assert_eq!(replay.receipt, result.receipt);
+        assert!(replay.output.is_none());
+        assert_eq!(seal_remote_mutation(&directory, &ticket).unwrap(), result.receipt);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsettled_command_cannot_be_sealed_on_the_same_machine_boot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("receipts");
+        let mut ticket = MutationTicket {
+            stream: "2".repeat(32),
+            sequence: 1,
+        };
+        let result = execute_remote_command(&directory, &ticket, true, || {
+            Err(io::Error::other("The supervisor receipt went missing."))
+        });
+        assert!(result.is_err());
+        assert!(seal_remote_mutation(&directory, &ticket)
+            .unwrap()
+            .may_still_change_files());
+        ticket.sequence += 1;
+        assert!(
+            execute_remote_command(&directory, &ticket, true, || unreachable!())
+                .unwrap()
+                .receipt
+                .may_still_change_files()
         );
     }
 }

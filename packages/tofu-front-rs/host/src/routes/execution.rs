@@ -232,6 +232,25 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    fn replace_mcp_tool_filter(
+        &self,
+        _principal: &AuthContext,
+        _server: &str,
+        _disabled_tools: &[String],
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm the tool filter.",
+        ))
+    }
+
+    fn remove_mcp_server(&self, _principal: &AuthContext, _server: &str) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm server removal.",
+        ))
+    }
+
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }

@@ -540,6 +540,18 @@ pub fn start_streamed_command(
     on_exit: ExitSink,
     cancel: Stop,
 ) -> Result<(), String> {
+    start_streamed_command_with_cancel(command, cwd, timeout, shell, on_chunk, on_exit, move || cancel.is_set())
+}
+
+pub(crate) fn start_streamed_command_with_cancel(
+    command: &str,
+    cwd: &Path,
+    timeout: Option<f64>,
+    shell: Option<&str>,
+    on_chunk: ChunkSink,
+    on_exit: ExitSink,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> Result<(), String> {
     let shell = command_shell(shell)?;
     if timeout.is_some_and(|t| !t.is_finite() || t < 0.0) {
         return Err(TIMEOUT_ERROR.into());
@@ -562,11 +574,15 @@ pub fn start_streamed_command(
     match spawn_supervisor(&launch, &cwd, &[]) {
         Ok(child) => {
             let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
-            std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancel));
+            std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancelled));
         }
         Err(error) => on_exit(json!({"error": error.to_string()})),
     }
     Ok(())
+}
+
+pub(crate) fn has_terminal_receipt(result: &Value) -> bool {
+    result["error"].as_str() != Some(MISSING_STATUS)
 }
 
 /// Spawn `argv` (no shell) under the supervisor with `envs` added to the
@@ -786,7 +802,7 @@ fn watch(
     deadline: Option<Instant>,
     on_chunk: ChunkSink,
     on_exit: ExitSink,
-    cancel: Stop,
+    cancel: impl Fn() -> bool,
 ) {
     let finished = Stop::new();
     let pipe = child.stdout.take();
@@ -799,7 +815,7 @@ fn watch(
     let mut liveness = child.stdin.take();
     let (mut timed_out, mut cancelled, mut killed_tree) = (false, false, false);
     while !finished.is_set() {
-        cancelled = cancel.is_set();
+        cancelled = cancel();
         timed_out = deadline.is_some_and(|d| Instant::now() >= d);
         if cancelled || timed_out {
             // EOF on its stdin is the supervisor's stop request.

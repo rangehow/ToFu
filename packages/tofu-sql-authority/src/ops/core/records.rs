@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::headless_completion_sqlite as blocking_chat;
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -829,6 +830,10 @@ fn metadata_mapping(metadata: &Value) -> Option<Value> {
 pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
+    if blocking_chat_scope && (map_get(payload, blocking_chat::REPLAY_SCOPE) != true || !blocking_chat::replay(payload)) {
+        return protocol("Invalid blocking completion replay");
+    }
     let include_terminal_payload =
         bool_flag(payload, "include_terminal_payload", "include_terminal_payload must be boolean")?;
     let include_metadata = bool_flag(payload, "include_metadata", "include_metadata must be boolean")?;
@@ -842,13 +847,18 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         Err(Some(failure)) => return Err(failure),
         Err(None) => return fail("database_integrity", "Stored task result is invalid"),
     };
-    let fields: &[&str] =
-        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
-    let value = hydrated_task_result_value(value, Some(fields))?;
-    let Value::Object(value) = value else {
+    let Some(stored) = value.as_object() else {
         return fail("database_integrity", "Stored task result is not an object");
     };
-    let raw_user_id = map_get(&value, "user_id");
+    if blocking_chat_scope
+        && (map_get(stored, blocking_chat::RECORD_SCOPE) != true
+            || map_get(stored, "task_id").as_str() != Some(key.as_str())
+            || map_get(stored, "user_id").as_i64() != Some(user_id)
+            || map_get(stored, "conv_id") != "")
+    {
+        return Ok(Value::Null);
+    }
+    let raw_user_id = map_get(stored, "user_id");
     let row_user_id = if raw_user_id.is_boolean() {
         0
     } else {
@@ -860,11 +870,16 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     if row_user_id != user_id {
         return Ok(Value::Null);
     }
-    let task_id_value = map_get(&value, "task_id");
+    let task_id_value = map_get(stored, "task_id");
     let stored_task_id = if truthy(task_id_value) { json::python_str(task_id_value) } else { key.clone() };
     if stored_task_id != key {
         return fail("database_integrity", "Stored task-result identity is invalid");
     }
+    let fields: &[&str] =
+        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
+    let Value::Object(value) = hydrated_task_result_value(value, Some(fields))? else {
+        return fail("database_integrity", "Stored task result is not an object");
+    };
     let metadata = metadata_mapping(map_get(&value, "metadata")).unwrap_or_else(empty_object);
     let metadata = match metadata {
         Value::Object(map) => map,
@@ -1321,6 +1336,13 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) {
+        let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
+        if !blocking_chat::checkpoint(payload, owner) {
+            return protocol("Invalid blocking completion checkpoint");
+        }
+        return checkpoint_with_event(session, payload, false);
+    }
     if map_get(payload, "key").as_str().is_some_and(crate::ops::workflows::text_role::is_task_id) {
         return checkpoint_orchestration_role(session, payload);
     }
@@ -1329,6 +1351,24 @@ pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpRe
 
 pub(crate) fn stage_orchestration_role_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     checkpoint_with_event(session, payload, true)
+}
+
+pub(super) fn require_live_chat_stream(session: &Session<'_>, task_id: &str, owner: i64) -> OpResult<()> {
+    session.lock_key("task_result", task_id);
+    let row = session.fetch_one(
+        "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
+        &params!["task_results", task_id],
+    )?;
+    if let Some(row) = row {
+        let record = load(row.get("value_json"))?;
+        if row.int("version")? == 1
+            && record["status"] == "running"
+            && blocking_chat::owns_stream(&record, task_id, owner)
+        {
+            return Ok(());
+        }
+    }
+    fail("database_conflict", "Streaming completion checkpoint is no longer active")
 }
 
 fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: bool) -> OpResult<Value> {
@@ -1362,6 +1402,9 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     }
     let checkpoint = checkpoint_task_result(session, payload, false)?;
     if checkpoint["owned"] == true {
+        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && value[blocking_chat::STREAM_RECORD_SCOPE] == true {
+            super::events::require_next_chat_sequence(session, &key, event["seq"].as_i64().unwrap_or_default())?;
+        }
         let append = json!({
             "task_id":key, "user_id":value["user_id"], "sequence":event["seq"], "event":event
         });
@@ -1373,6 +1416,9 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
         };
         if result.get("rejected").is_some() {
             return fail("database_conflict", "Task event was fenced");
+        }
+        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && result["inserted"] != true {
+            return fail("database_conflict", "The blocking completion event already exists");
         }
         if role_birth && result["inserted"] != true {
             return fail("database_conflict", "The initial orchestration replay event already exists");
@@ -1586,6 +1632,24 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                 return Ok(result(false, 0, 0, false, Map::new()));
             }
             let current_status = map_get(current_value, "status").clone();
+            let scoped_chat = payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
+            let accepted_stop = scoped_chat && truthy(map_get(current_value, "abort_requested_at"));
+            let stop_terminal = accepted_stop
+                && expected == 2
+                && map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE) == true
+                && map_get(&checkpoint_value, "status") == "aborted";
+            if scoped_chat
+                && ((expected != 1 && !stop_terminal) || (accepted_stop && !stop_terminal)
+                    || current_status != "running"
+                    || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
+                    || map_get(current_value, "task_id").as_str() != Some(key.as_str())
+                    || map_get(current_value, "conv_id") != ""
+                    || map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE)
+                        != map_get(&checkpoint_value, blocking_chat::STREAM_RECORD_SCOPE)
+                    || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at"))
+            {
+                return Ok(result(false, 0, 0, false, Map::new()));
+            }
             let incoming_status = map_get(&checkpoint_value, "status").clone();
             let writer = task_result_writer_attempt(&Value::Object(checkpoint_value.clone()))?;
             let holder = if writer.is_empty() { String::new() } else { task_result_writer_attempt(&decoded_current)? };
@@ -1678,6 +1742,12 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let source = required_text(payload, "source", 128)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
+        || !blocking_chat::stop(payload, user_id as u64, true))
+    {
+        return protocol("Invalid streaming chat Stop");
+    }
     session.lock_key("task_result", &key);
     let row = session.fetch_one(
         "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
@@ -1686,7 +1756,10 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     let Some(row) = row else { return Ok(json!({"signaled": false, "changed": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
     let status = get(&value, "status");
-    if record_user_id != user_id || !(eq_str(status, "pending") || eq_str(status, "running")) {
+    if record_user_id != user_id
+        || (scoped_stream && !blocking_chat::owns_stream(&value, &key, user_id))
+        || !(eq_str(status, "pending") || eq_str(status, "running"))
+    {
         return Ok(json!({"signaled": false, "changed": false}));
     }
     if truthy(get(&value, "abort_requested_at")) {
@@ -1707,13 +1780,23 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
 pub fn task_results_abort_requested(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "task_id")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
+        || !blocking_chat::stop(payload, user_id as u64, false))
+    {
+        return protocol("Invalid streaming chat Stop read");
+    }
     let row = session.fetch_one(
         "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
         &params!["task_results", &key],
     )?;
     let Some(row) = row else { return Ok(json!({"requested": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
-    Ok(json!({"requested": record_user_id == user_id && truthy(get(&value, "abort_requested_at"))}))
+    Ok(json!({
+        "requested": record_user_id == user_id
+            && (!scoped_stream || blocking_chat::owns_stream(&value, &key, user_id))
+            && truthy(get(&value, "abort_requested_at")),
+    }))
 }
 
 pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> {

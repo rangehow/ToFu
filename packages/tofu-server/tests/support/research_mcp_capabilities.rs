@@ -86,7 +86,8 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
     handler.bind_storage_client(storage);
     let binary = PathBuf::from(std::env::var_os("TOFU_MCP_CERTIFICATION_BIN").unwrap());
-    let mcp = McpHostClient::with_native_network(binary, 1, root.join("data/config"));
+    let binary = binary.canonicalize().unwrap();
+    let mcp = McpHostClient::with_native_network(binary.clone(), 1, root.join("data/config"));
     handler.bind_mcp_catalog(mcp.clone());
     let control = CommandControlServer::start("research-mcp-test", handler, None).unwrap();
     let endpoint = control.endpoint();
@@ -618,6 +619,74 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         enabled_trace
     );
 
+    let replace_filter = |key: &str, list: Value| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "PUT",
+            "/api/v4/mcp/servers/fixture/tools",
+            Some(&token),
+            &json!({"disabled_tools":list}).to_string(),
+        )
+    };
+    json_response(&replace_filter("different-owner", json!(["search"])), 401);
+    assert_eq!(
+        json_response(&replace_filter("different-tenant", json!(["search"])), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    let live_settings_path = root.join("data/config/mcp_servers/1.json");
+    let before_filter_bytes = std::fs::read(&live_settings_path).unwrap();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(live_settings_path.with_extension("json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&settings_lock).unwrap();
+    assert_eq!(
+        json_response(&replace_filter("owner-scope", json!(["search"])), 503)["code"],
+        "mcp_config_unavailable",
+    );
+    assert_eq!(
+        std::fs::read(&live_settings_path).unwrap(),
+        before_filter_bytes
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    drop(settings_lock);
+
+    let updated = json_response(
+        &replace_filter("owner-scope", json!(["search", "search"])),
+        200,
+    );
+    assert_eq!(updated["data"]["disabled_tools"], json!(["search"]));
+    assert_eq!(updated["data"]["execution"]["state"], "applied");
+    let mut expected_settings = saved.clone();
+    expected_settings["fixture"]["disabled_tools"] = json!(["search"]);
+    assert_eq!(read_saved(), expected_settings);
+    let updated_catalog = json_response(&read(), 200);
+    assert_eq!(
+        updated_catalog["data"]["catalog"]["tools"][0]["name"],
+        "mcp__fixture__disabled"
+    );
+    let refused = mcp
+        .call_tool(
+            1,
+            "mcp__fixture__search",
+            json!({}),
+            &tofu_core_rs::engine::cancel::CancelToken::new(),
+        )
+        .unwrap_err();
+    assert!(refused.message.contains("MCP tool disabled by user"));
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 200)["data"]["execution"]["reused"],
+        true,
+    );
+    json_response(&replace_filter("owner-scope", json!(["disabled"])), 200);
+    assert_eq!(read_saved(), saved);
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+
     let disconnect = |key: &str| {
         let token = format!("tofu_live_research_mcp_{key}");
         request_with_body(
@@ -769,6 +838,130 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     );
     assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), "{");
     std::fs::write(&saved_path, before_bulk_bytes).unwrap();
+
+    mcp.close();
+    let cold_filter = json_response(
+        &replace_filter("owner-scope", json!(["search", "disabled"])),
+        200,
+    );
+    assert_eq!(cold_filter["data"]["execution"]["state"], "saved");
+    assert_eq!(
+        cold_filter["data"]["disabled_tools"],
+        json!(["disabled", "search"])
+    );
+    let mut cold_saved = saved.clone();
+    cold_saved["fixture"]["disabled_tools"] = json!(["disabled", "search"]);
+    assert_eq!(read_saved(), cold_saved);
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), final_wire);
+    let assert_mcp_host_absent = || {
+        for thread in std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
+        {
+            for child in std::fs::read_to_string(thread.path().join("children"))
+                .unwrap_or_default()
+                .split_whitespace()
+            {
+                assert_ne!(
+                    std::fs::read_link(format!("/proc/{child}/exe"))
+                        .ok()
+                        .as_ref(),
+                    Some(&binary),
+                    "saving offline MCP Settings started the MCP host",
+                );
+            }
+        }
+    };
+    assert_mcp_host_absent();
+    let cold_reconnect = json_response(&connect("owner-scope", "fixture"), 200);
+    assert_eq!(cold_reconnect["data"]["execution"]["reused"], false);
+    assert_eq!(
+        json_response(&read(), 200)["data"]["catalog"]["tools"],
+        json!([])
+    );
+    let restarted_tools = json_response(&tools("/api/v4/mcp/tools?server=fixture"), 200);
+    let restarted_tools = restarted_tools["data"]["tools"].as_array().unwrap();
+    assert_eq!(restarted_tools.len(), 2);
+    assert!(restarted_tools.iter().all(|row| row["enabled"] == false));
+    assert_eq!(read_saved(), cold_saved);
+    let final_wire = std::fs::read_to_string(&wire).unwrap();
+
+    let remove = |key: &str, name: &str| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/mcp/servers/{name}"),
+            Some(&token),
+            "",
+        )
+    };
+    json_response(&remove("different-owner", "fixture"), 401);
+    assert_eq!(
+        json_response(&remove("different-tenant", "fixture"), 503)["code"],
+        "mcp_runtime_unavailable"
+    );
+    let old_pid = std::fs::read_to_string(peer_state.with_extension("pids"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let before_remove = std::fs::read(&saved_path).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(saved_path.with_extension("json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&locked).unwrap();
+    assert_eq!(
+        json_response(&remove("owner-scope", "fixture"), 503)["code"],
+        "mcp_config_unavailable",
+    );
+    assert_eq!(std::fs::read(&saved_path).unwrap(), before_remove);
+    assert!(Path::new(&format!("/proc/{old_pid}")).exists());
+    assert_eq!(
+        json_response(&tools(TOOLS), 200)["data"]["servers_connected"],
+        1
+    );
+    drop(locked);
+    let removed = json_response(&remove("owner-scope", "fixture"), 200);
+    assert_eq!(removed["data"]["execution"]["state"], "removed");
+    cold_saved.as_object_mut().unwrap().remove("fixture");
+    assert_eq!(read_saved(), cold_saved);
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while Path::new(&format!("/proc/{old_pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "removed MCP peer still owns a process"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        json_response(&tools(TOOLS), 200)["data"]["servers_connected"],
+        0
+    );
+    let after_remove = json_response(&tools("/api/v4/mcp/catalog"), 200);
+    assert!(after_remove["data"]["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != "fixture"));
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 404)["code"],
+        "mcp_server_not_found"
+    );
+    assert_eq!(
+        json_response(&remove("owner-scope", "fixture"), 200)["data"],
+        removed["data"]
+    );
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), final_wire);
+    mcp.close();
+    json_response(&remove("owner-scope", "offline"), 200);
+    cold_saved.as_object_mut().unwrap().remove("offline");
+    assert_eq!(read_saved(), cold_saved);
+    assert_mcp_host_absent();
 
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);

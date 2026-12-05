@@ -166,7 +166,7 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         "egress_http" | "egress_http_stream" | "adapter_ensure" | "adapter_status"
         | "adapter_stop" => Some("egress"),
         "codex_login_read" => Some("codex_login"),
-        "egress_cancel" | "paper_build_cancel" => Some("control"),
+        "egress_cancel" | "paper_build_cancel" | "resource_workspace_cancel_execution" => Some("control"),
         _ => None,
     }
 }
@@ -1528,7 +1528,7 @@ fn take_pending_plan(payload: &Value) -> OpsResult<Value> {
         commands.iter().filter_map(Value::as_object).collect();
     ordered.sort_by_key(|c| {
         let ct = c.get("type").and_then(Value::as_str).unwrap_or("");
-        !matches!(ct, "egress_cancel" | "paper_build_cancel")
+        required_tier(ct, None) != Some("control")
     });
 
     let mut expired_ids: Vec<Value> = Vec::new();

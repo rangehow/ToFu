@@ -2,6 +2,7 @@
 
 use super::public_page::{PublicPage, PublicPageReply, MAX_REPLY_BYTES};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
+use crate::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_mutation::WorkspaceMutationRequest;
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Write};
@@ -11,6 +12,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::time::Duration;
+
+pub const WORKSPACE_EXEC_FRAME: u8 = 0;
+pub const WORKSPACE_EXEC_STOP: u8 = 1;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -73,6 +77,36 @@ pub fn request_workspace_read(
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
+}
+
+pub fn request_workspace_exec(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &WorkspaceExecRequest,
+) -> io::Result<WorkspaceExecReply> {
+    send_workspace_exec(&mut stream, owner, request)?;
+    receive_workspace_exec(stream)
+}
+
+pub fn send_workspace_exec(
+    stream: &mut UnixStream,
+    owner: u64,
+    request: &WorkspaceExecRequest,
+) -> io::Result<()> {
+    let mut payload = vec![WORKSPACE_EXEC_FRAME];
+    serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
+    send(stream, owner, &payload)
+}
+
+pub fn receive_workspace_exec(stream: UnixStream) -> io::Result<WorkspaceExecReply> {
+    // The provider's own process deadline governs command completion.
+    stream.set_read_timeout(None)?;
+    let mut reply = Vec::new();
+    stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut reply)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&reply).map_err(io::Error::other)
 }
 
 /// A zero payload length selects the mutation frame. Its JSON body ends at

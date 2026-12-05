@@ -46,7 +46,8 @@ export function openResourceChange(
         ...(intent.native ? [[t('devicesPage.drawer.colDevice'), intent.native.node_id] as [string, string]] : []),
         [t('devicesPage.fabric.sshRootPath'), intent.workspace_root],
       ]);
-      renderApproval(current, t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly'));
+      const access = t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly');
+      renderApproval(current, intent.workspace_exec ? `${access} ${t('devicesPage.tierLong.exec')}` : access);
       return;
     }
     if (intent.operation === 'share_public_page' || intent.operation === 'revoke_public_page') {

@@ -719,6 +719,31 @@ fn execute_prepared_command(
     }
 }
 
+pub(super) fn requested_command(args: &Value) -> Option<&str> {
+    args
+        .get("command")
+        .or_else(|| args.get("CommandLine"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn requested_timeout(args: &Value, default_timeout: Option<Duration>) -> Option<Duration> {
+    args
+        .get("timeout_ms")
+        .or_else(|| args.get("timeoutMs"))
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .or_else(|| {
+            args.get("timeout_seconds").or_else(|| args.get("timeout_secs"))
+                .or_else(|| args.get("timeout"))
+                .and_then(Value::as_f64)
+                .filter(|&s| s.is_finite() && s > 0.0)
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        })
+        .or(default_timeout)
+}
+
 /// Dispatch a `run_command` tool call through `ToolPort`.
 #[allow(clippy::too_many_arguments)]
 pub fn tool_run_command(
@@ -732,11 +757,7 @@ pub fn tool_run_command(
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
-    let Some(command) = args
-        .get("command")
-        .or_else(|| args.get("CommandLine"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let Some(command) = requested_command(args)
     else {
         return ToolRun::Finished {
             output: "Error: run_command requires command".into(),
@@ -767,20 +788,7 @@ pub fn tool_run_command(
         None => workspace.to_path_buf(),
     };
 
-    let timeout = args
-        .get("timeout_ms")
-        .or_else(|| args.get("timeoutMs"))
-        .and_then(Value::as_u64)
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .or_else(|| {
-            args.get("timeout_secs")
-                .or_else(|| args.get("timeout"))
-                .and_then(Value::as_f64)
-                .filter(|&s| s.is_finite() && s > 0.0)
-                .map(Duration::from_secs_f64)
-        })
-        .or(default_timeout);
+    let timeout = requested_timeout(args, default_timeout);
 
     let mut extra_env = BTreeMap::new();
     if let Some(env_obj) = args.get("env").and_then(Value::as_object) {

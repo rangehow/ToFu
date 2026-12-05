@@ -714,6 +714,9 @@ impl ProductionToolPort {
                     let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
                     ToolRun::Finished { output, is_error }
                 }
+                "run_command" if args["cwd"].as_str().is_some_and(|path| {
+                    path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
+                }) => self.run_registered_workspace_command(&args, cancel),
                 "run_command" => {
                     let scratch_env = match self.scratch_environment() {
                         Ok(env) => env,
@@ -1153,6 +1156,85 @@ mod tests {
                 is_error: false,
             },
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_routes_a_registered_directory_through_home() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME},
+            workspace_execution::WorkspaceExecRequest,
+        };
+
+        let root = temp_workspace("registered-command");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let cwd = "tofu://workspace/project/files/subdir";
+        let call = ToolCall {
+            id: "work".into(), name: "run_command".into(),
+            arguments: json!({"cwd":cwd,"command":"pwd","timeout_seconds":15}).to_string(),
+        };
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        let cancel = CancelToken::new();
+        assert!(matches!(port.run(&call, &cancel), ToolRun::RefusedBeforeEntry { .. }));
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+            let mut data = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut data).unwrap();
+            assert_eq!(data[0], WORKSPACE_EXEC_FRAME);
+            let request: WorkspaceExecRequest = serde_json::from_slice(&data[1..]).unwrap();
+            assert_eq!(request.uri, cwd);
+            assert_eq!(request.command, "pwd");
+            assert_eq!(request.timeout_seconds, Some(15.0));
+            stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
+        });
+        assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
+            if output.starts_with("$ pwd\nNode: paired\n")
+                && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]")));
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_a_registered_command_waits_for_the_nodes_receipt() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_STOP};
+
+        let root = temp_workspace("stop-registered-command");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let call = ToolCall {
+            id: "work".into(), name: "run_command".into(),
+            arguments: json!({"cwd":"tofu://workspace/project/files","command":"pwd"}).to_string(),
+        };
+        let stop = CancelToken::new();
+        let peer_stop = stop.clone();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            peer_stop.cancel("user_stop");
+            let mut signal = [0];
+            stream.read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [WORKSPACE_EXEC_STOP]);
+            stream.write_all(br#"{"state":"stopped","entered":true}"#).unwrap();
+        });
+        assert!(matches!(port.run(&call, &stop), ToolRun::Cancelled { entered: true }));
+        peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

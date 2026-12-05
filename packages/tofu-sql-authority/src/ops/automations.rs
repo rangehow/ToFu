@@ -15,6 +15,7 @@ mod definitions;
 mod events;
 mod py;
 mod pyjson;
+mod responsibility;
 mod runs;
 mod schema;
 

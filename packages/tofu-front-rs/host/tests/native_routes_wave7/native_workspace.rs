@@ -24,6 +24,24 @@ async fn read_fixture_workspace(data: &std::path::Path, owner: u64) -> std::io::
         })
     }).await.unwrap()
 }
+
+#[cfg(target_os = "linux")]
+async fn run_fixture_workspace(
+    data: std::path::PathBuf,
+    cwd: &str,
+    command: &str,
+) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
+    use tofu_resource_fabric::workspace_execution::WorkspaceExecRequest;
+    let request = WorkspaceExecRequest {
+        uri: cwd.into(),
+        command: command.into(),
+        timeout_seconds: Some(15.0),
+    };
+    tokio::task::spawn_blocking(move || {
+        let socket = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
+        relay_socket::request_workspace_exec(socket, 1, &request).unwrap()
+    }).await.unwrap()
+}
 use std::{
     process::{Child, Command, Stdio},
     time::Duration,
@@ -82,7 +100,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             (
                 json!({
                     "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
-                    "ceilings":{"fixture-native":{"write":true,"exec":false,"gui":false,"egress":false,"codex_login":false}}
+                    "ceilings":{"fixture-native":{"write":true,"exec":true,"gui":false,"egress":false,"codex_login":false}}
                 }),
                 1,
             ),
@@ -153,6 +171,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
                 "--bridge-token",
                 "fixture-bridge-token",
                 "--allow-write",
+                "--allow-exec",
             ])
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -311,6 +330,76 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             original,
         );
         std::fs::write(source.join("payload.bin"), &payload).unwrap();
+
+        {
+            use std::io::Write;
+            use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
+            let cwd = "tofu://workspace/fixture-project/files/";
+            assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
+                WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
+            let mut execution_grant = adopt.clone();
+            execution_grant["workspace_exec"] = json!(true);
+            let (status, _, draft) = send_raw(address, "POST", collection, &admin,
+                execution_grant.to_string().as_bytes()).await;
+            assert_eq!(status, 201, "{draft}");
+            assert_eq!(draft["data"]["preview"]["intent"]["workspace_exec"], true);
+            let grant_review = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+            let (status, _, approved) = send_raw(address, "POST", &grant_review, &admin, b"{}").await;
+            assert_eq!(status, 200, "{approved}");
+            assert_eq!(approved["data"]["state"], "applied", "{approved}");
+            let result = run_fixture_workspace(data.clone(), cwd, "pwd").await;
+            match result {
+                WorkspaceExecReply::Finished { node, output } => {
+                    assert_eq!(node.as_str(), "fixture-native");
+                    assert_eq!(output.exit_code, Some(0));
+                    assert_eq!(output.stdout.trim(), target.to_str().unwrap());
+                }
+                other => panic!("Registered command did not run: {other:?}"),
+            }
+            let result = run_fixture_workspace(data.clone(), cwd, "printf failure >&2; exit 7").await;
+            assert!(matches!(result, WorkspaceExecReply::Finished { output, .. }
+                if output.exit_code == Some(7) && output.stderr == "failure"));
+
+            std::os::unix::fs::symlink(scratch.path(), target.join("escape")).unwrap();
+            let result = run_fixture_workspace(data.clone(), "tofu://workspace/fixture-project/files/escape/", "pwd").await;
+            assert!(matches!(result, WorkspaceExecReply::Refused { .. }));
+            std::fs::remove_file(target.join("escape")).unwrap();
+
+            let mut socket = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
+            relay_socket::send_workspace_exec(&mut socket, 1, &WorkspaceExecRequest {
+                uri: cwd.into(),
+                command: r#"sh -c 'printf "%s" $$ > entering.pid; mv entering.pid entering; while test ! -e release; do sleep 0.03; done; touch escaped' & wait"#.into(),
+                timeout_seconds: Some(15.0),
+            }).unwrap();
+            let mut control = socket.try_clone().unwrap();
+            let running = tokio::task::spawn_blocking(move || relay_socket::receive_workspace_exec(socket).unwrap());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !target.join("entering").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            let child_pid = std::fs::read_to_string(target.join("entering")).unwrap().parse::<u32>().unwrap();
+            let direct = json!({"workspaces":[{
+                "id":"fixture-project","name":"Fixture","bindings":[
+                    {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
+                ]
+            }]});
+            let (status, _, refusal) = send_raw(address, "PUT", "/api/v4/devices/fabric/config", &admin,
+                direct.to_string().as_bytes()).await;
+            assert_eq!(status, 409, "{refusal}");
+            control.write_all(&[relay_socket::WORKSPACE_EXEC_STOP]).unwrap();
+            let stopped = tokio::time::timeout(Duration::from_secs(10), running).await.unwrap().unwrap();
+            assert!(match &stopped {
+                WorkspaceExecReply::Finished { output, .. } => output.cancelled && !output.timed_out,
+                WorkspaceExecReply::Stopped { entered } => *entered,
+                _ => false,
+            }, "{stopped:?}");
+            assert!(!std::path::Path::new(&format!("/proc/{child_pid}")).exists());
+            assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
+                WorkspaceExecReply::Finished { output, .. } if output.exit_code == Some(0)));
+            assert!(!target.join("escaped").exists());
+            std::fs::remove_file(target.join("entering")).unwrap();
+        }
 
         use tofu_resource_fabric::workspace_mutation::{FileMutation, TextEdit};
         let uri = "tofu://workspace/fixture-project/files/notes.txt";

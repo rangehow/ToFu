@@ -16,6 +16,27 @@ pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
 pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
 
+/// The coordination record envelope owns its revision. Early projected
+/// bindings carry the same revision and may explicitly mark unavailability.
+pub fn coordination_binding_matches(
+    binding: &Value, version: u64, owner: u64, project: &str, coordinator: &str, expected: &Value,
+) -> bool {
+    version > 0 && expected == version
+        && binding.get("user_id").is_none_or(|user| user == owner)
+        && binding["projectPath"] == project
+        && binding["conversationId"] == coordinator
+        && binding.get("revision").is_none_or(|revision| revision == version)
+        && binding.get("availability").is_none_or(|availability| availability == "available")
+}
+
+/// A cancellation-only job is admitted for an already withdrawn grant. It
+/// can settle the same staged Attempt even when prerequisites have changed.
+pub fn queue_grant_matches(grant: &Value, admission: &Value, cancel_only: bool) -> bool {
+    let Some(version) = grant["revision"].as_u64() else { return false };
+    let Some(admitted) = admission["revision"].as_u64() else { return false };
+    grant["revoked"] == cancel_only && if cancel_only { version > admitted } else { version == admitted }
+}
+
 /// The native consultation executor accepts legacy implicit scope and the
 /// explicit consult profile with no tool, file, or MCP permissions.
 pub fn tool_free_consultation_profile(profile: &Value) -> bool {

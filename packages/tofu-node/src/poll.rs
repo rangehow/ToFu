@@ -357,7 +357,7 @@ impl Executor {
         }
         let mut result = if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
             let (node, base, credential) = workspace_link;
-            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone())
+            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone(), self.runtime.stop.clone())
         } else {
             commands::dispatch(&cmd_type, &params)
         };
@@ -712,7 +712,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         for cmd in commands {
             let cmd_type = cmd["type"].as_str().unwrap_or("");
             let expires_at = cmd.get("expires_at").and_then(Value::as_f64);
-            if contract::required_tier(cmd_type, &json!({})) == Some("control") {
+            // Workspace stops use the normal acknowledged command delivery.
+            if cmd_type != tofu_resource_fabric::native_workspace::CANCEL_EXECUTION
+                && contract::required_tier(cmd_type, &json!({})) == Some("control")
+            {
                 // Cancellation is a nonblocking control-plane signal, not work.
                 if runtime.expired(expires_at) {
                     continue;

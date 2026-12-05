@@ -7,6 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
+use tofu_contracts::{
+    project_dispatch::{COORDINATION_BINDING_NAMESPACE, RESPONSIBILITIES_NAMESPACE},
+    project_responsibility::{definition as responsibility_definition, Control, Publication},
+};
 
 use super::py::{
     check_json_bounds, clock_ahead, concat, get, get_or_none, in_set, item, iterate, or_empty, owner_prefix,
@@ -224,6 +228,12 @@ fn request_digest(payload: &Payload) -> Py<String> {
         basis["stepOrder"] = item(item(record, "compiled")?, "stepOrder")?.clone();
         basis["grant"] = item(record, "grant")?.clone();
     }
+    if let Some(responsibility) = payload.get("responsibility") {
+        basis["responsibility"] = responsibility.clone();
+    }
+    if let Some(control) = payload.get("responsibility_control") {
+        basis["responsibility_control"] = control.clone();
+    }
     Ok(sha256_hex(&canonical(&basis)))
 }
 
@@ -261,6 +271,63 @@ fn truncate(text: &str, count: usize) -> String {
 }
 
 /// `_automation_definition_update`.
+fn publish_responsibility(
+    session: &Session<'_>,
+    owner: i64,
+    tenant: &str,
+    payload: &Payload,
+    publication: &Publication,
+) -> OpResult<()> {
+    let now = super::wall_ms() as u64;
+    let approved_by = payload["actor_subject_id"].as_str().unwrap_or_default();
+    let Some(row) = publication.row(owner as u64, tenant, approved_by, now, |bytes| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }) else {
+        return protocol("Invalid finite responsibility publication");
+    };
+    let project = &publication.project_path;
+    if responsibility_definition(&row["view"], project) != payload["record"]["definition"] {
+        return protocol("Responsibility definition differs from the project grant");
+    }
+    let key = format!("{owner}:{}", sha256_hex(project));
+    session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"));
+    let current = record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object);
+    let binding = record_get(session, COORDINATION_BINDING_NAMESPACE, &key)?
+        .map(Value::Object).unwrap_or(Value::Null);
+    if !publication.binding_matches(&binding, owner as u64) {
+        return fail("database_conflict", "Responsibility coordination binding changed");
+    }
+    let assignment = &publication.request["assignment"];
+    let coordinator = assignment["coordinatorId"].as_str().unwrap();
+    let recipient = assignment["recipientId"].as_str().unwrap();
+    let source = &assignment["authorizationSource"];
+    let Some(created) = publication.created_at(current.as_ref(), &row) else {
+        return fail("database_integrity", "Invalid responsibility publication time");
+    };
+    crate::ops::turns::project_birth::validate_participants(
+        session, owner, project, [coordinator, recipient], created,
+    )?;
+    let actual = session.fetch_one_for_update(
+        "SELECT actor, projection_revision FROM storage_conversation_turns
+         WHERE conversation_id=? AND user_id=? AND turn_id=?",
+        &crate::params![coordinator, owner, source["turnId"].as_str().unwrap()],
+    )?;
+    if !actual.is_some_and(|turn| {
+        turn.text("actor") == "human"
+            && turn.int("projection_revision").ok() == source["projectionRevision"].as_i64()
+    }) {
+        return fail("database_conflict", "Responsibility human source Turn changed");
+    }
+    let changed = match publication.append(current.as_ref(), row, owner as u64) {
+        Ok(Some(changed)) => changed,
+        Ok(None) => return fail("database_conflict", "Responsibility already published"),
+        Err(error) => return fail("database_conflict", error),
+    };
+    record_put_owned(session, RESPONSIBILITIES_NAMESPACE, &key, &changed, publication.expected_version as i64)?;
+    Ok(())
+}
+
 pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let document = Value::Object(payload.clone());
     if !storage_input_valid("definitionUpdate", &document) {
@@ -285,6 +352,26 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         due = json!(integer(payload, "first_due_ms", None, Some(1), Some(safe))?);
     }
     let record_value = payload["record"].clone();
+    let responsibility = payload.get("responsibility").map(|value| {
+        serde_json::from_value::<Publication>(value.clone())
+    }).transpose().map_err(|_| crate::error::StorageError::new(
+        "database_protocol_error", "Invalid finite responsibility publication",
+    ))?;
+    let responsibility_control = payload.get("responsibility_control").map(|value| {
+        serde_json::from_value::<Control>(value.clone())
+    }).transpose().map_err(|_| crate::error::StorageError::new(
+        "database_protocol_error", "Invalid responsibility control",
+    ))?;
+    if responsibility_control.as_ref().is_some_and(|control| payload["mode"] != "pause" || !control.valid()) {
+        return protocol("Responsibility control requires an inactive automation update");
+    }
+    let has_responsibility_action = record_value["definition"]["steps"].as_array()
+        .is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
+    if responsibility.is_some() != has_responsibility_action
+        || (responsibility.is_some() && payload["mode"] != "publish")
+    {
+        return protocol("Responsibility action requires a project publication");
+    }
     if !record_value.is_null() && !record_value.is_object() {
         return protocol("Invalid prepared publication binding");
     }
@@ -355,9 +442,28 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         }
         require_project(session, owner, &tenant, &record_value["definition"]["projectId"])?;
     }
+    if let Some(publication) = responsibility {
+        publish_responsibility(session, owner, &tenant, payload, &publication)?;
+    }
     let mut inactive_definition = Value::Null;
     if inactive {
         let current = current.as_ref().expect("inactive mode has a current definition");
+        let rule = &current["value"]["definition"];
+        let protected = rule["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
+        if protected != responsibility_control.is_some() {
+            return fail("database_conflict", "Manage the responsibility through its project");
+        }
+        if let Some(control) = responsibility_control {
+            let key = format!("{owner}:{}", sha256_hex(&control.project_path));
+            session.lock_key("record", &format!("{RESPONSIBILITIES_NAMESPACE}:{key}"));
+            let record = record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object)
+                .ok_or_else(|| crate::error::StorageError::new("database_conflict", "Responsibility grant is missing"))?;
+            let changed = control.apply(&record, rule, owner as u64, &tenant)
+                .map_err(|message| crate::error::StorageError::new("database_conflict", message))?;
+            if let Some(next) = changed {
+                record_put_owned(session, RESPONSIBILITIES_NAMESPACE, &key, &next, control.expected_version as i64)?;
+            }
+        }
         let result = (|| -> Py<Option<&'static str>> {
             inactive_definition = loads(&payload["definition_json"])?;
             let mut expected = item(&current["value"], "definition")?.clone();

@@ -16,6 +16,8 @@ pub mod file_history;
 pub mod json_store;
 pub mod key_stats;
 pub mod llm_sanitize;
+#[cfg(unix)]
+pub mod mcp_settings;
 pub mod model_catalog;
 pub mod pricing;
 pub mod repo_map;

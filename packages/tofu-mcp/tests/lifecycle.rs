@@ -948,6 +948,41 @@ async fn saved_batch_starts_all_closes_before_waiting_for_any_peer() {
 }
 
 #[tokio::test]
+#[cfg(feature = "native-network")]
+async fn removing_a_live_server_preserves_a_saved_edit_during_close() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("1.json");
+    let original = json!({"target":{"enabled":true},"other":{"enabled":false}});
+    std::fs::write(&path, original.to_string()).unwrap();
+    let scene = Scene::new(Peer::default());
+    let close = Arc::new(Barrier::new(2));
+    *scene.connector.close_barrier.lock().unwrap() = Some(close.clone());
+    scene
+        .bridge
+        .connect_server("target", stdio())
+        .await
+        .unwrap();
+
+    let removal = scene.bridge.remove_saved_server(&path, "target");
+    tokio::pin!(removal);
+    assert!(futures::poll!(&mut removal).is_pending());
+    assert!(scene.events().iter().any(|(_, event)| event == "close"));
+    let newer = tofu_core_utils::mcp_settings::McpSettingsFile::open(&path)
+        .ok()
+        .unwrap()
+        .replace_disabled_tools("target", &["newer".to_owned()])
+        .ok()
+        .unwrap();
+    drop(newer);
+    let (_, result) = tokio::join!(close.wait(), removal);
+    assert_eq!(result, json!({"error":"mcp_connect_config_changed"}));
+    assert!(scene.bridge.list_servers().is_empty());
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["target"]["disabled_tools"], json!(["newer"]));
+    assert_eq!(saved["other"], original["other"]);
+}
+
+#[tokio::test]
 async fn calls_after_shutdown_are_refused_without_a_send() {
     let scene = Scene::new(Peer::default());
     scene.connect(stdio()).await;

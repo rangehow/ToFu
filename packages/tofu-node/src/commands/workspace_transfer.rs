@@ -2,6 +2,8 @@
 //! the node's own permission switch must both authorize the offered root.
 use serde_json::{json, Value};
 use tofu_resource_fabric::ResourceId;
+#[cfg(target_os = "linux")]
+mod execution_stop;
 
 pub(crate) fn run(
     kind: &str,
@@ -10,8 +12,9 @@ pub(crate) fn run(
     base: &str,
     credential: &str,
     params: Value,
+    stop: crate::util::Stop,
 ) -> Value {
-    let result = execute(kind, id, node, base, credential, params);
+    let result = execute(kind, id, node, base, credential, params, stop);
     match result {
         Ok(result) => result,
         Err(error) => json!({"error": error}),
@@ -52,6 +55,7 @@ fn execute(
     base: &str,
     credential: &str,
     params: Value,
+    stop: crate::util::Stop,
 ) -> Result<Value, String> {
     use std::{
         io::{BufReader, BufWriter},
@@ -76,7 +80,17 @@ fn execute(
         let receipt = seal_remote_mutation(&directory, &ticket).map_err(|error| error.to_string())?;
         return Ok(json!(receipt));
     }
+    #[cfg(target_os = "linux")]
+    if kind == tofu_resource_fabric::native_workspace::CANCEL_EXECUTION {
+        let ticket = serde_json::from_value(params).map_err(|_| "Invalid workspace execution ticket.")?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = execution_stop::request(&directory, credential, &ticket)?;
+        return Ok(json!(receipt));
+    }
     let shares = crate::config::share_roots();
+    if kind == tofu_resource_fabric::native_workspace::EXECUTE {
+        return execute_command(node, credential, params, &shares, stop);
+    }
     if kind == MUTATE {
         let command: NativeWorkspaceMutation = serde_json::from_value(params)
             .map_err(|_| "Invalid workspace mutation.")?;
@@ -182,8 +196,85 @@ fn execute(
     Ok(json!({"version": version}))
 }
 
+#[cfg(target_os = "linux")]
+fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value], stop: crate::util::Stop) -> Result<Value, String> {
+    use std::{io, os::fd::AsRawFd, path::{Path, PathBuf}, sync::{mpsc, Arc}};
+    use tofu_resource_fabric::{
+        migration::open_workspace_directory,
+        workspace_execution::{validate_command, CommandOutput, WorkspaceExecCommand},
+        workspace_mutation::{execute_remote_command, seal_remote_mutation, MutationReceipt},
+    };
+
+    let command: WorkspaceExecCommand = serde_json::from_value(params).map_err(|_| "Invalid workspace command.")?;
+    let directory = crate::config::config_path().with_extension("workspace-mutations");
+    command.operation.ticket.validate().map_err(|error| error.to_string())?;
+    let active = execution_stop::Active::register(credential, &command.operation.ticket)?;
+    let prepared = || -> Result<_, String> {
+        validate_command(&command.command, command.timeout_seconds).map_err(|error| error.to_string())?;
+        approved_root(node, &command.root_id, &command.root_path, shares, true)?;
+        let root = Path::new(&command.root_path);
+        let root_fd = open_workspace_directory(root, "").map_err(|error| error.to_string())?;
+        let work_fd = open_workspace_directory(root, &command.operation.relative).map_err(|error| error.to_string())?;
+        let descriptor_path = |fd: &std::os::fd::OwnedFd| {
+            PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd()))
+        };
+        let root = descriptor_path(&root_fd).canonicalize().map_err(|error| error.to_string())?;
+        let cwd = descriptor_path(&work_fd);
+        let physical_cwd = cwd.canonicalize().map_err(|error| error.to_string())?;
+        if !physical_cwd.starts_with(&root) || command.command.trim().is_empty() {
+            return Err("The command working directory is outside the approved workspace.".into());
+        }
+        super::project::verify_project_command(&command.command, &physical_cwd, &root)?;
+        Ok((cwd, work_fd))
+    };
+    let (cwd, work_fd) = match prepared() {
+        Ok(prepared) => prepared,
+        Err(detail) => {
+            // A repeat must not pass validation and enter after Home has
+            // received a refusal and released its migration lease.
+            let sealed = seal_remote_mutation(&directory, &command.operation.ticket)
+                .map_err(|error| error.to_string())?;
+            let receipt = if sealed == MutationReceipt::NotStarted {
+                MutationReceipt::Refused { detail }
+            } else {
+                sealed
+            };
+            return Ok(json!({"receipt": receipt}));
+        }
+    };
+    let receipt = execute_remote_command(&directory, &command.operation.ticket, command.stop_receipts, || {
+        let command_stop = active.stop();
+        if command_stop.is_set() || stop.is_set() {
+            return Ok(Ok(None));
+        }
+        let (send, receive) = mpsc::channel();
+        if let Err(error) = super::exec::start_streamed_command_with_cancel(
+            &command.command, &cwd, command.timeout_seconds, None, Arc::new(|_, _| {}),
+            Box::new(move |result| { let _ = send.send(result); }),
+            move || command_stop.is_set() || stop.is_set(),
+        ) {
+            return Ok(Err(error));
+        }
+        let result = receive.recv().map_err(io::Error::other)?;
+        if !super::exec::has_terminal_receipt(&result) {
+            return Err(io::Error::other("The command supervisor did not confirm termination."));
+        }
+        if let Some(error) = result["error"].as_str().filter(|_| result.get("exit_code").is_none()) {
+            return Ok(Err(error.to_owned()));
+        }
+        serde_json::from_value::<CommandOutput>(result).map(|output| Ok(Some(output))).map_err(io::Error::other)
+    }).map_err(|error| error.to_string())?;
+    drop(work_fd);
+    Ok(json!(receipt))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn execute_command(_: &str, _: &str, _: Value, _: &[Value], _: crate::util::Stop) -> Result<Value, String> {
+    Err("Registered workspace commands require a Linux node.".into())
+}
+
 #[cfg(not(unix))]
-fn execute(_: &str, _: &str, _: &str, _: &str, _: &str, _: Value) -> Result<Value, String> {
+fn execute(_: &str, _: &str, _: &str, _: &str, _: &str, _: Value, _: crate::util::Stop) -> Result<Value, String> {
     Err("Native workspace transfer requires a POSIX node.".into())
 }
 

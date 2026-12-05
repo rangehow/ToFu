@@ -16,6 +16,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod integration;
+pub use integration::{integration_checkpoint_diff, integration_porcelain, integration_status_facts};
+
 use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
 use crate::deep_retire_part3::ln_format_lane_row;
 use crate::deep_retire_part4::{
@@ -219,6 +222,44 @@ fn lanes_git(
         return Err(lane_err(format!("git {sub} failed: {detail}")));
     }
     Ok(res)
+}
+
+/// Pin the exact commit before admitting write-capable project work.
+pub fn lanes_head_commit(checkout: &Path) -> ProjectResult<String> {
+    let result = lanes_git(
+        checkout, &["rev-parse", "--verify", "HEAD"], &HashMap::new(), &[], "", None, true,
+    )?;
+    Ok(result.stdout_str().trim().to_owned())
+}
+
+/// Capture the isolated worker checkout and refuse publication outside its
+/// frozen path scope. Git's NUL-delimited output preserves spaces and newlines.
+pub fn lanes_scoped_checkpoint(
+    checkout: &str,
+    base: &str,
+    scopes: &[&str],
+) -> ProjectResult<String> {
+    if !matches!(base.len(), 40 | 64) || !base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(lane_err("Invalid worker worktree base"));
+    }
+    let env = HashMap::new();
+    let checkpoint = lanes_commit_checkpoint(checkout, None, "Checkpoint project DAG worker", &env)?;
+    let checkpoint = checkpoint.as_str().ok_or_else(|| lane_err("Worker checkpoint unavailable"))?;
+    let changed = lanes_git(
+        Path::new(checkout),
+        &["diff", "--name-only", "--no-renames", "-z", base, checkpoint, "--"],
+        &env, &[], "", None, true,
+    )?;
+    for raw in changed.stdout.split(|byte| *byte == 0).filter(|bytes| !bytes.is_empty()) {
+        let path = std::str::from_utf8(raw).map_err(|_| lane_err("Non-UTF-8 worker publication path"))?;
+        if !scopes.iter().any(|scope| {
+            scope.is_empty() || path == *scope
+                || path.strip_prefix(scope).is_some_and(|tail| tail.starts_with('/'))
+        }) {
+            return Err(lane_err(format!("Worker changed a path outside its write scope: {path}")));
+        }
+    }
+    Ok(checkpoint.to_owned())
 }
 
 fn canonical_path_str(p: &Path) -> String {

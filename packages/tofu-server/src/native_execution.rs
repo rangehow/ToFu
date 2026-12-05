@@ -926,6 +926,68 @@ impl TaskExecutionPort for NativeExecution {
         Ok(receipt)
     }
 
+    fn replace_mcp_tool_filter(
+        &self,
+        principal: &AuthContext,
+        server: &str,
+        disabled_tools: &[String],
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm the tool filter.",
+        );
+        let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let result = CommandControlClient::call(
+            &endpoint, "mcp_replace_tool_filter", "", owner,
+            json!({"tenantId":tenant,"server":server,"disabled_tools":disabled_tools}), None,
+        ).map_err(|_| unavailable())?;
+        if let Some(code) = result["error"].as_str() {
+            let (status, detail) = match code {
+                "mcp_server_not_found" => (StatusCode::NOT_FOUND, "The server is absent from the owner's MCP settings."),
+                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved MCP settings could not be updated. The request can be retried."),
+                _ => return Err(unavailable()),
+            };
+            return Err(TaskExecutionFailure::new(status, code, "MCP tool filter unavailable", detail));
+        }
+        let applied = result["applied"].as_bool().ok_or_else(unavailable)?;
+        let summary: tofu_front_host::routes::execution::McpSettingsSummary =
+            serde_json::from_value(result["mcp_tool_summary"].clone()).map_err(|_| unavailable())?;
+        Ok(json!({
+            "server":server,
+            "disabled_tools":disabled_tools,
+            "mcp_tool_summary":summary,
+            "execution":{"state":if applied {"applied"} else {"saved"}},
+        }))
+    }
+
+    fn remove_mcp_server(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm server removal.",
+        );
+        let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let result = CommandControlClient::call(
+            &endpoint, "mcp_remove_configured", "", owner,
+            json!({"tenantId":tenant,"server":server}), None,
+        ).map_err(|_| unavailable())?;
+        if let Some(code) = result["error"].as_str() {
+            let (status, detail) = match code {
+                "mcp_connect_config_changed" => (StatusCode::CONFLICT, "The saved server changed during removal."),
+                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved settings could not be updated. The request can be retried."),
+                "mcp_disconnect_unconfirmed" => (StatusCode::SERVICE_UNAVAILABLE, "The server transport did not confirm shutdown. The request can be retried."),
+                _ => return Err(unavailable()),
+            };
+            return Err(TaskExecutionFailure::new(status, code, "MCP server removal unavailable", detail));
+        }
+        if result["removed"].as_bool() != Some(true) {
+            return Err(unavailable());
+        }
+        Ok(json!({
+            "message":format!("Server \"{server}\" removed"),
+            "execution":{"state":"removed"},
+        }))
+    }
+
     fn supports_durable_research_review(&self, owner: i64) -> bool {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)

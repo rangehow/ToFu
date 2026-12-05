@@ -153,6 +153,7 @@ pub enum Request {
     Put(Box<PaperPut>),
     Delete {
         paper_id: String,
+        expected_reference: Option<tofu_contracts::paper_library::PaperReference>,
     },
     Recent {
         exclude_paper_hash: String,
@@ -244,7 +245,17 @@ impl Request {
                     )
                 })
             }
-            Self::Delete { paper_id } | Self::Get { paper_id, .. } => {
+            Self::Delete { paper_id, expected_reference } => {
+                validate_text(paper_id, 256, true)?;
+                let mut encoded_bytes = paper_id.len();
+                if let Some(expected) = expected_reference {
+                    validate_text(&expected.pdf_filename, 2000, true)?;
+                    validate_text(&expected.paper_hash, 128, false)?;
+                    encoded_bytes += expected.pdf_filename.len() + expected.paper_hash.len();
+                }
+                Ok(encoded_bytes)
+            }
+            Self::Get { paper_id, .. } => {
                 validate_text(paper_id, 256, true)?;
                 Ok(paper_id.len())
             }
@@ -700,10 +711,18 @@ fn paper_delete(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     paper_id: &str,
+    expected: Option<&tofu_contracts::paper_library::PaperReference>,
 ) -> io::Result<Vec<u8>> {
     let Some(state) = load_state(database, transaction, paper_id)? else {
         return Ok(br#"{"deleted":false}"#.to_vec());
     };
+    if expected.is_some_and(|expected| {
+        state.pdf_filename != expected.pdf_filename
+            || state.paper_hash != expected.paper_hash
+            || state.updated_at != expected.updated_at
+    }) {
+        return Ok(br#"{"deleted":false}"#.to_vec());
+    }
     delete_indexes(database, transaction, &state)?;
     versioned_document::delete(
         database,
@@ -1133,7 +1152,9 @@ pub fn execute(
     request.validate()?;
     match request {
         Request::Put(_) => paper_put(database, transaction, request).map(Some),
-        Request::Delete { paper_id } => paper_delete(database, transaction, paper_id).map(Some),
+        Request::Delete { paper_id, expected_reference } => {
+            paper_delete(database, transaction, paper_id, expected_reference.as_ref()).map(Some)
+        }
         Request::Recent {
             exclude_paper_hash,
             limit,

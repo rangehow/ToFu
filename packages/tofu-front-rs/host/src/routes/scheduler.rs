@@ -17,9 +17,10 @@
 //! - `POST` `/api/v4/timer/{timer_id}/check`
 //! - `POST` `/api/v4/timer/{timer_id}/trigger`
 //!
-//! Dynamic fallthroughs to Python:
-//! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
-//! - `POST /timer/{id}/check` when timer is `active` (runs the readiness check)
+//! History projects the latest recorded run or agent attempt from the task
+//! row. Triggering a live agent turn is owned by the
+//! resident execution host; without that composition the route reports a
+//! typed conflict instead of a missing route.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -931,8 +932,14 @@ async fn handle_trigger_task(
                     request_id,
                 ));
             }
-            // Eligible agent task — fall through to Python to execute live turn.
-            None
+            Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "scheduler_trigger_unavailable",
+                "Triggering a scheduled agent turn needs the resident execution host",
+                path,
+                request_id,
+            ))
         }
         Ok(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),

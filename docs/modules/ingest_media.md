@@ -85,6 +85,9 @@ image for the selected API-key protocol. Regenerate reopens the retained
 images for the submitted Turn. Edit and resend can replace the image list
 under the submitted Turn's revision fence. The same storage transaction
 resolves and retains any replacement image IDs under the signed-in owner.
+The composed-server image tests use the durable Attempt's `startedAt` to
+begin their settlement wait after the resident claims the work. They verify
+the actual provider request bytes on TofuDB and SQLite.
 
 An ordinary video Turn retains the selected Knowledge video by owner, ID and
 digest. The resident verifies the original and projects its bytes to the
@@ -116,6 +119,16 @@ PDF upload publishes that same library record before acknowledging success.
 When the browser supplies a paper ID, upload and reader reopen use that ID.
 Uploading the same PDF again preserves its saved reader annotations.
 
+Library detail and shelf lists inspect the bounded cross-reference envelope
+of short local PDFs. Valid short files remain visible. Truncated uploads
+and missing files are filtered per entry, so other rows stay available.
+The prune action removes an invalid stub's owner-scoped shelf row only
+when the filename, hash and update time still match the inspected row.
+The action skips unavailable files. Shared source files remain under
+upload retention ownership.
+Library write receipts use fixed-width random suffixes so every accepted shelf
+ID fits the separate storage command-ID wire limit.
+
 **Podcast admission — Problem:** the HTTP adapter coordinated report checks,
 cache selection, index registration and worker submission itself; registering
 before task creation let orphan pruning erase the live dedup identity.
@@ -135,8 +148,11 @@ Decision: `report-runtime.ts` calls `Api.paper.reportResolve` once. The shipped
 from the same `createPaperEndpoints` source; both address `/paper/report/lookup`.
 The removed branch tested only JavaScript method absence, not HTTP status or
 server capability, so it supplied no server-version fallback for this compiled
-client. Server selection, old persisted report formats and the actual cache
-endpoint remain unchanged; Deepen still reads its metadata through `reportCache`.
+client. Deepen refreshes its saved metadata through `reportCache`, which
+sends the exact paper hash and report language to the standalone Rust server.
+Cached hits on `POST /api/v4/paper/report/lookup` share the same Rust projection.
+Only plain English and Chinese reports can fall back to each other, with
+companions from the selected language.
 Alternative rejected: retaining a second browser resolver solely for incomplete
 test facades creates an unexercised production policy. The real endpoint-registry
 spec checks single-lookup payloads and the separate Deepen cache request; review
@@ -144,17 +160,17 @@ venue/language and fallback-report specs exercise the resolving method.
 
 The paper library and derived records are owner-scoped Sidecar state. Normal browser shelf reads use one fail-open file snapshot, hydrate one owner/id detail, and retain two. Reader detail omits the retired Babel text cache; metadata/QA writes serialize; hashes stay canonical. First content retries until ack; typed Report/Review state caps each language and validated reading-position map at 2,048 entries, retains 12 report snapshots, generation-fences same-paper starts, and hands provisional Stop intent to the returned task ID. At most 32 rebuttal drafts of 40,000 characters survive locally. Known papers start by hash: live/cache hits read no body, a true miss projects at most 120,000 owned characters, and only an explicit pre-dispatch source miss permits one bounded browser fallback. Reopen resolves live work plus preferred/fallback cache in one HTTP request; one owner-scoped Sidecar aggregate selects the base and returns only that language's Insight/termfill/checkpoint rows (four queries to one, at most eight offered siblings), without importing generation engines. Stale translation aborts, and cancellation-fenced tasks are never rejoined. **Full-document translation entry — Problem/Decision/Alternatives:** the third-party Babel PDF tab offered whole-paper *text* translation beside the rendered document, while Tofu now owns a born-digital PDF pipeline that preserves layout, figures and tables. The tab, hidden host, reader and local cache plumbing (`babel.ts`, `babel-reader.ts`, `#paperTranslateContent`, `babelCache` client state) were removed; the shared `/paper/translate/*` task routes remain only for Report review text translation. **Decision:** the `fulltext` tab is one typed owner, `frontend/src/features/paper/fulltext.ts`. It reads `GET /api/v4/paper/translate/pdf/status`; only a configured text route enables the action. `POST /api/v4/paper/translate/pdf` submits `{paper_id, paper_hash, target_language}` to the owner-scoped stored PDF and calls `lib.paper.builds.pdf_translation.translate_pdf`; the response is the translated `application/pdf` with page/translated/refused/gate headers. The transport binding (`lib/paper/builds/pdf_translation_transport.py`) is the shared model dispatch, resolved explicitly; when no text route exists the status says so, the button is disabled, and the POST answers 409 before any pipeline work. Gate failure answers 422 with no artifact. **Alternatives rejected:** keeping an unreachable host “for its implementation”, browser-side translation, inventing a fake production translator, and publishing a gate-failed PDF. Guards: `tests/frontend/test_frontend_paper_tab_surface.py`, `tests/frontend/test_frontend_paper_fulltext.py`, `tests/paper/test_paper_pdf_translation_route.py`.
 
-**Cached report projection — Problem:** retired single-row asynchronous Insight
-and checkpoint readers remained beside the aggregate reopen path, and focused
-tests still exercised those unused readers. **Decision:**
-`routes/paper_pkg/_common.py::_project_prefetched_report_siblings` is the one
-projection for the already owner-scoped reopen bundle. It performs no repository
-I/O or generation, preserves legacy markdown deduplication, serves structured
-Insight/checkpoint data separately, and excludes plain-report companions from
-review/rebuttal views. Tests target this production projection and the existing
-single-read route resolver. **Alternative rejected:** retaining compatibility
-readers with no production callers preserves a second read path and gives
-obsolete tests misleading coverage of the live request.
+**Cached report projection.** The Deepen refresh previously handed saved
+reports to the retired backend. `POST /api/v4/paper/report/cache` now reopens
+the authenticated owner's exact report and its language-specific Insight,
+termfill, and checkpoint rows through one `paper.report.reopen` storage read.
+Structured companions retain their separate fields, legacy Markdown sections
+are deduplicated, and review and rebuttal suppress report images and
+companions. The cached view adds figures only from complete local manifests
+with valid, same-paper assets. The existing figure URL serves a matching
+legacy image through the same manifest and file checks. This avoids per-row
+reads, browser-side language fallback, and generation or remote retrieval
+during reopen.
 
 Long pipelines checkpoint at semantic stages (see Invariants). Abort closes runtime state and prevents later background callbacks from overwriting a terminal result. Auto-research overlaps its two independent primary judges behind a two-call ceiling; only material disagreement adds a third call, and final repository publication retries after every model-backed checkpoint. The survey boundary treats `open_gaps[].id` as a mechanical cross-stage handle: missing or duplicate model-authored handles are repaired deterministically after evidence verification, while the stage gate rejects any artifact still lacking a usable handle before ideation begins.
 

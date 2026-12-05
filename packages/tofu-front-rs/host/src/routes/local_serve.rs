@@ -1,26 +1,34 @@
 //! Native Rust handlers for local model serving hardware probe, model catalog
-//! recommendations, and idle deployment status reads
+//! recommendations, and managed deployment status reads
 //! (mirrors `routes/api_v1/local_serve.py` + `lib/local_serve/{_probe,_catalog,_plan}.py`):
 //! - `GET` / `HEAD` `/api/v4/local-serve/hardware`
 //! - `GET` / `HEAD` `/api/v4/local-serve/recommendations`
-//! - `GET` / `HEAD` `/api/v4/local-serve/deployments` (personal-mode guard +
-//!   idle fast-path when `data/config/local_serve.json` has zero owner instances;
-//!   non-empty instances fall through to Python's live PID/port/log supervisor).
+//! - `GET` / `HEAD` `/api/v4/local-serve/deployments` (personal-mode ledger and
+//!   live process and model endpoint evidence).
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
-    is_personal_deployment, query_param, v4_conditional_read_response, v4_forbidden, v4_not_found,
-    NativeRoutes,
+    http_client, is_personal_deployment, query_param, v4_conditional_read_response, v4_forbidden,
+    v4_internal_error, v4_not_found, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
 use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
+use tofu_server_platform::{
+    local_serve::{api, process},
+    logging_pkg::pid_is_alive_native,
+};
 
 const GIB: f64 = (1u64 << 30) as f64;
 const WEIGHT_OVERHEAD: f64 = 1.2;
 const CAPABLE_PARAMS_B: f64 = 7.0;
+const LOCAL_MODELS_TIMEOUT_SECS: u64 = 2;
+const LOCAL_MODELS_MAX_BYTES: usize = 65_536;
+const LOCAL_DEPLOYMENT_LOG_TAIL_BYTES: u64 = 4_000;
 
 struct CatalogEntry {
     id: &'static str,
@@ -658,6 +666,125 @@ fn evaluate_hardware(hw: &HardwareSnapshot, purpose: &str) -> (Vec<Value>, Optio
     (candidates, cloud_alt)
 }
 
+fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+
+    if !id.starts_with("ls_")
+        || !id
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return None;
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let serve = open(root.join("local_serve"), dir_flags, Mode::empty()).ok()?;
+    let logs = openat(&serve, "logs", dir_flags, Mode::empty()).ok()?;
+    let file = openat(
+        &logs,
+        format!("{id}.log"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut file = File::from(file);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(
+        metadata
+            .len()
+            .saturating_sub(LOCAL_DEPLOYMENT_LOG_TAIL_BYTES),
+    ))
+    .ok()?;
+    let mut bytes = Vec::new();
+    file.take(LOCAL_DEPLOYMENT_LOG_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn deployment_rows(ledger_path: &Path, data_root: &Path, owner_id: i64) -> io::Result<Vec<Value>> {
+    let file = match File::open(ledger_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ledger: Value = serde_json::from_reader(file)?;
+    let rows = ledger
+        .get_mut("instances")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid deployment ledger"))?;
+    let mut owned = Vec::new();
+    for mut row in rows.drain(..) {
+        let Some(id) = row["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let ownership = api::evaluate_row_owner(&row, owner_id);
+        if ownership["action"] == "deny" {
+            continue;
+        }
+        let tail = deployment_log_tail(data_root, id).unwrap_or_default();
+        if ownership["action"] == "stamp" {
+            row["owner_user_id"] = json!(owner_id);
+        }
+        let alive = row["pid"].as_i64().is_some_and(pid_is_alive_native);
+        if process::status_reconcile(&row, alive)["reconcile_stopped"] == true {
+            row["status"] = json!("stopped");
+            row["pid"] = Value::Null;
+        }
+        row["ok"] = Value::Bool(true);
+        row["pid_alive"] = Value::Bool(alive);
+        row["serving"] = Value::Bool(false);
+        row["log_tail"] = Value::String(tail);
+        let mut status = api::reconcile_deployment_status(&row, false);
+        owned.push(status["status"].take());
+    }
+    Ok(owned)
+}
+
+async fn probe_managed_model(row: &Value) -> bool {
+    let Some(port) = row["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+    else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let probe = http_client::request_bytes(
+        "GET",
+        &url,
+        &[],
+        None,
+        LOCAL_MODELS_TIMEOUT_SECS,
+        false,
+        LOCAL_MODELS_MAX_BYTES,
+    );
+    let Ok(Ok(response)) = tokio::time::timeout(
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+        probe,
+    )
+    .await
+    else {
+        return false;
+    };
+    if response.status != 200 {
+        return false;
+    }
+    let served_name = row["served_name"].as_str().unwrap_or_default();
+    if served_name.is_empty() {
+        return true;
+    }
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .is_some_and(|body| {
+            body["data"]
+                .as_array()
+                .is_some_and(|models| models.iter().any(|model| model["id"] == served_name))
+        })
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -723,29 +850,31 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let store_path = routes.config_dir().join("local_serve.json");
-            if let Ok(text) = std::fs::read_to_string(&store_path) {
-                if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) {
-                    if let Some(instances) = root.get("instances").and_then(Value::as_array) {
-                        if !instances.is_empty() {
-                            return None;
-                        }
-                    }
-                } else {
-                    return None;
+            let ledger = routes.config_dir().join("local_serve.json");
+            let data = routes.data_dir();
+            let read =
+                tokio::task::spawn_blocking(move || deployment_rows(&ledger, &data, owner_id))
+                    .await;
+            let Ok(Ok(mut rows)) = read else {
+                return Some(v4_internal_error(
+                    method,
+                    "Managed deployment ledger unavailable",
+                    path,
+                    request_id,
+                ));
+            };
+            for row in &mut rows {
+                if row["status"] == "running" && row["pid_alive"] == true {
+                    row["serving"] = Value::Bool(probe_managed_model(row).await);
                 }
             }
+            let mut result = api::list_deployments_response(&Value::Array(rows));
             Some(v4_conditional_read_response(
                 method,
                 headers,
                 &json!({
-                    "instances": [],
-                    "engines": {
-                        "vllm": "vLLM",
-                        "sglang": "SGLang",
-                        "ollama": "Ollama",
-                        "llamacpp": "llama.cpp",
-                    },
+                    "instances": result["instances"].take(),
+                    "engines": result["engines"].take(),
                 }),
                 request_id,
             ))

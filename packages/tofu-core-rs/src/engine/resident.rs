@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 24] = [
+pub const METHODS: [&str; 26] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -73,6 +73,8 @@ pub const METHODS: [&str; 24] = [
     "mcp_catalog_snapshot",
     "mcp_connect_configured",
     "mcp_disconnect_configured",
+    "mcp_replace_tool_filter",
+    "mcp_remove_configured",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -83,13 +85,15 @@ pub const METHODS: [&str; 24] = [
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 13] = [
+pub const OWNER_METHODS: [&str; 15] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
     "mcp_catalog_snapshot",
     "mcp_connect_configured",
     "mcp_disconnect_configured",
+    "mcp_replace_tool_filter",
+    "mcp_remove_configured",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -2025,7 +2029,8 @@ impl ControlHandler for ResidentControlHandler {
             "storage_rpc_metrics" => Ok(json!({
                 "histograms": self.storage_metrics.snapshot(),
             })),
-            "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured" => {
+            "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured"
+            | "mcp_replace_tool_filter" | "mcp_remove_configured" => {
                 let storage = self.storage_client.get().ok_or("control_unavailable")?;
                 let tenant = request.params.get("tenantId").and_then(Value::as_u64);
                 if closing || request.owner_id != storage.owner_id() || tenant != storage.tenant_id() {
@@ -2042,6 +2047,15 @@ impl ControlHandler for ResidentControlHandler {
                 let result = match request.method.as_str() {
                     "mcp_connect_configured" => mcp.connect_configured(request.owner_id, name, budget),
                     "mcp_disconnect_configured" => mcp.disconnect_configured(request.owner_id, name, budget),
+                    "mcp_remove_configured" => mcp.remove_saved_server(
+                        request.owner_id, name.ok_or("invalid_request")?, budget,
+                    ),
+                    "mcp_replace_tool_filter" => {
+                        let name = name.ok_or("invalid_request")?;
+                        let tools: Vec<String> = serde_json::from_value(request.params["disabled_tools"].clone())
+                            .map_err(|_| "invalid_request")?;
+                        mcp.replace_tool_filter(request.owner_id, name, &tools, budget)
+                    }
                     _ => match request.params.get("view").and_then(Value::as_str) {
                         Some("settings") => mcp.settings_snapshot(request.owner_id, budget),
                         view => mcp.live_catalog_snapshot(request.owner_id, budget, view == Some("management")),
@@ -2264,15 +2278,22 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                         !r.trim().is_empty() && r.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
                     })
         }
-        "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured" => {
+        "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured"
+        | "mcp_replace_tool_filter" | "mcp_remove_configured" => {
             let tenant_valid = params.get("tenantId").is_some_and(|tenant| {
                 tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
             });
             tenant_valid && if method == "mcp_catalog_snapshot" {
                 params.len() == 1 || (params.len() == 2
                     && matches!(params.get("view").and_then(Value::as_str), Some("management" | "settings")))
+            } else if method == "mcp_replace_tool_filter" {
+                params.len() == 3
+                    && params.get("server").and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty())
+                    && params.get("disabled_tools").and_then(Value::as_array).is_some_and(|tools| {
+                        tools.iter().all(|tool| tool.as_str().is_some_and(|name| !name.trim().is_empty()))
+                    })
             } else {
-                params.len() == 1
+                (method != "mcp_remove_configured" && params.len() == 1)
                     || (params.len() == 2 && params.get("server").and_then(Value::as_str)
                     .is_some_and(|name| !name.is_empty() && name.trim() == name))
             }
@@ -2707,7 +2728,8 @@ impl std::error::Error for ControlClientError {}
 fn reply_work_budget(method: &str) -> Duration {
     match method {
         "browser_poll" => tofu_browser::bridge::POLL_WAIT,
-        "mcp_connect_configured" | "mcp_disconnect_configured" => {
+        "mcp_connect_configured" | "mcp_disconnect_configured" | "mcp_replace_tool_filter"
+        | "mcp_remove_configured" => {
             let contract: Value = serde_json::from_str(include_str!(
                 "../../../../contracts/command_control_v1.json"
             )).expect("valid command control contract");

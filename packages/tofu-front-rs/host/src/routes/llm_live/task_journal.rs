@@ -3,9 +3,15 @@
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::headless_completion_sqlite;
 
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
+
+pub(super) enum SqliteChatMode {
+    Blocking,
+    Streaming,
+}
 
 pub(crate) struct TaskJournal {
     store: Arc<dyn ApiStoragePort>,
@@ -39,6 +45,13 @@ impl TaskJournal {
         }
     }
 
+    pub(super) fn scope_sqlite_completion(&mut self, mode: SqliteChatMode) {
+        self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+        if matches!(mode, SqliteChatMode::Streaming) {
+            self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
+        }
+    }
+
     pub(crate) fn set_metadata(&mut self, key: &str, value: Value) {
         self.record["metadata"][key] = value;
     }
@@ -67,11 +80,14 @@ impl TaskJournal {
             }
         }
         let event = self.event(event_type, details);
-        let payload = json!({
+        let mut payload = json!({
             "key": self.task_id, "user_id": self.user_id, "expected_version": self.version,
             "guard_contract": "tofu.task-results.checkpoint.guard/v1",
             "value": record, "headless_event": event,
         });
+        if record[headless_completion_sqlite::RECORD_SCOPE] == true {
+            payload[headless_completion_sqlite::CHECKPOINT_SCOPE] = json!(true);
+        }
         let command_id = format!("headless-task:{}:{event_type}", self.task_id);
         let reply = self
             .command("task_results.checkpoint", payload, Some(command_id))
@@ -93,18 +109,50 @@ impl TaskJournal {
         Ok(())
     }
 
+    pub async fn adopt_durable_stop(&mut self) -> Result<bool, RouteStorageError> {
+        let store = Arc::clone(&self.store);
+        let owner = self.user_id;
+        let task_id = self.task_id.clone();
+        let version = self.version;
+        let current = tokio::task::spawn_blocking(move || {
+            let stop = json!({"task_id":task_id,"user_id":owner});
+            let result = store.query("task_results.abort_requested", stop.as_object().expect("task Stop query"));
+            match result {
+                Ok(reply) if reply["requested"] == false => return Ok(None),
+                Ok(reply) if reply["requested"] == true => {}
+                Ok(_) => return Err(storage_error("database_conflict", "Storage returned an invalid Stop projection.")),
+                Err(error) if error.code == "database_unsupported" => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let lookup = json!({"key":task_id,"user_id":owner});
+            let record = store.query("task_results.replay_get", lookup.as_object().expect("task Stop checkpoint query"))?;
+            let next = record["version"].as_u64().filter(|next| *next >= version);
+            if record["task_id"] != task_id || record["user_id"] != owner || record["status"] != "running" {
+                return Err(storage_error("database_conflict", "The stopped task checkpoint is no longer active."));
+            }
+            next.map(Some).ok_or_else(|| storage_error("database_conflict", "The Stop checkpoint version is unavailable."))
+        }).await.map_err(|_| storage_error("database_internal", "Task Stop storage call did not finish."))??;
+        if let Some(version) = current {
+            self.version = version;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
         let event = self.event("delta", json!({"content": content}));
-        let reply = self
-            .command(
-                "event.append",
-                json!({
-                    "task_id": self.task_id, "user_id": self.user_id,
-                    "sequence": self.next_sequence, "event": event,
-                }),
-                None,
-            )
-            .await?;
+        let mut payload = json!({
+            "task_id": self.task_id, "user_id": self.user_id,
+            "sequence": self.next_sequence, "event": event,
+        });
+        let command_id = if self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] == true {
+            payload[headless_completion_sqlite::DELTA_SCOPE] = json!(true);
+            Some(format!("headless-task:{}:delta:{}", self.task_id, self.next_sequence))
+        } else {
+            None
+        };
+        let reply = self.command("event.append", payload, command_id).await?;
         if reply["task_id"] != self.task_id
             || reply["sequence"] != self.next_sequence
             || !reply["inserted"].is_boolean()

@@ -320,10 +320,10 @@ fn create_pair_owned(
     }
     if let Some(job) = deadline {
         if !dispatch_worker || automation_agent.is_some() || input_actor != "virtual_user"
-            || lane_id != "main" || get(payload, "conversation_id") != job.scope.coordinator_id
+            || lane_id != "main" || get(payload, "conversation_id").as_str() != Some(job.scope.coordinator_id.as_str())
             || get(payload, "user_id") != job.scope.owner
             || dispatch_principal != Some(&job.principal(None))
-            || get(payload, "config") != Value::Object(job.reply_config())
+            || get(payload, "config") != &Value::Object(job.reply_config())
             || get(payload, "input_projection")["origin"]["initiator"] != "proactive"
         {
             return fail("database_protocol_error", "Invalid Coordinator deadline principal");

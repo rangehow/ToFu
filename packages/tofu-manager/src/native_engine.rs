@@ -1,7 +1,8 @@
 //! Native storage engine identity, contract binding, known-good retention,
 //! rollback deployment, and background precertification.
 //!
-//! Ports the manager-owned surface of:
+//! Ports the manager-owned surface of these historical Python owners; the
+//! Python tree and its engine-certification writer were retired on 2026-12-05:
 //! - `serverctl_pkg/native_engine.py` (`source_fingerprint`,
 //!   `storage_contract_sha256`, `retention_refusal`, `engine_input_paths`,
 //!   `uncommitted_engine_inputs`, `certification_gate_lock`,
@@ -11,7 +12,8 @@
 //! - `scripts/deploy_tofudb_engine.py` (`deploy`)
 //! - `serverctl_pkg/store_features.py` (`require_readable`)
 //! - `serverctl_pkg/engine_precertify.py` (`pending_certification`,
-//!   `start_background`)
+//!   `start_background`); `start_background` now returns a typed refusal because
+//!   the Python gate no longer exists
 
 use crate::certification::{self, is_sha256, sha256_file};
 use crate::child::{self, Spec};

@@ -841,11 +841,12 @@ material through the same configured `data_dir/config` directory as the HTTP
 model-routing owner. Static asset placement and the execution workspace do
 not select the key directory.
 
-SQLite supports a standalone blocking text request with a structured model
-identity and an offering whose provisioned input, output and cache rates are
-all zero. This path uses the owner catalog and the same durable checkpoints
-and event replay as blocking chat. Its request contains text messages, optional
-generation settings, and an empty or absent tools array.
+SQLite supports standalone blocking text requests for explicitly free local
+inference. The structured model selection must resolve in the owner's catalog
+to a loopback connection with a local identity and explicit zero USD rates for
+input, output, cache reads, and cache writes. The request accepts text messages,
+optional generation settings, and an empty or absent tools array. The task uses
+the same durable checkpoints and cold event replay as blocking chat.
 
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are

@@ -55,10 +55,23 @@ pub fn request(
 /// Request complete page bytes. A frame of length zero is written only after
 /// the Home has received the serving node's terminal receipt.
 pub fn request_public_stream(
-    mut stream: UnixStream, owner: u64, page: &PublicPage,
+    stream: UnixStream, owner: u64, page: &PublicPage,
+) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
+    request_web_stream(stream, owner, page.target())
+}
+
+pub fn request_http_service(
+    stream: UnixStream, owner: u64, id: &crate::ServiceId,
+) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
+    let address = super::http_service::address(id);
+    request_web_stream(stream, owner, &address)
+}
+
+fn request_web_stream(
+    mut stream: UnixStream, owner: u64, target: &str,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
     let mut request = vec![PUBLIC_STREAM_FRAME];
-    request.extend_from_slice(page.target().as_bytes());
+    request.extend_from_slice(target.as_bytes());
     send(&mut stream, owner, &request)?;
     let mut status = [0];
     stream.read_exact(&mut status)?;

@@ -112,7 +112,7 @@ pub fn advertise_fetch(specs: &mut Vec<Value>) {
     }) {
         specs.push(json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read original public pages. Batch distinct URLs and focus query on missing evidence. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
+            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
             "parameters":fetch_parameters()
         }}));
     }
@@ -750,6 +750,18 @@ fn fetch_body<T>(
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
     }
+    let url = url.trim();
+    if let Some(id) = tofu_resource_fabric::network::http_service::parse_address(url) {
+        if method != "GET" || !extra_headers.is_empty() || body.is_some() {
+            return Err(HttpFetchError::Refused("Named HTTP resources support GET without caller headers or a body.".into()));
+        }
+        let Some((headers, Some(body))) = receive_shared_web_stream(
+            config, SharedWebTarget::Service(&id), cancel, &mut receive,
+        )? else {
+            return Err(HttpFetchError::Network("No authorized paired node can read this HTTP service.".into()));
+        };
+        return Ok((url.to_owned(), headers, body));
+    }
     let allow_private = config.allow_private_ips || allow_private_override;
     let proxy = match &config.proxy_url {
         Some(raw) => {
@@ -859,7 +871,10 @@ fn fetch_body<T>(
                 if method == "GET" && extra_headers.is_empty() && body.is_none() =>
             {
                 if download {
-                    let Some(response) = receive_shared_download(config, &current_url, cancel, &mut receive)? else {
+                    let Some(page) = tofu_resource_fabric::network::public_page::PublicPage::parse(&current_url) else {
+                        return Err(failure);
+                    };
+                    let Some(response) = receive_shared_web_stream(config, SharedWebTarget::PublicPage(&page), cancel, &mut receive)? else {
                         return Err(failure);
                     };
                     response
@@ -928,16 +943,21 @@ pub(super) fn download_to(
     Ok((url, count))
 }
 
-fn receive_shared_download<T>(
+enum SharedWebTarget<'a> {
+    PublicPage(&'a tofu_resource_fabric::network::public_page::PublicPage),
+    Service(&'a tofu_resource_fabric::ServiceId),
+}
+
+fn receive_shared_web_stream<T>(
     config: &WebToolConfig,
-    url: &str,
+    target: SharedWebTarget<'_>,
     cancel: &CancelToken,
     receive: &mut impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
 ) -> Result<Option<(ResponseHeaders, Option<T>)>, HttpFetchError> {
     #[cfg(target_os = "linux")]
     {
-        use tofu_resource_fabric::network::{public_page::PublicPage, relay_socket};
-        let (Some(endpoint), Some(page)) = (config.home_resources.as_ref(), PublicPage::parse(url)) else {
+        use tofu_resource_fabric::network::relay_socket;
+        let Some(endpoint) = config.home_resources.as_ref() else {
             return Ok(None);
         };
         let Ok(stream) = relay_socket::connect(&endpoint.data_dir, config.timeout) else {
@@ -945,11 +965,14 @@ fn receive_shared_download<T>(
         };
         let cancel_stream = stream.try_clone().map_err(|e| HttpFetchError::Network(e.to_string()))?;
         let _cancel = cancel.on_cancel(move || { let _ = cancel_stream.shutdown(Shutdown::Both); });
-        let reply = relay_socket::request_public_stream(stream, endpoint.owner, &page);
+        let reply = match target {
+            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream(stream, endpoint.owner, page),
+            SharedWebTarget::Service(id) => relay_socket::request_http_service(stream, endpoint.owner, id),
+        };
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
-        let Some((head, mut body)) = reply.map_err(|error| HttpFetchError::Network(format!("shared file stream: {error}")))? else {
+        let Some((head, mut body)) = reply.map_err(|error| HttpFetchError::Network(format!("shared HTTP stream: {error}")))? else {
             return Ok(None);
         };
         let headers = ResponseHeaders {
@@ -962,7 +985,7 @@ fn receive_shared_download<T>(
         Ok(Some((headers, result)))
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (config, url, cancel, receive); Ok(None) }
+    { let _ = (config, cancel, receive); match target { SharedWebTarget::PublicPage(page) => { let _ = page; }, SharedWebTarget::Service(id) => { let _ = id; } }; Ok(None) }
 }
 
 fn connect_http_hop(

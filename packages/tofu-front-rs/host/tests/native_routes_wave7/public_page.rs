@@ -468,6 +468,17 @@ async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_download_a_public_file_through_the_stream() {
+    exercise_download(false).await;
+}
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn paired_nodes_and_home_can_read_an_exact_named_http_endpoint() {
+    exercise_download(true).await;
+}
+
+async fn exercise_download(named: bool) {
+    use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -477,10 +488,13 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
     let directory = new_temp_dir("streamed-public-file");
     let site = "http://assets.example/";
-    let file_url = "http://assets.example/data.bin";
+    let public_file = "http://assets.example/data.bin";
     let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|offset| (offset % 251) as u8).collect();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let id = ServiceId::parse("files").unwrap();
+    let service = HttpService::parse(&id, &format!("{proxy_url}/data.bin")).unwrap();
+    let url = if named { address(&id) } else { public_file.to_owned() };
     let proxy_bytes = bytes.clone();
     let origin = tokio::spawn(async move {
         let mut downloads = 0;
@@ -498,12 +512,14 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
                     break;
                 }
             }
-            if first == format!("HEAD {site} HTTP/1.1\r\n") {
+            let head_target = if named { "/data.bin" } else { site };
+            if first == format!("HEAD {head_target} HTTP/1.1\r\n") {
                 proxy_io.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ).await.unwrap();
             } else {
-                assert_eq!(first, format!("GET {file_url} HTTP/1.1\r\n"));
+                let get_target = if named { "/data.bin" } else { public_file };
+                assert_eq!(first, format!("GET {get_target} HTTP/1.1\r\n"));
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     proxy_bytes.len(),
@@ -559,10 +575,11 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let server = tokio::spawn(async move { let _ = serve(listener, host, stopped).await; });
 
     let provider_config = directory.0.join("provider.json");
+    let offer = if named { service.target().to_owned() } else { format!("public-site:{site}") };
     std::fs::write(&provider_config, json!({
         "agent_id":"file-provider",
         "resource_fabric":{"exported_services":[{
-            "service_id":"files", "target":format!("public-site:{site}"),
+            "service_id":"files", "target":offer,
             "protocol":"http", "bridge_kind":"service_relay"
         }]}
     }).to_string()).unwrap();
@@ -586,9 +603,23 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
 
     let admin = [("Authorization", "Bearer owner-token"), ("Content-Type", "application/json")];
     let reviews = "/api/v4/resources/changes";
-    let request = json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true});
+    let peer_headers = [
+        ("X-Bridge-Secret", "file-consumer-token"),
+        ("Content-Type", "application/json"),
+        ("Accept", STREAM_MEDIA_TYPE),
+    ];
+    let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
+    let request = if named {
+        let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        json!({"operation":"share_http_service","service_id":id,"endpoint":service.endpoint(),"paired_nodes":true})
+    } else {
+        json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
+    };
     let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
+    if named { assert_eq!(draft["data"]["preview"]["address"], url); }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
     let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
@@ -602,7 +633,7 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
     drop(closed_proxy);
-    let output = Command::new(binary).args(["fetch", file_url])
+    let output = Command::new(binary).args(["fetch", &url])
         .env("TOFU_DESKTOP_CONFIG", consumer_config)
         .env("http_proxy", unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
@@ -612,8 +643,13 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     let (length, from_home) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let stream = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
-        let page = PublicPage::parse(file_url).unwrap();
-        let (head, mut body) = relay_socket::request_public_stream(stream, 1, &page).unwrap().unwrap();
+        let (head, mut body) = if named {
+            let id = ServiceId::parse("files").unwrap();
+            relay_socket::request_http_service(stream, 1, &id)
+        } else {
+            let page = PublicPage::parse(public_file).unwrap();
+            relay_socket::request_public_stream(stream, 1, &page)
+        }.unwrap().unwrap();
         assert_eq!(head.status, 200);
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).unwrap();
@@ -621,6 +657,16 @@ async fn paired_nodes_download_a_public_file_through_the_stream() {
     }).await.unwrap();
     assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(from_home, bytes);
+    if named {
+        let revoke = json!({"operation":"revoke_http_service","service_id":id});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, revoke.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+    }
     origin.await.unwrap();
     provider.kill().await.unwrap();
     stop.send(()).unwrap();

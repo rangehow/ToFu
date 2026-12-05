@@ -15,14 +15,17 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use tofu_resource_fabric::changes;
+use tofu_resource_fabric::{changes, domain::Inventory, ServiceId};
 use tofu_resource_fabric::network::{
+    http_service::{self, HttpService},
     public_page::{
         place_public_page_for, public_web_shares, PeerPageRequest, PublicPage, PublicPageReply,
         PublicWebScope, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
     },
     NetworkServiceExport,
 };
+
+type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
 struct SelectedWebProvider {
     binding: CommandBinding,
@@ -105,6 +108,44 @@ impl NativeRoutes {
         if exports.is_empty() {
             return Ok(None);
         }
+        let Some((inventory, mut bindings)) = self.web_provider_inventory(owner, tenant, source, exports).await? else {
+            return Ok(None);
+        };
+        let now = now_millis() as f64 / 1000.0;
+        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
+        let select = |stream: bool| {
+            place_public_page_for(
+                &inventory,
+                consumer,
+                page,
+                |provider, scope| {
+                    bindings.get(provider).is_some_and(|(binding, _)| {
+                        self.desktop_commands.public_web_scope_available(binding, scope)
+                            && (!stream || self.desktop_commands.public_web_stream_available(binding))
+                    })
+                },
+                now,
+            )
+        };
+        let selected = prefers_stream.then(|| select(true).ok()).flatten()
+            .or_else(|| select(false).ok());
+        let Some((decision, scope)) = selected else {
+            return Ok(None);
+        };
+        let Some((binding, credential)) = bindings.remove(&decision.provider_node_id) else {
+            return Ok(None);
+        };
+        let stream = prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
+        Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream }))
+    }
+
+    async fn web_provider_inventory(
+        &self,
+        owner: i64,
+        tenant: &str,
+        source: Option<(&NodeId, &str)>,
+        exports: Vec<NetworkServiceExport>,
+    ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
         let (policy, _) = read_device_policy(self, owner).await?;
         let providers: BTreeSet<_> = exports
             .iter()
@@ -145,32 +186,56 @@ impl NativeRoutes {
         let network_config = Map::from_iter([("network_exports".into(), json!(exports))]);
         let inventory = registered::project(&network_config, native_nodes, manifests, now)
             .map_err(super::integrity_err)?;
-        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
-        let select = |stream: bool| {
-            place_public_page_for(
-                &inventory,
-                consumer,
-                page,
-                |provider, scope| {
-                    bindings.get(provider).is_some_and(|(binding, _)| {
-                        self.desktop_commands.public_web_scope_available(binding, scope)
-                            && (!stream || self.desktop_commands.public_web_stream_available(binding))
-                    })
-                },
-                now,
-            )
-        };
-        let selected = prefers_stream.then(|| select(true).ok()).flatten()
-            .or_else(|| select(false).ok());
-        let Some((decision, scope)) = selected else {
-            return Ok(None);
-        };
-        let Some((binding, credential)) = bindings.remove(&decision.provider_node_id) else {
-            return Ok(None);
-        };
-        let stream = prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
-        Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream }))
+        Ok(Some((inventory, bindings)))
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_shared_http_service(
+        &self,
+        owner: i64,
+        id: &ServiceId,
+    ) -> std::io::Result<Option<BoxBody>> {
+        self.open_http_service_for(owner, "", None, id).await
+            .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))
+    }
+
+    #[cfg(unix)]
+    async fn open_http_service_for(
+        &self,
+        owner: i64,
+        tenant: &str,
+        source: Option<(&NodeId, &str)>,
+        id: &ServiceId,
+    ) -> Result<Option<BoxBody>, RouteStorageError> {
+        let (config, _) = load_config(self, owner).await?;
+        let exports: Vec<NetworkServiceExport> =
+            registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
+        let candidates = exports.into_iter().filter(|export| {
+            HttpService::from_export(export).is_some_and(|service| service.id() == id)
+                && source.is_none_or(|(node, _)| export.allows_consumer(node) && export.provider_node_id != *node)
+        }).collect();
+        let Some((mut inventory, mut bindings)) = self.web_provider_inventory(owner, tenant, source, candidates).await? else {
+            return Ok(None);
+        };
+        bindings.retain(|_, (binding, _)| {
+            self.desktop_commands.public_web_stream_available(binding)
+                && self.desktop_commands.web_feature_available(binding, http_service::FEATURE)
+        });
+        inventory.network_exports.retain(|export| bindings.contains_key(&export.provider_node_id));
+        let consumer = source.map_or(&inventory.home.node_id, |(node, _)| node);
+        let now = now_millis() as f64 / 1000.0;
+        let Some((node, service)) = http_service::place_http_service(&inventory, consumer, id, now) else {
+            return Ok(None);
+        };
+        let Some((_, credential)) = bindings.remove(&node) else {
+            return Ok(None);
+        };
+        let link = crate::routes::desktop_workspace::Link {
+            owner, tenant: tenant.into(), node: node.to_string(), credential,
+        };
+        Ok(self.workspace_bridge.open_web_read(self.desktop_commands.clone(), link, http_service::FEATURE, service.target()).ok())
+    }
+
 }
 
 fn project_live_node(id: &NodeId, tiers: BTreeSet<String>) -> inventory::NativeNodeProjection {
@@ -217,7 +282,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
         return forbidden();
     }
     let bad_page = || {
-        v4_bad_request(method, "Provide the requesting node and a public HTTP(S) URL without credentials, query or fragment.", path, request_id)
+        v4_bad_request(method, "Provide the requesting node and a public HTTP(S) URL or a tofu://service address.", path, request_id)
     };
     let Ok(request) = serde_json::from_slice::<PeerPageRequest>(body) else {
         return bad_page();
@@ -225,9 +290,6 @@ pub(in crate::routes::devices) async fn peer_public_page(
     if request.node_id.as_str() == "home" {
         return forbidden();
     }
-    let Some(page) = PublicPage::parse(&request.url) else {
-        return bad_page();
-    };
     let storage = |error| v4_storage_problem(method, error, path, request_id, false);
     match read_node_row(routes, owner, request.node_id.as_str()).await {
         Ok(Some((record, _)))
@@ -250,6 +312,20 @@ pub(in crate::routes::devices) async fn peer_public_page(
     let prefers_stream = headers.get(http::header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.split(',').any(|entry| entry.trim() == STREAM_MEDIA_TYPE));
+    #[cfg(unix)]
+    if let Some(id) = http_service::parse_address(&request.url) {
+        if !prefers_stream {
+            return v4_bad_request(method, "Named HTTP services require a streaming response.", path, request_id);
+        }
+        return match routes.open_http_service_for(owner, &tenant, Some((&request.node_id, &principal.key_id)), &id).await {
+            Ok(Some(body)) => web_stream_response(body),
+            Ok(None) => v4_not_found(method, "No authorized paired node can read this HTTP service.", path, request_id),
+            Err(error) => storage(&error),
+        };
+    }
+    let Some(page) = PublicPage::parse(&request.url) else {
+        return bad_page();
+    };
     let provider = match routes.select_public_web_provider(
         owner, &tenant, Some((&request.node_id, &principal.key_id)), &page, prefers_stream,
     ).await {
@@ -260,13 +336,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
     #[cfg(unix)]
     if provider.stream {
         return match routes.open_web_stream(owner, tenant, provider, &page) {
-            Ok(body) => Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .header(http::header::CONTENT_TYPE, STREAM_MEDIA_TYPE)
-                .header(http::header::VARY, "Accept")
-                .body(body)
-                .expect("public webpage stream response"),
+            Ok(body) => web_stream_response(body),
             Err(_) => unavailable(),
         };
     }
@@ -275,6 +345,17 @@ pub(in crate::routes::devices) async fn peer_public_page(
     };
     let body = serde_json::to_vec(&reply).expect("public page reply serializes");
     json_bytes_response(method, StatusCode::OK, body, Some("no-store"), &[])
+}
+
+#[cfg(unix)]
+fn web_stream_response(body: BoxBody) -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .header(http::header::CONTENT_TYPE, STREAM_MEDIA_TYPE)
+        .header(http::header::VARY, "Accept")
+        .body(body)
+        .expect("paired HTTP stream response")
 }
 
 async fn live_provider(
@@ -332,6 +413,54 @@ pub(super) async fn approve_web_share(
         Ok(share) => share,
         Err(message) => return Ok(Err(message)),
     };
+    let providers = offered_providers(routes, owner, tenant, share.target(), share.page().protocol(),
+        |commands, binding, manifest, now| {
+            commands.public_web_scope_available(binding, scope) && share.is_declared_by(manifest, now)
+        }).await?;
+    if providers.is_empty() {
+        return Ok(Err("No connected paired node offers the requested web share with egress enabled.".into()));
+    }
+    let home = NodeId::parse("home").expect("stable Home identity");
+    Ok(changes::share_public_web(config, &share, &home, providers, paired_nodes))
+}
+
+pub(super) async fn approve_http_service(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    config: Map<String, Value>,
+    service_id: &ServiceId,
+    endpoint: &str,
+    paired_nodes: bool,
+) -> Result<Result<Map<String, Value>, String>, RouteStorageError> {
+    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+        return Ok(Err("Named HTTP services require a personal Home on Linux.".into()));
+    }
+    let service = match changes::parse_http_service(service_id, endpoint) {
+        Ok(service) => service,
+        Err(message) => return Ok(Err(message)),
+    };
+    let providers = offered_providers(routes, owner, tenant, service.target(), service.protocol(),
+        |commands, binding, manifest, now| {
+            commands.public_web_stream_available(binding)
+                && commands.web_feature_available(binding, http_service::FEATURE)
+                && service.is_declared_by(manifest, now)
+        }).await?;
+    if providers.is_empty() {
+        return Ok(Err("No connected paired node offers this service ID and endpoint with egress enabled.".into()));
+    }
+    let home = NodeId::parse("home").expect("stable Home identity");
+    Ok(changes::share_http_service(config, &service, &home, providers, paired_nodes))
+}
+
+async fn offered_providers(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    target: &str,
+    protocol: &str,
+    supports: impl Fn(&crate::routes::devices::dispatch::DesktopCommands, &CommandBinding, &NodeManifest, f64) -> bool,
+) -> Result<Vec<NodeId>, RouteStorageError> {
     let (records, (policy, _)) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
@@ -347,14 +476,11 @@ pub(super) async fn approve_web_share(
         else {
             continue;
         };
-        if routes
-            .desktop_commands
-            .public_web_scope_available(&binding, scope)
-            && share.is_declared_by(&manifest, now)
+        if supports(&routes.desktop_commands, &binding, &manifest, now)
             && manifest.network.as_ref().is_some_and(|network| {
                 network.reachability.iter().any(|observation| {
-                    observation.target == share.target()
-                        && observation.protocol == share.page().protocol()
+                    observation.target == target
+                        && observation.protocol == protocol
                         && observation.effective_state(now, true).is_usable()
                 })
             })
@@ -362,17 +488,5 @@ pub(super) async fn approve_web_share(
             providers.push(manifest.node.id);
         }
     }
-    if providers.is_empty() {
-        return Ok(Err(
-            "No connected paired node offers the requested web share with egress enabled.".into(),
-        ));
-    }
-    let home = NodeId::parse("home").expect("stable Home identity");
-    Ok(changes::share_public_web(
-        config,
-        &share,
-        &home,
-        providers,
-        paired_nodes,
-    ))
+    Ok(providers)
 }

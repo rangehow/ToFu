@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::engine::tools::command::verify_project_integration_gate;
+use crate::engine::tools::project_checkers::ProjectCheckers;
 use tofu_contracts::integration_execution::{
     CandidateIntent, IntegrationAdvance, IntegrationExecution, IntegrationLease,
     IntegrationProgress, ADVANCE_OPERATION, EXECUTION_FIELD, JOB_CONTRACT,
@@ -209,6 +210,7 @@ impl IntegrationWorker<'_> {
                 }
             };
         let command = candidate.gate_command()?;
+        let registered = ProjectCheckers::load(&self.ctx.client, &self.execution.project_path, &self.execution.work_id, "integration")?;
         verify_project_integration_gate(
             candidate,
             &candidate.base,
@@ -216,6 +218,7 @@ impl IntegrationWorker<'_> {
             &paths,
             &retained_paths,
             command.as_deref(),
+            Some(&registered),
             &self.cancel,
         )?;
         if candidate.gate_command()? != command {

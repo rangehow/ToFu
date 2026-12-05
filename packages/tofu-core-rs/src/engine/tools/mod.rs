@@ -18,6 +18,7 @@
 
 pub mod browser;
 pub mod command;
+pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
 pub mod domain_cli;

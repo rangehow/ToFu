@@ -78,9 +78,16 @@ required project command quarantines the checkpoint. The project command runs
 as a single executable with literal arguments in a private Git checkout. Its
 arguments can reference the exact `{base}`, `{target}` and `{workspace}`.
 The integration gate has a ten-minute liveness deadline. A passing command that changes tracked candidate
-sources also quarantines the checkpoint. Built-in checks include protected
-paths and Git's whitespace and conflict-marker checks. A semantic
-code or configuration delta requires the configured project command.
+sources also quarantines the checkpoint. Built-in checks cover protected
+paths, Git's whitespace and conflict-marker checks, changed JSON syntax and
+changed JavaScript syntax when Node.js is available. A semantic code or
+configuration delta requires the configured project command.
+
+Submit, Retry and stable promotion use the latest enabled Project Brain
+checker definitions for the project. Each checker receives the same verified
+Git revision in the private checkout and records a versioned Project Brain
+result. A failed checker, a changed tracked source or a change to the enabled
+definitions during verification stops publication.
 
 The worker pins the verified Git object and records the exact candidate intent
 before updating the ref. An interrupted worker can finish the same intent or

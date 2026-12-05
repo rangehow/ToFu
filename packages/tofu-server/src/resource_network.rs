@@ -18,7 +18,12 @@ use tokio::runtime::Handle;
 
 pub(crate) struct ResourceNetwork {
     config_dir: PathBuf,
-    clients: Mutex<HashMap<u64, Arc<NetworkClient>>>,
+    clients: Mutex<HashMap<u64, OwnerNetworkClients>>,
+}
+
+struct OwnerNetworkClients {
+    resource: Arc<NetworkClient>,
+    subscription: Arc<NetworkClient>,
 }
 
 impl ResourceNetwork {
@@ -30,16 +35,32 @@ impl ResourceNetwork {
     }
 
     fn client(&self, owner: u64) -> Option<Arc<NetworkClient>> {
+        self.owner_client(owner, |clients| Arc::clone(&clients.resource))
+    }
+
+    pub(crate) fn subscription_client(&self, owner: u64) -> Option<Arc<NetworkClient>> {
+        self.owner_client(owner, |clients| Arc::clone(&clients.subscription))
+    }
+
+    fn owner_client(
+        &self,
+        owner: u64,
+        select: impl FnOnce(&OwnerNetworkClients) -> Arc<NetworkClient>,
+    ) -> Option<Arc<NetworkClient>> {
         let mut clients = self.clients.lock().ok()?;
         if let Some(client) = clients.get(&owner) {
-            return Some(Arc::clone(client));
+            return Some(select(client));
         }
         let runtime = Handle::try_current().ok()?;
         let binding =
             NativeNetworkBinding::for_process(owner, self.config_dir.clone(), runtime, None)
                 .ok()?;
-        let client = Arc::new(binding.exact_client(None));
-        clients.insert(owner, Arc::clone(&client));
+        let pair = OwnerNetworkClients {
+            resource: Arc::new(binding.exact_client(None)),
+            subscription: Arc::new(binding.exact_client(Some("subscription".to_owned()))),
+        };
+        let client = select(&pair);
+        clients.insert(owner, pair);
         Some(client)
     }
 }

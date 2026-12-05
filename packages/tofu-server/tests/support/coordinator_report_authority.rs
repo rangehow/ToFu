@@ -9,7 +9,7 @@ use tofu_db::coordinator_report::{
     self, Publication, ReportRequest, ReportScope, WorkerClaim, ATTEMPT_SCOPE,
     PUBLICATION_CAPABILITY, PUBLISH_OPERATION,
 };
-use tofu_storage_client::StorageV2Client;
+use tofu_storage_client::{StorageObserver, StorageV2Client};
 
 const CONVERSATION: &str = "coordinator-report-authority";
 const PROJECT: &str = "/project/coordinator-report-authority";
@@ -109,6 +109,15 @@ struct Evidence {
     receipt: Value,
     turn: Value,
     head: Value,
+}
+
+#[derive(Default)]
+struct Notices(Mutex<Vec<Value>>);
+
+impl StorageObserver for Notices {
+    fn committed_events(&self, events: &[Value]) {
+        self.0.lock().unwrap().extend_from_slice(events);
+    }
 }
 
 impl Evidence {
@@ -229,6 +238,8 @@ fn verify(
     let turn = |report: &Publication| read_turn(client, report);
     assert_eq!(head(), Value::Null);
     assert_eq!(turn(&report), Value::Null);
+    let notices = Arc::new(Notices::default());
+    client.set_observer(notices.clone());
     if let Some(sql) = sql {
         sql.execute_fixture_sql(
             "CREATE TRIGGER reject_report_head BEFORE INSERT ON storage_records
@@ -241,6 +252,10 @@ fn verify(
             turn(&report),
             Value::Null,
             "a failed attention head write rolled back the append"
+        );
+        assert!(
+            notices.0.lock().unwrap().is_empty(),
+            "failed report emitted a commit notice"
         );
         sql.execute_fixture_sql("DROP TRIGGER reject_report_head");
     }
@@ -261,6 +276,17 @@ fn verify(
             .unwrap()
     );
     assert_eq!(report_command(client, &report).unwrap(), published);
+    let published_notices = notices.0.lock().unwrap();
+    assert_eq!(
+        published_notices.len(),
+        1,
+        "receipt replay emitted an extra commit notice"
+    );
+    assert_eq!(
+        published_notices[0]["event"]["conversationId"],
+        CONVERSATION
+    );
+    drop(published_notices);
     assert_eq!(head(), first);
     let mut changed = report.clone();
     changed.request.message = "Other bytes".into();

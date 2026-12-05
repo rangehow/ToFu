@@ -17,7 +17,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Pass file addresses to read_files, or to write_file and edit_file for a writable Home workspace.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -93,6 +93,9 @@ impl ProductionToolPort {
                 Ok(Err(error)) => ToolRun::Finished {
                     output: format!("Error modifying {}: {error}", request.uri),
                     is_error: true,
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => ToolRun::LostAfterEntry {
+                    detail: error.to_string(),
                 },
                 Err(_) => ToolRun::LostAfterEntry {
                     detail: format!(

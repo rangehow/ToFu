@@ -28,7 +28,7 @@ mod transfer;
 #[cfg(unix)]
 pub use transfer::{
     endpoint_version, run_workspace_transport, stream_workspace_from, stream_workspace_to,
-    transfer_verified, SshWorkspaceReader, WORKSPACE_TRANSPORT,
+    transfer_verified, SshWorkspaceConnection, WORKSPACE_TRANSPORT,
 };
 
 use crate::{

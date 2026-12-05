@@ -2,7 +2,7 @@ use super::{
     make_principal, new_temp_dir, send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap,
     NativeRoutes, TestValidator, Wave7MockStore,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tofu_resource_fabric::network::tcp_service::OPEN_PATH;
 use tokio::{

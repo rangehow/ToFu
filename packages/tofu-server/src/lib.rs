@@ -53,6 +53,8 @@ mod motion_subtitles;
 mod presentation_preview;
 mod slide_templates;
 mod slide_page_inventory;
+#[cfg(target_os = "linux")]
+mod slide_page_patch;
 mod resource_network;
 mod research_protocol_draft;
 mod oci_runtime;

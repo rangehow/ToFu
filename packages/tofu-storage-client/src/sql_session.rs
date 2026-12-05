@@ -1367,6 +1367,15 @@ impl SessionTransport for SqlSession {
             && payload.keys().all(|field| matches!(
                 field.as_str(), "conv_id" | "user_id" | "limit" | "scan_limit" | "order_by"
             ));
+        let cost_experiment_report = operation == "task_results.cost_experiment_scan";
+        if cost_experiment_report
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || !payload.keys().all(|field| matches!(field.as_str(),
+                    "user_id" | "completed_at_gte" | "experiment_id" | "limit" | "scan_limit" | "after_key"
+                )))
+        {
+            return Ok(refusal("database_forbidden", "Cost experiment scan escaped its configured owner"));
+        }
         let mailbox_transport = project_mailbox_transport(self.owner, operation, payload);
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
@@ -1376,6 +1385,16 @@ impl SessionTransport for SqlSession {
                 self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
             ) else {
                 return Ok(refusal("database_forbidden", "Working facts record escaped its owner or conversation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
+        let acceptance_kind = if tofu_db::acceptance_records::owns(payload) {
+            let Some((kind, _)) = tofu_db::acceptance_records::sqlite_scope(
+                self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+            ) else {
+                return Ok(refusal("database_forbidden", "Review record escaped its owner or target"));
             };
             Some(kind)
         } else {
@@ -1425,12 +1444,14 @@ impl SessionTransport for SqlSession {
             scheduled_compaction
         } else if working_facts_kind.is_some() {
             working_facts_kind
+        } else if acceptance_kind.is_some() {
+            acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
-            || conversation_wire_read || conversation_result_list || owned_task_replay {
+            || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1549,7 +1570,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1597,6 +1618,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && working_facts_kind.is_none()
+                && acceptance_kind.is_none()
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
                 && project_coordination_read != Some(true)

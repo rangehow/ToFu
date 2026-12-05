@@ -17,7 +17,8 @@
 //! calls announces `tool_start` while streaming (first attempt of a round)
 //! and then resets the live text (`delta_reset`); a refusal's partial text is
 //! reset before `model_fallback`; a dropped stream resets, closes the round
-//! and resends the identical request in a new round; a whole-turn re-run
+//! and consumes a retry from the existing Turn budget before it can resend
+//! in a new round; a whole-turn re-run
 //! (`turn_retry`) closes the round and emits `retry_reset`.
 //!
 //! Entry point: `run(&SessionConfig, Vec<Message>, &Ports, &CancelToken)`.
@@ -173,7 +174,7 @@ enum RoundEnd {
     },
     /// The stream ended without a provider finish: resend the identical
     /// request in a new round.
-    Resend { text_only: bool },
+    Resend { text_only: bool, backoff_s: f64 },
     /// A whole-turn re-run (`turn_retry`) after `backoff_s`.
     RetryTurn {
         backoff_s: f64,
@@ -345,9 +346,11 @@ impl Loop<'_> {
                     kind,
                     detail,
                 } => return self.settle_failed(round, &finish_reason, &kind, &detail),
-                RoundEnd::Resend { text_only } => {
+                RoundEnd::Resend { text_only, backoff_s } => {
                     canonical_text_retry &= text_only;
                     self.emit("round_end", json!({"roundNum": round, "reason": "resend"}));
+                    self.flush_events();
+                    (self.ports.pause)(backoff_s);
                 }
                 RoundEnd::RetryTurn { backoff_s, kind } => {
                     canonical_text_retry = false;
@@ -649,10 +652,19 @@ impl Loop<'_> {
                 return RoundEnd::Stopped { partial: streamed };
             }
             let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
-            if let ProviderOutcome::Dropped { .. } = outcome {
+            if let ProviderOutcome::Dropped { detail, .. } = outcome {
                 self.reset_live_text(round, &streamed);
+                let kind = "premature_close";
+                let Some(backoff_s) = self.turn_retry(kind) else {
+                    return RoundEnd::Failed {
+                        finish_reason: "error".to_owned(),
+                        kind: kind.to_owned(),
+                        detail,
+                    };
+                };
                 return RoundEnd::Resend {
                     text_only: canonical_text_retry && attempt == 0 && text_only,
+                    backoff_s,
                 };
             }
             match self.fallback.on_outcome(python_round, &outcome) {

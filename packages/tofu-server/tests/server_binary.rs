@@ -34,6 +34,68 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_tofu-server")
 }
 
+#[test]
+fn storage_probe_checks_authenticated_readiness_and_local_liveness() {
+    use serde_json::json;
+    use tofu_sql_authority::backend::{Backend, Config};
+    use tofu_sql_authority::server::Server;
+
+    let root = tempfile::tempdir().expect("private storage-probe fixture");
+    let connection = root.path().join("connection.json");
+    let probe = |args: &[&str]| {
+        base_command()
+            .arg("probe-storage")
+            .args(args)
+            .env("TOFU_STORAGE_CONNECTION_FILE", &connection)
+            .env("TOFU_DATA_DIR", root.path().join("unused-project-data"))
+            .output()
+            .expect("invoke storage probe")
+    };
+    assert_eq!(probe(&[]).status.code(), Some(2));
+    assert_eq!(probe(&["--liveness"]).status.code(), Some(2));
+
+    let backend = Arc::new(Backend::start(Config::for_data_dir(root.path().join("sql"))).unwrap());
+    let token = "a-private-probe-fixture-token-for-native-sql";
+    let sidecar = Server::new(backend.clone(), token.to_owned(), false);
+    let socket = Server::bind().unwrap();
+    let address = socket.local_addr().unwrap();
+    let accept = {
+        let sidecar = sidecar.clone();
+        std::thread::spawn(move || sidecar.serve(socket))
+    };
+    let write_document = |token: &str| {
+        std::fs::write(
+            &connection,
+            json!({
+                "backend": "sqlite",
+                "protocol": "storage.v1",
+                "host": "127.0.0.1",
+                "port": address.port(),
+                "ownerId": 1,
+                "token": token,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_document(token);
+    let ready = probe(&[]);
+    write_document("an-invalid-probe-token-for-authenticated-sql");
+    let denied = probe(&[]);
+    write_document(token);
+
+    sidecar.stop();
+    let _ = TcpStream::connect(address).unwrap();
+    accept.join().unwrap();
+    backend.close();
+
+    assert!(ready.status.success(), "{ready:?}");
+    assert_eq!(denied.status.code(), Some(2));
+    assert_eq!(probe(&[]).status.code(), Some(2));
+    assert!(probe(&["--liveness"]).status.success());
+    assert!(!root.path().join("unused-project-data").exists());
+}
+
 fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("tofu-server-test-{}-{name}", std::process::id()));
     let data = path.join("data");

@@ -185,10 +185,16 @@ pub(in crate::routes::devices) async fn peer_public_page(
     let storage = |error| v4_storage_problem(method, error, path, request_id, false);
     match read_node_row(routes, owner, request.node_id.as_str()).await {
         Ok(Some((record, _)))
-            if record["state"] == "active"
-                && record["nodeId"].as_str() == Some(request.node_id.as_str())
-                && record["credentialId"].as_str() == Some(principal.key_id.as_str())
-                && record["tenantId"].as_str().unwrap_or_default() == tenant => {}
+            if record.get("state").and_then(Value::as_str) == Some("active")
+                && record.get("nodeId").and_then(Value::as_str)
+                    == Some(request.node_id.as_str())
+                && record.get("credentialId").and_then(Value::as_str)
+                    == Some(principal.key_id.as_str())
+                && record
+                    .get("tenantId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    == tenant => {}
         Ok(_) => return forbidden(),
         Err(error) => return storage(&error),
     }

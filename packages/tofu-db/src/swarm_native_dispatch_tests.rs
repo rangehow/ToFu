@@ -1,0 +1,235 @@
+use super::*;
+use tofu_contracts::swarm_native_dispatch::{LAUNCH_MODE, WORKER_JOB_KIND};
+
+fn catalog(pricing: u64) -> Value {
+    json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "models":[],"providers":[],"routes":[],"credentials":[],
+        "connections":[{"connection_id":"local","provider_access_id":"local","enabled":true,
+            "base_url":"http://127.0.0.1:10000","protocol":"openai"}],
+        "provider_accesses":[{"provider_access_id":"local","provider_id":"local","enabled":true}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local",
+            "probe_status":"passed","max_output_tokens":4096}],
+        "offerings":[{"offering_id":"local","provider_access_id":"local","enabled":true,
+            "identity_state":"confirmed","model":{"model_id":"local-model"},"context_window":4096,
+            "actual_pricing":{"input":pricing,"output":0,"currency":"USD"}}]
+    })
+}
+
+#[test]
+fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_worker_job() {
+    for price in [0, 1] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut call = |operation, owner, payload, command| {
+            execute(
+                &mut database,
+                &request(operation, owner, payload, command),
+                2_000,
+            )
+        };
+        let parent = call("turn.create_pair", 11, json!({
+            "conversation_id":"owned-swarm-conversation","user_id":11,"command_id":"turn-pair-sw",
+            "input_projection":{"content":"Run one local text agent"},"config":{"model":"local-model"},
+            "conversation_defaults":{"allowCreate":true},"now":1_000,
+        }), Some("turn-pair-sw")).unwrap();
+        let turn = parent["turn"]["turnId"].as_str().unwrap();
+        let attempt = parent["attempt"]["attemptId"].as_str().unwrap();
+        let caller = format!("conversation-attempt:{attempt}");
+        call("model_routing.commit", 11, json!({
+            "owner_user_id":11,"tenant_id":"","expected_revision":0,"document":catalog(price),"updated_at":2.0,
+        }), Some("swarm-free-route-catalog")).unwrap();
+        let mut launch = json!({
+            "save_mode":LAUNCH_MODE,"conversation_id":"owned-swarm-conversation","turn_id":turn,"attempt_id":attempt,
+            "call_id":"exact-tool-occurrence","agent_id":"one-agent","role":"researcher","objective":"Keep exact text.",
+            "parent_claim":{"worker_id":"parent-worker","fencing_token":1},
+            "price":{"revision":1,"offering":"local","deployment":"local","model":"local-model","provider":"local",
+                "tenant_label":"","output_tokens":50,"margin":0.0},
+        });
+        let swarm = "swarm:11:owned-swarm-conversation";
+        let session = json!({"swarm_key":swarm,"include_agents":true});
+        let mut wrong_parent = launch.clone();
+        wrong_parent["turn_id"] = json!("wrong-turn");
+        assert!(call(
+            "swarm.session.save",
+            11,
+            wrong_parent,
+            Some("wrong-swarm-caller")
+        )
+        .is_err());
+        assert!(call("swarm.session.get", 11, session.clone(), None)
+            .unwrap()
+            .is_null());
+
+        call("turn.attempt.dispatch_worker", 11, json!({
+            "user_id":11,"attempt_id":attempt,"principal":{
+                "kind":"user","subject_id":"owner","owner_user_id":11,"tenant_id":null,"scopes":[]
+            },"now_ms":2000,
+        }), Some("dispatch-swarm-parent")).unwrap();
+        let claimed = call("worker_job.claim_next", 11, json!({
+            "user_id":11,"worker_id":"parent-worker","task_kinds":["conversation-attempt"],"now_ms":2000,
+        }), Some("claim-parent-for-swarm")).unwrap();
+        assert_eq!(claimed["taskId"], caller);
+        let parent_claim =
+            json!({"worker_id":"parent-worker","fencing_token":claimed["fencingToken"]});
+        launch["parent_claim"] = parent_claim.clone();
+        call(
+            "turn.attempt.start",
+            11,
+            json!({
+                "attempt_id":attempt,"task_id":caller,"user_id":11,"worker_claim":parent_claim,
+            }),
+            Some("enter-parent-for-swarm"),
+        )
+        .unwrap();
+        let forged = call(
+            "worker_job.enqueue",
+            11,
+            json!({
+                "user_id":11,"task_id":"forged","task_kind":WORKER_JOB_KIND,"idempotency_key":"forged","now_ms":2000,
+            }),
+            Some("swarm-forged-queue"),
+        );
+        assert!(forged.is_err());
+        assert!(call(
+            "swarm.session.save",
+            12,
+            launch.clone(),
+            Some("foreign-swarm-caller")
+        )
+        .is_err());
+
+        let result = call(
+            "swarm.session.save",
+            11,
+            launch.clone(),
+            Some("swarm-native-first-launch"),
+        );
+        if price != 0 {
+            assert!(result.is_err());
+            assert!(call("swarm.session.get", 11, session, None)
+                .unwrap()
+                .is_null());
+            let queue = call(
+                "worker_job.active.list",
+                11,
+                json!({
+                    "user_id":11,"task_kinds":[WORKER_JOB_KIND]
+                }),
+                None,
+            )
+            .unwrap();
+            assert_eq!(queue, json!([]));
+            continue;
+        }
+        let accepted = result.unwrap();
+        assert_eq!(accepted["admitted"], true);
+        assert_eq!(accepted["job"]["taskKind"], WORKER_JOB_KIND);
+        assert_eq!(accepted["job"]["status"], "queued");
+        assert_eq!(accepted["job"]["payload"]["identity"], accepted["identity"]);
+        assert_eq!(
+            call(
+                "swarm.session.save",
+                11,
+                launch,
+                Some("swarm-native-first-launch")
+            )
+            .unwrap(),
+            accepted,
+        );
+        let stored = call("swarm.session.get", 11, session.clone(), None).unwrap();
+        assert_eq!(stored["task_id"], accepted["identity"]["run_id"]);
+        assert_eq!(stored["agents"][0]["agent_id"], "one-agent");
+        assert_eq!(stored["agents"][0]["status"], "pending");
+        assert_eq!(stored["agents"][0]["objective"], "Keep exact text.");
+        assert!(call("swarm.session.get", 12, session, None)
+            .unwrap()
+            .is_null());
+        drop(database);
+
+        let mut reopened = AuthorityDatabase::open(directory.path()).unwrap();
+        let queued = execute(
+            &mut reopened,
+            &request(
+                "worker_job.get",
+                11,
+                json!({"task_id":accepted["job"]["taskId"],"user_id":11}),
+                None,
+            ),
+            2_001,
+        )
+        .unwrap();
+        assert_eq!(queued, accepted["job"]);
+        let mut call = |operation, owner, payload, command| {
+            execute(
+                &mut reopened,
+                &request(operation, owner, payload, command),
+                2_100,
+            )
+        };
+        let running = call("worker_job.claim_next", 11, json!({
+            "user_id":11,"worker_id":"swarm-worker","task_kinds":[WORKER_JOB_KIND],"now_ms":2100,
+        }), Some("claim-swarm-child")).unwrap();
+        assert_eq!(running["taskId"], accepted["job"]["taskId"]);
+        let mut start = json!({"save_mode":"native_worker_start","worker_task_id":running["taskId"],
+            "worker_claim":{"worker_id":"swarm-worker","fencing_token":running["fencingToken"]}});
+        let token = running["fencingToken"].as_u64().unwrap();
+        start["worker_claim"]["fencing_token"] = json!(token + 1);
+        assert!(call(
+            "swarm.session.save",
+            11,
+            start.clone(),
+            Some("foreign-fence")
+        )
+        .is_err());
+        start["worker_claim"]["fencing_token"] = json!(token);
+        assert_eq!(
+            call(
+                "swarm.session.save",
+                11,
+                start.clone(),
+                Some("native-entry")
+            )
+            .unwrap()["entered"],
+            true
+        );
+        assert_eq!(
+            call(
+                "swarm.session.save",
+                11,
+                start.clone(),
+                Some("no-second-entry")
+            )
+            .unwrap()["entered"],
+            false
+        );
+        start["save_mode"] = json!("native_worker_complete");
+        start["status"] = json!("completed");
+        start["result"] = json!({"final_answer":"Exact child result","rounds_used":1});
+        assert_eq!(
+            call("swarm.session.save", 11, start, Some("settle-native-child")).unwrap()["settled"],
+            true
+        );
+        let actual = call(
+            "swarm.session.get",
+            11,
+            json!({"swarm_key":swarm,"include_agents":true}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual["status"], "terminated");
+        assert_eq!(
+            actual["agents"][0]["result"]["final_answer"],
+            "Exact child result"
+        );
+        let job = call(
+            "worker_job.get",
+            11,
+            json!({"task_id":running["taskId"],"user_id":11}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(job["status"], "succeeded");
+        assert_eq!(job["resultRef"], actual["task_id"]);
+    }
+}

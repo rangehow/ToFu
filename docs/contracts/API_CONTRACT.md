@@ -1433,9 +1433,13 @@ age (a guess, and a slow run would read finished).
 Both Rust routes read the resident registry through the authenticated control
 socket. A scoped live response includes the registered run and its roster.
 A conversation Worker or a pending saved spawn assignment alone gives no
-live Swarm evidence. The Rust spawn tool still persists pending assignments
-without scheduling a resident Swarm driver. Live tool timelines require
-that driver and its worker logs.
+live Swarm evidence. The Rust resident admits one local text Swarm agent when the parent's model
+has an exact zero-price route. Its accepted session, pending agent and
+Worker job commit together under the parent Attempt's live claim. The
+child uses the shared Session, confirms its exact Worker lease before
+the first model call, and settles its agent, session and Worker together.
+A replacement Worker does not repeat an already-entered model call.
+Multi-agent graphs, paid routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.

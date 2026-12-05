@@ -1,7 +1,7 @@
 //! Prepare and publish the exact checkpoint delta to the integration ref.
 //! The caller records acceptance after verification and before publishing.
 
-use super::checkpoint::{checked_oid, git, revision};
+use super::checkpoint::{checked_oid, direct_revision, git, revision};
 use super::{integration_gates, lane_err, project_identity};
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine::{lanes_git, TempDirGuard};
@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use tofu_contracts::integration_execution::{CandidateIntent, JOB_KIND};
+
+mod publication;
+pub use publication::{update_integration_refs, IntegrationRefAction};
 
 const CANDIDATE: &str = "refs/tofu/candidate";
 const STABLE: &str = "refs/tofu/stable";
@@ -56,7 +59,7 @@ impl CandidateTransaction {
                 "Integration repository lease unavailable: {error}"
             ))
         })?;
-        let before = revision(&root, CANDIDATE)?;
+        let before = direct_revision(&root, CANDIDATE)?;
         let base = match &before {
             Some(candidate) => candidate.clone(),
             None => revision(&root, "HEAD")?.ok_or_else(|| lane_err("Project has no commits"))?,
@@ -77,18 +80,93 @@ impl CandidateTransaction {
     }
 
     pub fn check_changes(&self, target: &str) -> ProjectResult<()> {
+        self.check_changes_from(&self.base, target)
+    }
+
+    pub fn check_changes_from(&self, base: &str, target: &str) -> ProjectResult<()> {
+        checked_oid(base)?;
         checked_oid(target)?;
-        let result = git(
-            &self.root,
-            &["diff", "--check", &self.base, target, "--"],
-            false,
-        )?;
+        let result = git(&self.root, &["diff", "--check", base, target, "--"], false)?;
         if result.code != 0 {
             return Err(lane_err(
                 "The candidate failed Git's whitespace or conflict-marker checks",
             ));
         }
         Ok(())
+    }
+
+    /// Separate removed paths from written paths in one NUL-delimited Git
+    /// inventory. A repair may remove an old prohibited object.
+    pub fn change_inventory(
+        &self,
+        base: &str,
+        target: &str,
+    ) -> ProjectResult<(Vec<String>, Vec<String>)> {
+        checked_oid(base)?;
+        checked_oid(target)?;
+        let diff = git(
+            &self.root,
+            &[
+                "diff",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                base,
+                target,
+                "--",
+            ],
+            true,
+        )?;
+        let mut fields = std::str::from_utf8(&diff.stdout)
+            .map_err(|_| lane_err("Candidate changes contain a non-UTF-8 path"))?
+            .split_terminator('\0');
+        let mut paths = Vec::new();
+        let mut retained = Vec::new();
+        while let Some(status) = fields.next() {
+            let path = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| lane_err("Git omitted a changed path"))?;
+            if status != "D" {
+                retained.push(path.to_owned());
+            }
+            paths.push(path.to_owned());
+        }
+        Ok((paths, retained))
+    }
+
+    fn write_candidate_commit(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+    ) -> ProjectResult<String> {
+        checked_oid(tree)?;
+        let identity = [
+            ("GIT_AUTHOR_NAME", "Tofu Integration"),
+            ("GIT_AUTHOR_EMAIL", "integration@tofu.local"),
+            ("GIT_COMMITTER_NAME", "Tofu Integration"),
+            ("GIT_COMMITTER_EMAIL", "integration@tofu.local"),
+        ];
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", checked_oid(parent)?]);
+        }
+        args.extend(["-m", message]);
+        let target = lanes_git(
+            &self.root,
+            &args,
+            &HashMap::new(),
+            &identity,
+            "",
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        checked_oid(&target)?;
+        Ok(target)
     }
 
     /// Check in a disposable Git repository sharing read-only access to the
@@ -152,10 +230,10 @@ impl CandidateTransaction {
         checked_oid(target)?;
         let reference = Self::intent_reference(job)?;
         let previous =
-            revision(&self.root, &reference)?.unwrap_or_else(|| "0".repeat(target.len()));
+            direct_revision(&self.root, &reference)?.unwrap_or_else(|| "0".repeat(target.len()));
         git(
             &self.root,
-            &["update-ref", &reference, target, &previous],
+            &["update-ref", "--no-deref", &reference, target, &previous],
             true,
         )?;
         Ok(())
@@ -164,15 +242,19 @@ impl CandidateTransaction {
     pub fn release_intent(&self, job: &str, target: &str) -> ProjectResult<()> {
         checked_oid(target)?;
         let reference = Self::intent_reference(job)?;
-        if revision(&self.root, &reference)?.as_deref() == Some(target) {
-            git(&self.root, &["update-ref", "-d", &reference, target], true)?;
+        if direct_revision(&self.root, &reference)?.as_deref() == Some(target) {
+            git(
+                &self.root,
+                &["update-ref", "--no-deref", "-d", &reference, target],
+                true,
+            )?;
         }
         Ok(())
     }
 
     pub fn release_unbound_intent(&self, job: &str) -> ProjectResult<()> {
         let reference = Self::intent_reference(job)?;
-        if let Some(target) = revision(&self.root, &reference)? {
+        if let Some(target) = direct_revision(&self.root, &reference)? {
             self.release_intent(job, &target)?;
         }
         Ok(())
@@ -203,7 +285,7 @@ impl CandidateTransaction {
         }
         let reference = Self::intent_reference(job)?;
         if self.base != intent.base
-            || revision(&self.root, &reference)?.as_deref() != Some(intent.target.as_str())
+            || direct_revision(&self.root, &reference)?.as_deref() != Some(intent.target.as_str())
         {
             return Err(ProjectError::workspace_busy(
                 "The prepared candidate requires reconciliation",
@@ -263,79 +345,16 @@ impl CandidateTransaction {
                 .collect();
             return Ok(CandidatePreparation::Conflict { paths });
         }
-        let diff = git(
-            &self.root,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &self.base,
-                tree,
-                "--",
-            ],
-            true,
-        )?;
-        let paths = std::str::from_utf8(&diff.stdout)
-            .map_err(|_| lane_err("Candidate changes contain a non-UTF-8 path"))?
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let retained_paths = if paths.is_empty() {
-            Vec::new()
-        } else {
-            let retained = git(
-                &self.root,
-                &[
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
-                    "--diff-filter=ACMRT",
-                    "-z",
-                    &self.base,
-                    tree,
-                    "--",
-                ],
-                true,
-            )?;
-            std::str::from_utf8(&retained.stdout)
-                .map_err(|_| lane_err("Candidate changes contain a non-UTF-8 path"))?
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
+        let (paths, retained_paths) = self.change_inventory(&self.base, tree)?;
         let target = if paths.is_empty() {
             self.base.clone()
         } else {
-            let identity = [
-                ("GIT_AUTHOR_NAME", "Tofu Integration"),
-                ("GIT_AUTHOR_EMAIL", "integration@tofu.local"),
-                ("GIT_COMMITTER_NAME", "Tofu Integration"),
-                ("GIT_COMMITTER_EMAIL", "integration@tofu.local"),
-            ];
-            lanes_git(
-                &self.root,
-                &[
-                    "commit-tree",
-                    tree,
-                    "-p",
-                    &self.base,
-                    "-m",
-                    &format!("Integrate checkpoint {checkpoint}"),
-                ],
-                &HashMap::new(),
-                &identity,
-                "",
-                None,
-                true,
+            self.write_candidate_commit(
+                tree,
+                &[&self.base],
+                &format!("Integrate checkpoint {checkpoint}"),
             )?
-            .stdout_str()
-            .trim()
-            .to_owned()
         };
-        checked_oid(&target)?;
         Ok(CandidatePreparation::Clean {
             target,
             tree: tree.to_owned(),
@@ -362,11 +381,14 @@ impl CandidateTransaction {
             }
         }
         let mut commands = match self.before.as_deref() {
-            Some(before) => format!("update {CANDIDATE} {target} {before}\n"),
-            None => format!("verify HEAD {}\ncreate {CANDIDATE} {target}\n", self.base),
+            Some(before) => format!("option no-deref\nupdate {CANDIDATE} {target} {before}\n"),
+            None => format!(
+                "verify HEAD {}\noption no-deref\ncreate {CANDIDATE} {target}\n",
+                self.base
+            ),
         };
-        if self.before.is_none() && revision(&self.root, STABLE)?.is_none() {
-            commands.push_str(&format!("create {STABLE} {}\n", self.base));
+        if self.before.is_none() && direct_revision(&self.root, STABLE)?.is_none() {
+            commands.push_str(&format!("option no-deref\ncreate {STABLE} {}\n", self.base));
         }
         lanes_git(
             &self.root,
@@ -412,6 +434,9 @@ mod tests {
         command(&["init", "-b", "main"]);
         commit("Common history");
         let previous_candidate = command(&["rev-parse", "HEAD"]);
+        command(&["symbolic-ref", CANDIDATE, "refs/heads/main"]);
+        assert!(CandidateTransaction::open(root).is_err());
+        command(&["symbolic-ref", "--delete", CANDIDATE]);
         command(&["update-ref", CANDIDATE, &previous_candidate]);
         fs::write(
             root.join("base-only.txt"),

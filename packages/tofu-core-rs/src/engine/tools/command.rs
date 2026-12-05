@@ -421,6 +421,44 @@ pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
     }
 }
 
+/// Validate a precise Git delta under the same policy for a queued writer,
+/// canonical-history reconciliation, and stable promotion.
+pub fn verify_project_integration_gate(
+    transaction: &tofu_project::git_lanes_engine::CandidateTransaction,
+    base: &str,
+    target: &str,
+    paths: &[String],
+    retained_paths: &[String],
+    command: Option<&str>,
+    cancel: &CancelToken,
+) -> tofu_project::error::ProjectResult<()> {
+    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
+    use tofu_project::error::ProjectError;
+
+    if !gcp_forbidden_checkpoint_paths(retained_paths, false).is_empty() {
+        return Err(ProjectError::value("The candidate changes protected paths"));
+    }
+    transaction.check_changes_from(base, target)?;
+    if command.is_none() && !gcp_semantic_gate_paths(paths).is_empty() {
+        return Err(ProjectError::value("This revision requires a configured integration test command"));
+    }
+    if let Some(command) = command {
+        transaction.check_checkout(target, |checkout| {
+            for name in retained_paths.iter().filter(|path| path.ends_with(".json")) {
+                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed JSON file is inaccessible"))?;
+                if !path.starts_with(checkout) || !path.is_file() {
+                    return Err(ProjectError::value("A changed JSON file is outside the verification checkout"));
+                }
+                let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
+                serde_json::from_reader::<_, serde_json::Value>(file)
+                    .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+            }
+            execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)
+        })?;
+    }
+    Ok(())
+}
+
 /// Execute an owner-selected binary with literal arguments and the same
 /// cancellation, process-group reaping and scrubbed environment as shell tools.
 /// This internal entry point creates no Turn command or handoff.

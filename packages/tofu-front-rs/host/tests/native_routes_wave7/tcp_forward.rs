@@ -459,7 +459,8 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         "workspace":"Consumer project", "execute":true, "services":home_only
     })).await.unwrap();
     assert!(updated["execution"].get("service_reviews").is_none());
-    check_workspace_tcp(&directory.0, &updated, "tcp-consumer", Some(&cwd)).await;
+    assert_eq!(updated["execution"]["run_command"]["cwd"], cwd);
+    check_workspace_tcp(&directory.0, &updated, "tcp-consumer", None).await;
     let other = workspace_placement(&directory.0, json!({
         "workspace":"Provider project", "network":"tofu://service/home-only",
     })).await.unwrap();

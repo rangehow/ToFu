@@ -502,7 +502,13 @@ fn get_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", 1)?;
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
-    match workspace_row(session, user_id, &project_root, &task_id)? {
+    owned_workspace(session, user_id, &project_root, &task_id)
+}
+
+pub(in crate::ops) fn owned_workspace(
+    session: &Session<'_>, owner: i64, project: &str, task: &str,
+) -> OpResult<Value> {
+    match workspace_row(session, owner, project, task)? {
         Some(row) => row_document(&row),
         None => Ok(Value::Null),
     }

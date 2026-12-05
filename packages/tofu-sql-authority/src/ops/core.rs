@@ -106,6 +106,7 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
         "version": version,
         "projectConsultationDispatch": consultations,
         "projectFileGrantDispatch": consultations,
+        "projectFileGrantDependencies": consultations,
         "projectConsultationTextDependencies": consultations,
         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): consultations,
         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): consultations,

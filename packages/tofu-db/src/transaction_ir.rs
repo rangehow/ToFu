@@ -7210,6 +7210,7 @@ fn prepare_transaction_ir_mode(
                         "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
                         "projectConsultationDispatch": 1,
                         "projectFileGrantDispatch": 1,
+                        "projectFileGrantDependencies": 1,
                         "projectConsultationTextDependencies": 1,
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,

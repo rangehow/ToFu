@@ -1125,11 +1125,19 @@ fn get(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     let (owner, project_root, task_id) = public_identity(request)?;
-    bounded_response(
-        &read_workspace(database, tx, owner, project_root, task_id)?
-            .map(|workspace| workspace_projection(&workspace))
-            .unwrap_or(Value::Null),
-    )
+    bounded_response(&owned_workspace(database, tx, owner, project_root, task_id)?)
+}
+
+pub(crate) fn owned_workspace(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner: u64,
+    project_root: &str,
+    task_id: &str,
+) -> io::Result<Value> {
+    Ok(read_workspace(database, tx, owner, project_root, task_id)?
+        .map(|workspace| workspace_projection(&workspace))
+        .unwrap_or(Value::Null))
 }
 
 fn transition_public(

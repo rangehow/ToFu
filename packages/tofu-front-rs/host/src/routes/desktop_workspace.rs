@@ -79,13 +79,17 @@ impl WorkspaceBridge {
         link: Link,
         feature: &str,
         target: &str,
+        delegated: bool,
     ) -> io::Result<Option<BoxBody>> {
         let (reader, writer) = LocalStream::pair()?;
         reader.set_nonblocking(true)?;
         let mut reader = BufReader::new(UnixStream::from_std(reader)?);
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "target": feature, "method": "GET", "url": target,
         });
+        if delegated {
+            params["delegated"] = true.into();
+        }
         let bridge = self.clone();
         let mut completion = StreamCompletion(tokio::spawn(async move {
             bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await

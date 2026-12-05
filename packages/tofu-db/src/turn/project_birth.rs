@@ -6,8 +6,8 @@ use crate::versioned_document::{self, PutRequest};
 use tofu_contracts::project_file_grant::{FileGrantLimits, MARKER as FILE_GRANT};
 use tofu_contracts::project_dispatch::{
     dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
-    DependencyScope, DispatchDocument, TextDependency, LINKED_REWORK_CONFIG,
-    TextDependencyGraph,
+    DependencyScope, DispatchDocument, ProjectDependency, LINKED_REWORK_CONFIG,
+    ProjectDependencyGraph,
 };
 
 pub(crate) const MODE: &str = "project_dispatch_birth_v1";
@@ -248,7 +248,7 @@ fn check_dependencies(
 ) -> io::Result<()> {
     let unready = || conflict("Project consultation prerequisite is no longer ready");
     let request = &row["request"];
-    let mut graph = TextDependencyGraph::new(row).ok_or_else(unready)?;
+    let mut graph = ProjectDependencyGraph::new(row).ok_or_else(unready)?;
     if graph.is_empty() {
         return Ok(());
     }
@@ -263,7 +263,7 @@ fn check_dependencies(
         let Some(document) = assignment_document(database, transaction, project_key, &id)? else {
             continue;
         };
-        let mut node = TextDependency { assignment: document.into_record(), ..Default::default() };
+        let mut node = ProjectDependency { assignment: document.into_record(), ..Default::default() };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
             assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
@@ -286,7 +286,14 @@ fn check_dependencies(
                     if let Some(bytes) = attempt_get_with_config(database, transaction, attempt, true)? {
                         let document: Value = serde_json::from_slice(&bytes)
                             .map_err(|_| invalid_data("Malformed prerequisite Attempt"))?;
-                        if document["config"][CONSULTATION] == request_fingerprint(&assignment["request"]) {
+                        let files = assignment["request"]["profile"]["mode"] == "files";
+                        let marker = if files { FILE_GRANT } else { CONSULTATION };
+                        if document["config"][marker] == request_fingerprint(&assignment["request"]) {
+                            if let Some(task) = document["taskId"].as_str().filter(|_| files) {
+                                node.workspace = crate::integration_workspace::owned_workspace(
+                                    database, transaction, scope.owner, scope.project, task,
+                                )?;
+                            }
                             node.attempt = document;
                         }
                     }

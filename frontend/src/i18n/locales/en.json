@@ -4832,6 +4832,7 @@
   "tool.agentMessageErrorUnavailable": "Error details were not retained. Reconcile the exact run before retrying with the unchanged idempotency key.",
   "tool.notStarted": "Not started",
   "tool.resourcesRequireApproval": "Resources need approval.",
+  "tool.namedServiceShareApprovalRequired": "Sharing this service requires approval.",
   "tool.publicWebShareApprovalRequired": "Sharing this public page requires approval.",
   "tool.publicWebAudienceApprovalRequired": "The paired network needs approval to use this public page.",
   "tool.workspaceExecutionApprovalRequired": "Running commands in this workspace requires approval.",

@@ -144,7 +144,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         }).to_string(),
     )
     .unwrap();
-    for id in ["fixture", "home-only"] {
+    for id in ["fixture", "home-only", "unshared"] {
         let offer = Command::new(&binary)
             .args(["config", "share-tcp", id, &endpoint, "--json"])
             .env("TOFU_DESKTOP_CONFIG", &provider_config)
@@ -372,6 +372,25 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await;
 
     let cwd = format!("tofu://workspace/{workspace}/files/");
+    let services = json!({"SERVICE_ADDR":"tofu://service/unshared", "ASSET_URL":"https://unshared.example.test/file"});
+    let plan = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":services
+    })).await.unwrap();
+    let pending_reviews = plan["execution"]["service_reviews"].as_array().unwrap();
+    assert_eq!(pending_reviews.len(), 2);
+    assert_eq!(pending_reviews[0]["review_request"], json!({
+        "operation":"share_named_service", "service_id":"tofu://service/unshared", "paired_nodes":true
+    }));
+    assert_eq!(pending_reviews[0]["consumer"], "tcp-consumer");
+    assert!(plan["execution"].get("run_command").is_none());
+    let refused = workspace_command(&directory.0, &json!({
+        "workspace":"Consumer project", "services":services
+    }), "touch unapproved-dependencies-ran").await;
+    let tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { service_reviews, .. } = refused
+        else { panic!("The paired command entered before its dependencies were approved."); };
+    assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *pending_reviews);
+    assert!(!consumer_root.join("unapproved-dependencies-ran").exists());
+
     let home_only = json!({"SERVICE_ADDR":"tofu://service/home-only"});
     let plan_refusal = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "execute":true, "services":home_only

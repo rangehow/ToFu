@@ -2212,23 +2212,16 @@ fn format_py_repr(v: &Value) -> String {
     }
 }
 
-struct PureSnapshotRebuilder {
+/// Reconstructs stored request snapshots and their context lineage in event order.
+#[derive(Default)]
+pub struct SnapshotRebuilder {
     tools_by_hash: HashMap<String, Value>,
     baselines: HashMap<SnapshotKey, Vec<Value>>,
     source_baselines: HashMap<(String, String, String), Vec<Value>>,
     warnings: Vec<String>,
 }
 
-impl PureSnapshotRebuilder {
-    fn new() -> Self {
-        Self {
-            tools_by_hash: HashMap::new(),
-            baselines: HashMap::new(),
-            source_baselines: HashMap::new(),
-            warnings: Vec::new(),
-        }
-    }
-
+impl SnapshotRebuilder {
     fn apply_lineage(
         &mut self,
         payload: &Map<String, Value>,
@@ -2268,6 +2261,14 @@ impl PureSnapshotRebuilder {
             .or_else(|| row_obj.get("type").and_then(Value::as_str))
             .unwrap_or("");
 
+        self.rebuild(event_type, payload_obj).map(Value::Object)
+    }
+
+    pub fn rebuild(
+        &mut self,
+        event_type: &str,
+        payload_obj: &Map<String, Value>,
+    ) -> Option<Map<String, Value>> {
         if event_type == WIRE_PROJECTION_TYPE
             && payload_obj
                 .get("contextLineage")
@@ -2282,11 +2283,22 @@ impl PureSnapshotRebuilder {
                     cl.insert("sources".into(), Value::Array(srcs));
                 }
             }
-            return Some(Value::Object(full));
+            return Some(full);
         }
 
         if event_type != SNAPSHOT_TYPE {
             return None;
+        }
+
+        if payload_obj.contains_key("toolsRef") || payload_obj.contains_key("deltaFormat") {
+            let key = snapshot_key(payload_obj);
+            let turn = payload_obj.get("turn").and_then(Value::as_str).unwrap_or_default();
+            self.baselines.remove(&key);
+            self.baselines.remove(&SnapshotKey::V2(turn.to_owned()));
+            let mut unavailable = payload_obj.clone();
+            unavailable.insert("degraded".into(), json!(true));
+            unavailable.insert("degradedReason".into(), json!("Unsupported snapshot reference or delta format"));
+            return Some(unavailable);
         }
 
         let (payload, lineage_sources) = self.apply_lineage(payload_obj, event_type);
@@ -2326,7 +2338,7 @@ impl PureSnapshotRebuilder {
                     cl.insert("sources".into(), Value::Array(srcs));
                 }
             }
-            return Some(Value::Object(full));
+            return Some(full);
         }
 
         let base = self.baselines.get(&key).cloned().unwrap_or_default();
@@ -2377,11 +2389,11 @@ impl PureSnapshotRebuilder {
                 }
             }
         }
-        let tail = payload
-            .get("newMessages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut tail = payload.get("newMessages");
+        if tail.is_none() && version.is_none_or(Value::is_null) {
+            tail = payload.get("deltaMessages").or_else(|| payload.get("messages"));
+        }
+        let tail = tail.and_then(Value::as_array).cloned().unwrap_or_default();
         let mut history = Vec::with_capacity(prefix_length + tail.len());
         history.extend_from_slice(&base[..prefix_length]);
         history.extend(tail);
@@ -2396,6 +2408,7 @@ impl PureSnapshotRebuilder {
                 }
             }
         }
+        let messages_verified = reason.is_empty();
         if let Some(th) = payload
             .get("toolsHash")
             .and_then(Value::as_str)
@@ -2426,10 +2439,17 @@ impl PureSnapshotRebuilder {
             self.warnings
                 .push(format!("[SnapshotDelta] round={rn} degraded: {reason}"));
         }
-        self.baselines.insert(key, history.clone());
-        if version.is_none_or(Value::is_null) {
-            self.baselines
-                .insert(SnapshotKey::V2(turn), history.clone());
+        let legacy = version.is_none_or(Value::is_null);
+        if messages_verified {
+            self.baselines.insert(key, history.clone());
+            if legacy {
+                self.baselines.insert(SnapshotKey::V2(turn), history.clone());
+            }
+        } else {
+            self.baselines.remove(&key);
+            if legacy {
+                self.baselines.remove(&SnapshotKey::V2(turn));
+            }
         }
         full.insert("messages".into(), Value::Array(history));
         if let Some(srcs) = lineage_sources {
@@ -2440,14 +2460,14 @@ impl PureSnapshotRebuilder {
                 cl.insert("sources".into(), Value::Array(srcs));
             }
         }
-        Some(Value::Object(full))
+        Some(full)
     }
 }
 
 /// Fold the existing request snapshot format for the conversation wire feed.
 #[derive(Default)]
 pub struct WireSnapshots {
-    rebuilder: Option<PureSnapshotRebuilder>,
+    rebuilder: Option<SnapshotRebuilder>,
     messages: Option<Vec<Value>>,
     incomplete: bool,
 }
@@ -2455,7 +2475,7 @@ pub struct WireSnapshots {
 impl WireSnapshots {
     pub fn observe(&mut self, event: Value) {
         let is_snapshot = event["type"] == SNAPSHOT_TYPE;
-        let replay = self.rebuilder.get_or_insert_with(PureSnapshotRebuilder::new);
+        let replay = self.rebuilder.get_or_insert_with(SnapshotRebuilder::default);
         if let Some(mut frame) = replay.process_row(&json!({"payload":event})) {
             if is_snapshot {
                 self.incomplete = frame["degraded"] == true;
@@ -2500,7 +2520,7 @@ fn snapshot_delta_restore_lineage_and_rebuild(payload: &Value) -> RpcResult<Valu
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut rebuilder = PureSnapshotRebuilder::new();
+            let mut rebuilder = SnapshotRebuilder::default();
             let mut out: Vec<Value> = Vec::new();
             for row in rows {
                 if let Some(rebuilt) = rebuilder.process_row(row) {
@@ -2518,7 +2538,7 @@ fn snapshot_delta_restore_lineage_and_rebuild(payload: &Value) -> RpcResult<Valu
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut rebuilder = PureSnapshotRebuilder::new();
+            let mut rebuilder = SnapshotRebuilder::default();
             let mut replacements: Vec<Value> = Vec::new();
             for (pos, ev) in events.iter().enumerate() {
                 let Some(frame) = ev

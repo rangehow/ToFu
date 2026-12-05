@@ -3774,61 +3774,34 @@ async fn handle_task_request_payload(
         }
     };
 
-    // Reconstruct snapshots in-order; fall through to Python if any row uses
-    // toolsRef / complex delta formats we do not expand natively.
-    let mut prev_msgs_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut replay = tofu_tasks_core::deep_trace_replay_inspector::SnapshotRebuilder::default();
     let mut prev_tools_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
     let mut rebuilt: Vec<(i64, Map<String, Value>)> = Vec::new();
     let mut wire_projections: Vec<Value> = Vec::new();
 
     for ev in events {
         if ev.event_type == "tool_wire_projection" {
-            let p = &ev.payload;
-            if round_key_str(p.get("roundNum")) != round_num {
-                continue;
+            let projection = replay.rebuild(&ev.event_type, &ev.payload);
+            let p = projection.as_ref().unwrap_or(&ev.payload);
+            if round_key_str(p.get("roundNum")) == round_num
+                && (turn.is_empty() || p.get("turn").and_then(Value::as_str) == Some(turn.as_str()))
+            {
+                wire_projections.push(Value::Object(wire_projection_payload(p)));
             }
-            if !turn.is_empty() && p.get("turn").and_then(Value::as_str).unwrap_or("") != turn {
-                continue;
-            }
-            wire_projections.push(Value::Object(wire_projection_payload(p)));
             continue;
         }
-        if ev.event_type != "messages_snapshot" {
+        let Some(mut p) = replay.rebuild(&ev.event_type, &ev.payload) else {
             continue;
-        }
-        let mut p = ev.payload;
-        if p.contains_key("toolsRef") || p.contains_key("deltaFormat") {
-            return None;
-        }
-        let t_key = p
-            .get("turn")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if p.contains_key(DELTA_MARKER) {
-            let prefix_len = p.get(DELTA_MARKER).and_then(Value::as_u64)? as usize;
-            let prev = prev_msgs_by_turn.get(&t_key)?;
-            if prefix_len > prev.len() {
-                return None;
-            }
-            let delta = p
-                .get("newMessages")
-                .or_else(|| p.get("deltaMessages"))
-                .or_else(|| p.get("messages"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut full = prev[..prefix_len].to_vec();
-            full.extend(delta);
-            p.insert("messages".to_owned(), Value::Array(full.clone()));
-            prev_msgs_by_turn.insert(t_key.clone(), full);
-        } else if let Some(msgs) = p.get("messages").and_then(Value::as_array).cloned() {
-            prev_msgs_by_turn.insert(t_key.clone(), msgs);
-        }
-        if let Some(tools) = p.get("tools").and_then(Value::as_array).cloned() {
-            prev_tools_by_turn.insert(t_key.clone(), tools);
-        } else if let Some(prev_tools) = prev_tools_by_turn.get(&t_key) {
-            p.insert("tools".to_owned(), Value::Array(prev_tools.clone()));
+        };
+        let t_key = p.get("turn").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if p.get("degraded") == Some(&Value::Bool(true)) {
+            p.remove("messages");
+            p.remove("tools");
+            prev_tools_by_turn.remove(&t_key);
+        } else if let Some(tools) = p.get("tools").and_then(Value::as_array) {
+            prev_tools_by_turn.insert(t_key, tools.clone());
+        } else if let Some(tools) = prev_tools_by_turn.get(&t_key) {
+            p.insert("tools".into(), Value::Array(tools.clone()));
         }
         rebuilt.push((ev.ts_ms, p));
     }

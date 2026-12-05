@@ -96,6 +96,7 @@ const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_una
 pub(super) mod attended_deadline;
 mod automation;
 mod assignment_delivery;
+mod antigravity;
 mod integration;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
@@ -2186,7 +2187,7 @@ fn finish_worker_job(
 }
 
 fn pending_interruption_error(cause: &str) -> Value {
-    if cause == PROJECT_DISPATCH_RUNTIME_UNAVAILABLE {
+    if matches!(cause, PROJECT_DISPATCH_RUNTIME_UNAVAILABLE | "external_runtime_admission_required") {
         json!({"code": cause})
     } else {
         json!({})
@@ -2273,6 +2274,7 @@ fn recover_crashed_running_attempt(
         .cloned()
         .unwrap_or_default();
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
+    let external_runtime = antigravity::selected(&attempt["config"]);
 
     // Fail closed if the original worker execution witness names a live PID.
     if let Some(recorded_pid) = config_map
@@ -2341,7 +2343,7 @@ fn recover_crashed_running_attempt(
     // project continuation owner can admit a successor under that grant.
     // A second recovery of an explicit checkpoint Continue would need the
     // paid lineage of more than one source Attempt, so retain its interrupted head.
-    if project_dispatch
+    if project_dispatch || external_runtime
         || is_attended_checkpoint_recovery(attempt, &config_map)
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
@@ -2667,6 +2669,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         settle_pending("user_abort");
         return;
     }
+    let external_runtime = antigravity::selected(&attempt["config"]);
+    if external_runtime {
+        let identity = StorageIdentity {
+            owner_user_id: ctx.owner_user_id,
+            conversation_id: conversation_id.to_owned(),
+            task_id: task_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+        };
+        if !antigravity::admitted(ctx, &identity, &attempt["config"], &job["payload"]["principal"]) {
+            settle_pending("external_runtime_admission_required");
+            return;
+        }
+    }
 
     let deadline_notice = tofu_contracts::coordinator_deadline::is_resident_notice(
         &job["payload"]["principal"], ctx.owner_user_id,
@@ -2887,6 +2903,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         cancel.clone(),
     );
 
+    if external_runtime {
+        match antigravity::run(ctx, &identity, &claim, &attempt_config, &cancel) {
+            Ok((status, error)) => {
+                ctx.registry.set_status(task_id, status);
+                finish_worker_job(&ctx.client, task_id, &claim, status, error);
+            }
+            Err(error) => {
+                eprintln!("tofu-engine serve: Antigravity settlement could not be recorded for {attempt_id}: {}", error.code);
+                integration::defer_claimed_effect(ctx, &job, &claim);
+            }
+        }
+        return;
+    }
     let file_worker = if staged_file_grant {
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
             Ok(worker) => Some(worker),
@@ -4335,6 +4364,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         record.insert("startedAt".into(), json!(started_at_ms));
         record.insert("workerId".into(), json!(worker_id));
         record.insert("implementation".into(), json!("rust"));
+        if cfg!(unix) {
+            record.insert("nativeCapabilities".into(),
+                json!([tofu_core_utils::antigravity::RESIDENT_CAPABILITY]));
+        }
         record.insert("state".into(), json!("ready"));
         record.insert("error".into(), json!(""));
         record.insert(

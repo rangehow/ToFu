@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod antigravity;
 pub mod artifacts;
 pub mod compat;
 pub mod cost_experiments;

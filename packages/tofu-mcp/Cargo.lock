@@ -2183,6 +2183,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "tofu-browser"
 version = "0.1.0"
 dependencies = [
@@ -2297,6 +2307,7 @@ dependencies = [
  "sha1_smol",
  "sha2 0.10.9",
  "tofu-agent-core",
+ "tofu-agent-runtime",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-channels-router",

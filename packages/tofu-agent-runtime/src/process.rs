@@ -33,12 +33,17 @@ pub struct CancelHandle {
     next_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     jsonrpc: Option<String>,
+    lifetime_cancelled: Arc<AtomicBool>,
+    one_shot: bool,
 }
 
 impl CancelHandle {
     /// Wake the active request and signal the turn loop to send its native
     /// interrupt/cancel. Safe to call from a control request on another thread.
     pub fn request_cancel(&self) {
+        if self.one_shot {
+            self.lifetime_cancelled.store(true, Ordering::SeqCst);
+        }
         let _ = self.cancel_tx.try_send(Incoming::Cancelled);
         self.approvals.cancel_all();
         let mut pending = self
@@ -77,10 +82,13 @@ impl CancelHandle {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (sender, receiver) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, sender);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
+            pending.insert(id, sender);
+        }
         let result = write_message(
             &self.stdin,
             self.jsonrpc.as_deref(),
@@ -160,6 +168,7 @@ pub struct JsonLineProcess {
     streaming: Arc<Mutex<Option<u64>>>,
     next_id: Arc<AtomicU64>,
     cancel_requested: AtomicBool,
+    lifetime_cancelled: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
     reader: Option<JoinHandle<()>>,
@@ -239,6 +248,7 @@ impl JsonLineProcess {
             streaming,
             next_id: Arc::new(AtomicU64::new(0)),
             cancel_requested: AtomicBool::new(false),
+            lifetime_cancelled: Arc::new(AtomicBool::new(false)),
             closed,
             approvals,
             reader: Some(reader),
@@ -272,7 +282,14 @@ impl JsonLineProcess {
             next_id: Arc::clone(&self.next_id),
             closed: Arc::clone(&self.closed),
             jsonrpc: self.jsonrpc.clone(),
+            lifetime_cancelled: Arc::clone(&self.lifetime_cancelled),
+            one_shot: false,
         }
+    }
+
+    /// Cancel a fresh runtime for the rest of its lifetime, including pre-prompt requests.
+    pub(crate) fn lifetime_cancel_handle(&self) -> CancelHandle {
+        CancelHandle { one_shot: true, ..self.cancel_handle() }
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
@@ -315,6 +332,9 @@ impl JsonLineProcess {
             *streaming = Some(id);
         }
         let result = (|| {
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
             self.write_message(serde_json::json!({
                 "id": id, "method": method, "params": params
             }))?;
@@ -346,6 +366,9 @@ impl JsonLineProcess {
     }
 
     pub fn next_message(&self) -> Result<Incoming, RuntimeError> {
+        if self.lifetime_cancelled.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Cancelled);
+        }
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
         }

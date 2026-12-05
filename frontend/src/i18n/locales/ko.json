@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "이 리소스 주소를 통한 서비스 읽기 권한을 제거합니다.",
   "devicesPage.change.shareTcpService": "TCP 서비스 공유",
   "devicesPage.change.revokeTcpService": "TCP 서비스 공유 취소",
+  "devicesPage.change.shareTcpHomeReview": "승인된 Home 명령은 임시 루프백 주소로 이 엔드포인트를 이용할 수 있습니다. 명령이 실행되는 동안 다른 로컬 프로그램도 같은 주소에 연결할 수 있습니다.",
   "devicesPage.change.shareTcpServiceReview": "이 Home과 페어링된 노드는 지정된 엔드포인트를 통해 애플리케이션 데이터를 양방향으로 전송할 수 있습니다.",
   "devicesPage.change.revokeTcpServiceReview": "활성 연결을 닫고 이 리소스 주소를 통한 접근을 제거합니다.",
   "devicesPage.change.sharePublicSite": "공개 사이트 공유",

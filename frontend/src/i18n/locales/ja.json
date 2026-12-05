@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "このリソースアドレスからサービスを読み取る権限を取り消します。",
   "devicesPage.change.shareTcpService": "TCP サービスを共有",
   "devicesPage.change.revokeTcpService": "TCP サービスの共有を取り消す",
+  "devicesPage.change.shareTcpHomeReview": "承認された Home コマンドは、一時的なループバックアドレスを介してこのエンドポイントを利用できます。コマンドの実行中、ほかのローカルプログラムもこのアドレスに接続できます。",
   "devicesPage.change.shareTcpServiceReview": "この Home とペアリング済みのノードは、指定されたエンドポイントを通じてアプリケーションデータを送受信できます。",
   "devicesPage.change.revokeTcpServiceReview": "アクティブな接続を閉じ、このリソースアドレス経由のアクセスを取り消します。",
   "devicesPage.change.sharePublicSite": "公開サイトを共有",

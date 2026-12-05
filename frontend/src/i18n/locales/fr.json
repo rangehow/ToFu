@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "Supprimer l’accès en lecture au service via cette adresse.",
   "devicesPage.change.shareTcpService": "Partager le service TCP",
   "devicesPage.change.revokeTcpService": "Révoquer le partage du service TCP",
+  "devicesPage.change.shareTcpHomeReview": "Les commandes Home approuvées peuvent utiliser ce point de terminaison via une adresse de bouclage temporaire. Les autres programmes locaux peuvent utiliser cette adresse pendant l’exécution de la commande.",
   "devicesPage.change.shareTcpServiceReview": "Les nœuds associés à ce Home peuvent envoyer et recevoir des données applicatives via ce point de terminaison précis.",
   "devicesPage.change.revokeTcpServiceReview": "Fermer les connexions actives et retirer l’accès via cette adresse de ressource.",
   "devicesPage.change.sharePublicSite": "Partager un site public",

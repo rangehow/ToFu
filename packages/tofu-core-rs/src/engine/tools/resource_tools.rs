@@ -17,7 +17,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Connect applications to a TCP service with tofu node forward and its service address. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. For a TCP service approved for Home commands, map an environment name to its address in run_command services. For a paired node use tofu node forward and the same address. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -65,6 +65,11 @@ impl ProductionToolPort {
         args: &Value,
         cancel: &super::super::cancel::CancelToken,
     ) -> ToolRun {
+        if args.get("services").is_some_and(|services| !services.as_object().is_some_and(Map::is_empty)) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "This command runs on a paired workspace node. Service bindings in run_command require a Home command.".into(),
+            };
+        }
         #[cfg(target_os = "linux")]
         {
             use std::{io::Write, net::Shutdown};
@@ -311,7 +316,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Approval allows this Home’s paired nodes to connect in both directions. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for paired clients, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -525,7 +530,14 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         {
             Some((service.id().clone(), "http_read"))
         } else {
-            TcpService::from_export(export).map(|service| (service.id().clone(), "tcp_forward"))
+            TcpService::from_export(export).map(|service| {
+                let capability = if export.allowed_consumers.contains(&inventory.home.node_id) {
+                    "home_command_tcp"
+                } else {
+                    "tcp_forward"
+                };
+                (service.id().clone(), capability)
+            })
         };
         if let Some((id, capability)) = capability {
             let list = services.entry(id).or_default();
@@ -536,10 +548,12 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     }
     for (id, capabilities) in services {
         let uri = address(&id);
-        let kind = match capabilities.as_slice() {
-            ["http_read"] => "http_service",
-            ["tcp_forward"] => "tcp_service",
-            _ => "service",
+        let kind = if capabilities.as_slice() == ["http_read"] {
+            "http_service"
+        } else if capabilities.contains(&"http_read") {
+            "service"
+        } else {
+            "tcp_service"
         };
         if [id.as_str(), &uri, kind].iter().copied().chain(capabilities.iter().copied())
             .any(|value| value.to_lowercase().contains(&needle))
@@ -693,6 +707,7 @@ fn change_schema() -> Value {
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
             "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
+            "audience":{"type":"string","enum":["paired_nodes","home_commands","home_and_paired_nodes"],"description":"Audience of a named TCP service. Defaults to paired_nodes."},
             "paired_nodes":{"type":"boolean","description":"For public web and named HTTP shares, allow this Home’s current and future paired nodes to use the route after confirmation."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
             "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on its paired Linux node only when the owner explicitly asks for it. Requires workspace_write."},

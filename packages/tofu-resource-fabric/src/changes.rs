@@ -117,6 +117,8 @@ pub enum ChangeIntent {
     ShareTcpService {
         service_id: ServiceId,
         endpoint: String,
+        #[serde(default)]
+        audience: tcp_service::Audience,
     },
     RevokeTcpService {
         service_id: ServiceId,
@@ -814,9 +816,12 @@ pub fn share_tcp_service(
     service: &TcpService,
     home: &NodeId,
     providers: impl IntoIterator<Item = NodeId>,
+    audience: tcp_service::Audience,
 ) -> Result<Map<String, Value>, String> {
     let mut exports = without_tcp_service(&config, service.id())?;
-    add_service_exports(&mut exports, home, providers, true, ExportScope {
+    let providers: std::collections::BTreeSet<_> = providers.into_iter().collect();
+    let scope = |id_prefix| ExportScope {
+        id_prefix,
         target: service.target(),
         service_scope: tcp_service::FEATURE,
         protocol: tcp_service::PROTOCOL,
@@ -825,7 +830,13 @@ pub fn share_tcp_service(
             allow_source_egress: true,
             ..Default::default()
         },
-    });
+    };
+    if audience.includes_paired_nodes() {
+        add_service_exports(&mut exports, home, providers.iter().cloned(), true, scope("page-share"));
+    }
+    if audience.includes_home_commands() {
+        add_service_exports(&mut exports, home, providers, false, scope("tcp-home-share"));
+    }
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
 }
@@ -848,6 +859,7 @@ pub fn share_http_service(
 ) -> Result<Map<String, Value>, String> {
     let mut exports = without_http_service(&config, service.id())?;
     add_service_exports(&mut exports, home, providers, paired_nodes, ExportScope {
+        id_prefix: "page-share",
         target: service.target(),
         service_scope: http_service::FEATURE,
         protocol: service.protocol(),
@@ -869,6 +881,7 @@ pub fn share_public_web(
     // Renewal replaces the provider set and audience, including offline nodes.
     exports.retain(|export| !share.matches_export(export));
     add_service_exports(&mut exports, home, providers, paired_nodes, ExportScope {
+        id_prefix: "page-share",
         target: share.target(),
         service_scope: share.scope().service_scope(),
         protocol: share.page().protocol(),
@@ -879,6 +892,7 @@ pub fn share_public_web(
 }
 
 struct ExportScope<'a> {
+    id_prefix: &'static str,
     target: &'a str,
     service_scope: &'a str,
     protocol: &'a str,
@@ -893,7 +907,7 @@ fn add_service_exports(
     scope: ExportScope<'_>,
 ) {
     for provider in providers.into_iter().collect::<std::collections::BTreeSet<_>>() {
-        let id = id_for("page-share", &format!("{provider}\0{}", scope.target));
+        let id = id_for(scope.id_prefix, &format!("{provider}\0{}", scope.target));
         exports.push(NetworkServiceExport {
             id,
             provider_node_id: provider,

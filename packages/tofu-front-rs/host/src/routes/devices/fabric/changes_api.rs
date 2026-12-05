@@ -398,8 +398,8 @@ pub(in crate::routes::devices) async fn confirm(
                 String::new()
             };
             #[cfg(unix)]
-            let tcp_candidate = if let ChangeIntent::ShareTcpService { service_id, endpoint } = &record.intent {
-                match super::tcp::approve(routes, owner, &tenant_id_str(Some(principal)), &existing, service_id, endpoint).await {
+            let tcp_candidate = if let ChangeIntent::ShareTcpService { service_id, endpoint, audience } = &record.intent {
+                match super::tcp::approve(routes, owner, &tenant_id_str(Some(principal)), &existing, service_id, endpoint, *audience).await {
                     Ok(candidate) => Some(candidate),
                     Err(error) => return storage(error),
                 }

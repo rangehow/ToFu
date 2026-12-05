@@ -14,7 +14,7 @@ use tokio::{
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
-async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocation() {
+async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
     let directory = new_temp_dir("paired-tcp");
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -65,6 +65,25 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
+    let routes = NativeRoutes::with_store(store.clone());
+    let _resource_listener =
+        tofu_front_host::resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
+            pid == std::process::id()
+        })
+        .unwrap();
+    let home_binding = || {
+        let data_dir = directory.0.clone();
+        tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::{network::relay_socket, ServiceId};
+            let mut control = relay_socket::connect(&data_dir, Duration::from_secs(10))?;
+            let id = ServiceId::parse("fixture").unwrap();
+            let ports = relay_socket::request_command_tcp_ports(&mut control, 1, &[id])?;
+            Ok::<_, std::io::Error>((
+                control,
+                std::net::SocketAddr::from(([127, 0, 0, 1], ports[0])),
+            ))
+        })
+    };
     let host = FrontHost::new(Config {
         listen: address,
         upstream: "http://127.0.0.1:1".parse().unwrap(),
@@ -92,7 +111,7 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
         AuthMode::MultiUser,
         false,
     )))
-    .with_native_routes(NativeRoutes::with_store(store.clone()));
+    .with_native_routes(routes);
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let front = tokio::spawn(async move {
         let _ = serve(listener, host, stopped).await;
@@ -192,6 +211,34 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied");
 
+    // A review created before Home command support grants the paired scope only.
+    assert_eq!(
+        home_binding().await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let share = json!({"operation":"share_tcp_service","endpoint":endpoint,
+        "service_id":"fixture","audience":"home_and_paired_nodes"});
+    let (status, _, draft) = send_raw(
+        address,
+        "POST",
+        reviews,
+        &owner,
+        share.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 201, "{draft}");
+    assert_eq!(
+        draft["data"]["preview"]["intent"]["audience"],
+        "home_and_paired_nodes"
+    );
+    let confirm = format!(
+        "{reviews}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+
     let consumer_config = directory.0.join("consumer.json");
     std::fs::write(&consumer_config, json!({
         "agent_id":"tcp-consumer",
@@ -218,8 +265,8 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
     .unwrap();
     let local: std::net::SocketAddr = line.trim().parse().unwrap();
     assert!(local.ip().is_loopback());
-    let exchange = |data: &'static [u8; 4]| async move {
-        let mut socket = TcpStream::connect(local).await.unwrap();
+    let exchange = |destination, data: &'static [u8; 4]| async move {
+        let mut socket = TcpStream::connect(destination).await.unwrap();
         let mut ready = [0; 5];
         socket.read_exact(&mut ready).await.unwrap();
         assert_eq!(&ready, b"ready");
@@ -229,7 +276,7 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
         assert_eq!(&reply, data);
         socket
     };
-    let mut first = timeout(Duration::from_secs(15), exchange(b"ping"))
+    let mut first = timeout(Duration::from_secs(15), exchange(local, b"ping"))
         .await
         .unwrap_or_else(|_| {
             panic!(
@@ -246,7 +293,25 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
         .unwrap();
     assert_eq!(tail, b"done");
 
-    let mut active = timeout(Duration::from_secs(15), exchange(b"keep"))
+    let mut active = timeout(Duration::from_secs(15), exchange(local, b"keep"))
+        .await
+        .unwrap();
+    let (closed_control, closed_local) = home_binding().await.unwrap().unwrap();
+    let mut closed_stream = timeout(Duration::from_secs(15), exchange(closed_local, b"keep"))
+        .await
+        .unwrap();
+    drop(closed_control);
+    assert_eq!(
+        timeout(Duration::from_secs(10), closed_stream.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(TcpStream::connect(closed_local).await.is_err());
+
+    let (_home_control, home_local) = home_binding().await.unwrap().unwrap();
+    let mut home_active = timeout(Duration::from_secs(15), exchange(home_local, b"keep"))
         .await
         .unwrap();
     let revoke = json!({"operation":"revoke_tcp_service","service_id":"fixture"});
@@ -278,6 +343,17 @@ async fn paired_tcp_forward_preserves_server_first_data_half_close_and_revocatio
             .await
             .0,
         404
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(10), home_active.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        home_binding().await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
     );
     consumer.kill().await.unwrap();
     provider.kill().await.unwrap();

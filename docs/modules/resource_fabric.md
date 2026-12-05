@@ -328,8 +328,10 @@ the first bytes. Locally addressed services can live on different nodes.
 `tofu node config share-tcp <id> tcp://host:port`. In ordinary chat, ask ToFu
 to share the service by ID. `resource_query` with `service_offers` discovers
 registered HTTP and TCP offers. Review shows the exact endpoint and
-bidirectional access for this personal Home's current and future paired
-nodes. Confirmation uses this Home's live provider connection, egress
+the approved audience for bidirectional access. The audience can be this
+personal Home's current and future paired nodes, Home commands, or both.
+Older approvals cover their original paired-node audience. Confirmation uses
+this Home's live provider connection, egress
 ceiling, and fresh evidence from TCP connection probes of the declared port.
 If the selected provider cannot open the connection, Home can choose
 another authorized provider before it releases any consumer stream IDs.
@@ -353,6 +355,19 @@ ceiling close active tunnels. A local
 The provider checks the offer on every dial. A new local connection resolves
 the current placement again. The listener binds to loopback and accepts
 local programs that connect to the chosen port.
+
+For a command running on a personal Linux Home, `run_command.services` maps
+shell environment names to already approved service addresses. For example,
+`{"DATABASE_ADDR":"tofu://service/db"}` makes `$DATABASE_ADDR` the
+temporary loopback `host:port` for the command's normal database client.
+The authenticated resident process opens those bindings before starting
+the command. Repeated references to the same service share one listener.
+Every new connection uses current placement, and the full stream uses the
+same revocation and egress rules as a paired connection. The listener and
+its tunnels close when the command exits, including a command handed off
+to the background tracker. Other local programs can connect to an active
+loopback address during that lifetime, as shown in the review. Application
+protocol authentication stays with the application.
 
 **Alternatives considered.** A destination supplied by the application
 would require a proxy authorization policy broader than the reviewed

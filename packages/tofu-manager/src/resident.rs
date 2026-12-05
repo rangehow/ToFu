@@ -2400,8 +2400,10 @@ exec -a "$0" /bin/bash -c '
         std::thread::scope(|threads| {
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
             let service = &reloaded;
-            threads.spawn(move || completed_tx.send(service.stop(2.0, false)).unwrap());
-            let deadline = Deadline::after(2.0);
+            threads.spawn(move || {
+                completed_tx.send(service.stop(NATIVE_SERVICE_STOP_SECONDS, false)).unwrap();
+            });
+            let deadline = Deadline::after(NATIVE_SERVICE_STOP_SECONDS);
             while reloaded.record().str_of("state") != "stopped" && !deadline.expired() {
                 sleep(0.02);
             }

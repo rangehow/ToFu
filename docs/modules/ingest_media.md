@@ -92,6 +92,9 @@ selected Gemini native route. The request follows the provider's inline
 video size limit, which covers the entire encoded request. The Turn and
 checkpoint keep the reference. Ordinary video Turns currently use Gemini's
 inline media path. Larger requests need separate Files API support.
+Regeneration preserves a retained video or resolves an explicitly edited
+video list against the same owner's sources. The input projection revision
+guards the edit, and an empty list clears the videos.
 
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the

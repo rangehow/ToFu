@@ -6,6 +6,7 @@ use tofu_conversation_sync::command_policy::{
 
 use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
+use tofu_contracts::video_attachments::submitted_video_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{meaningful, ordinary_config, protected, attended_tenant, valid_reply_quotes, AdmissionError};
@@ -105,13 +106,7 @@ pub(super) async fn submit(
             Some((Value::Object(input.clone()), revision))
         }
         Some(Value::Object(input)) => {
-            if [
-                "videos",
-                "pdfTexts",
-            ]
-            .iter()
-            .any(|key| input.get(*key).is_some_and(meaningful))
-            {
+            if input.get("pdfTexts").is_some_and(meaningful) {
                 return unsupported();
             }
             let attachments = if let Some(attachments) = input.get("attachments") {
@@ -133,6 +128,17 @@ pub(super) async fn submit(
             } else {
                 None
             };
+            let videos = if let Some(videos) = input.get("videos") {
+                if !videos.is_array() {
+                    return bad_request("videos must be an array");
+                }
+                match submitted_video_ids(videos) {
+                    Ok(ids) => Some(ids),
+                    Err(message) => return bad_request(message),
+                }
+            } else {
+                None
+            };
             let references = match owned_references(routes, principal, owner, conversation_id, input.get("convRefs")).await {
                 Ok(references) => references,
                 Err(error) => return error.response(method, path, request_id),
@@ -144,6 +150,7 @@ pub(super) async fn submit(
             if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
                 && attachments.as_ref().is_none_or(Vec::is_empty)
                 && images.as_ref().is_none_or(Vec::is_empty)
+                && videos.as_ref().is_none_or(Vec::is_empty)
             {
                 return bad_request(empty_input);
             }
@@ -156,6 +163,11 @@ pub(super) async fn submit(
             if let Some(images) = images {
                 projection.insert("images".into(), Value::Array(images.into_iter().map(|id| {
                     json!({"kind":"image", "attachmentId":id})
+                }).collect()));
+            }
+            if let Some(videos) = videos {
+                projection.insert("videos".into(), Value::Array(videos.into_iter().map(|id| {
+                    json!({"kind":"video", "attachmentId":id})
                 }).collect()));
             }
             if let Some(references) = references {

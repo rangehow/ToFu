@@ -6599,6 +6599,88 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
 }
 
 #[test]
+fn project_responsibility_reads_preserve_owner_and_tenant() {
+    use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
+    use tofu_project::dispatch_repo_ext::resp_validate_create;
+
+    for sqlite in [false, true] {
+        let root = unique_test_dir("project-responsibility-reads");
+        let storage = root.join("storage.json");
+        let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+        let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+        let client = if let Some(db) = &db {
+            db.write_storage_config(&storage);
+            db.client()
+        } else {
+            sidecar.as_ref().unwrap().client(&storage)
+        };
+        let write = |operation: &str, command: &str, payload: Value| {
+            if let Some(sidecar) = &sidecar {
+                sqlite_fixture_command(&sidecar.backend, operation, command, payload);
+            } else {
+                client.command(operation, payload.as_object(), Some(command), None).unwrap();
+            }
+        };
+        let now = now_unix_ms() as f64 / 1000.0;
+        let project = "/responsibility-fixture";
+        let actors = [
+            ("tofu_live_standing_owner_test", "standing-owner", None),
+            ("tofu_live_standing_tenant_test", "standing-tenant", Some("tenant-a")),
+        ];
+        let mut envelopes = Vec::new();
+        for (token, credential, tenant) in actors {
+            write("credential.create", credential, json!({
+                "owner_user_id":OWNER_ID,"tenant_id":tenant.unwrap_or_default(),
+                "credential_id":credential,"name":credential,"scopes":["chat"],"prefix":"tofu_live_",
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+            }));
+            let request = json!({
+                "projectPath":project,"name":credential,"trigger":{"kind":"manual"},
+                "allowance":{"maxRuns":3,"maxTotalTokens":300,"deadline":now+300.0},"perRunSeconds":20,
+                "assignment":{"projectPath":project,"coordinatorId":"lead","recipientId":"worker",
+                    "authorizationSource":{"conversationId":"lead","turnId":"human","projectionRevision":1},
+                    "brief":"Check this project","model":"gpt-4.1",
+                    "profile":{"mode":"consult","tools":[],"readPaths":[],"writePaths":[]},
+                    "budget":{"deadline":now+300.0,"maxTokens":100,"maxModelRequests":1}},
+            });
+            let id = resp_validate_create(&request, OWNER_ID as i64, &json!(tenant), project, &json!(credential)).unwrap();
+            envelopes.push(json!({
+                "view":{"owner":OWNER_ID,"tenant":tenant,"projectPath":project,"responsibilityId":id,
+                    "automationId":id,"state":"active","runsReserved":0,"tokensReserved":0,
+                    "occurrences":[],"request":request,"revision":2},
+                "principal":{"kind":"user","owner_user_id":OWNER_ID,"tenant_id":tenant,
+                    "subject_id":credential,"scopes":["chat","automations:read","automations:manage","automations:execute"]},
+                "createdAt":now,"commandId":credential,"bindingRevision":1,
+            }));
+        }
+        let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project));
+        write("record.put", "standing-record", json!({
+            "namespace":RESPONSIBILITIES_NAMESPACE,"key":key,"expected_version":0,
+            "value":{"owner":OWNER_ID,"projectPath":project,"responsibilities":envelopes},
+        }));
+        let http = ComposedHttp::start(&root, &storage);
+        let base = "/api/v4/project/coordination/responsibilities";
+        let query = "path=%2Fresponsibility-fixture";
+        for (index, (token, _, _)) in actors.iter().enumerate() {
+            let own = &envelopes[index]["view"];
+            let other = envelopes[1-index]["view"]["responsibilityId"].as_str().unwrap();
+            let id = own["responsibilityId"].as_str().unwrap();
+            let listed = http.request("GET", &format!("{base}?{query}"), token, None, 200);
+            assert_eq!(listed["data"]["responsibilities"], json!([own]));
+            let detail = http.request("GET", &format!("{base}/read?{query}&responsibilityId={id}"), token, None, 200);
+            assert_eq!(detail["data"], *own);
+            http.request("GET", &format!("{base}/read?{query}&responsibilityId={other}"), token, None, 403);
+        }
+        drop(http);
+        drop(client);
+        drop(sidecar);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn automation_clock_on_tofudb() {
     exercise_automation_clock(false);
 }

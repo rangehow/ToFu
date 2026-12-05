@@ -7879,6 +7879,12 @@ fully debited; no refund, reset or rollover. Pause/cancel disables the definitio
 cancel withdraws children, and live source/binding/Stop checks remain. Alternative
 rejected: a second scheduler or refunds split authority or restore uncertain credit.
 
+Both native HTTP read routes load the existing owner-scoped responsibility
+record. They verify the stored owner, project, original human principal and
+reservation evidence before projecting the requested tenant's views. The
+reservation planner uses the same allowance and receipt checks as readback.
+An exact occurrence replay keeps its original command, deadline and debit.
+
 Problem: filenames/model labels cannot prove shared knowledge. Decision:
 `shared_files.py` and `project_shared_files_v1.schema.json` index only declared
 relative file/purpose/source/revision/digest metadata. Adoption requires exact

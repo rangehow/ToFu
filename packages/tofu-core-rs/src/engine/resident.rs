@@ -58,7 +58,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 27] = [
+pub const METHODS: [&str; 28] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -85,10 +85,11 @@ pub const METHODS: [&str; 27] = [
     "channel_github_account_probe",
     "browser_poll",
     "browser_status",
+    "browser_cookie_presence",
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 16] = [
+pub const OWNER_METHODS: [&str; 17] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -105,6 +106,7 @@ pub const OWNER_METHODS: [&str; 16] = [
     "channel_github_account_probe",
     "browser_poll",
     "browser_status",
+    "browser_cookie_presence",
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
@@ -367,12 +369,12 @@ struct ForegroundCommandSlot {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) struct BackgroundStopScope {
+pub(super) struct BackgroundCommandScope {
     backend: StorageBackend,
     tenant: Option<u64>,
 }
 
-impl BackgroundStopScope {
+impl BackgroundCommandScope {
     #[cfg(target_os = "linux")]
     pub(super) fn from_storage(storage: &StorageV2Client) -> Option<Self> {
         let backend = storage.backend();
@@ -386,7 +388,7 @@ impl BackgroundStopScope {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(super) struct HandoffStop {
-    scope: BackgroundStopScope,
+    scope: Option<BackgroundCommandScope>,
     requests: mpsc::Sender<mpsc::Sender<bool>>,
 }
 
@@ -410,26 +412,32 @@ fn wait_for_handoff_stop(
     identity: Value,
     requests: mpsc::Receiver<mpsc::Sender<bool>>,
     streams_finished: impl Fn() -> bool,
-) -> io::Result<(std::process::ExitStatus, bool)> {
+    deadline: Option<Instant>,
+) -> io::Result<(std::process::ExitStatus, bool, bool)> {
     use super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
     use tofu_process_identity::checkpoint_writer::capture_pid;
 
     let pid = child.id();
     let group = pid as libc::pid_t;
     loop {
-        let reply = match requests.recv_timeout(Duration::from_millis(COMMAND_POLL_MS)) {
+        let poll = Duration::from_millis(COMMAND_POLL_MS);
+        let remaining = deadline.map_or(poll, |at| at.saturating_duration_since(Instant::now()).min(poll));
+        let reply = match requests.recv_timeout(remaining) {
             Ok(reply) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false, false)),
         };
         // Descendants may still own the pipes after the leader exits. Retain
         // the unreaped Child until those streams close or the group is stopped.
         if streams_finished() {
             if let Some(status) = child.try_wait()? {
-                return Ok((status, false));
+                return Ok((status, false, false));
             }
         }
-        let Some(reply) = reply else { continue };
+        let timed_out = deadline.is_some_and(|at| Instant::now() >= at);
+        if reply.is_none() && !timed_out {
+            continue;
+        }
         // SAFETY: verify the held Child still owns this isolated process group.
         let signalled = capture_pid(pid).as_ref() == Some(&identity)
             && unsafe {
@@ -437,14 +445,19 @@ fn wait_for_handoff_stop(
                     && libc::getpgid(group) == group
                     && libc::kill(-group, libc::SIGTERM) == 0
             };
-        let _ = reply.send(signalled);
+        if let Some(reply) = reply {
+            let _ = reply.send(signalled && !timed_out);
+        }
         if signalled {
             drop(requests);
             thread::sleep(Duration::from_millis(REAP_GRACE_MS));
             // SAFETY: the same direct Child remains unreaped and reserves the
             // process group identity, even if the leader exited on TERM.
             unsafe { libc::kill(-group, libc::SIGKILL) };
-            return child.wait().map(|status| (status, true));
+            return child.wait().map(|status| (status, timed_out, !timed_out));
+        }
+        if timed_out {
+            return child.wait().map(|status| (status, false, false));
         }
     }
 }
@@ -467,6 +480,8 @@ pub struct BackgroundCommandHandle {
     supervisor_identity: Option<Value>,
     #[cfg(target_os = "linux")]
     handoff_stop: Option<HandoffStop>,
+    #[cfg(target_os = "linux")]
+    source_scope: Option<BackgroundCommandScope>,
 }
 
 // BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
@@ -480,6 +495,13 @@ fn background_start_instant(started_at_ms: u64) -> Instant {
 
 #[cfg(target_os = "linux")]
 pub(super) struct RecoveredBackgroundObservation(Arc<BackgroundCommandHandle>);
+
+#[cfg(target_os = "linux")]
+impl RecoveredBackgroundObservation {
+    pub(super) fn mark_exited(&self) {
+        self.0.running.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for RecoveredBackgroundObservation {
@@ -505,7 +527,7 @@ impl BackgroundCommandHandle {
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
-        handoff_scope: Option<BackgroundStopScope>,
+        handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         Self::spawn_tracker_with_completion(
             owner_user_id, task_id, conversation_id, command_id, command, pid, child,
@@ -526,7 +548,7 @@ impl BackgroundCommandHandle {
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
         completion: Option<super::tools::command_background::Completion>,
-        handoff_scope: Option<BackgroundStopScope>,
+        handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         let started_at_ms = completion.as_ref()
             .and_then(super::tools::command_background::Completion::started_at_ms)
@@ -541,12 +563,17 @@ impl BackgroundCommandHandle {
         let supervisor_identity = completion.as_ref()
             .and_then(super::tools::command_background::Completion::supervisor_identity);
         #[cfg(target_os = "linux")]
-        let (handoff_stop, handoff_receiver) = handoff_scope
-            .and_then(|scope| {
+        let source_scope = completion.as_ref()
+            .and_then(super::tools::command_background::Completion::storage_scope);
+        #[cfg(target_os = "linux")]
+        let (handoff_stop, handoff_receiver) = (handoff_scope.is_some()
+            || completion.as_ref().is_some_and(super::tools::command_background::Completion::captures_handoff))
+            .then(|| {
                 let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
                 let (requests, receiver) = mpsc::channel();
-                Some((HandoffStop { scope, requests }, (identity, receiver)))
+                Some((HandoffStop { scope: handoff_scope, requests }, (identity, receiver)))
             })
+            .flatten()
             .unzip();
         #[cfg(not(target_os = "linux"))]
         let _ = handoff_scope;
@@ -560,11 +587,11 @@ impl BackgroundCommandHandle {
             };
             #[cfg(target_os = "linux")]
             let (status, timed_out, interrupted) = if let Some((identity, receiver)) = handoff_receiver {
-                match wait_for_handoff_stop(&mut child, identity, receiver, || {
-                    stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                        && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                }) {
-                    Ok((status, interrupted)) => (Some(status), false, interrupted),
+                let deadline = completion.as_ref().and_then(super::tools::command_background::Completion::deadline);
+                let streams_finished = || stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                    && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished);
+                match wait_for_handoff_stop(&mut child, identity, receiver, streams_finished, deadline) {
+                    Ok((status, timed_out, interrupted)) => (Some(status), timed_out, interrupted),
                     Err(_) => (None, false, false),
                 }
             } else {
@@ -602,6 +629,8 @@ impl BackgroundCommandHandle {
             supervisor_identity,
             #[cfg(target_os = "linux")]
             handoff_stop,
+            #[cfg(target_os = "linux")]
+            source_scope,
         })
     }
 
@@ -673,7 +702,7 @@ struct ActiveTurnEntry {
     pid: Option<u32>,
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
-    handoff_stop_scope: Option<BackgroundStopScope>,
+    handoff_stop_scope: Option<BackgroundCommandScope>,
     #[cfg(target_os = "linux")]
     handoff_delivery: Option<super::tools::command_background::Delivery>,
     command_rounds: HashMap<String, u32>,
@@ -997,7 +1026,7 @@ impl ActiveTurnRegistry {
     #[cfg(target_os = "linux")]
     pub(super) fn bind_handoff_delivery(
         &self, owner: u64, task: &str, conversation: &str,
-        delivery: super::tools::command_background::Delivery, stop_scope: Option<BackgroundStopScope>,
+        delivery: super::tools::command_background::Delivery, stop_scope: Option<BackgroundCommandScope>,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(task).filter(|turn| {
@@ -1024,13 +1053,13 @@ impl ActiveTurnRegistry {
         owner_user_id: u64,
         task_id: &str,
         pid: u32,
-        deadline: Instant,
-    ) -> Option<(Instant, String, Option<BackgroundStopScope>)> {
+        deadline: Option<Instant>,
+    ) -> Option<(Instant, String, Option<BackgroundCommandScope>)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
         let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
         let now = Instant::now();
-        if now >= deadline || turn.cancel.is_cancelled()
+        if deadline.is_some_and(|deadline| now >= deadline) || turn.cancel.is_cancelled()
             || turn.foreground_commands[index].interrupt.is_cancelled()
         {
             return None;
@@ -1055,6 +1084,7 @@ impl ActiveTurnRegistry {
     pub(super) fn observe_recovered_background_command(
         &self, owner: u64, conversation: &str, command_id: &str, command: &str,
         pid: u32, started_at_ms: u64, supervisor_identity: &Value,
+        source_scope: BackgroundCommandScope,
     ) -> Option<RecoveredBackgroundObservation> {
         let mut commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
         commands.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
@@ -1076,6 +1106,7 @@ impl ActiveTurnRegistry {
             reaper: Mutex::new(None),
             supervisor_identity: Some(supervisor_identity.clone()),
             handoff_stop: None,
+            source_scope: Some(source_scope),
         });
         entry.insert(Arc::clone(&handle));
         Some(RecoveredBackgroundObservation(handle))
@@ -1083,14 +1114,14 @@ impl ActiveTurnRegistry {
 
     #[cfg(target_os = "linux")]
     pub(super) fn owned_background_stop(
-        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundStopScope,
+        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundCommandScope,
     ) -> Option<BackgroundStopTarget> {
         let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
         let handle = commands.get(command_id).filter(|handle| {
             handle.owner_user_id == owner && handle.conversation_id == conversation && handle.is_running()
         })?;
         if let Some(handoff) = &handle.handoff_stop {
-            return (handoff.scope == scope).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
+            return (handoff.scope == Some(scope)).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
         }
         handle.supervisor_identity.clone().map(BackgroundStopTarget::Recorded)
     }
@@ -1151,6 +1182,26 @@ impl ActiveTurnRegistry {
             .collect();
         rows.sort_by(|a, b| a["command_id"].as_str().cmp(&b["command_id"].as_str()));
         rows
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn background_commands_in_conversation(
+        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope,
+    ) -> BTreeMap<String, Value> {
+        let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        commands.values().filter_map(|handle| {
+            if handle.owner_user_id != owner || handle.conversation_id != conversation
+                || handle.source_scope != Some(scope)
+                || handle.reaped.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            let mut info = handle.to_activity_json();
+            if info["status"] == "exited" {
+                info["status"] = json!("publishing");
+            }
+            Some((handle.command_id.clone(), info))
+        }).collect()
     }
 
     /// Reap all tracked background commands during host shutdown.
@@ -1445,6 +1496,40 @@ impl SwarmSessionRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((session.owner_user_id, session.swarm_id.clone()), session);
+    }
+
+    pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (session.owner_user_id, session.swarm_id.clone());
+        let Some(current) = sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
+            sessions.insert(key, session);
+            return;
+        };
+        for alias in session.task_aliases {
+            if !current.task_aliases.contains(&alias) {
+                current.task_aliases.push(alias);
+            }
+        }
+        if let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) {
+            let member = session.agents.remove(index);
+            if current.terminated {
+                member.cancel.cancel("swarm_abort");
+            } else if let Some(previous) = current.agents.iter_mut().find(|agent| agent.agent_id == agent_id) {
+                *previous = member;
+            }
+        }
+    }
+
+    pub(crate) fn settle_native_member(
+        &self, owner_user_id: u64, swarm_id: &str, run: &str, agent_id: &str, status: &str,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(agent) = sessions.get_mut(&(owner_user_id, swarm_id.to_owned()))
+            .filter(|session| session.swarm_run_id == run)
+            .and_then(|session| session.agents.iter_mut().find(|agent| agent.agent_id == agent_id))
+        {
+            agent.status = status.to_owned();
+        }
     }
 
     pub fn unregister(&self, owner_user_id: u64, swarm_id: &str) -> bool {
@@ -2297,6 +2382,15 @@ impl ControlHandler for ResidentControlHandler {
                 };
                 result.map_err(|error| error.code().to_owned())
             }
+            "browser_cookie_presence" => {
+                use tofu_browser::bridge::{BridgePort, CookiePresenceRequest};
+                let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
+                let params = CookiePresenceRequest::from_wire(&request.params)
+                    .ok_or("invalid_browser_poll")?;
+                let presence = browser.clone().cookie_presence(request.owner_id, params)
+                    .map_err(|error| error.code().to_owned())?;
+                Ok(presence.to_wire())
+            }
             "client_tool_result" => Ok(if self.registry.resolve_client_tool(
                 request.owner_id, &request.task_id, &request.params,
             ) {
@@ -2623,6 +2717,7 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .is_some_and(|id| !id.is_empty())
         }
         "browser_status" => params.is_empty(),
+        "browser_cookie_presence" => tofu_browser::bridge::CookiePresenceRequest::from_wire(params).is_some(),
         "browser_poll" => true,
         "client_tool_result" => client_tool_handoff::valid_callback(task_id, params),
         "stdin_response" => {
@@ -3114,7 +3209,7 @@ impl std::error::Error for ControlClientError {}
 
 fn reply_work_budget(method: &str) -> Duration {
     match method {
-        "browser_poll" => tofu_browser::bridge::POLL_WAIT,
+        "browser_poll" | "browser_cookie_presence" => tofu_browser::bridge::POLL_WAIT,
         "mcp_connect_configured" | "mcp_disconnect_configured" | "mcp_replace_tool_filter"
         | "mcp_remove_configured" => {
             let contract: Value = serde_json::from_str(include_str!(
@@ -3247,6 +3342,16 @@ impl CommandControlClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_control_method_inventories_match_the_contract() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/command_control_v1.json"
+        ))
+        .unwrap();
+        assert_eq!(contract["methods"], serde_json::json!(super::METHODS));
+        assert_eq!(contract["ownerMethods"], serde_json::json!(super::OWNER_METHODS));
+    }
+
     use super::*;
     use std::sync::mpsc;
 
@@ -3274,11 +3379,42 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn handed_off_child_keeps_its_original_execution_deadline() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::Command;
+        use tofu_process_identity::checkpoint_writer::capture_pid;
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        // SAFETY: only the async-signal-safe setsid syscall runs before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let identity = capture_pid(child.id()).unwrap();
+        let (_stop_sender, stop_receiver) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let (status, timed_out, interrupted) = wait_for_handoff_stop(
+            &mut child, identity, stop_receiver, || true, Some(deadline),
+        ).unwrap();
+        assert!(Instant::now() >= deadline);
+        assert!(matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)));
+        assert!(timed_out);
+        assert!(!interrupted);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn handed_off_stop_uses_the_original_owner_tenant_conversation_and_backend() {
         use std::process::{Command, Stdio};
 
         let registry = ActiveTurnRegistry::new();
-        let scope = BackgroundStopScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
+        let scope = BackgroundCommandScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
         let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let handle = BackgroundCommandHandle::spawn_tracker(
@@ -3292,9 +3428,9 @@ mod tests {
         assert!(matches!(target(7, "conv", scope), Some(BackgroundStopTarget::Handoff(_))));
         assert!(target(8, "conv", scope).is_none());
         assert!(target(7, "other", scope).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { tenant: Some(4), ..scope }).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { tenant: None, ..scope }).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { tenant: Some(4), ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { tenant: None, ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
         drop(input);
         registry.shutdown_background_commands();
     }

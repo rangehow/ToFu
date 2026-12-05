@@ -457,6 +457,13 @@ Older launch records continue to
 support activity and completion recovery until their commands finish.
 [Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 
+On Linux, a local command in an ordinary saved conversation automatically
+hands off after 120 seconds of subprocess time. An active stdin prompt keeps
+the process in the foreground until the prompt settles. A completed or
+stopped command never hands off. An execution deadline still applies to the
+original process after transfer. Automatic and manual handoffs share
+the same child, captured output, receipt and stop control.
+
 The originating saved conversation can also use `kill` after a manual
 foreground-to-background handoff on Linux. The resident checks the original
 owner, tenant and conversation before asking its reaper to stop the process.
@@ -472,6 +479,15 @@ the staged receipt. Successful admission deletes the temporary journal.
 A restart can publish results already staged by the original resident.
 Recovery discards unstaged handoff journals because their pipes belonged
 to the previous resident.
+
+The Linux resident exposes `poll` for immediate local-command snapshots
+in the originating saved conversation. Passing no handle lists active
+commands. Passing handles looks up the live registry or the storage
+authority's committed completion receipts in the same owner and tenant
+scope. Completed snapshots include the recorded output and exit outcome
+after the resident restarts. Conversation-latched callers can use
+`check_background_command`. The native scope covers command snapshots.
+Blocking waits and the other handle families remain separate migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

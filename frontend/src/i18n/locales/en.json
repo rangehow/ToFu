@@ -4831,6 +4831,7 @@
   "tool.agentMessageUnavailable": "Message content was not retained.",
   "tool.agentMessageErrorUnavailable": "Error details were not retained. Reconcile the exact run before retrying with the unchanged idempotency key.",
   "tool.notStarted": "Not started",
+  "tool.workspaceExecutionApprovalRequired": "Running commands in this workspace requires approval.",
   "tool.notStartedTip": "The tool was not started. Expand the details to review the reason.",
   "tool.failed": "failed",
   "tool.effectUnknown": "Operation outcome unknown",

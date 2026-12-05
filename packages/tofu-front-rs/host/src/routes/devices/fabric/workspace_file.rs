@@ -15,7 +15,7 @@ use tofu_resource_fabric::{
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
     workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
-    workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
+    workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
     AccessKind, Inventory, WorkspaceId,
@@ -113,16 +113,31 @@ impl NativeRoutes {
         uri: &str, services: &CommandServices, now: f64, home_only: bool,
     ) -> io::Result<WorkspaceCommandTarget> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
-        let path = resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now)
-            .map_err(io::Error::other)?;
-        resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now)
-            .map_err(io::Error::other)?;
+        let (path, approval) = match resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now) {
+            Ok(path) => {
+                resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now)
+                    .map_err(io::Error::other)?;
+                (path, None)
+            }
+            Err(error) => {
+                let writable = resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now)
+                    .map_err(|_| io::Error::other(error.clone()))?;
+                let Some(approval) = WorkspaceExecutionApproval::missing_grant(inventory, &writable, now) else {
+                    return Err(io::Error::other(error));
+                };
+                (writable, Some(approval))
+            }
+        };
         if path.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
         }
         if path.node_id == inventory.home.node_id
             && path.access.iter().any(|access| access.kind == AccessKind::Local)
         {
+            if let Some(approval) = approval {
+                self.open_home_workspace(inventory, &path).await?;
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
+            }
             return Ok(WorkspaceCommandTarget::Local(path));
         }
         if home_only {
@@ -167,6 +182,9 @@ impl NativeRoutes {
                 self.check_command_web(owner, consumer, pages).await?;
             }
             self.check_command_http(owner, consumer, http.clone()).await?;
+        }
+        if let Some(approval) = approval {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
         }
         Ok(WorkspaceCommandTarget::Paired { path, link, http })
     }
@@ -220,7 +238,7 @@ impl NativeRoutes {
             (MutationReceipt::CommandFinished { cancelled: true }, None) => {
                 WorkspaceExecReply::Stopped { entered: true }
             }
-            (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail },
+            (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail, approval: None },
             (MutationReceipt::NotStarted, _) => WorkspaceExecReply::Stopped { entered: false },
             _ => WorkspaceExecReply::Unknown {
                 detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),

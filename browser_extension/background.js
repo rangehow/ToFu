@@ -55,7 +55,7 @@ const BROWSER_CAPABILITIES = [
   'select', 'scroll', 'wait', 'execute', 'iframes', 'frame_authority', 'network_capture',
   'network_body', 'deep_collect', 'research_hints', 'research_origin_guard',
   'devtools_console', 'js_debugger',
-  'upload', 'file_export', 'downloads', 'screenshot', 'cookie_match',
+  'upload', 'file_export', 'downloads', 'screenshot', 'cookie_match', 'cookie_presence',
 ];
 // Auto re-pair (owner decree 2026-08-04): the extension must NEVER send the
 // user hunting for a bridge secret. A 401 kicks a silent re-pair ladder that
@@ -786,6 +786,7 @@ async function executeCommand(type, params, temporaryTabs, connection = bridgeCo
     case 'execute_js':     return cmdExecuteJs(params);
     case 'screenshot_tab': return cmdScreenshotTab(params);
     case 'get_cookies':    return cmdGetCookies(params);
+    case 'cookie_presence': return cmdCookiePresence(params);
     case 'set_cookie':     return cmdSetCookie(params);
     case 'remove_cookie':  return cmdRemoveCookie(params);
     case 'match_cookies':  return cmdMatchCookies(params);
@@ -3307,6 +3308,21 @@ async function cmdGetCookies(params) {
     httpOnly: c.httpOnly,
     expirationDate: c.expirationDate,
   }));
+}
+
+async function cmdCookiePresence(params) {
+  const domain = String(params.domain || '');
+  if (!domain) return [];
+  const wanted = new Set(Array.isArray(params.names) ? params.names : []);
+  const matched = new Map();
+  for (const cookie of await chrome.cookies.getAll({domain})) {
+    const host = cookie.domain.replace(/^\./, '').toLowerCase();
+    if (host !== domain && !host.endsWith('.' + domain)) continue;
+    if (wanted.size && !wanted.has(cookie.name)) continue;
+    const name = wanted.size ? cookie.name : null;
+    matched.set(JSON.stringify([host, name]), {domain: host, name});
+  }
+  return [...matched.values()];
 }
 
 async function cmdSetCookie(params) {

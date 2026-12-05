@@ -6,7 +6,7 @@ use crate::engine::{
     cancel::CancelToken,
     types::{ToolCall, ToolRun},
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
@@ -28,6 +28,7 @@ pub(super) struct TaskSources {
     pub(super) files: FileSources,
     pub(super) tools: super::working_fact_tool_sources::ToolSources,
     claim: crate::engine::storage_v2::WorkerClaim,
+    pub(super) confirmed_consumption: Mutex<Option<Map<String, Value>>>,
     turn: String,
     attempt: String,
 }
@@ -45,8 +46,15 @@ impl TaskSources {
             files: FileSources::new(capacity),
             tools: super::working_fact_tool_sources::ToolSources::new(capacity),
             claim,
+            confirmed_consumption: Mutex::new(None),
             turn,
             attempt,
+        }
+    }
+
+    pub(super) fn consumer_execution<'a>(&'a self, task: &'a str) -> tofu_contracts::working_facts_records::ConsumerExecution<'a> {
+        tofu_contracts::working_facts_records::ConsumerExecution {
+            task, turn: &self.turn, attempt: &self.attempt,
         }
     }
 

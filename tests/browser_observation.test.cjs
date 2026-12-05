@@ -12,6 +12,17 @@ function probe(mode) {
   ], {encoding: 'utf8'}));
 }
 
+test('auth-source probe only returns requested names or domain presence', () => {
+  const result = probe('cookiePresence');
+  assert.equal(result.advertised, true);
+  assert.deepEqual(result.queries, [{domain: 'fixture.invalid'}, {domain: 'fixture.invalid'}]);
+  assert.deepEqual(result.named, [{domain: 'fixture.invalid', name: 'sid'}]);
+  assert.deepEqual(result.unnamed, [
+    {domain: 'fixture.invalid', name: null},
+    {domain: 'www.fixture.invalid', name: null},
+  ]);
+});
+
 test('one read injection returns extracted HTML and rendered content from the pinned frame', () => {
   const result = probe('frameAuthority');
   assert.equal(result.read.result.url, 'https://child.test/article');

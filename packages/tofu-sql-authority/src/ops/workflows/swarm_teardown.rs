@@ -569,6 +569,53 @@ pub(super) fn put_native_worker_archive(
     Ok(())
 }
 
+pub(super) fn native_live_roster(session: &Session<'_>, identity: &Value) -> OpResult<Vec<Value>> {
+    let identity = parse_identity(identity.as_object().expect("Swarm identity object"))?;
+    let header = session_header(session, &identity.swarm_key)?;
+    if !matches_header(header.as_ref(), &identity)? {
+        return fail("database_conflict", "Native Swarm has no exact roster");
+    }
+    let stored = codec::load(header.as_ref().expect("matched header").get("specs_json"))?;
+    let Some(specs) = stored.as_array() else {
+        return fail("database_integrity", "Native Swarm roster is malformed");
+    };
+    specs.iter().map(|spec| {
+        let Some(agent_id) = spec["id"].as_str() else {
+            return fail("database_integrity", "Native Swarm roster agent is malformed");
+        };
+        let Some(state) = session.fetch_one(
+            "SELECT status FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
+            &params![&identity.swarm_key,agent_id],
+        )? else {
+            return fail("database_conflict", "Native Swarm roster agent is missing");
+        };
+        Ok(json!({"agent_id":agent_id,"role":spec["role"],"status":state.text("status")}))
+    }).collect()
+}
+
+/// Advance only after the caller has settled one exact live Worker in this transaction.
+pub(super) fn finish_native_member(session: &Session<'_>, identity: &Value) -> OpResult<bool> {
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    lock_run(session, run);
+    let Some(mut receipt) = lifecycle_row(session, run, Some(owner))?.filter(|receipt| {
+        receipt.get("identity") == Some(identity) && receipt.get("disposition").is_none_or(Value::is_null)
+    }) else {
+        return fail("database_conflict", "Native Swarm has no exact active receipt");
+    };
+    let Some(expected) = receipt.get("roster").and_then(Value::as_array).map(|roster| roster.len() as u64) else {
+        return fail("database_integrity", "Native Swarm roster is malformed");
+    };
+    let Some(completed) = receipt.get("native_terminal_workers").map_or(Some(0), Value::as_u64)
+        .and_then(|count| count.checked_add(1)).filter(|count| *count <= expected)
+    else {
+        return fail("database_conflict", "Native Swarm terminal Worker count is inconsistent");
+    };
+    receipt.insert("native_terminal_workers".into(), json!(completed));
+    update_lifecycle(session, &receipt)?;
+    Ok(completed == expected)
+}
+
 fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let value = payload.get("value");

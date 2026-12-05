@@ -84,8 +84,16 @@ pub(super) fn launch(session: &Session<'_>, payload: &Payload) -> OpResult<Value
             .expect("serializable Swarm launch address"),
     ));
     let run = format!("{RUN_ID_PREFIX}{digest}");
-    let task = format!("{WORKER_TASK_PREFIX}{digest}");
     let swarm_key = format!("swarm:{owner}:{}", launch.conversation_id);
+    let plans = launch.clone().into_worker_plans();
+    let specs: Vec<Value> = plans
+        .iter()
+        .map(|agent| {
+            json!({
+                "id":agent.agent_id,"role":agent.role,"objective":agent.objective,"depends_on":[],
+            })
+        })
+        .collect();
     let config = json!({"user_id":owner,"parent_cfg":{
         "_tenant_id":"","_swarmParentTurnId":launch.turn_id,
         "_swarmParentTaskId":caller,"_swarmParentAttemptId":launch.attempt_id,
@@ -96,20 +104,36 @@ pub(super) fn launch(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         session,
         fields(&json!({
             "save_mode":"launch","swarm_key":swarm_key,"task_id":run,"conv_id":launch.conversation_id,
-            "config":config,"specs":[{"id":launch.agent_id,"role":launch.role,"objective":launch.objective,"depends_on":[]}],
+            "config":config,"specs":specs,
             "now_ms":now,
         })),
     )?;
     admit(session, &identity, &launch, &caller, "enqueue")?;
-    save_agent(session, &identity, &launch, "pending", json!({}), now)?;
-    let work = worker_jobs::worker_job_enqueue_owned(
-        session,
-        fields(&json!({
-            "task_id":task,"user_id":owner,"tenant_id":"","task_kind":WORKER_JOB_KIND,"idempotency_key":task,
-            "payload":{"contract":WORKER_JOB_CONTRACT,"identity":identity,"launch":launch,"caller_task_id":caller},"now_ms":now,
-        })),
-    )?;
-    Ok(json!({"admitted":true,"identity":identity,"job":work["job"]}))
+    let mut jobs = Vec::with_capacity(plans.len());
+    let mut spawned = Vec::with_capacity(plans.len());
+    let group = plans.len() > 1;
+    for plan in plans {
+        save_agent(session, &identity, &plan, "pending", json!({}), now)?;
+        let task = task_id(&digest, &plan.agent_id, group);
+        let work = worker_jobs::worker_job_enqueue_owned(
+            session,
+            fields(&json!({
+                "task_id":task,"user_id":owner,"tenant_id":"","task_kind":WORKER_JOB_KIND,"idempotency_key":task,
+                "payload":{"contract":WORKER_JOB_CONTRACT,"identity":identity,"launch":plan,"caller_task_id":caller},"now_ms":now,
+            })),
+        )?;
+        spawned.push(json!({"agent_id":plan.agent_id,"role":plan.role,"status":"pending","task_id":task}));
+        jobs.push(work["job"].clone());
+    }
+    Ok(json!({"admitted":true,"identity":identity,"job":jobs[0],"spawned":spawned}))
+}
+
+fn task_id(digest: &str, agent: &str, group: bool) -> String {
+    if group {
+        format!("{WORKER_TASK_PREFIX}{digest}:{}", hex::encode(Sha256::digest(agent.as_bytes())))
+    } else {
+        format!("{WORKER_TASK_PREFIX}{digest}")
+    }
 }
 
 pub(super) fn worker_start(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -129,7 +153,7 @@ pub(super) fn worker_start(session: &Session<'_>, payload: &Payload) -> OpResult
     verify_price(session, owner, &launch)?;
     admit(session, identity, &launch, caller, "worker_start")?;
     save_agent(session, identity, &launch, "running", json!({}), now_ms())?;
-    Ok(json!({"entered":true}))
+    Ok(json!({"entered":true,"agents":swarm_teardown::native_live_roster(session,identity)?}))
 }
 
 pub(super) fn worker_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -150,12 +174,6 @@ pub(super) fn worker_complete(session: &Session<'_>, payload: &Payload) -> OpRes
     };
     let now = now_ms();
     save_agent(session, identity, &launch, &outcome, result.clone(), now)?;
-    swarm::session_terminate(
-        session,
-        fields(&json!({
-            "swarm_key":identity["swarm_key"], "run_id":identity["run_id"], "now_ms":now,
-        })),
-    )?;
     let proof = &payload["worker_claim"];
     let done = worker_jobs::complete_job(
         session,
@@ -169,7 +187,16 @@ pub(super) fn worker_complete(session: &Session<'_>, payload: &Payload) -> OpRes
         return refusal();
     }
     swarm_teardown::put_native_worker_archive(session, identity, &launch.agent_id, &outcome, &result, now)?;
-    Ok(json!({"settled":true,"status":outcome}))
+    let terminated = swarm_teardown::finish_native_member(session, identity)?;
+    if terminated {
+        swarm::session_terminate(
+            session,
+            fields(&json!({
+                "swarm_key":identity["swarm_key"], "run_id":identity["run_id"], "now_ms":now,
+            })),
+        )?;
+    }
+    Ok(json!({"settled":true,"status":outcome,"terminated":terminated}))
 }
 
 fn bound_parent(job: &Value, launch: &NativeSwarmLaunch) -> bool {
@@ -280,26 +307,34 @@ fn retire_previous(session: &Session<'_>, owner: i64, swarm: &str, next_run: &st
     }
     let config = codec::load(header.get("config_json"))?;
     let identity = swarm_teardown::session_identity(swarm, &run, &conversation, &config)?.to_value();
-    let previous = worker_jobs::worker_job_get(
-        session,
-        fields(&json!({
-            "task_id":format!("{WORKER_TASK_PREFIX}{digest}"), "user_id":owner,
-        })),
-    )?;
-    if previous["taskKind"] != WORKER_JOB_KIND
-        || previous["payload"]["contract"] != WORKER_JOB_CONTRACT
-        || previous["payload"]["identity"] != identity
-        || previous["resultRef"] != run
-    {
-        return refusal();
-    }
-    let launch = job_launch(&previous)?;
-    let Some(agent) = read_agent(session, &identity, &launch)? else { return refusal() };
-    if !matches!(
-        (previous["status"].as_str(), agent.text("status").as_str()),
-        (Some("succeeded"), "completed") | (Some("failed"), "failed") | (Some("cancelled"), "cancelled")
-    ) {
-        return refusal();
+    let stored_specs = codec::load(header.get("specs_json"))?;
+    let Some(specs) = stored_specs.as_array().filter(|rows| !rows.is_empty()) else { return refusal() };
+    for spec in specs {
+        let Some(agent_id) = spec["id"].as_str() else { return refusal() };
+        let task = task_id(digest, agent_id, specs.len() > 1);
+        let previous = worker_jobs::worker_job_get(
+            session,
+            fields(&json!({
+                "task_id":task, "user_id":owner,
+            })),
+        )?;
+        if previous["taskKind"] != WORKER_JOB_KIND
+            || previous["payload"]["contract"] != WORKER_JOB_CONTRACT
+            || previous["payload"]["identity"] != identity
+            || previous["resultRef"] != run
+        {
+            return refusal();
+        }
+        let launch = job_launch(&previous)?;
+        let Some(agent) = read_agent(session, &identity, &launch)? else { return refusal() };
+        if launch.agent_id != agent_id
+            || !matches!(
+                (previous["status"].as_str(), agent.text("status").as_str()),
+                (Some("succeeded"), "completed") | (Some("failed"), "failed") | (Some("cancelled"), "cancelled")
+            )
+        {
+            return refusal();
+        }
     }
     let mut retirement = fields(&identity).clone();
     retirement.insert("disposition".into(), json!("replacement"));

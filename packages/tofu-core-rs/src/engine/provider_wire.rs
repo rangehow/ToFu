@@ -2128,7 +2128,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, on_item, cancel, None, None, None)
+        self.stream_with_policy(request, on_item, cancel, None, None, None, None)
     }
 
     /// A durable physical intent permits exactly one metered chat request.
@@ -2146,14 +2146,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, &mut |_| {}, cancel, Some(Protocol::OpenAi), None, None)
+        self.stream_with_policy(request, &mut |_| {}, cancel, Some(Protocol::OpenAi), None, None, None)
     }
 
     pub(super) fn stream_metered_chat_with_cap(
         &self, request: &ProviderRequest, on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken, output_cap: u64,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, on_item, cancel, Some(Protocol::OpenAi), Some(output_cap), None)
+        self.stream_with_policy(request, on_item, cancel, Some(Protocol::OpenAi), Some(output_cap), None, None)
     }
 
     /// Execute exactly one OpenAI Chat exchange and retain its billing evidence.
@@ -2204,6 +2204,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             Some(protocol),
             Some(output_cap),
             Some(MeteredChatDispatch { evidence: &mut evidence, authorize }),
+            None,
         );
         (outcome, evidence)
     }
@@ -2216,6 +2217,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         metered_protocol: Option<Protocol>,
         output_cap: Option<u64>,
         mut dispatch: Option<MeteredChatDispatch<'_, '_>>,
+        mut fact_input: Option<&mut super::ports::WorkingFactWireInput<'_>>,
     ) -> (ProviderOutcome, u32) {
         let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
             return (
@@ -2258,10 +2260,22 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let prepared = match self.prepare_for_target(request, target, metered_protocol, output_cap) {
+                let mut prepared = match self.prepare_for_target(request, target, metered_protocol, output_cap) {
                     Ok(p) => p,
                     Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
                 };
+                let mut admitted_facts = false;
+                if let Some(input) = fact_input.as_mut() {
+                    admitted_facts = contains_system_section(&prepared.sealed.payload, input.content)
+                        && (input.admit)();
+                    if !admitted_facts {
+                        let base = input.without_section(request);
+                        prepared = match self.prepare_for_target(&base, target, metered_protocol, output_cap) {
+                            Ok(p) => p,
+                            Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
+                        };
+                    }
+                }
 
                 let attempt_trace = if total_attempts == 1 {
                     self.trace_id.clone()
@@ -2346,6 +2360,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 last_outcome = Some(report.outcome);
                             }
                             ProviderOutcome::Completed { .. } => {
+                                if let Some(input) = fact_input.as_mut() {
+                                    input.returned = admitted_facts;
+                                }
                                 if let Some(ref cb) = self.circuit_breaker {
                                     cb.record_success(&ep_key);
                                 }
@@ -2380,6 +2397,23 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
     }
 }
 
+fn contains_system_section(payload: &[u8], section: &str) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(payload) else { return false; };
+    let contains = |text: &Value| text.as_str().is_some_and(|text| text.contains(section));
+    let contains_parts = |value: &Value| {
+        contains(value) || value.as_array().into_iter().flatten().any(|part| contains(&part["text"]))
+    };
+    ["system", "instructions"].into_iter().any(|key| contains_parts(&body[key]))
+        || ["systemInstruction", "system_instruction"].into_iter()
+            .any(|key| contains_parts(&body[key]["parts"]))
+        || ["messages", "input"].into_iter().any(|key| {
+            body[key].as_array().into_iter().flatten().any(|message| {
+                matches!(message["role"].as_str(), Some("system" | "developer"))
+                    && contains_parts(&message["content"])
+            })
+        })
+}
+
 impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
     fn stream(
         &self,
@@ -2388,6 +2422,16 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
         cancel: &CancelToken,
     ) -> ProviderOutcome {
         self.stream_with_stats(request, on_item, cancel).0
+    }
+
+    fn stream_with_working_fact_input(
+        &self,
+        request: &ProviderRequest,
+        input: &mut super::ports::WorkingFactWireInput<'_>,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        self.stream_with_policy(request, on_item, cancel, None, None, None, Some(input)).0
     }
 
     fn stream_authorized_metered_chat(

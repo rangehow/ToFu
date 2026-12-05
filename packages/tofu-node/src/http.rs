@@ -13,7 +13,7 @@ use std::net::ToSocketAddrs;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{
-    PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH,
+    PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
 };
 
 #[derive(Debug)]
@@ -132,8 +132,15 @@ pub fn proxy_for(url: &str) -> Option<String> {
     }
 }
 
-fn build_agent(proxy: Option<&str>, public_page: bool) -> Result<ureq::Agent, String> {
+fn build_agent(
+    proxy: Option<&str>,
+    public_page: bool,
+    idle_timeout: Option<Duration>,
+) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new().redirects(0).no_delay(true);
+    if let Some(timeout) = idle_timeout {
+        builder = builder.timeout_connect(timeout).timeout_read(timeout).timeout_write(timeout);
+    }
     if let Some(proxy) = proxy {
         builder =
             builder.proxy(ureq::Proxy::new(proxy).map_err(|e| format!("proxy {proxy}: {e}"))?);
@@ -161,13 +168,17 @@ fn build_agent(proxy: Option<&str>, public_page: bool) -> Result<ureq::Agent, St
 }
 
 fn agent_for(url: &str) -> Result<ureq::Agent, HttpError> {
-    agent_with_policy(url, false)
+    agent_with_policy(url, false, None)
 }
 
-fn agent_with_policy(url: &str, public_page: bool) -> Result<ureq::Agent, HttpError> {
-    type AgentKey = (Option<String>, bool);
+fn agent_with_policy(
+    url: &str,
+    public_page: bool,
+    idle_timeout: Option<Duration>,
+) -> Result<ureq::Agent, HttpError> {
+    type AgentKey = (Option<String>, bool, Option<Duration>);
     static AGENTS: OnceLock<Mutex<HashMap<AgentKey, ureq::Agent>>> = OnceLock::new();
-    let key = (proxy_for(url), public_page);
+    let key = (proxy_for(url), public_page, idle_timeout);
     let mut agents = AGENTS
         .get_or_init(Default::default)
         .lock()
@@ -175,7 +186,7 @@ fn agent_with_policy(url: &str, public_page: bool) -> Result<ureq::Agent, HttpEr
     if let Some(agent) = agents.get(&key) {
         return Ok(agent.clone());
     }
-    let agent = build_agent(key.0.as_deref(), key.1).map_err(HttpError::Unreachable)?;
+    let agent = build_agent(key.0.as_deref(), key.1, key.2).map_err(HttpError::Unreachable)?;
     agents.insert(key, agent.clone());
     Ok(agent)
 }
@@ -235,19 +246,26 @@ pub fn request_public_page(
     method: &str,
     timeout: Duration,
 ) -> Result<ureq::Response, HttpError> {
-    response(public_page_request(page, method, timeout)?.call())
+    response(public_page_request(page, method, timeout, false)?.call())
+}
+
+pub(crate) fn open_public_page_stream(
+    page: &PublicPage, timeout: Duration,
+) -> Result<ureq::Response, HttpError> {
+    response(public_page_request(page, "GET", timeout, true)?.call())
 }
 
 fn public_page_request(
     page: &PublicPage,
     method: &str,
     timeout: Duration,
+    stream: bool,
 ) -> Result<ureq::Request, HttpError> {
     let url = page.target();
-    Ok(agent_with_policy(url, true)?
+    let request = agent_with_policy(url, true, stream.then_some(timeout))?
         .request(method, url)
-        .timeout(timeout)
-        .set("Accept-Encoding", "identity"))
+        .set("Accept-Encoding", "identity");
+    Ok(if stream { request } else { request.timeout(timeout) })
 }
 
 #[derive(Debug)]
@@ -259,9 +277,10 @@ pub(crate) enum PublicPageFailure {
 pub(crate) fn try_public_page(
     page: &PublicPage,
     timeout: Duration,
+    stream: bool,
 ) -> Result<ureq::Response, PublicPageFailure> {
-    let request =
-        public_page_request(page, "GET", timeout).map_err(|_| PublicPageFailure::RequestFailed)?;
+    let request = public_page_request(page, "GET", timeout, stream)
+        .map_err(|_| PublicPageFailure::RequestFailed)?;
     match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
         Err(ureq::Error::Transport(error)) if can_borrow_route(&error) => {
@@ -303,23 +322,31 @@ fn can_borrow_route(error: &ureq::Transport) -> bool {
     }
 }
 
+pub(crate) enum BorrowedPage {
+    Buffered(PublicPageReply),
+    Stream(ureq::Response),
+}
+
 pub(crate) fn borrow_public_page(
     base: &str,
     credential: &str,
     request: &PeerPageRequest,
-) -> Result<PublicPageReply, String> {
+    stream: bool,
+) -> Result<BorrowedPage, String> {
     let url = format!("{base}{PEER_PAGE_PATH}");
     let ttl = crate::contract::bridge()["x-resource-limits"]["replay_retention_seconds"]
         .as_f64()
         .expect("desktop command lifetime is a number");
+    let timeout = Duration::from_secs_f64(ttl);
+    let post = agent_with_policy(&url, false, stream.then_some(timeout))
+        .map_err(|_| "The paired Home route is unavailable.")?
+        .post(&url);
+    let post = if stream { post } else { post.timeout(timeout) };
     let body = serde_json::to_vec(request).expect("public page request serializes");
     let reply = response(
-        agent_for(&url)
-            .map_err(|_| "The paired Home route is unavailable.")?
-            .post(&url)
-            .timeout(Duration::from_secs_f64(ttl))
+        post
             .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
+            .set("Accept", if stream { STREAM_MEDIA_TYPE } else { "application/json" })
             .set("X-Bridge-Secret", credential)
             .send_bytes(&body),
     )
@@ -332,6 +359,9 @@ pub(crate) fn borrow_public_page(
         }
         _ => return Err("The paired Home could not read this public page.".into()),
     }
+    if stream && reply.header("Content-Type") == Some(STREAM_MEDIA_TYPE) {
+        return Ok(BorrowedPage::Stream(reply));
+    }
     let mut body = Vec::new();
     reply
         .into_reader()
@@ -342,6 +372,7 @@ pub(crate) fn borrow_public_page(
         return Err("The shared webpage response exceeds the bridge limit.".into());
     }
     serde_json::from_slice(&body)
+        .map(BorrowedPage::Buffered)
         .map_err(|_| "The paired Home returned an invalid public webpage response.".into())
 }
 
@@ -408,16 +439,28 @@ pub(crate) fn put_workspace_stream(
     credential: &str,
     stream: impl std::io::Read,
 ) -> Result<(), String> {
-    let response = agent_for(url)
+    put_paired_stream(url, credential, stream, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn put_paired_stream(
+    url: &str, credential: &str, stream: impl Read, idle_timeout: Option<Duration>,
+) -> Result<(), String> {
+    let refused = if idle_timeout.is_some() {
+        "The paired Home did not accept the webpage stream."
+    } else {
+        "The paired Home did not accept the workspace stream."
+    };
+    let response = agent_with_policy(url, false, idle_timeout)
         .map_err(|_| "The paired Home route is unavailable.")?
         .put(url)
         .set("X-Bridge-Secret", credential)
         .set("Content-Type", "application/octet-stream")
         .send(stream)
-        .map_err(|_| "The paired Home did not accept the workspace stream.")?;
+        .map_err(|_| refused)?;
     if response.status() == 204 {
         Ok(())
     } else {
-        Err("The paired Home did not accept the workspace stream.".into())
+        Err(refused.into())
     }
 }

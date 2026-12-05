@@ -163,7 +163,7 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         | "project_run_command"
         | "paper_build" => Some("exec"),
         "desktop_gui_action" | "desktop_screenshot" | "desktop_clipboard" => Some("gui"),
-        "egress_http" | "egress_http_stream" | "adapter_ensure" | "adapter_status"
+        "egress_http" | "egress_http_stream" | "resource_public_page_stream" | "adapter_ensure" | "adapter_status"
         | "adapter_stop" => Some("egress"),
         "codex_login_read" => Some("codex_login"),
         "egress_cancel" | "paper_build_cancel" | "resource_workspace_cancel_execution" => Some("control"),

@@ -92,6 +92,11 @@ scope. Site scope binds the scheme, host, and port. Each redirect re-enters
 destination admission, and an HTTP response terminates route fallback. The
 provider uses its existing outbound proxy policy. Paired-node clients can also
 borrow an explicitly shared route from their Home after a DNS or TCP failure.
+The default `tofu node fetch` streams the full public response to stdout.
+Home uses the same placement and authorization check for previews and
+streams. The paired data plane carries transfer bytes and the desktop
+command returns a completion receipt. Older providers and JSON clients
+use the bounded response.
 See [Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers

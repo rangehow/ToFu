@@ -1142,6 +1142,10 @@ pub enum TransactionIrStep {
         task: String,
         evidence: tofu_contracts::research_discovery::PublicationEvidence,
     },
+    WorkingFactWorkerGuard {
+        conversation: String,
+        admission: tofu_contracts::working_facts_records::WorkerAdmission,
+    },
     EntityPut {
         key: EntityKey,
         value: Vec<u8>,
@@ -3528,6 +3532,15 @@ impl TransactionIr {
                         return Err(invalid_input("Invalid Discovery publication guard"));
                     }
                 }
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
+                    if self.operation != "record.put"
+                        || conversation.is_empty()
+                        || conversation.chars().count() > 128
+                        || !admission.valid()
+                    {
+                        return Err(invalid_input("Invalid working-fact Worker admission"));
+                    }
+                }
                 TransactionIrStep::EntityDelete { condition, .. } => {
                     if let Some(slot) = referenced_slot(*condition) {
                         if !initialized_slots.get(slot).copied().unwrap_or(false) {
@@ -5755,6 +5768,9 @@ impl TransactionIr {
                 }
                 TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                     task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
+                }
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
+                    conversation.len() + serde_json::to_vec(admission).map_err(io::Error::other)?.len()
                 }
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
@@ -8844,6 +8860,22 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                 crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;
+            }
+            TransactionIrStep::WorkingFactWorkerGuard { conversation, admission } => {
+                let task = admission.task_id();
+                let claim = crate::worker_job::PublicationClaim::parse(Some(&admission.worker_claim))?;
+                crate::worker_job::require_conversation_publication_claim(
+                    database, &mut transaction, &admission.attempt_id, &task,
+                    claim.as_ref(), false, false,
+                )?;
+                if crate::turn::current_main_attempt_config(
+                    database, &mut transaction, conversation, &admission.turn_id,
+                    &admission.attempt_id, &task, None,
+                )?.is_none() {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Working facts require the current running attempt",
+                    ));
+                }
             }
             TransactionIrStep::EntityRequireAbsent { key } => {
                 if database.entity_get(&mut transaction, key)?.is_some() {

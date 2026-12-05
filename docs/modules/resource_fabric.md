@@ -215,18 +215,21 @@ before opening the connection. Home rejects cross-owner requests on the
 process-local socket and accepts the current execution process. Normal extraction, cancellation, and redirect validation
 also apply to replies from a paired node.
 
-An export uses a canonical public HTTP(S) URL with its exact path and no
-query, fragment, or credentials. This keeps the reusable permission bound to
-one page. For example, a node declares the page in
-`resource_fabric.exported_services`, with a `service_id`, the exact URL as
-`target`, matching `protocol`, and `bridge_kind: service_relay`. The node
-probes declared pages automatically. Home must authorize the same target
-and provider in `network_exports` with `service_scope: public_web_read` and
-allow the node's egress tier. The conversation can use the URL directly.
-The node has to advertise the `fabric_public_page` feature in its poll.
-The current execution authority exposes this path to personal Home
-conversations. Managed tenant-bound execution requires a tenant identity
-at the process boundary.
+A public web share covers an exact HTTP(S) URL with no query, fragment, or
+credentials. On the paired node, run `tofu node config share-page <URL>`.
+This declares the URL and the node probes it automatically. The node and
+Home egress switches still apply. In the normal conversation, ask Tofu to
+share that URL. The `resource_change` tool returns a review link. One Home
+confirmation grants access through the live, eligible nodes that already
+offer the same URL. It writes explicit provider grants to the existing
+`network_exports` authority. Subsequent web reads only need the URL.
+
+Ask in chat to withdraw the URL to revoke the Home grants in one review.
+The node operator can also run `tofu node config unshare-page <URL>`.
+The paired connection advertises the `fabric_public_page` feature in its
+poll. The current execution authority exposes this path to personal Home
+conversations on Linux. Managed tenant-bound execution requires a tenant
+identity at the process boundary.
 
 Once an HTTP response is available, its result takes precedence over any
 alternative path. A redirect re-enters ordinary URL admission and receives

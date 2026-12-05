@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tofu_front_host::{resource_egress, routes::NativeRoutes};
-use tofu_resource_fabric::network::public_page::{PublicPage, FEATURE, SERVICE_SCOPE};
+use tofu_resource_fabric::network::public_page::{PublicPage, FEATURE};
 use tofu_resource_fabric::network::relay_socket;
 
 #[tokio::test]
@@ -14,7 +14,6 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     let directory = new_temp_dir("public-page");
     let store = Wave7MockStore::new();
     let target = "https://pages.example/article";
-    let config_key = ("resource_fabric_config".into(), "1".into());
     store.records.lock().unwrap().extend([
         (
             ("desktop.node.v1".into(), "1:gpu-01".into()),
@@ -30,22 +29,13 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
                 "ceilings":{"gpu-01":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}}
             }), 1),
         ),
-        (
-            config_key.clone(),
-            (json!({"network_exports":[{
-                "id":"article", "provider_node_id":"gpu-01", "owner_home_id":"home",
-                "target":target, "protocol":"https", "bridge_kind":"service_relay",
-                "service_scope":SERVICE_SCOPE, "home_allowed":true, "node_exported":true,
-                "resource_allowed":true, "allowed_consumers":["home"], "max_hops":1,
-                "data_policy":{"allow_source_egress":false,"max_classification":"public"}
-            }]}), 1),
-        ),
     ]);
     let routes = NativeRoutes::with_store(store.clone());
     let _listener = resource_egress::Listener::bind(&directory.0, 1, Arc::clone(&routes), |pid| {
         pid == std::process::id()
     })
     .unwrap();
+    let admin = make_principal(1, "owner", &["admin"], false);
     let attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
     let now = SystemTime::now()
@@ -109,6 +99,56 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     assert!(wrong_owner.is_err());
     let other_page = PublicPage::parse("https://pages.example/other").unwrap();
     assert!(read(1, other_page).await.unwrap().unwrap().is_none());
+    assert!(read(1, page.clone()).await.unwrap().unwrap().is_none());
+    let confirm_change = |operation| {
+        let routes = Arc::clone(&routes);
+        let headers = headers.clone();
+        let owner = &admin;
+        async move {
+            let body = json!({"operation":operation,"endpoint":target});
+            let created = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/resources/changes",
+                    None,
+                    &headers,
+                    Bytes::from(body.to_string()),
+                    Some(owner),
+                    "shared-page-create",
+                )
+                .await
+                .unwrap();
+            let status = created.status();
+            let bytes = created.into_body().collect().await.unwrap().to_bytes();
+            assert!(status.is_success(), "{}", String::from_utf8_lossy(&bytes));
+            let draft: Value = serde_json::from_slice(&bytes).unwrap();
+            let id = draft["data"]["id"].as_str().unwrap();
+            let path = format!("/api/v4/resources/changes/{id}/confirm");
+            let receipt = routes
+                .handle(
+                    &Method::POST,
+                    &path,
+                    None,
+                    &headers,
+                    Bytes::from_static(b"{}"),
+                    Some(owner),
+                    "shared-page-confirm",
+                )
+                .await
+                .unwrap();
+            let status = receipt.status();
+            let bytes = receipt.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+        }
+    };
+    confirm_change("share_public_page").await;
     let fetch = read(1, page.clone());
     assert_eq!(
         poll(&unrelated, agent.clone(), json!([])).await["commands"],
@@ -141,13 +181,7 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body_b64, "ZnJvbSBub2Rl");
 
-    store
-        .records
-        .lock()
-        .unwrap()
-        .get_mut(&config_key)
-        .unwrap()
-        .0["network_exports"][0]["revoked"] = json!(true);
+    confirm_change("revoke_public_page").await;
     assert!(read(1, page).await.unwrap().unwrap().is_none());
     assert_eq!(
         poll(&attached, agent, json!([])).await["commands"],

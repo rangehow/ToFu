@@ -84,3 +84,35 @@ fn the_node_reads_only_its_declared_page_on_its_configured_route() {
     assert_eq!(result["body_b64"], "ZnJvbSBub2Rl");
     server.join().unwrap();
 }
+
+#[test]
+fn share_and_unshare_page_commands_update_only_the_exact_declaration() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("node.json");
+    let run = |action: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tofu-node"))
+            .args([
+                "config",
+                action,
+                "HTTPS://Pages.Example:443/article",
+                "--json",
+            ])
+            .env("TOFU_DESKTOP_CONFIG", &config_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    assert_eq!(run("share-page")["url"], "https://pages.example/article");
+    assert_eq!(run("share-page")["changed"], false);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["resource_fabric"]["exported_services"][0]["protocol"],
+        "https"
+    );
+    assert_eq!(run("unshare-page")["changed"], true);
+    assert_eq!(run("unshare-page")["changed"], false);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(saved["resource_fabric"]["exported_services"], json!([]));
+}

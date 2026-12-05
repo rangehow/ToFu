@@ -5,6 +5,7 @@ use super::placement::{
     place_network_with_exports, NetworkPlacementDecision, NetworkPlacementRequest,
 };
 use super::service_exports::{BridgeKind, DataClassification};
+use crate::discovery::NodeManifest;
 use crate::domain::Inventory;
 use crate::error::Result;
 use crate::ids::NodeId;
@@ -58,6 +59,17 @@ impl PublicPage {
 
     pub fn protocol(&self) -> &str {
         self.0.scheme()
+    }
+
+    pub fn is_declared_by(&self, manifest: &NodeManifest, now: f64) -> bool {
+        !manifest.is_expired(now)
+            && manifest.network.as_ref().is_some_and(|network| {
+                network.exported_services.iter().any(|declaration| {
+                    declaration.bridge_kind == BridgeKind::ServiceRelay
+                        && declaration.target == self.target()
+                        && declaration.protocol == self.protocol()
+                })
+            })
     }
 }
 
@@ -133,15 +145,7 @@ pub fn place_public_page(
             && provider_is_connected(&export.provider_node_id)
             && inventory
                 .manifest(&export.provider_node_id)
-                .filter(|manifest| !manifest.is_expired(now))
-                .and_then(|manifest| manifest.network.as_ref())
-                .is_some_and(|network| {
-                    network.exported_services.iter().any(|declaration| {
-                        declaration.bridge_kind == export.bridge_kind
-                            && declaration.target == export.target
-                            && declaration.protocol == export.protocol
-                    })
-                })
+                .is_some_and(|manifest| page.is_declared_by(manifest, now))
     })
 }
 

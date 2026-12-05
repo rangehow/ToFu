@@ -329,3 +329,61 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
         404,
     );
 }
+
+#[test]
+fn sqlite_flow_trace_reads_an_active_worker_checkpoint() {
+    verify_active_flow_trace(true);
+}
+
+#[test]
+fn tofudb_flow_trace_reads_an_active_worker_checkpoint() {
+    verify_active_flow_trace(false);
+}
+
+fn verify_active_flow_trace(sqlite: bool) {
+    const TASK: &str = "active-flow-checkpoint";
+    let root = scratch(if sqlite { "sqlite-flow-trace" } else { "tofudb-flow-trace" });
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let port = if let Some(sql) = &sql {
+        sql.authority.port
+    } else {
+        native.as_ref().unwrap().address.port()
+    };
+    let mut connection = json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":1});
+    if sqlite {
+        connection["backend"] = json!("sqlite");
+        connection["protocol"] = json!("storage.v1");
+    } else {
+        connection["tenantId"] = json!(1);
+    }
+    let storage = swarm_dispatch::connect_authority(&root, &connection);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let seed = |operation: &str, payload: Value, command: &str| {
+        storage.command(operation, payload.as_object(), Some(command), None).unwrap()
+    };
+    assert_eq!(seed("worker_job.enqueue", json!({
+        "task_id":TASK,"task_kind":"conversation-attempt","user_id":1,
+        "idempotency_key":TASK,"now_ms":now,"payload":{},
+    }), "queue-active-flow")["created"], true);
+    let claim = seed("worker_job.claim_next", json!({
+        "user_id":1,"worker_id":"flow-trace-fixture","now_ms":now,"task_kinds":["conversation-attempt"],
+    }), "claim-active-flow");
+    assert_eq!(claim["taskId"], TASK);
+    let trace = json!([{"step":"review","brief":"Review the evidence","elapsedMs":42}]);
+    assert_eq!(seed("task_results.checkpoint", json!({
+        "key":TASK,"expected_version":0,
+        "value":{"user_id":1,"task_id":TASK,"status":"running",
+                 "metadata":{"flowLabel":"Fixture Flow","flowTrace":trace}},
+    }), "write-flow-checkpoint")["version"], 1);
+
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let reply = json_response(&get(server.address, &format!("/api/v4/chat/flow-trace/{TASK}")), 200);
+    assert_eq!(reply["data"], json!({"taskId":TASK,"flowLabel":"Fixture Flow","trace":trace}));
+    json_response(&get(server.address, "/api/v4/chat/flow-trace/unknown-checkpoint"), 404);
+}

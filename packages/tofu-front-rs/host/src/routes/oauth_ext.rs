@@ -16,7 +16,8 @@ use crate::auth::AuthContext;
 use crate::routes::http_client::request_bytes;
 use crate::routes::{
     is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_unauthorized,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
+    v4_unauthorized,
     NativeRoutes,
 };
 use crate::BoxBody;
@@ -73,24 +74,112 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-fn is_human_ui_provenance(principal: &AuthContext, headers: &HeaderMap) -> bool {
-    // Mirrors `routes/api_v1/auth.py:human_ui_provenance`:
-    // Must be UI session cookie or open-mode UI (never an API key/bearer header)
-    // and carry same-origin browser evidence (Sec-Fetch-Site: same-origin or Origin).
-    let ui_cred = principal.via_open_mode || principal.key_id == "session";
-    if !ui_cred {
-        return false;
+fn is_human_ui_provenance(
+    principal: &AuthContext,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    owner: i64,
+) -> bool {
+    !headers.contains_key(http::header::AUTHORIZATION)
+        && super::config_surface::build_human_ui_provenance(headers, query, None, principal, owner)
+            .is_ok()
+}
+
+#[cfg(unix)]
+fn antigravity_host_subject() -> Option<String> {
+    let system = rustix::system::uname();
+    let node = system.nodename().to_string_lossy();
+    let node = if node.is_empty() {
+        "host"
+    } else {
+        node.as_ref()
+    };
+    Some(format!(
+        "antigravity-cli:{node}:{}",
+        rustix::process::getuid().as_raw()
+    ))
+}
+
+#[cfg(not(unix))]
+fn antigravity_host_subject() -> Option<String> {
+    None
+}
+
+async fn verify_antigravity(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+) -> Result<Value, super::RouteStorageError> {
+    use super::model_routing::{
+        empty_model_routing_document, model_routing_boundary, validate_stored_document,
+    };
+    use tofu_oauth::accounts::{accounts_bind_local_cli, accounts_clear_local_cli, ACCOUNT_FIELD};
+
+    let Some(subject) = antigravity_host_subject()
+        .filter(|_| super::oauth::supports_antigravity(routes, principal))
+    else {
+        return Ok(json!({"state":"unsupported"}));
+    };
+    let mut boundary = model_routing_boundary(owner, "");
+    let stored = routes.query("model_routing.get", boundary.clone()).await?;
+    let mut result = super::oauth::probe_antigravity(routes).await;
+    let ready = match result["state"].as_str() {
+        Some("ready") => true,
+        Some("login_required" | "missing_cli") => false,
+        _ => return Ok(result),
+    };
+
+    let storage_error = || {
+        super::RouteStorageError::new(
+            "database_integrity",
+            "Invalid Antigravity model routing authority",
+            false,
+            None,
+            None,
+        )
+    };
+    let (revision, mut document) = if stored.is_null() {
+        (0, empty_model_routing_document(0))
+    } else {
+        let (revision, document) = validate_stored_document(&stored).ok_or_else(storage_error)?;
+        (revision, Value::Object(document.clone()))
+    };
+    let accounts = match document.get(ACCOUNT_FIELD) {
+        Some(accounts) => accounts.as_array().ok_or_else(storage_error)?.as_slice(),
+        None => &[],
+    };
+    let verified_at = super::now_seconds() as u64;
+    let updated = if ready {
+        accounts_bind_local_cli(accounts, "antigravity", &subject, verified_at as f64)
+            .map_err(|_| storage_error())?
+    } else {
+        accounts_clear_local_cli(accounts, "antigravity")
+    };
+    if ready || updated["changed"] == true {
+        let next_revision = revision.checked_add(1).ok_or_else(storage_error)?;
+        document["revision"] = json!(next_revision);
+        document[ACCOUNT_FIELD] = updated["rows"].clone();
+        boundary.insert("expected_revision".into(), json!(revision));
+        boundary.insert("updated_at".into(), json!(verified_at));
+        boundary.insert("document".into(), document);
+        routes
+            .command(
+                "model_routing.commit",
+                boundary,
+                super::random_hex(16).map(|id| format!("oauth.antigravity.verify:{id}")),
+            )
+            .await?;
     }
-    if headers.contains_key("authorization") {
-        return false;
+
+    if ready {
+        result["account"] = json!({"account_id":updated["account_id"],"verified_at":verified_at});
+        result["quota"] =
+            json!({"source":"provider_api","status":"unavailable","reason":"cli_usage_only"});
+    } else {
+        let _ =
+            tokio::fs::remove_file(super::oauth::antigravity_cache_path(&routes.data_dir())).await;
     }
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        return sfs.eq_ignore_ascii_case("same-origin");
-    }
-    headers
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty())
+    Ok(result)
 }
 
 fn is_hex_32(s: &str) -> bool {
@@ -430,7 +519,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if !is_human_ui_provenance(auth_ctx, headers) {
+            if !is_human_ui_provenance(auth_ctx, headers, query, owner) {
                 return Some(v4_forbidden(
                     method,
                     "Send Antigravity prompts from the signed-in Tofu browser.",
@@ -480,7 +569,7 @@ pub(crate) async fn handle(
                 }
                 _ => unreachable!(),
             };
-            if !is_human_ui_provenance(auth_ctx, headers) {
+            if !is_human_ui_provenance(auth_ctx, headers, query, owner) {
                 return Some(v4_forbidden(method, deny_msg, path, request_id));
             }
             if !matches!(route, OAuthExtRoute::AntigravityLogin) && !body.is_empty() {
@@ -490,6 +579,12 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            }
+            if matches!(route, OAuthExtRoute::AntigravityVerify) {
+                return Some(match verify_antigravity(routes, auth_ctx, owner).await {
+                    Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                });
             }
             None
         }

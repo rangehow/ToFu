@@ -64,13 +64,13 @@ fn find_antigravity_cli() -> Option<PathBuf> {
     None
 }
 
-fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
+pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
     data_dir
         .join("runtime-catalog-cache")
         .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
 }
 
-fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
     ctx.owner_user_id == Some(PERSONAL_USER_ID)
         && ctx.tenant_id.is_none()
         && cfg!(unix)
@@ -164,6 +164,16 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     status
 }
 
+pub(super) async fn probe_antigravity(routes: &NativeRoutes) -> Value {
+    let data_dir = routes.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || match find_antigravity_cli() {
+        Some(executable) => antigravity_status(&executable, &data_dir),
+        None => json!({"state": "missing_cli"}),
+    })
+    .await
+    .unwrap_or_else(|_| json!({"state":"unavailable"}))
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == EGRESS_AGENT_PATH
 }
@@ -221,11 +231,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let data_dir = routes.data_dir().to_path_buf();
-        let status = tokio::task::spawn_blocking(move || match find_antigravity_cli() {
-            Some(executable) => antigravity_status(&executable, &data_dir),
-            None => json!({"state": "missing_cli"}),
-        }).await.unwrap_or_else(|_| json!({"state":"unavailable"}));
+        let status = probe_antigravity(routes).await;
         return Some(v4_conditional_read_response(
             method,
             headers,

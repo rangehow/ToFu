@@ -729,9 +729,9 @@ he checks items off himself.
   source and Coordinator, then uses the goal's versioned record write. If the
   link changes before the write, the edit returns a conflict. Repeating the
   same status or following already-unoverridden evidence keeps the record version.
-- Renaming, archiving, reopening and editing an owner's checklist use the same
-  versioned goal record whether the goal is linked or detached. Responses for
-  linked goals include the current Worker evidence and recomputed progress.
+- Renaming, archiving, reopening, editing a checklist and deciding pending
+  suggestions all use the same versioned goal record. Responses for linked
+  goals include the current Worker evidence and recomputed progress.
 - Bounded load (DB measurement 2026-11-08: 249 concurrent calendar scans
   stalled the API host): one in-flight view load per owner and write
   generation on the server, and one in-flight goal load and one month load

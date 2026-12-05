@@ -1,6 +1,7 @@
 //! Resident adapter for the owned working-facts aggregate and task-local sources.
 //! The shared Rust contract builds the scoped storage requests and CAS receipts.
 
+use super::working_fact_tool_sources::Quote;
 use super::{storage_tools::StorageToolContext, working_fact_files::TaskSources};
 use crate::engine::{cancel::CancelToken, types::ToolRun};
 use serde_json::{json, Map, Value};
@@ -40,7 +41,10 @@ pub(super) fn tool_schemas() -> impl Iterator<Item = (String, Value)> {
                 ),
                 (
                     "read_working_facts".into(),
-                    json!({"type":"object","properties":{},"additionalProperties":false}),
+                    json!({"type":"object","properties":{
+                        "include_tool_sources":{"type":"boolean"},
+                        "tool_sources_cursor":{"type":"string","maxLength":128}
+                    },"additionalProperties":false}),
                 ),
                 (
                     "record_working_fact".into(),
@@ -79,6 +83,7 @@ struct Acquisition<'a, 'storage> {
 struct Evidence {
     sources: BTreeMap<String, Binding>,
     seals: Map<String, Value>,
+    tool_seals: Map<String, Value>,
 }
 
 struct Binding {
@@ -148,16 +153,13 @@ fn execute_owned(
             || args
                 .get("include_tool_sources")
                 .is_some_and(|flag| !flag.is_boolean())
+            || args.get("tool_sources_cursor").is_some_and(|cursor| {
+                !cursor
+                    .as_str()
+                    .is_some_and(|cursor| cursor.chars().count() <= 128)
+            })
         {
             return Err(fault("invalid_request", "Invalid working-facts query"));
-        }
-        if args.get("include_tool_sources") == Some(&Value::Bool(true))
-            || args.contains_key("tool_sources_cursor")
-        {
-            return Err(fault(
-                "tool_source_discovery_unavailable",
-                "Live tool-result witness discovery is unavailable",
-            ));
         }
         None
     };
@@ -225,7 +227,22 @@ fn execute_owned(
                     "Working facts graph is invalid",
                 )
             })?;
-        return Ok(view(ctx.conversation_id, revision, projected));
+        let mut view = view(ctx.conversation_id, revision, projected);
+        if args.get("include_tool_sources") == Some(&Value::Bool(true))
+            || args.contains_key("tool_sources_cursor")
+        {
+            let cursor = args
+                .get("tool_sources_cursor")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (sources, next) = task
+                .tools
+                .page(cursor)
+                .map_err(|message| fault("tool_source_cursor_expired", message))?;
+            view["toolSources"] = json!(sources);
+            view["toolSourcesNextCursor"] = next.into();
+        }
+        return Ok(view);
     };
 
     let author = ProposalAuthor {
@@ -255,15 +272,23 @@ fn execute_owned(
         .into_iter()
         .filter(|fact| fact["id"] == fact_id)
         .collect();
-    if !evidence.seals.is_empty() {
-        let entry = document.entry("_fileSources").or_insert_with(|| json!({}));
-        let seals = entry.as_object_mut().ok_or_else(|| {
-            fault(
-                "working_facts_unavailable",
-                "Working file seals are invalid",
-            )
-        })?;
-        seals.append(&mut evidence.seals);
+    for (field, witnesses) in [
+        ("_fileSources", &mut evidence.seals),
+        ("_toolSources", &mut evidence.tool_seals),
+    ] {
+        if !witnesses.is_empty() {
+            let seals = document
+                .entry(field)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    fault(
+                        "working_facts_unavailable",
+                        "Working fact source seals are invalid",
+                    )
+                })?;
+            seals.append(witnesses);
+        }
     }
     document.insert("facts".into(), Value::Object(facts));
     prune_seals(&mut document, "file", "_fileSources");
@@ -462,9 +487,18 @@ impl Acquisition<'_, '_> {
                                 .iter()
                                 .all(|key| seal[*key].as_str().is_some_and(|id| !id.is_empty()))
                         });
-                    Binding {
-                        state: if sealed { HISTORICAL } else { UNAVAILABLE },
-                        quote: sealed,
+                    if sealed {
+                        Binding {
+                            state: HISTORICAL,
+                            quote: true,
+                        }
+                    } else if proposed {
+                        self.new_tool(source, &key, &mut result.tool_seals)?
+                    } else {
+                        Binding {
+                            state: UNAVAILABLE,
+                            quote: false,
+                        }
                     }
                 }
                 Some("artifact") => {
@@ -578,6 +612,47 @@ impl Acquisition<'_, '_> {
                     quote: false,
                 })
             }
+        }
+    }
+
+    fn new_tool(
+        &self,
+        source: &Value,
+        key: &str,
+        seals: &mut Map<String, Value>,
+    ) -> Result<Binding, Fault> {
+        let quote = self
+            .task
+            .tools
+            .verify(
+                self.ctx.client,
+                self.ctx.owner_user_id,
+                self.ctx.task_id,
+                source,
+                self.remaining(),
+            )
+            .map_err(|_| {
+                fault(
+                    "working_facts_unavailable",
+                    "A historical tool source could not be acquired",
+                )
+            })?;
+        match quote {
+            Quote::Exact(seal) => {
+                seals.insert(key.to_owned(), seal);
+                Ok(Binding {
+                    state: HISTORICAL,
+                    quote: true,
+                })
+            }
+            Quote::Missing => Ok(Binding {
+                state: HISTORICAL,
+                quote: false,
+            }),
+            Quote::Unavailable => Ok(Binding {
+                state: UNAVAILABLE,
+                quote: false,
+            }),
         }
     }
 

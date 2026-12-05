@@ -126,7 +126,7 @@ pub trait ToolPort: Send + Sync {
     }
 
     /// Notify the tool host after the canonical completion event has committed.
-    fn committed_result(&self, _event: &Value, _cancel: &CancelToken) {}
+    fn committed_result(&self, _event: &Value, _sequence: Option<u64>, _cancel: &CancelToken) {}
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;
@@ -171,6 +171,12 @@ pub trait DurableStore: Send + Sync {
     }
     /// Commit non-terminal events of a round.
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError>;
+    /// Record events and, where the authority exposes them, return the exact
+    /// durable task-log sequences in the same order.
+    fn record_event_sequences(&self, events: &[Value]) -> Result<Option<Vec<u64>>, StoreError> {
+        self.record_events(events)?;
+        Ok(None)
+    }
     /// Offer the resident's completed plain-text model history for the same
     /// terminal commit. Stores without continuation publication ignore it.
     fn stage_completed_model_view(

@@ -1238,6 +1238,10 @@ impl DurableStore for ResidentDurableStore {
         self.inner.record_events(events)
     }
 
+    fn record_event_sequences(&self, events: &[Value]) -> Result<Option<Vec<u64>>, StoreError> {
+        self.inner.record_event_sequences(events)
+    }
+
     fn stage_completed_model_view(
         &self,
         turn_id: &str,

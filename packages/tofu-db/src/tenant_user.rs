@@ -599,6 +599,7 @@ fn update_state(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     user_id: &str,
+    expected_owner_user_id: Option<u64>,
     role: Option<&str>,
     status: Option<&str>,
     last_login_at: Option<u64>,
@@ -608,6 +609,12 @@ fn update_state(
     };
     let profile = read_profile(database, transaction, user_id)?
         .ok_or_else(|| invalid_data("tenant user profile is missing"))?;
+    if expected_owner_user_id.is_some_and(|owner| owner != state.owner_user_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "account patch target owner changed",
+        ));
+    }
     if let Some(role) = role {
         if !valid_role(role) {
             return Err(invalid_input("invalid tenant user role"));
@@ -636,13 +643,54 @@ fn update_state(
     encode(&public_value(&profile, &state)?).map(Some)
 }
 
+pub(crate) fn patch(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::account_patch::AccountPatch,
+    authority_now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use tofu_contracts::account_patch::AccountPatchActor;
+    let authorized = match &request.actor {
+        AccountPatchActor::Credential {
+            owner_user_id,
+            credential_id,
+            tenant_id,
+        } => {
+            tenant_id.is_empty()
+                && crate::credential::authorizes_admin_account_patch(
+                    database,
+                    transaction,
+                    *owner_user_id,
+                    credential_id,
+                    authority_now_ms as f64 / 1000.0,
+                )?
+        }
+        AccountPatchActor::PersonalOpen => transaction.owner_user_id() == 1,
+    };
+    if !authorized {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "account patch requires an active administrator",
+        ));
+    }
+    update_state(
+        database,
+        transaction,
+        &request.user_id,
+        Some(request.target_owner_user_id),
+        request.role.as_deref(),
+        request.status.as_deref(),
+        None,
+    )
+}
+
 pub(crate) fn set_role(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     user_id: &str,
     role: &str,
 ) -> io::Result<Option<Vec<u8>>> {
-    update_state(database, transaction, user_id, Some(role), None, None)
+    update_state(database, transaction, user_id, None, Some(role), None, None)
 }
 pub(crate) fn set_status(
     database: &AuthorityDatabase,
@@ -650,7 +698,7 @@ pub(crate) fn set_status(
     user_id: &str,
     status: &str,
 ) -> io::Result<Option<Vec<u8>>> {
-    update_state(database, transaction, user_id, None, Some(status), None)
+    update_state(database, transaction, user_id, None, None, Some(status), None)
 }
 pub(crate) fn record_login(
     database: &AuthorityDatabase,
@@ -662,6 +710,7 @@ pub(crate) fn record_login(
         database,
         transaction,
         user_id,
+        None,
         None,
         None,
         Some(last_login_at),

@@ -9,6 +9,13 @@ use tofu_model_routing::native_route::{
 use tofu_model_routing::selection::CompiledAuthority;
 use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoutePolicy {
+    Owned,
+    FreeLocal,
+    ExplicitZeroLocal,
+}
+
 pub(super) async fn resolve(
     routes: &NativeRoutes,
     row: &Value,
@@ -17,9 +24,10 @@ pub(super) async fn resolve(
     requested_model: Option<&str>,
     preferred_provider: Option<&str>,
     structured: Option<&NativeModelSelection>,
-    free_local_only: bool,
+    policy: RoutePolicy,
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
+    let free_local_only = policy != RoutePolicy::Owned;
     let model = requested_model
         .map(str::trim)
         .filter(|name| !name.is_empty());
@@ -106,6 +114,13 @@ pub(super) async fn resolve(
                 }
             }
             let candidate = candidate.to_json();
+            if policy == RoutePolicy::ExplicitZeroLocal
+                && tofu_contracts::direct_model_pricing::usd_rates(
+                    &candidate["offering"]["actual_pricing"],
+                ) != Some([0.0; 4])
+            {
+                continue;
+            }
             let Ok(prepared) = native_route_prepare(
                 std::slice::from_ref(&candidate),
                 owner,

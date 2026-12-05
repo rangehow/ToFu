@@ -1646,6 +1646,8 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                     || map_get(current_value, "conv_id") != ""
                     || map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE)
                         != map_get(&checkpoint_value, blocking_chat::STREAM_RECORD_SCOPE)
+                    || map_get(current_value, blocking_chat::FREE_AGENT_RECORD_SCOPE)
+                        != map_get(&checkpoint_value, blocking_chat::FREE_AGENT_RECORD_SCOPE)
                     || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at"))
             {
                 return Ok(result(false, 0, 0, false, Map::new()));

@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 392;
+pub const STORAGE_OPERATION_COUNT: usize = 393;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "b57fb44afcce374629092de1f7664ed07c13a58e0050b3ecf64ee9390f154c1a";
+    "8cacc0a66f7d274be961c3d93062b023bc58fd940f5e31e9b7addf714031b080";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -2907,6 +2907,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         domain: "identity",
         kind: StorageOperationKind::Query,
         receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "tenant.user.patch",
+        domain: "identity",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
         receipt_when_true: None,
         transaction_timeout_millis: None,
         owner_scope: StorageOwnerScope::HandlerEnforced,

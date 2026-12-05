@@ -264,6 +264,25 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
+fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+    let raw = serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or("Provider returned invalid JSON.")?;
+    let has_finish_reason = |value: &Value| {
+        value.as_str().is_some_and(|reason| !reason.trim().is_empty())
+    };
+    let terminal = if protocol == "anthropic" {
+        raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
+    } else {
+        let choice = &raw["choices"][0];
+        choice["message"].is_object() && has_finish_reason(&choice["finish_reason"])
+    };
+    (terminal && raw["error"].is_null())
+        .then_some(raw)
+        .ok_or("Provider did not return a terminal completion.")
+}
+
 pub(crate) fn extract_completion_parts(
     protocol: &str,
     raw: &Value,
@@ -626,6 +645,28 @@ pub(super) async fn auxiliary_chat_text(
     Ok(extract_completion_parts(&target.protocol, &body, &target.model_id).0)
 }
 
+fn structured_chat_selection(
+    obj: &Map<String, Value>,
+) -> Result<Option<tofu_model_routing::domain::NativeModelSelection>, &'static str> {
+    if obj.get("model").is_none_or(Value::is_string) {
+        return Ok(None);
+    }
+    if obj.get("routing").and_then(Value::as_object).is_some_and(|routing| {
+        ["required_context", "price_budget", "cache_affinity_connection_id"]
+            .iter()
+            .any(|key| routing.get(*key).is_some_and(|value| !value.is_null()))
+    }) {
+        return Err("This chat route supports only preferred_provider_id in routing.");
+    }
+    let selection = ["model", "routing", "provider"]
+        .into_iter()
+        .filter_map(|key| obj.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect();
+    tofu_model_routing::domain::parse_native_model_selection(&Value::Object(selection))
+        .map(Some)
+        .map_err(|_| "Invalid structured model selection.")
+}
+
 async fn handle_chat_completions(
     routes: &NativeRoutes,
     method: &Method,
@@ -661,22 +702,9 @@ async fn handle_chat_completions(
     let tools = obj.get("tools");
 
     let tenant = tenant_id_str(Some(ctx));
-    let structured = if obj.get("model").is_some_and(|model| !model.is_string()) {
-        let selection = ["model", "routing", "provider"].into_iter()
-            .filter_map(|key| obj.get(key).map(|value| (key.to_owned(), value.clone())))
-            .collect();
-        if obj.get("routing").and_then(Value::as_object).is_some_and(|routing| {
-            ["required_context", "price_budget", "cache_affinity_connection_id"]
-                .iter().any(|key| routing.get(*key).is_some_and(|value| !value.is_null()))
-        }) {
-            return v4_bad_request(method, "This chat route supports only preferred_provider_id in routing.", path, request_id);
-        }
-        match tofu_model_routing::domain::parse_native_model_selection(&Value::Object(selection)) {
-            Ok(selection) => Some(selection),
-            Err(_) => return v4_bad_request(method, "Invalid structured model selection.", path, request_id),
-        }
-    } else {
-        None
+    let structured = match structured_chat_selection(&obj) {
+        Ok(selection) => selection,
+        Err(message) => return v4_bad_request(method, message, path, request_id),
     };
     let target = match super::http_client::resolve_owner_chat_target(
         routes,
@@ -764,10 +792,9 @@ async fn handle_chat_completions(
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
 
-    let raw_json: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw_json = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
@@ -828,16 +855,27 @@ async fn handle_chat_stream_direct(
     let tools = obj.get("tools");
     let tenant = tenant_id_str(Some(ctx));
 
-    let target = match resolve_owner_provider_target(
-        routes,
-        owner_id,
-        &tenant,
-        requested_model,
-        preferred_provider,
-        "chat",
-    )
-    .await
-    {
+    let structured = match structured_chat_selection(&obj) {
+        Ok(selection) => selection,
+        Err(message) => return v4_bad_request(method, message, path, request_id),
+    };
+    let resolved = if let Some(selection) = structured.as_ref() {
+        super::http_client::resolve_owner_free_local_chat_selection(
+            routes, owner_id, &tenant, selection,
+        )
+        .await
+    } else {
+        resolve_owner_provider_target(
+            routes,
+            owner_id,
+            &tenant,
+            requested_model,
+            preferred_provider,
+            "chat",
+        )
+        .await
+    };
+    let target = match resolved {
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };
@@ -1011,9 +1049,34 @@ async fn handle_agent_run(
             target, temperature, max_tokens, is_async, method, path, request_id,
         ).await;
     }
-    let target_res = resolve_owner_provider_target(
-        routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
-    ).await;
+    let free_standalone_agent = obj.get("model").is_some_and(Value::is_object)
+        && !is_async && !stream && trajectory == "none"
+        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false))
+        && ["conversation_id", "conv_id"].iter().all(|key| {
+            obj.get(*key).is_none_or(|value| value.is_null() || value == "")
+        })
+        && obj.get("tools").is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
+        && obj.keys().all(|key| matches!(
+            key.as_str(),
+            "model" | "routing" | "messages" | "temperature" | "max_tokens" | "system" | "system_prompt"
+                | "async" | "stream" | "trajectory" | "conversation_id" | "conv_id" | "tools"
+        ))
+        && messages.iter().all(|message| {
+            matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
+                && message["content"].is_string()
+        });
+    let target_res = if free_standalone_agent {
+        let selection = match structured_chat_selection(&obj) {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return v4_bad_request(method, "Expected a structured model selection.", path, request_id),
+            Err(message) => return v4_bad_request(method, message, path, request_id),
+        };
+        super::http_client::resolve_owner_free_local_chat_selection(routes, owner_id, &tenant, &selection).await
+    } else {
+        resolve_owner_provider_target(
+            routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
+        ).await
+    };
     let model_label = target_res
         .as_ref()
         .map(|target| target.model_id.as_str())
@@ -1024,7 +1087,9 @@ async fn handle_agent_run(
         }
     }
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, None,
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
+        (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
+            .then_some(SqliteChatMode::FreeAgent),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1113,10 +1178,9 @@ async fn handle_agent_run(
         }
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
-    let raw: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }

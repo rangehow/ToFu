@@ -640,6 +640,11 @@ pub enum TransactionIrStep {
         request: crate::tenant_user::ListRequest,
         slot: usize,
     },
+    TenantUserPatch {
+        request: tofu_contracts::account_patch::AccountPatch,
+        authority_now_ms: u64,
+        slot: usize,
+    },
     TenantUserSetStatus {
         user_id: String,
         status: String,
@@ -1853,6 +1858,9 @@ impl TransactionIr {
                 {
                     return Err(invalid_input("invalid tenant user list step"));
                 }
+                TransactionIrStep::TenantUserPatch { request, .. } if !request.valid() => {
+                    return Err(invalid_input("invalid administrator account patch step"));
+                }
                 TransactionIrStep::TenantUserSetStatus {
                     user_id, status, ..
                 } if user_id.is_empty()
@@ -2096,6 +2104,7 @@ impl TransactionIr {
                 | TransactionIrStep::TenantUserCreate { slot, .. }
                 | TransactionIrStep::TenantUserGet { slot, .. }
                 | TransactionIrStep::TenantUserList { slot, .. }
+                | TransactionIrStep::TenantUserPatch { slot, .. }
                 | TransactionIrStep::TenantUserSetStatus { slot, .. }
                 | TransactionIrStep::TenantUserSetRole { slot, .. }
                 | TransactionIrStep::TenantUserAuthentication { slot, .. }
@@ -6078,6 +6087,7 @@ impl TransactionIr {
                             | TransactionIrStep::TaskResultAbort { .. }
                             | TransactionIrStep::TaskResultRecoverRunning { .. }
                             | TransactionIrStep::TenantUserCreate { .. }
+                            | TransactionIrStep::TenantUserPatch { .. }
                             | TransactionIrStep::TenantUserSetStatus { .. }
                             | TransactionIrStep::TenantUserSetRole { .. }
                             | TransactionIrStep::TenantUserRecordLogin { .. }
@@ -6680,6 +6690,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TenantUserCreate { .. }
                 | TransactionIrStep::TenantUserGet { .. }
                 | TransactionIrStep::TenantUserList { .. }
+                | TransactionIrStep::TenantUserPatch { .. }
                 | TransactionIrStep::TenantUserSetStatus { .. }
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserAuthentication { .. }
@@ -9114,6 +9125,18 @@ fn prepare_transaction_ir_mode(
                     &mut transaction,
                     request,
                 )?));
+            }
+            TransactionIrStep::TenantUserPatch {
+                request,
+                authority_now_ms,
+                slot,
+            } => {
+                slots[*slot] = Some(crate::tenant_user::patch(
+                    database,
+                    &mut transaction,
+                    request,
+                    *authority_now_ms,
+                )?);
             }
             TransactionIrStep::TenantUserSetStatus {
                 user_id,

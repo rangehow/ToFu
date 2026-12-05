@@ -1037,7 +1037,19 @@ pub(crate) async fn resolve_owner_chat_target(
     structured: Option<&tofu_model_routing::domain::NativeModelSelection>,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, preferred_provider, "chat", OwnedRouteCatalog::Chat(structured),
+        routes, owner_user_id, tenant_id, requested_model, preferred_provider, "chat", OwnedRouteCatalog::Chat { structured, policy: canonical_chat::RoutePolicy::Owned },
+    ).await
+}
+
+pub(super) async fn resolve_owner_free_local_chat_selection(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    structured: &tofu_model_routing::domain::NativeModelSelection,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, None, None, "chat",
+        OwnedRouteCatalog::Chat { structured: Some(structured), policy: canonical_chat::RoutePolicy::ExplicitZeroLocal },
     ).await
 }
 
@@ -1048,7 +1060,7 @@ pub(super) async fn resolve_free_local_owner_chat_target(
     requested_model: Option<&str>,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::FreeLocal,
+        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
     ).await
 }
 
@@ -1058,14 +1070,17 @@ pub(super) async fn resolve_free_local_owner_speech_target(
     tenant_id: &str,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, None, None, "tts", OwnedRouteCatalog::FreeLocal,
+        routes, owner_user_id, tenant_id, None, None, "tts",
+        OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
     ).await
 }
 
 enum OwnedRouteCatalog<'a> {
     Flat,
-    FreeLocal,
-    Chat(Option<&'a tofu_model_routing::domain::NativeModelSelection>),
+    Chat {
+        structured: Option<&'a tofu_model_routing::domain::NativeModelSelection>,
+        policy: canonical_chat::RoutePolicy,
+    },
 }
 
 async fn resolve_provider_target(
@@ -1094,18 +1109,13 @@ async fn resolve_provider_target(
         ));
     };
 
-    if !matches!(catalog, OwnedRouteCatalog::Flat) {
-        let (structured, free_local_only) = match catalog {
-            OwnedRouteCatalog::Chat(selection) => (selection, false),
-            OwnedRouteCatalog::FreeLocal => (None, true),
-            OwnedRouteCatalog::Flat => unreachable!(),
-        };
+    if let OwnedRouteCatalog::Chat { structured, policy } = catalog {
         if doc.contains_key("contract_version") {
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, free_local_only, capability,
+                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, policy, capability,
             ).await;
         }
-        if free_local_only || structured.is_some() {
+        if policy != canonical_chat::RoutePolicy::Owned || structured.is_some() {
             return Err("No authorized chat route is configured for this model.".to_owned());
         }
     }

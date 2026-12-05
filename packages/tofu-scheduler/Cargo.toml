@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust scheduler engine, CLI daemon, and optional PyO3 extension for Tofu (Phase 5)"
+description = "Pure-Rust scheduler engine and CLI daemon for Tofu (Phase 5)"
 publish = false
 
 [workspace]

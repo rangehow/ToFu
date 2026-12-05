@@ -177,7 +177,10 @@ through the canonical routing catalog. It resolves the bound credential,
 deployment headers and provider wire model before dispatch. SQLite supports
 standalone blocking requests with no conversation label when its sidecar
 advertises the checkpoint capability. Admission and terminal settlement each
-commit the owned task row and its event together. A completed task's Proof
+commit the owned task row and its event together. Blocking completions and
+blocking Agent calls require the provider's terminal completion evidence. An
+upstream success status with a missing completion reason or an error payload
+returns 502 and records a terminal task error. A completed task's Proof
 and event replay remain available to its owner after an API restart. With the
 SQLite streaming capability, the same standalone task journal also tracks an
 OpenAI provider stream. Its ordered deltas and terminal event remain replayable
@@ -302,6 +305,12 @@ execute no server tool, so they never reach a deferred lane. Specs:
 The native v4 direct relay requires a successful upstream status and a provider
 terminal event. A refusal or truncated stream emits a JSON error event before
 the final `[DONE]` delimiter.
+
+A structured `model` selection on `/api/v4/chat/stream-direct` uses the
+owner's canonical routing catalog and sends the deployment's wire model ID.
+This path requires an eligible loopback provider with local identity and
+explicit zero USD input, output, cache-read and cache-write rates. When no
+such route is configured, the server returns 503 before opening the SSE stream.
 
 Handoff decision record (owner decision 2026-11-03). Problem: keeping every
 command in the foreground let one command (a server started without
@@ -834,6 +843,13 @@ In the native server, headless routing and credential redaction resolve key
 material through the same configured `data_dir/config` directory as the HTTP
 model-routing owner. Static asset placement and the execution workspace do
 not select the key directory.
+
+TofuDB and SQLite support standalone blocking text requests for explicitly free
+local inference. The structured model selection must resolve in the owner's catalog
+to a loopback connection with a local identity and explicit zero USD rates for
+input, output, cache reads, and cache writes. The request accepts text messages,
+optional generation settings, and an empty or absent tools array. The task uses
+the same durable checkpoints and cold event replay as blocking chat.
 
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are

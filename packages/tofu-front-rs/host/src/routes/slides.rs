@@ -2,7 +2,7 @@
 //! validation & template import validation (mirrors `routes/api_v1/slides.py`):
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/file` (raw conditional/Range PPTX)
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}.png` (raw conditional/Range PNG)
-//! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}.html` (finished deck guard)
+//! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}.html` (editor canvas)
 //! - `GET` / `HEAD` `/api/v4/slides/{task_id}/pages/{n}/elements` (deck element inventory)
 //! - `POST` `/api/v4/slides/{task_id}/pages/{n}/patch` (strict ops/workdir guard)
 //! - `POST` `/api/v4/slides/import-template` (multipart `.pptx` & ZIP validation)
@@ -19,7 +19,8 @@ use crate::routes::{
     v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response, StatusCode};
+use http::header::{CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -35,6 +36,7 @@ pub struct TemplateUpload {
 
 pub type TemplateImport = dyn Fn(TemplateUpload) -> std::io::Result<Value> + Send + Sync;
 pub type PageInventory = dyn Fn(PathBuf, u32) -> std::io::Result<Option<Value>> + Send + Sync;
+pub type PageHtml = dyn Fn(PathBuf, u32) -> std::io::Result<Option<String>> + Send + Sync;
 
 enum SlidesRoute {
     ImportTemplate,
@@ -303,19 +305,44 @@ pub(crate) async fn handle(
             if !(1..=99).contains(&page) {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }
-            let workdir = match resolve_finished_workdir(routes, &task_id, owner_id) {
-                WorkdirCheck::NotFound => {
-                    return Some(v4_not_found(method, "not_found", path, request_id));
-                }
-                WorkdirCheck::Fallthrough => return None,
-                WorkdirCheck::Owned(dir) => dir,
+            let WorkdirCheck::Owned(workdir) = resolve_finished_workdir(routes, &task_id, owner_id)
+            else {
+                return Some(v4_not_found(method, "not_found", path, request_id));
             };
-            let deck_file = workdir.join("deck").join("deck.pptd");
-            if !deck_file.is_file() {
-                return Some(v4_not_found(method, "deck_not_ready", path, request_id));
-            }
-            // Existing PPTD deck rendering/element extraction falls through to slides bridge.
-            None
+            let Some(render) = routes.slide_page_html.clone() else {
+                if !workdir.join("deck/deck.pptd").is_file() {
+                    return Some(v4_not_found(method, "deck_not_ready", path, request_id));
+                }
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "slides_render_unavailable",
+                    "Rendering a deck page needs the native slides runtime",
+                    path,
+                    request_id,
+                ));
+            };
+            let html = match tokio::task::spawn_blocking(move || render(workdir, page)).await {
+                Ok(Ok(Some(html))) => html,
+                Ok(Ok(None)) => return Some(v4_not_found(method, "not_found", path, request_id)),
+                _ => return Some(v4_not_found(method, "deck_not_ready", path, request_id)),
+            };
+            let mut response = super::non_v4::text_body_response(
+                method,
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                "private, no-store",
+                html,
+            );
+            // The editor reads the iframe DOM. The page may keep its origin
+            // while scripts, outbound resources and form submissions stay blocked.
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+                "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin",
+            ));
+            headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            Some(response)
         }
         SlidesRoute::PagePatch { task_id, page } => {
             if !(1..=99).contains(&page) {

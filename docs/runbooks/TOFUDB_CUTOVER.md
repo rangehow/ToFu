@@ -109,6 +109,23 @@ matching explicit target owner. The native
 `conversation.get` result for comparison. This witness covers one header.
 Turn history and independent catalog coverage require separate checks.
 
+For one settled active Turn, use its Turn ID and persisted SQLite owner ID.
+
+```bash
+tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
+  --turn-id "$turn_id" --turn-owner-id "$owner_id" --json
+```
+
+The `turn` result carries the raw stored projection and settlement JSON,
+ordinals, clocks, and the persisted model-context display offset. Pass it
+through `migration.import.doc.turn` to decode the storage projection. Verify
+the document's owner against the target session before removing the source
+`user_id` field for `migration.turn.restore`. Compare with
+`migration.turn.get` under the same session scope. The target requires the
+conversation header and any referenced terminal Attempt to be restored first.
+This check covers the selected Turn. Attempt and event catalogs, archived
+Turns, and wide-payload transfer require independent verification.
+
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 

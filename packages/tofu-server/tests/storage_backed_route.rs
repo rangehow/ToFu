@@ -86,6 +86,8 @@ mod response_document_publish;
 mod response_surfaces;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
+#[path = "support/artifact_pptx_preview.rs"]
+mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]

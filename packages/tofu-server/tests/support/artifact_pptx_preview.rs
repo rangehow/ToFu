@@ -1,0 +1,117 @@
+//! Presentation geometry from a real owned response-file artifact on both stores.
+
+use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
+use tofu_media_studio::slides::{
+    export_pptx::write_pptx_package,
+    ooxml::{parse_zip_directory, read_zip_entry, ZipWriter},
+};
+use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
+
+#[test]
+fn native_pptx_preview_accepts_valid_xml_formatting_on_sqlite() {
+    verify_presentation_geometry(true);
+}
+
+#[test]
+fn native_pptx_preview_accepts_valid_xml_formatting_on_tofudb() {
+    verify_presentation_geometry(false);
+}
+
+fn preview_deck(root: &Path) -> Vec<u8> {
+    let path = root.join("preview.pptx");
+    write_pptx_package(&json!({
+        "out_path":path,"deck":{"width":960,"height":540,"pages":[{}, {}]},
+    })).unwrap();
+    let original = std::fs::read(path).unwrap();
+    let mut package = ZipWriter::new();
+    for part in parse_zip_directory(&original).unwrap() {
+        let bytes = read_zip_entry(&original, &part, 8 * 1024 * 1024).unwrap();
+        if part.name == "ppt/presentation.xml" {
+            let xml = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(xml.matches("<p:sldId ").count(), 2);
+            assert!(xml.contains("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>"));
+            let reformatted = xml.replace("<p:sldId ", "<p:sldId\n ")
+                .replace("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>",
+                         "<p:sldSz\n cx = '12192000'\n cy = '6858000'/>");
+            package.add_file(&part.name, reformatted.as_bytes()).unwrap();
+        } else {
+            package.add_file(&part.name, &bytes).unwrap();
+        }
+    }
+    package.finish().unwrap()
+}
+
+fn storage_at(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {
+    let config = root.join(format!("preview-storage-{owner}.json"));
+    std::fs::write(&config, connection.to_string()).unwrap();
+    let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    client
+}
+
+fn verify_presentation_geometry(sqlite: bool) {
+    let root = scratch(if sqlite { "pptx-preview-sqlite" } else { "pptx-preview-tofudb" });
+    let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| {
+        let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&root.join("authority")).unwrap()));
+        (authority_with_owner(Some(database.clone()), 1), authority_with_owner(Some(database), 2))
+    });
+    let connection = |port, owner| {
+        if sqlite {
+            json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":owner,"backend":"sqlite","protocol":"storage.v1"})
+        } else {
+            json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":owner,"tenantId":1})
+        }
+    };
+    let (owner_port, foreign_port) = match (&sidecar, &native) {
+        (Some(sidecar), _) => (sidecar.authority.port, sidecar.authority.port),
+        (_, Some((owner, other))) => (owner.port, other.port),
+        _ => unreachable!(),
+    };
+    let owner = connection(owner_port, 1);
+    let foreign = connection(foreign_port, 2);
+    let client = storage_at(&root, 1, &owner);
+    let foreign_client = storage_at(&root, 2, &foreign);
+    seed_other(|operation, payload, command| {
+        if let Some(sidecar) = &sidecar {
+            sidecar.seed(operation, payload, command)
+        } else {
+            foreign_client.command(operation, payload.as_object(), Some(command), None).unwrap()
+        }
+    });
+    client.command("turn.append_settled", json!({
+        "user_id":1,"conversation_id":"preview-conversation","command_id":"preview-source",
+        "turn_id":"preview-source","actor":"assistant","projection":{"content":"A two-slide deck"},
+        "conversation_defaults":{"allowCreate":true},
+    }).as_object(), Some("preview-source"), None).unwrap();
+    let deck = preview_deck(&root);
+    let digest = format!("{:x}", Sha256::digest(&deck));
+    let blob = json!({"version":1,"data":STANDARD.encode(&deck)}).to_string();
+    let artifact = client.command("artifact.create", json!({
+        "user_id":1,"artifact_id":"reformatted-preview","source":"response_file","format":"markdown",
+        "conv_id":"preview-conversation","task_id":"preview-source","title":"Slides","content":blob,"created_at":25,
+        "meta":{"responseFile":{"version":1,"kind":"presentation","filename":"preview.pptx",
+            "mime":"application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "sizeBytes":deck.len(),"sha256":digest,"scriptRisk":false,"ownerUserId":1}},
+    }).as_object(), Some("preview-artifact"), None).unwrap();
+    assert_eq!(artifact["artifact"]["id"], "reformatted-preview");
+
+    let server = start_server_at_connection(root, owner, |_, _| {});
+    let uri = "/api/v4/artifacts/reformatted-preview/pages";
+    let response = json_response(&get(server.address, uri), 200);
+    assert_eq!(response["data"]["artifactId"], "reformatted-preview");
+    assert_eq!(response["data"]["sha256"], digest);
+    assert_eq!(response["data"]["pageCount"], 2);
+    assert_eq!(response["data"]["width"].as_f64(), Some(960.0));
+    assert_eq!(response["data"]["height"].as_f64(), Some(540.0));
+    let head = request_with_token(server.address, "HEAD", uri, None);
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.split_once("\r\n\r\n").unwrap().1.is_empty(), "{head}");
+    let other = start_server_at_connection(scratch("pptx-preview-foreign-owner"), foreign, |_, cmd| {
+        cmd.env("TOFUDB_OWNER_ID", "2").env("TOFU_AUTH_MODE", "multi-user");
+    });
+    json_response(&request_with_token(other.address, "GET", uri, Some(OTHER_KEY)), 404);
+}

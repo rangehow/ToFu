@@ -2814,6 +2814,7 @@ dependencies = [
 name = "tofu-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fs2",
  "http",
  "serde",

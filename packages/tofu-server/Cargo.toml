@@ -42,6 +42,7 @@ tofu-project = { path = "../tofu-project" }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+base64 = "0.22"
 tempfile = "=3.27.0"
 tofu-research = { path = "../tofu-research" }
 tofu-sql-authority = { path = "../tofu-sql-authority" }

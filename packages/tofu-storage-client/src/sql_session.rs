@@ -87,6 +87,7 @@ impl SessionConnector for SqlConnector {
             reusable: false,
             worker_owner_scope: false,
             turn_event_owner_scope: false,
+            conversation_attempt_bounds: false,
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
@@ -136,6 +137,8 @@ impl SessionConnector for SqlConnector {
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.conversation_attempt_bounds = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptBounds"] == 1;
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
@@ -180,6 +183,7 @@ struct SqlSession {
     reusable: bool,
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
+    conversation_attempt_bounds: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
@@ -802,7 +806,17 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let kind = if device_wait_kind.is_some() {
+        let conversation_attempt_bounds = self.conversation_attempt_bounds
+            && operation == "event.bounds"
+            && payload
+                .get("task_id")
+                .and_then(Value::as_str)
+                .and_then(tofu_db::conversation_task_read::attempt_id)
+                .is_some()
+            && payload.keys().all(|key| matches!(key.as_str(), "task_id" | "user_id"));
+        let kind = if conversation_attempt_bounds {
+            Some("query")
+        } else if device_wait_kind.is_some() {
             device_wait_kind
         } else if resource_kind.is_some() {
             resource_kind
@@ -955,6 +969,12 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if conversation_attempt_bounds {
+            body.insert(
+                tofu_db::conversation_task_read::NATIVE_BOUNDS_SCOPE.into(),
+                Value::Bool(true),
+            );
+        }
         if device_wait_kind.is_some() || desktop_observation {
             body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
             body.insert("owner_user_id".into(), json!(self.owner));

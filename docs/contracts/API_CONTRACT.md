@@ -1254,6 +1254,12 @@ and the route returns `409 task_active`. An attempt still publishing its
 terminal state returns `409 task_settling`. Unknown and foreign tasks return
 `404`. The durable task result and event replay are retained.
 
+For an owned native conversation Attempt, the default `GET /api/v4/tasks/{id}`
+and `view=current` expose the committed partial Turn content while the Attempt
+is pending or running. The response reports `readSource: "durable"` and the
+same Attempt's retained event window. SQLite and TofuDB both verify the exact
+task-to-Attempt identity before returning the current Turn projection.
+
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident
 execution process (Chat tools start them there) through the private execution

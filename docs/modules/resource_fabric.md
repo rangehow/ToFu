@@ -979,6 +979,29 @@ address follows a migration. Actual execution checks current access and the use 
 can still encounter a connection failure. The query uses reported evidence
 and does not start probes, reserve service ports, or launch commands.
 
+**Problem.** A model that could run a job in several workspaces had to
+repeat placement for each one. An initially writable workspace could
+require approval while another already met every requirement.
+
+**Decision.** When the task may run in different workspaces, pass
+`workspace_candidates` with `execute: true`. An array of registered names,
+IDs or binding addresses preserves caller preference. Home resolves the
+references once and checks each distinct logical binding against the same
+inventory, required toolchains, and current service and network access.
+It stops at the first fully admitted plan. If the requested alternatives
+only offer pending approvals, the first otherwise eligible plan keeps the
+existing review actions. Pass `workspace_candidates: "registered"` when
+any already-authorized workspace is acceptable. That mode prefers Home,
+then primary bindings, then logical address, and returns a runnable plan
+only when all requirements already hold. It creates no review. A refusal
+identifies the evaluated binding and its missing requirement.
+
+**Alternatives considered.** Changing the default workspace would move a
+data-bound command implicitly. Ranking by machine capacity would make
+availability depend on host size. A separate search would leave the model
+reconciling candidate identifiers and permission evidence before it could
+run a command.
+
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.
 Ranking nodes before checking required toolchains was rejected because a

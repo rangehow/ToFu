@@ -9,26 +9,43 @@ use serde_json::{json, Map, Value};
 
 pub struct ParallelControl<'a> {
     pub start_id: &'a str,
-    pub join_id: &'a str,
-    pub branches: Vec<&'a str>,
-    fork_id: &'a str,
+    pub fork: PassiveFork<'a>,
     start: &'a Value,
 }
 
 impl ParallelControl<'_> {
     pub fn event(&self) -> Value {
-        json!({"type":"parallel_start","node_id":self.fork_id,"branches":self.branches.len()})
+        self.fork.event()
     }
 
     pub fn final_context(&self, input: &str) -> String {
-        let context = start_context(input, self.start);
-        // A walk through passive barriers returns the input context. The
-        // historic join merges each such output, including repeated bytes.
-        merge_outputs(context, std::iter::repeat_n(context, self.branches.len()))
+        self.fork.merge_context(start_context(input, self.start))
     }
 
     pub fn matches_final(&self, input: &str, stored: &str) -> bool {
-        let context = start_context(input, self.start);
+        self.fork
+            .matches_context(start_context(input, self.start), stored)
+    }
+}
+
+pub struct PassiveFork<'a> {
+    pub fork_id: &'a str,
+    pub join_id: &'a str,
+    pub branches: Vec<&'a str>,
+}
+
+impl PassiveFork<'_> {
+    pub fn event(&self) -> Value {
+        json!({"type":"parallel_start","node_id":self.fork_id,"branches":self.branches.len()})
+    }
+
+    pub fn merge_context(&self, context: &str) -> String {
+        // Passive barriers return the input context. A join appends each
+        // branch result in authored order, including repeated bytes.
+        merge_outputs(context, std::iter::repeat_n(context, self.branches.len()))
+    }
+
+    pub fn matches_context(&self, context: &str, stored: &str) -> bool {
         merged_parts(context, std::iter::repeat_n(context, self.branches.len()))
             .try_fold(stored, |rest, part| rest.strip_prefix(part))
             == Some("")
@@ -89,30 +106,58 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
         }
         forward.entry(from).or_default().push(to);
     }
+    let prefix = linear_path(&forward, start, fork)?;
+    let (fork, mut visited) = fork_region(&by_id, &forward, fork, stop)?;
+    for id in prefix.into_iter().take_while(|id| *id != fork.fork_id) {
+        if !visited.insert(id) {
+            return None;
+        }
+    }
+    if visited.len() != by_id.len() {
+        return None;
+    }
+    Some(ParallelControl {
+        start_id: start,
+        fork,
+        start: by_id[start],
+    })
+}
+
+fn linear_path<'a>(
+    forward: &HashMap<&'a str, Vec<&'a str>>,
+    mut id: &'a str,
+    target: &str,
+) -> Option<Vec<&'a str>> {
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    while seen.insert(id) {
+        path.push(id);
+        if id == target {
+            return Some(path);
+        }
+        let [next] = forward.get(id)?.as_slice() else {
+            return None;
+        };
+        id = next;
+    }
+    None
+}
+
+/// Prove the fork, its branches, and the continuation through the stop node.
+/// The caller proves that the rest of the graph is disjoint from this region.
+pub(crate) fn fork_region<'a>(
+    by_id: &HashMap<&str, &Value>,
+    forward: &HashMap<&'a str, Vec<&'a str>>,
+    fork: &'a str,
+    stop: &'a str,
+) -> Option<(PassiveFork<'a>, HashSet<&'a str>)> {
     let branches = forward.get(fork)?;
     if branches.len() < 2 || forward.contains_key(stop) {
         return None;
     }
-
-    let path_to = |mut id: &'a str, target| {
-        let mut path = Vec::new();
-        let mut seen = HashSet::new();
-        while seen.insert(id) {
-            path.push(id);
-            if id == target {
-                return Some(path);
-            }
-            let [next] = forward.get(id)?.as_slice() else {
-                return None;
-            };
-            id = next;
-        }
-        None
-    };
-    let prefix = path_to(start, fork)?;
     let paths = branches
         .iter()
-        .map(|entry| path_to(entry, stop))
+        .map(|entry| linear_path(forward, entry, stop))
         .collect::<Option<Vec<_>>>()?;
     let (first, rest) = paths.split_first()?;
     let join = first
@@ -124,7 +169,7 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
     if by_id.get(join)?["kind"] != "barrier" {
         return None;
     }
-    let mut visited: HashSet<_> = prefix.into_iter().collect();
+    let mut visited = HashSet::from([fork]);
     for path in &paths {
         for id in path.iter().copied().take_while(|id| *id != join) {
             if !visited.insert(id) {
@@ -132,19 +177,15 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
             }
         }
     }
-    for id in path_to(join, stop)? {
+    for id in linear_path(forward, join, stop)? {
         if !visited.insert(id) {
             return None;
         }
     }
-    if visited.len() != by_id.len() {
-        return None;
-    }
-    Some(ParallelControl {
-        start_id: start,
+    let fork = PassiveFork {
+        fork_id: fork,
         join_id: join,
         branches: branches.clone(),
-        fork_id: fork,
-        start: by_id[start],
-    })
+    };
+    Some((fork, visited))
 }

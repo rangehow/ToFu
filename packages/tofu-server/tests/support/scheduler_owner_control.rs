@@ -83,6 +83,30 @@ fn exercise(
     );
     let mut tools = tools;
     tools["providerHint"] = json!("newer value");
+    let connection_file = server
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("storage-connection.json");
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection_file, 1).unwrap();
+    let forged = json!({
+        "task_id":"project","user_id":1,
+        "owner_control":{"enabled":true,"updated_at":now},
+        "tools_config":{"providerHint":"replacement without a grant"},
+    });
+    assert!(storage
+        .command(
+            "scheduler.task.update",
+            forged.as_object(),
+            Some("mixed-control"),
+            None
+        )
+        .is_err());
+    assert_eq!(task("project", 1)["enabled"], 0);
+    assert_eq!(
+        config(&task("project", 1))["creatorGrant"],
+        tools["creatorGrant"]
+    );
     control("project", "resume", 200);
     assert_eq!(task("project", 1)["enabled"], 1);
     assert_eq!(config(&task("project", 1)), tools);

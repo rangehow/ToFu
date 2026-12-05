@@ -5591,7 +5591,7 @@ pub(crate) fn create_pair(
         {
             return Err(invalid_input("Coordinator scope requires an attended reply in its current conversation"));
         }
-        crate::coordinator_report::require_scope(database, transaction, &scope)?;
+        crate::coordinator_report_publication::require_scope(database, transaction, &scope)?;
     }
     if pending_stop_matches(
         database, transaction, &request.conversation_id,

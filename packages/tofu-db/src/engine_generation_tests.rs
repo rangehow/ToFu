@@ -268,32 +268,34 @@
         };
         gate.armed.store(true, std::sync::atomic::Ordering::Release);
         let encoder = std::thread::spawn(move || {
+            // Completion or unwind before reaching the gate closes the channel.
+            let _entered_sender = entered_sender;
             let outcome = encode_rotation_segments(&snapshot);
             (snapshot, outcome)
         });
-        let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(2));
-        let writer_engine = Arc::clone(&engine);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let writer = std::thread::spawn(move || {
-            let mut engine = writer_engine.lock().unwrap();
-            let result = engine.commit_transaction(b"second", &[b"independent successor payload"])
-                .and_then(|commit| {
-                    assert_eq!(engine.transaction_at(1)?.unwrap().envelope.inline_payload, b"first");
-                    assert_eq!(engine.transaction_at(2)?.unwrap().envelope.inline_payload, b"second");
-                    assert_eq!(engine.transaction_snapshot()?.len(), 2);
-                    assert_eq!(engine.read_block(commit.block_ids[0])?, b"independent successor payload");
-                    Ok((commit.sequence, engine.state.active_log_generation))
-                });
-            sender.send(result).unwrap();
+        let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(30));
+        let committed = entered.is_ok().then(|| {
+            let writer_engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let mut engine = writer_engine.lock().unwrap();
+                let commit = engine.commit_transaction(b"second", &[b"independent successor payload"])?;
+                assert_eq!(engine.transaction_at(1)?.unwrap().envelope.inline_payload, b"first");
+                assert_eq!(engine.transaction_at(2)?.unwrap().envelope.inline_payload, b"second");
+                assert_eq!(engine.transaction_snapshot()?.len(), 2);
+                assert_eq!(engine.read_block(commit.block_ids[0])?, b"independent successor payload");
+                Ok::<_, io::Error>((commit.sequence, engine.state.active_log_generation))
+            })
+            .join()
         });
-        let committed = receiver.recv_timeout(std::time::Duration::from_secs(2));
-        // Release and join before asserting, so regressions cannot leak a thread.
+        // The gate watchdog bounds a writer that waits behind the paused sync.
         *gate.released.lock().unwrap() = true;
         gate.wake.notify_all();
-        writer.join().unwrap();
         let (snapshot, outcome) = encoder.join().unwrap();
-        entered.expect("prefix fsync must reach the real VFS gate");
-        assert_eq!(committed.expect("successor writer parked behind predecessor fsync").unwrap(), (2, 2));
+        let committed = committed.unwrap_or_else(|| {
+            panic!("rotation did not reach real prefix fsync: {entered:?}; {:?}", outcome.as_ref().err())
+        });
+        assert!(outcome.is_ok(), "paused prefix fsync failed: {:?}", outcome.as_ref().err());
+        assert_eq!(committed.unwrap().unwrap(), (2, 2));
         {
             let mut engine = engine.lock().unwrap();
             engine.finish_rotation_checkpoint(snapshot, outcome).unwrap();

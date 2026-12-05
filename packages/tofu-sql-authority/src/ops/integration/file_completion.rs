@@ -14,7 +14,7 @@ pub(super) fn origin(
     checkpoint: &str,
     now: f64,
 ) -> OpResult<Option<Value>> {
-    let origin = origin_document(workspace.get("origin_json"));
+    let origin = Value::Object(origin_document(workspace.get("origin_json")));
     let proof = match payload.get(FIELD) {
         None if origin[MARKER].is_null() => return Ok(None),
         None => return Err(conflict("A resident file checkpoint requires its completion proof")),

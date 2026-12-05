@@ -207,7 +207,8 @@ fn verify(sqlite: bool, publish: bool) {
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
     responder.join().unwrap();
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);
-    let settled = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
+    let settled =
+        tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
     assert_eq!(
         settled["config"]["_coordinatorReportScope"],
         json!({
@@ -215,6 +216,49 @@ fn verify(sqlite: bool, publish: bool) {
         })
     );
     if !publish {
+        let conversation_query =
+            json!({"user_id":1,"conv_id":CONVERSATION,"derive_messages":false});
+        let read_revision = || {
+            client
+                .query(
+                    "conversation.get",
+                    conversation_query.as_object(),
+                    None,
+                    None,
+                )
+                .unwrap()["metadata"]["rev"]
+                .clone()
+        };
+        let revision = read_revision();
+        seed(
+            "record.put",
+            json!({
+                "namespace":"project.coordination.binding.v1","key":format!("1:{binding}"),
+                "user_id":1,"expected_version":1,"value":{
+                    "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+                },
+            }),
+            "advance-coordinator-binding",
+        );
+        let stale = json!({
+            "user_id":1,"conversation_id":CONVERSATION,"lane_id":"main",
+            "input_actor":"human","output_actor":"assistant",
+            "command_id":"stale-coordinator-turn","input_projection":{"content":"stale"},
+            "dispatch_worker":true,"dispatch_mode":"conversation_executor",
+            "expected_conversation_revision":revision,
+            "dispatch_principal":settled["config"]["_conversationExecutionIdentity"]["principal"],
+            "config":settled["config"],
+        });
+        let refusal = client
+            .command(
+                "turn.create_pair",
+                stale.as_object(),
+                Some("stale-coordinator-turn"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(refusal.code, "database_conflict", "{refusal:?}");
+        assert_eq!(read_revision(), revision);
         return;
     }
     let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
@@ -225,6 +269,12 @@ fn verify(sqlite: bool, publish: bool) {
         ),
         200,
     );
+    let receipt = receipt.expect("the model received the report tool receipt");
+    let receipt: Value = serde_json::from_str(receipt.as_str().expect("tool receipt text"))
+        .unwrap_or_else(|error| panic!("invalid report tool receipt {receipt}: {error}"));
+    assert_eq!(receipt["published"], true, "{receipt}");
+    assert_eq!(receipt["conversationId"], CONVERSATION, "{receipt}");
+    assert_eq!(reports["data"]["latest"]["turnId"], receipt["turnId"]);
     assert_eq!(
         reports["data"]["latest"]["title"], TITLE,
         "receipt={receipt:?}, reports={reports}"
@@ -234,4 +284,14 @@ fn verify(sqlite: bool, publish: bool) {
         format!("{TITLE}\n\n{MESSAGE}")
     );
     assert_eq!(reports["data"]["unread"], true);
+    drop(api);
+    let cold_api = launch_server(&root, &connection, true);
+    let reopened = json_response(
+        &get(
+            cold_api.address,
+            &format!("/api/v4/project/coordination/reports?path={encoded}"),
+        ),
+        200,
+    );
+    assert_eq!(reopened["data"], reports["data"]);
 }

@@ -161,12 +161,12 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: None,
         raw_success: true,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs",
         handler: "browser_download",
     },
     Operation {
@@ -20416,6 +20416,14 @@ pub type BrowserBrowserPollPostResponseN429 = ErrorEnvelope;
 /// `500` JSON response of `POST /api/browser/poll`.
 pub type BrowserBrowserPollPostResponseN500 = ErrorEnvelope;
 
+/// Path and query parameters of `GET /api/browser/download`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserBrowserDownloadGetParams {
+    #[serde(rename = "base", default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
 /// `400` JSON response of `GET /api/browser/download`.
 pub type BrowserBrowserDownloadGetResponseN400 = ErrorEnvelope;
 
@@ -20433,6 +20441,9 @@ pub type BrowserBrowserDownloadGetResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `GET /api/browser/download`.
 pub type BrowserBrowserDownloadGetResponseN500 = ErrorEnvelope;
+
+/// `503` JSON response of `GET /api/browser/download`.
+pub type BrowserBrowserDownloadGetResponseN503 = ErrorEnvelope;
 
 /// JSON request body of `POST /api/desktop/poll`.
 pub type DesktopDesktopPollPostRequest = serde_json::Map<String, serde_json::Value>;
@@ -66073,6 +66084,9 @@ pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/database/backend`.
+pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN429 = Problem;

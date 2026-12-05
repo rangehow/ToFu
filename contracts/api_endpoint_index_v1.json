@@ -116,13 +116,15 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
+      "summary": "Download the paired browser extension",
       "tags": [],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/browser.py",
+      "owner": "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs",
       "handler": "browser_download"
     },
     {

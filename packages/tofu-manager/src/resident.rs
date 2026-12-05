@@ -11,6 +11,7 @@ use crate::envpolicy::Env;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
 use crate::process_owner::{self, RecordExitError};
 use crate::procfs;
+use crate::runtime::FlockLease;
 use crate::timing::{sleep, Deadline};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1701,7 +1702,10 @@ impl ResidentService {
         }
         self.reap_process();
         if self.lock_path.exists() {
-            let lease = self.acquire_released_lease(retire_failed_close.then_some(deadline))?;
+            // Native shutdown joins the child before waiting for any remaining
+            // references to its lease within the same shutdown deadline.
+            let wait_for_lease = native_storage || retire_failed_close;
+            let lease = self.acquire_released_lease(wait_for_lease.then_some(deadline))?;
             if !record.is_empty() && self.record().get("serviceId") == record.get("serviceId") {
                 self.record_exit(&record, deadline);
                 close_manager_control(&record);
@@ -1754,10 +1758,10 @@ impl ResidentService {
         );
     }
 
-    fn acquire_released_lease(&self, deadline: Option<Deadline>) -> Result<File, ServiceError> {
+    fn acquire_released_lease(&self, deadline: Option<Deadline>) -> Result<FlockLease, ServiceError> {
         loop {
             match acquire_service_lock(&self.lock_path) {
-                Ok(file) => return Ok(file),
+                Ok(file) => return Ok(FlockLease::from_owned(file.into())),
                 Err(ServiceError::Draining(message)) => {
                     if deadline.is_none_or(|deadline| deadline.expired()) {
                         return Err(ServiceError::Draining(message));
@@ -2331,6 +2335,9 @@ else:
             r#"#!/bin/bash
 exec -a "$0" /bin/bash -c '
     trap "exit 72" TERM
+    if [ -n "$TOFU_TEST_STORAGE_LEASE_RELEASE" ]; then
+        (while [ ! -f "$TOFU_TEST_STORAGE_LEASE_RELEASE" ]; do /bin/sleep 0.02; done) </dev/null >/dev/null 2>&1 &
+    fi
     echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
     while read -r line; do :; done
     if [ -n "$TOFU_TEST_STORAGE_GATE" ]; then
@@ -2383,6 +2390,44 @@ exec -a "$0" /bin/bash -c '
         assert_eq!(during_drain.str_of("state"), "draining");
         assert!(reuse.is_err());
         assert!(reloaded.record().is_empty());
+
+        let release = project.join("release-inherited-lease");
+        let env = Env::from([(
+            "TOFU_TEST_STORAGE_LEASE_RELEASE".into(),
+            release.to_string_lossy().into_owned(),
+        )]);
+        reloaded.ensure(&plan, &env).unwrap();
+        std::thread::scope(|threads| {
+            let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+            let service = &reloaded;
+            threads.spawn(move || {
+                completed_tx.send(service.stop(NATIVE_SERVICE_STOP_SECONDS, false)).unwrap();
+            });
+            let deadline = Deadline::after(NATIVE_SERVICE_STOP_SECONDS);
+            while reloaded.record().str_of("state") != "stopped" && !deadline.expired() {
+                sleep(0.02);
+            }
+            let stopped = reloaded.record().str_of("state") == "stopped";
+            let inherited = matches!(acquire_service_lock(&reloaded.lock_path), Err(ServiceError::Draining(_)));
+            let before_release = completed_rx.recv_timeout(std::time::Duration::from_millis(100));
+            std::fs::write(release, []).unwrap();
+            assert!(stopped, "native process exit must be published before lease cleanup");
+            assert!(inherited, "the fixture must retain the native process lease");
+            assert!(matches!(before_release, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                "native stop completed while the old lease was still held: {before_release:?}");
+            assert_eq!(completed_rx.recv().unwrap().unwrap(), "");
+        });
+        assert!(reloaded.record().is_empty());
+
+        // A concurrent fork can retain a copy of the manager's final cleanup
+        // descriptor until exec. The completed stop must release its flock.
+        let cleanup = reloaded.acquire_released_lease(None).unwrap();
+        let duplicate = unsafe { libc::fcntl(cleanup.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(duplicate >= 0);
+        let _fork_copy = RawFdGuard(duplicate);
+        drop(cleanup);
+        assert!(acquire_service_lock(&reloaded.lock_path).is_ok(),
+            "a fork copy kept the completed cleanup lease locked");
         let _ = std::fs::remove_dir_all(project);
     }
     #[test]

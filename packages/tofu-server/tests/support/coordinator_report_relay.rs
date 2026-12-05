@@ -62,11 +62,23 @@ fn tofudb_report_steers_the_bound_running_router() {
     verify(false, Probe::PublishedReport);
 }
 
+#[test]
+fn sqlite_long_report_reaches_the_router_without_clipping() {
+    verify(true, Probe::PublishedLongReport);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_long_report_reaches_the_router_without_clipping() {
+    verify(false, Probe::PublishedLongReport);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Passive,
     CommittedSteer,
     PublishedReport,
+    PublishedLongReport,
 }
 
 fn verify(sqlite: bool, probe: Probe) {
@@ -322,26 +334,14 @@ fn verify(sqlite: bool, probe: Probe) {
                 return (peer.to_owned(), commit("fixture-committed-peer", peer));
             }
             let mut fresh = report.clone();
-            let mut long = report.clone();
-            long.request.idempotency_key = "long-report-during-router-round".into();
-            long.request.message = format!("{} Only on the long passive notice.",
-                "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS));
-            let long_published = publish(&long);
-            let long_task = reservation(&long_published["turnId"]).task_id(digest);
-            wait_for_notice(&read_job, &long_task, resident, &log);
-            let long_notice = client.query(
-                "turn.get",
-                json!({"user_id":1,"conversation_id":ROUTER,"turn_id":long_task}).as_object(), None, None,
-            ).unwrap();
-            assert!(long_notice["projection"]["content"].as_str().unwrap().contains(&long.request.message));
-            let active = client.query(
-                "turn.get",
-                json!({"user_id":1,"conversation_id":ROUTER,"turn_id":turn["attempt"]["turnId"]}).as_object(),
-                None, None,
-            ).unwrap();
-            assert!(active["projection"]["_userSteerInjects"].as_array().is_none_or(Vec::is_empty));
             fresh.request.idempotency_key = "published-during-router-round".into();
-            fresh.request.message = "Exact verified body while the Router is still running".into();
+            fresh.request.message = match probe {
+                Probe::PublishedLongReport => format!(
+                    "{} Exact suffix past the stored display preview.",
+                    "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS),
+                ),
+                _ => "Exact verified body while the Router is still running".into(),
+            };
             let published = publish(&fresh);
             let relay = reservation(&published["turnId"]);
             let task = relay.task_id(digest);
@@ -528,7 +528,6 @@ fn verify_live_consumption(
     let mut second = receive_round(provider, resident, log);
     let input = read_request(&mut second);
     let history = input["messages"].as_array().unwrap();
-    assert!(!input.to_string().contains("Only on the long passive notice."));
     assert!(
         history
             .iter()
@@ -566,6 +565,11 @@ fn verify_live_consumption(
     let delivered = read_steer(&receipt);
     assert_eq!(delivered["deliveryState"], "pending", "{delivered}");
     assert!(delivered.get("author").is_none(), "{delivered}");
+    let preview = delivered["previews"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        preview,
+        peer.chars().take(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS).collect::<String>(),
+    );
     if receipt["blockId"].as_str().is_some_and(|id| id.starts_with("injection:user-steer:router-relay:")) {
         eprintln!("Live Router report steer stored {} JSON bytes",
             serde_json::to_vec(&delivered).unwrap().len());

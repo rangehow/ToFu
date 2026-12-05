@@ -1,5 +1,19 @@
 # tofu-trading
 
+## Native scenario runner
+
+`tofu-trading run STORAGE.json SCENARIO.json` attaches to the authenticated
+owner in the manager's loopback connection file. A scenario supplies a UUID,
+replay configuration, dated bars and optional scripted decisions keyed by
+decision date. The runner writes one JSON line per newly settled day and a
+terminal status line. Restarting with the same scenario resumes from the last
+committed day. Changing the scenario for an existing UUID is refused.
+
+`tofu-trading status STORAGE.json RUN_ID` reads the retained run state.
+`tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD` reads an accepted day receipt
+without reopening the scenario. All operations are historical simulations.
+
+
 > **Rust migration status.** Native historical replay, order admission, risk
 > exits, fee and equity calculations live in `src/`. Run `make test-trading` for
 > executable specifications. The deleted Python test corpus is mapped to these

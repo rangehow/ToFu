@@ -222,7 +222,10 @@ fn exercise(
                     .expect("native prerequisite called once");
                 published.send(("prerequisite", Value::Null)).unwrap();
                 handlers.push(thread::spawn(move || {
-                    proceed.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    // The fixture can restart the resident and authority before releasing this reply.
+                    if proceed.recv().is_err() {
+                        return;
+                    }
                     match predecessor {
                         Predecessor::ConfirmedSuccess => send(
                             &mut wire,

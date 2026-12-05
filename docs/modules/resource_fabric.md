@@ -1031,6 +1031,30 @@ command attempt.
 a different service than the caller expected. Reopening a review for every
 unavailable or audience-restricted grant would hide the actual refusal.
 
+**Problem.** A registered named service may be approved for Home while a
+command is placed on a paired node that has no access to it. Re-sharing
+the service could change its endpoint, providers, or other consumers.
+
+**Decision.** If current Home command grants identify one exact HTTP or TCP
+endpoint, a placement or command refusal may offer access for the requesting
+paired node. The Home checks the proposed grant against ordinary live placement
+in memory. An existing consumer policy denial, unavailable route, or ambiguous
+endpoint leaves the original refusal in place. The advice names the service
+and recipient and carries a digest of the reviewed grants. The owner review
+shows the retained endpoint and providers. Approval verifies the pairing,
+the reviewed grant and current placement again, then adds one consumer to
+the same eligible exports by the existing config revision check. Other
+audiences, expiration and data policy are preserved.
+
+The extension updates only the affected export rows. Adding `tcp-consumer`
+in the loopback fixture grows the compact JSON configuration by 15 bytes
+per affected export. The existing review record holds the digest and the
+preview. No new grant table, per-use row, or background probe is introduced.
+
+**Alternatives considered.** Extending the paired-network audience would
+grant unrelated nodes access. Resolving the service again from advertisements
+could let a different endpoint take the place of the reviewed grant.
+
 **Problem.** Public URLs in command service bindings used a separate
 refusal path. A preflight could discover a missing share only by checking
 each URL again outside the command plan.

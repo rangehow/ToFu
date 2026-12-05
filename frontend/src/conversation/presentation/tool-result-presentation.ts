@@ -1195,7 +1195,8 @@ export function createToolResultPresentation(
       let address: string;
       switch (request.operation) {
         case 'enable_workspace_execution': address = request.workspace; break;
-        case 'share_named_service': address = request.service_id; break;
+        case 'share_named_service':
+        case 'extend_named_service_access': address = request.service_id; break;
         case 'share_public_page': address = request.endpoint; break;
       }
       const reason = translate(label);

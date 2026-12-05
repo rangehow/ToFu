@@ -94,9 +94,12 @@ export function _mountDevicesPage(): void {
     backToChat: () => goToWorkspace('chat'),
     askResources: resource => {
       goToWorkspace('chat');
-      const message = resource
-        ? t('devicesPage.resources.chatAbout', { name: resource.name, id: resource.id })
-        : t('devicesPage.resources.chatAdd');
+      let message = t('devicesPage.resources.chatAdd');
+      if (resource?.address) {
+        message = t('devicesPage.resources.chatAboutAddress', { address: resource.address });
+      } else if (resource) {
+        message = t('devicesPage.resources.chatAbout', { name: resource.name, id: resource.id });
+      }
       prefillWorkUnitComposer(document, message, () => {});
     },
     openColab: () => openChild('devices/colab', 'colab'),

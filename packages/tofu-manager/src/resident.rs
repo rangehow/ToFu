@@ -227,7 +227,7 @@ fn host_matches_kind(
     let rust_storage_match = allow_rust_storage
         && record.str_of("implementation") == "rust"
         && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
-        && args.iter().any(|arg| arg.as_slice() == b"--data-dir")
+        && storage_invocation_matches(&args, &record.obj_of("plan"))
         && args.first().map(|arg| arg.as_slice())
             == Some(record.obj_of("plan").str_of("binary").as_bytes());
     ((python_match || rust_engine_match) && service_match) || rust_storage_match
@@ -250,6 +250,42 @@ fn canonical_executable(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
+    if plan.str_of("backend") != "sqlite" {
+        return args.iter().any(|arg| arg.as_slice() == b"--data-dir");
+    }
+    let Some(root) = Path::new(plan.str_of("dataDirectory")).parent() else {
+        return false;
+    };
+    args.windows(2)
+        .any(|pair| pair[0] == b"--root" && pair[1] == root.as_os_str().as_bytes())
+        && args
+            .windows(2)
+            .any(|pair| pair[0] == b"--backend" && pair[1] == b"sqlite")
+}
+
+fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
+    let name = "tofu-sql-authority";
+    let local = [
+        project.join("packages/tofu-sql-authority/target/release").join(name),
+        project.join("packages/tofu-sql-authority/target/debug").join(name),
+    ];
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+    let path = environment
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    local
+        .into_iter()
+        .chain(sibling)
+        .chain(std::env::split_paths(&path).map(|dir| dir.join(name)))
+        .find_map(|candidate| canonical_executable(&candidate))
+        .ok_or_else(|| format!("Native SQLite Sidecar '{name}' not found; run make build-native."))
 }
 
 /// Find the native execution binary using the explicit override, checkout
@@ -398,15 +434,43 @@ fn prepare_rust_execution_plan(
     }))
 }
 
-/// Native resident storage plan: `tofu-db serve` owns the authority, the
-/// manager owns its stdin, connection document and supervision.
+/// Prepare the selected authority. The manager owns the private connection
+/// document, lifecycle control pipe and process supervision.
 fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option<Value>, String> {
     let backend = crate::resource_policy::deployment_storage_backend(project, environment)?;
-    if backend != "tofudb" {
+    if !matches!(backend.as_str(), "tofudb" | "sqlite") {
         return Ok(None);
     }
     let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let data_root = datapaths::runtime_base(&project, environment).join("data");
+    let owner_id = match environment
+        .get("TOFUDB_OWNER_ID")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| format!("TOFUDB_OWNER_ID is not a positive integer: {raw}"))?,
+        None => 1,
+    };
+    let storage_config = project.join("data/native-storage-connection.json");
+    if backend == "sqlite" {
+        let binary = resolve_sql_authority(&project, environment)?;
+        return Ok(Some(json!({
+            "format": crate::execution_plan::PLAN_FORMAT,
+            "implementation": "rust",
+            "backend": backend,
+            "binary": binary,
+            "binarySha256": sha256_file(&binary)?,
+            "dataRoot": data_root,
+            "dataDirectory": data_root,
+            "storageConfig": storage_config,
+            "ownerId": owner_id,
+            "configurationSha256": configuration_sha256(environment),
+        })));
+    }
     let data_directory = data_root.join("tofudb-authority");
     if !data_directory.is_dir() {
         return Err(format!(
@@ -427,18 +491,6 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         ));
     }
     let binary_sha256 = sha256_file(&binary)?;
-    let owner_id = match environment
-        .get("TOFUDB_OWNER_ID")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    {
-        Some(raw) => raw
-            .parse::<u64>()
-            .ok()
-            .filter(|owner| *owner > 0)
-            .ok_or_else(|| format!("TOFUDB_OWNER_ID is not a positive integer: {raw}"))?,
-        None => 1,
-    };
     let tenant_id = match environment
         .get("TOFUDB_TENANT_ID")
         .map(|value| value.trim())
@@ -454,7 +506,6 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         // require an explicit tenant even when the owner matches it.
         None => Some(1),
     };
-    let storage_config = project.join("data/native-storage-connection.json");
     Ok(Some(json!({
         "format": crate::execution_plan::PLAN_FORMAT,
         "implementation": "rust",
@@ -476,10 +527,66 @@ struct StorageReady {
     native_fastpath: Value,
 }
 
+fn storage_backend(plan: &Value) -> &str {
+    plan["backend"].as_str().unwrap_or("tofudb")
+}
+
+fn storage_protocol(backend: &str) -> Value {
+    if backend == "sqlite" {
+        json!("storage.v1")
+    } else {
+        json!(2)
+    }
+}
+
+fn storage_arguments(binary: &Path, plan: &Value) -> Result<Vec<String>, ServiceError> {
+    let mut args = vec![binary.to_string_lossy().into_owned(), "serve".into()];
+    let directory = plan["dataDirectory"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ServiceError::Failed("storage plan has no dataDirectory".into()))?;
+    match storage_backend(plan) {
+        "sqlite" => {
+            let root = Path::new(directory).parent().ok_or_else(|| {
+                ServiceError::Failed("SQLite authority has no runtime root".into())
+            })?;
+            args.extend([
+                "--root".into(),
+                root.to_string_lossy().into_owned(),
+                "--backend".into(),
+                "sqlite".into(),
+            ]);
+            return Ok(args);
+        }
+        "tofudb" => {}
+        _ => return Err(ServiceError::Failed("Unknown managed storage backend".into())),
+    }
+    let owner = plan["ownerId"].as_u64().unwrap_or(1);
+    args.extend([
+        "--data-dir".into(),
+        directory.to_owned(),
+        "--owner-id".into(),
+        owner.to_string(),
+    ]);
+    if let Some(tenant) = plan["tenantId"].as_u64() {
+        args.extend(["--tenant-id".into(), tenant.to_string()]);
+    }
+    for (field, flag) in [
+        ("searchProjectionDirectory", "--search-projection-dir"),
+        ("backupDirectory", "--backup-dir"),
+    ] {
+        if let Some(value) = plan[field].as_str().filter(|value| !value.is_empty()) {
+            args.extend([flag.to_owned(), value.to_owned()]);
+        }
+    }
+    Ok(args)
+}
+
 impl StorageReady {
-    fn from_record(record: &Value) -> Result<Self, ServiceError> {
-        if record.get("protocol").and_then(Value::as_u64) != Some(2)
-            || record.get("backend").and_then(Value::as_str) != Some("tofudb")
+    fn from_record(record: &Value, backend: &str) -> Result<Self, ServiceError> {
+        if !matches!(backend, "tofudb" | "sqlite")
+            || record["protocol"] != storage_protocol(backend)
+            || record["backend"] != backend
         {
             return Err(ServiceError::Failed(
                 "storage.ready has an incompatible protocol or backend".into(),
@@ -500,6 +607,7 @@ impl StorageReady {
 /// Wait for the same structured readiness record during probe and live startup.
 fn await_storage_ready(
     log: &Path,
+    backend: &str,
     timeout: f64,
     mut try_exit: impl FnMut() -> Result<Option<String>, ServiceError>,
 ) -> Result<StorageReady, ServiceError> {
@@ -518,7 +626,7 @@ fn await_storage_ready(
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .find(|record| record.get("type").and_then(Value::as_str) == Some("storage.ready"))
             {
-                return StorageReady::from_record(&record);
+                return StorageReady::from_record(&record, backend);
             }
         }
         if deadline.expired() {
@@ -531,7 +639,7 @@ fn await_storage_ready(
     }
 }
 
-/// One private v2 attachment document for the daemon this manager owns.
+/// One private attachment document for the authority this manager owns.
 fn storage_connection_document(
     project: &Path,
     plan: &Value,
@@ -544,10 +652,10 @@ fn storage_connection_document(
         ServiceError::Failed("native storage process identity is unreadable".into())
     })?;
     let field = |name: &str| plan.get(name).and_then(Value::as_str).unwrap_or("");
-    Ok(json!({
-        "format": "tofu.storage-connection/v2",
-        "protocol": 2,
-        "backend": "tofudb",
+    let backend = storage_backend(plan);
+    let mut document = json!({
+        "protocol": storage_protocol(backend),
+        "backend": backend,
         "host": "127.0.0.1",
         "port": ready.port,
         "token": token,
@@ -561,7 +669,11 @@ fn storage_connection_document(
         "serviceId": service_id,
         "searchProjectionDirectory": field("searchProjectionDirectory"),
         "nativeFastpath": ready.native_fastpath,
-    }))
+    });
+    if backend == "tofudb" {
+        document["format"] = json!("tofu.storage-connection/v2");
+    }
+    Ok(document)
 }
 
 fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), ServiceError> {
@@ -1285,14 +1397,8 @@ impl ResidentService {
                 published = true;
                 Ok(self.result_path())
             } else {
-                let data_directory = plan
-                    .get("dataDirectory")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        ServiceError::Failed("storage plan has no dataDirectory".into())
-                    })?;
-                let owner_id = plan.get("ownerId").and_then(Value::as_u64).unwrap_or(1);
+                let backend = storage_backend(plan);
+                let args = storage_arguments(&binary, plan)?;
                 let log = self.project.join("logs/native-storage-host.log");
                 if let Some(parent) = log.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -1305,30 +1411,8 @@ impl ResidentService {
                 let token = format!("{}{}", new_service_id(), new_service_id());
                 let mut storage_env = env.clone();
                 storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
-                let mut args = vec![
-                    binary.to_string_lossy().into_owned(),
-                    "serve".to_owned(),
-                    "--data-dir".to_owned(),
-                    data_directory.to_owned(),
-                    "--owner-id".to_owned(),
-                    owner_id.to_string(),
-                ];
-                if let Some(tenant_id) = plan.get("tenantId").and_then(Value::as_u64) {
-                    args.push("--tenant-id".to_owned());
-                    args.push(tenant_id.to_string());
-                }
-                for (field, flag) in [
-                    ("searchProjectionDirectory", "--search-projection-dir"),
-                    ("backupDirectory", "--backup-dir"),
-                ] {
-                    if let Some(value) = plan
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                    {
-                        args.push(flag.to_owned());
-                        args.push(value.to_owned());
-                    }
+                if backend == "sqlite" {
+                    storage_env.insert("TOFU_STORAGE_PARENT_PID".into(), me.to_string());
                 }
                 let raw_pid = match spawn_prepublished(
                     &binary,
@@ -1381,7 +1465,7 @@ impl ResidentService {
                 *self.process.lock().unwrap() = Some(ManagedChild(raw_pid));
                 let publish_ready = || {
                     let ready =
-                        await_storage_ready(&log, NATIVE_SERVICE_PREPARATION_SECONDS, || {
+                        await_storage_ready(&log, backend, NATIVE_SERVICE_PREPARATION_SECONDS, || {
                             Ok(self.try_reap_status())
                         })?;
                     let document = storage_connection_document(
@@ -1576,7 +1660,7 @@ impl ResidentService {
             )?;
         }
 
-        // Closing this exact writer delivers EOF to tofu-db's graceful drain path.
+        // Closing this exact writer delivers EOF to the authority’s graceful drain path.
         close_manager_control(record);
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
@@ -1777,7 +1861,9 @@ impl ResidentService {
     pub fn prepare(&self, environment: &Env) -> Result<Option<Value>, String> {
         if self.kind == Kind::Storage
             && (!cfg!(target_os = "linux")
-                || environment.contains_key("TOFU_STORAGE_CONNECTION_FILE")
+                || environment
+                    .get("TOFU_STORAGE_CONNECTION_FILE")
+                    .is_some_and(|value| !value.trim().is_empty())
                 || !self
                     .project
                     .join("contracts/native_storage_connection_v2.json")
@@ -1839,20 +1925,38 @@ impl ResidentService {
             .create(&root)
             .map_err(|error| error.to_string())?;
         let result = (|| {
-            let init = std::process::Command::new(binary)
-                .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
-                .env_clear()
-                .envs(environment)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| format!("candidate engine init failed: {error}"))?;
-            if !init.status.success() {
-                return Err(format!(
-                    "candidate engine init failed: {}",
-                    String::from_utf8_lossy(&init.stderr).trim()
-                ));
+            let backend = storage_backend(plan);
+            let probe_plan = if backend == "sqlite" {
+                json!({"backend":"sqlite","dataDirectory":root.join("data")})
+            } else {
+                let init = std::process::Command::new(binary)
+                    .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
+                    .env_clear()
+                    .envs(environment)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .map_err(|error| format!("candidate engine init failed: {error}"))?;
+                if !init.status.success() {
+                    return Err(format!(
+                        "candidate engine init failed: {}",
+                        String::from_utf8_lossy(&init.stderr).trim()
+                    ));
+                }
+                json!({"dataDirectory":authority,"ownerId":1})
+            };
+            let args = storage_arguments(Path::new(binary), &probe_plan)
+                .map_err(|error| error.to_string())?;
+            let mut probe_environment = environment.clone();
+            if backend == "sqlite" {
+                probe_environment.retain(|key, _| {
+                    !key.starts_with("TOFU_STORAGE_NATIVE_CHECKPOINT")
+                        && key != "TOFU_STORAGE_CONNECTION_FILE"
+                        && key != "TOFU_STORAGE_PROJECT_ROOT"
+                        && key != "TOFU_STORAGE_PARENT_PID"
+                        && key != "TOFU_TURN_SEARCH_PROJECTION_DIR"
+                });
             }
             let log_path = root.join("serve.log");
             let log = OpenOptions::new()
@@ -1863,15 +1967,9 @@ impl ResidentService {
                 .map_err(|error| error.to_string())?;
             let token = format!("{}{}", new_service_id(), new_service_id());
             let mut child = std::process::Command::new(binary)
-                .args([
-                    "serve",
-                    "--data-dir",
-                    authority.to_string_lossy().as_ref(),
-                    "--owner-id",
-                    "1",
-                ])
+                .args(&args[1..])
                 .env_clear()
-                .envs(environment)
+                .envs(&probe_environment)
                 .env("TOFU_STORAGE_TOKEN", token)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(
@@ -1880,15 +1978,16 @@ impl ResidentService {
                 .stderr(Stdio::from(log))
                 .spawn()
                 .map_err(|error| format!("candidate engine did not start: {error}"))?;
-            let readiness = await_storage_ready(&log_path, NATIVE_GENERATION_PROBE_SECONDS, || {
-                child
-                    .try_wait()
-                    .map(|status| status.map(|status| status.to_string()))
-                    .map_err(|error| {
-                        ServiceError::Failed(format!("candidate engine wait failed: {error}"))
-                    })
-            })
-            .map_err(|error| error.to_string());
+            let readiness =
+                await_storage_ready(&log_path, backend, NATIVE_GENERATION_PROBE_SECONDS, || {
+                    child
+                        .try_wait()
+                        .map(|status| status.map(|status| status.to_string()))
+                        .map_err(|error| {
+                            ServiceError::Failed(format!("candidate engine wait failed: {error}"))
+                        })
+                })
+                .map_err(|error| error.to_string());
             // The probe owns only disposable data. Reap even a candidate that
             // ignores graceful shutdown before removing its temporary authority.
             let _ = child.kill();
@@ -1922,6 +2021,9 @@ impl ResidentService {
             )
         {
             return false;
+        }
+        if record.obj_of("plan").str_of("backend") == "sqlite" {
+            return lease.i64_of("pid") == record.i64_of("pid");
         }
         lease
             .i64_of("pid")
@@ -2301,7 +2403,7 @@ else:
         });
         let ready = StorageReady::from_record(&json!({
             "protocol": 2, "backend": "tofudb", "port": 41234,
-        }))
+        }), "tofudb")
         .unwrap();
         let pid = std::process::id() as i64;
         let document = storage_connection_document(
@@ -2323,6 +2425,41 @@ else:
         assert!(document["tenantId"].is_null());
         assert!(document["processStartTime"].as_i64().unwrap() > 0);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sqlite_storage_plan_uses_the_selected_data_root_and_v1_wire_contract() {
+        let root = temp_dir("sqlite-storage-plan");
+        let project = root.join("project");
+        let binary = project.join("packages/tofu-sql-authority/target/release/tofu-sql-authority");
+        write_executable(&binary, "#!/bin/sh\nexit 0\n");
+        let data = root.join("selected/data");
+        let env = Env::from([
+            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into()),
+            ("TOFU_DATA_DIR".into(), data.to_string_lossy().into_owned()),
+        ]);
+        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
+        assert_eq!(plan["backend"], "sqlite");
+        assert_eq!(plan["dataDirectory"], json!(data));
+        let args = storage_arguments(&binary, &plan).unwrap();
+        assert_eq!(args[1..], [
+            "serve", "--root", data.parent().unwrap().to_str().unwrap(), "--backend", "sqlite",
+        ]);
+        assert!(StorageReady::from_record(
+            &json!({"protocol":2,"backend":"sqlite","port":40000}), "sqlite"
+        ).is_err());
+        let ready = StorageReady::from_record(
+            &json!({"protocol":"storage.v1","backend":"sqlite","port":40000}), "sqlite"
+        ).unwrap();
+        let connection = storage_connection_document(
+            &project, &plan, &ready, &"b".repeat(64), i64::from(std::process::id()), "test",
+        ).unwrap();
+        assert_eq!(connection["protocol"], "storage.v1");
+        assert_eq!(connection["backend"], "sqlite");
+        assert_eq!(connection["dataDirectory"], json!(data));
+        assert!(connection.get("format").is_none());
+        assert!(!project.join("data/tofudb-authority").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

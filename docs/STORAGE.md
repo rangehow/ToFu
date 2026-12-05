@@ -28,10 +28,10 @@ Application calls use `StorageClient`; one selected authority owns durable state
 ```text
 route / application service / worker
   -> owner-scoped repository or semantic operation
-  -> StorageClient query | command            (lib/storage/ — client facade)
+  -> StorageClient query | command            (packages/tofu-storage-client/)
   -> selected authority (exclusive process lease)
      -> native storage.v2 -> Rust TofuDB      (packages/tofu-db/ — native authority)
-     OR storage.v1 -> lib/storage_authority_sql/ -> SQLite / PostgreSQL  (SQL authority)
+     OR storage.v1 -> packages/tofu-sql-authority/ -> SQLite / PostgreSQL
 ```
 
 **Default selection and upgrades.** `runtime_guards.load_deployment_configuration`
@@ -67,11 +67,15 @@ Preserve the selected authority and its existing data: a failure is repaired
 within the selected backend, never by silently opening an old SQLite file or
 creating another store. SQL backends remain supported as explicit choices.
 Drivers, physical paths, schema work and SQL stay inside the selected implementation; there is no in-process fallback or runtime store switching. A missing or unhealthy selected authority revokes readiness.
-Linux lifecycle-managed source deployments retain the selected SQL Sidecar in
-the same manager-owned resident host used for native daemons. API detach only
-closes its client; the authority and its crash budget remain alive. SQL keeps
-the authenticated v1 connection handoff, native keeps v2, and the distributed
-preview fence is unchanged. See [resident storage lifecycle](NATIVE_STORAGE_LIFECYCLE.md).
+Linux source deployments start their selected local SQLite Sidecar through
+`tofu-manager`. The manager passes the selected runtime root to
+`tofu-sql-authority serve --backend sqlite` and hands both the API and resident
+executor a private authenticated `storage.v1` connection after verifying
+readiness. The Sidecar holds the lease on that root's `data/tofu.db` until
+the manager drains it. API detach closes the API client while the authority
+continues serving the executor. TofuDB uses the authenticated `storage.v2`
+handoff. Deployments with an external connection document use its declared
+authority. See [resident storage lifecycle](NATIVE_STORAGE_LIFECYCLE.md).
 See [native storage](STORAGE_TOFUDB.md) for its launch and certification contract.
 With the native authority selected, `TOFUDB_TRANSPORT` (default `auto`)
 chooses how the application reaches the engine: `auto` resolves at launch

@@ -529,6 +529,9 @@ fn prepare_linear_flow(
     let expanded = expand_subflows(&definition, &Map::new(), 0)
         .map_err(|_| RequiresResidentExecutor)?;
     let expanded_nodes = expanded["nodes"].as_array().ok_or(RequiresResidentExecutor)?;
+    if expanded_nodes.iter().any(|node| node["type"] == "subflow") {
+        return Err(RequiresResidentExecutor);
+    }
     let nodes: Map<String, Value> = expanded_nodes.iter()
         .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
@@ -1029,9 +1032,6 @@ fn run_control_flow(
     admit_branch: bool,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
     let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
-    if !plan.branch_events.is_empty() && contains_subflow(&plan.definition) {
-        return Err(ControlFlowRunError::RequiresResidentExecutor);
-    }
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),

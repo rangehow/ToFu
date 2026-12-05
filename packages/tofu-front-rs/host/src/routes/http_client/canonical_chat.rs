@@ -114,6 +114,14 @@ pub(super) async fn resolve(
                 {
                     continue;
                 }
+                if capability == "tts"
+                    && !candidate
+                        .model
+                        .as_ref()
+                        .is_some_and(super::speech::permits_free_speech)
+                {
+                    continue;
+                }
             }
             let candidate = candidate.to_json();
             if matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::PaidLocal) {

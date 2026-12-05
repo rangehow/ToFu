@@ -136,6 +136,26 @@ export interface FabricSharedResource {
   authorized: boolean;
 }
 
+export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
+
+export interface FabricNetworkResourceProvider {
+  node_id: string;
+  protocol: 'http' | 'https' | 'tcp';
+  online: boolean;
+  reachability: FabricReachabilityState;
+  access: FabricNetworkResourceAccess[];
+}
+
+export interface FabricNetworkResource {
+  id: string;
+  address: string;
+  name: string;
+  kind: 'public_page' | 'public_site' | 'service';
+  access: FabricNetworkResourceAccess[];
+  follows_delegation: boolean;
+  providers?: FabricNetworkResourceProvider[];
+}
+
 export interface FabricResourceSummary {
   id: string;
   kind: 'workspace' | 'model_service' | 'compute' | 'service' | 'browser' | 'terminal';
@@ -201,6 +221,7 @@ export interface FabricResourceCenter {
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
   delegated_public_web?: { target: string; paired_nodes: boolean }[];
+  network_resources?: FabricNetworkResource[];
 }
 
 export interface FabricGraph {

@@ -7432,5 +7432,13 @@
   "convTools.footerAllEnabled": "全部工具均已启用 · 输入 /tools 或 /mcp 可快速打开",
   "convTools.toastDisabled": "已在本会话停用 {name}（保持前缀缓存）",
   "convTools.toastEnabled": "已在本会话恢复 {name}",
-  "convTools.toastRestoredAll": "已恢复本会话所有工具"
+  "convTools.toastRestoredAll": "已恢复本会话所有工具",
+  "devicesPage.resources.publicPage": "共享网页",
+  "devicesPage.resources.publicSite": "共享站点",
+  "devicesPage.resources.homeWebRead": "Home 网页读取",
+  "devicesPage.resources.pairedWebRead": "获准配对节点读取",
+  "devicesPage.resources.homeCommandTcp": "Home 命令 TCP 连接",
+  "devicesPage.resources.pairedTcp": "获准配对节点 TCP 连接",
+  "devicesPage.resources.onlineProviders": "在线出口 {n}",
+  "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。"
 }

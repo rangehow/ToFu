@@ -46,17 +46,21 @@ Turn, worker job and execution count together through that session. A busy
 target leaves the scheduled task unchanged.
 
 The SQLite owner session exposes list, summary, status with poll history,
-cancellation, and explicit trigger through the timer authority. The session
-requires the configured owner and exposes only the delivery form of
-`timer.update`. Triggering skips readiness and atomically commits the timer
+cancellation, explicit trigger, and supported readiness checks through the
+timer authority. The session requires the configured owner. Triggering skips
+readiness and atomically commits the timer
 transition with the continuation Turn and worker job. If either write fails,
 the timer remains active and a later trigger can retry.
 
 Check-now resumes an active timer whose readiness poll already committed
 `ready`. The delivery transaction rechecks the verdict and returns its
 committed reason with the worker task. It leaves poll history and budget
-untouched. A timer that still needs a new readiness poll returns
-`timer_readiness_unavailable` until a native poll executor is composed.
+untouched. On SQLite and TofuDB, a stored `code` timer with the exact predicate
+`true` or `false` and no regex can now complete a fresh check. The authority
+records the exact owned Worker, poll receipt and settlement in one transaction.
+`true` can then deliver the continuation and `false` leaves the timer active.
+Compound shell commands, regex predicates, hybrid and LLM checks still return
+`timer_readiness_unavailable`. The literal evaluation starts no subprocess.
 
 The resident `timer_manage` tool is available in owner conversations with
 scheduling enabled through a full-access conversation submission. Plan mode
@@ -370,7 +374,7 @@ Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_cr
 
 Rust server startup recovers already recorded `ready` verdicts for the selected storage owner on SQLite and native TofuDB. It pages the owner's active timers and shares the manual check's configuration and atomic continuation delivery. An occupied conversation leaves its timer active for a later check or restart. Fresh readiness evaluation and continuous watcher registration still require a resident watcher.
 
-The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. An actual resident evaluator still needs to create and claim the right Worker before doing physical work. HTTP timer check continues to use stored readiness.
+The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. The native literal checker uses these same Worker and poll transitions inside its authority transaction. Other evaluators still require a resident owner to claim the matching Worker before executing a process or calling a model.
 
 **Problem:** equal command output can hide model recovery or semantic changes; negative agreement does not validate a future positive edge. **Decision:** predicates use zero LLM calls; hybrid/semantic watchers retain verification and require JSON booleans. Cancellation fences model/tool boundaries; the shared no-progress guard stops repeated tool/result loops. **Alternatives rejected:** permanent output caching and promotion after three negative agreements can miss or falsely accept readiness; code-only errors never acquire an ungrounded model fallback.
 

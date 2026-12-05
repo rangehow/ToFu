@@ -41,6 +41,7 @@ use tofu_contracts::scheduler_owner_control::{
 };
 
 mod manual_trigger;
+mod timer_check;
 
 const TIMER_LIST_PAGE_SIZE: usize = 50;
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -1027,7 +1028,31 @@ async fn handle_timer_delivery(
         );
     }
     if only_if_ready && timer["last_poll_decision"] != "ready" {
-        return timer_readiness_unavailable(method, path, request_id);
+        let checked = match timer_check::check_literal(routes, owner, timer_id, &timer).await {
+            Ok(value) => value,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        match checked["outcome"].as_str() {
+            Some("ready") => {}
+            Some("wait") => return v4_json_response(
+                method, StatusCode::OK,
+                &json!({"ready":false,"decision":"wait","reason":checked["reason"]}), request_id,
+            ),
+            Some("missing") => return v4_not_found(method, "Timer not found", path, request_id),
+            Some("inactive") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_inactive",
+                "Timer is not active", path, request_id,
+            ),
+            Some("exhausted") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_exhausted",
+                "Timer has no remaining readiness checks", path, request_id,
+            ),
+            Some("stale_poll") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_check_retry",
+                "Another check advanced this timer", path, request_id,
+            ),
+            _ => return timer_readiness_unavailable(method, path, request_id),
+        }
     }
     match deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await {
         Ok(value) => match value["outcome"].as_str() {

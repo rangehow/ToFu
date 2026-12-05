@@ -1326,13 +1326,17 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation has no verified owner-scoped transport",
             ));
         }
-        if payload
-            .get("owner_user_id")
-            .is_some_and(|id| id.as_u64() != Some(self.owner))
-            || (!wallet && !account_selector_read
-                && payload
-                    .get("user_id")
-                    .is_some_and(|id| id.as_u64() != Some(self.owner)))
+        // This command already bound the credential owner to this connection.
+        // Its separately signed account selectors belong to the target.
+        let unscoped_owner = account_patch.is_none()
+            && (payload
+                .get("owner_user_id")
+                .is_some_and(|id| id.as_u64() != Some(self.owner))
+                || (!wallet && !account_selector_read
+                    && payload
+                        .get("user_id")
+                        .is_some_and(|id| id.as_u64() != Some(self.owner))));
+        if unscoped_owner
             || (operation.starts_with("project_brain.")
                 && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet

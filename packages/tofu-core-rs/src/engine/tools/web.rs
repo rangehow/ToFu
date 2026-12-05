@@ -43,6 +43,7 @@ use crate::engine::types::ToolRun;
 
 use super::command::scrubbed_child_environment;
 use super::mcp::McpHostClient;
+use super::web_evidence::{augment_search, SearchHit};
 use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
@@ -60,14 +61,16 @@ pub(crate) fn search_parameters() -> Value {
     let freshness = json!({"type":"string","enum":["day","week","month","year"],
         "description":"Ask providers that support a time filter to prefer this period."});
     let max_results = json!({"type":"integer","minimum":1,"maximum":20});
+    let depth = json!({"type":"string","enum":["scan","standard","deep"],
+        "description":"scan returns discovery snippets only. standard also reads every returned result and returns exact supporting passages with coverage and gaps. deep additionally follows the strongest query-relevant source link from each page."});
     json!({"type":"object", "properties":{
         "query":{"type":"string"},
         "queries":{"type":"array","minItems":1,"description":"Independent queries for distinct sources, facets or languages.","items":{"anyOf":[
             {"type":"string"}, {"type":"object","properties":{
-                "query":{"type":"string"},"freshness":freshness,"max_results":max_results
+                "query":{"type":"string"},"freshness":freshness,"max_results":max_results,"depth":depth
             },"required":["query"]}
         ]}},
-        "freshness":freshness,"max_results":max_results,
+        "freshness":freshness,"max_results":max_results,"depth":depth,
         "max_chars":{"type":"integer","description":"Character budget for returned source excerpts."}
     },"anyOf":[{"required":["query"]},{"required":["queries"]}]})
 }
@@ -98,7 +101,7 @@ pub fn advertise_search(specs: &mut Vec<Value>) {
     if !specs.iter().any(is_search_spec) {
         specs.push(json!({"type":"function","function":{
             "name":"web_search",
-            "description":"Discover sources across public search engines. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Verify promising results in original pages. Missing or partial search coverage does not establish absence.",
+            "description":"Research the web. standard depth reads the returned pages and gives exact supporting passages with per-facet coverage, gaps and observed value conflicts; scan returns discovery snippets only; deep also follows the strongest query-relevant link from each page. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Missing or partial coverage does not establish absence.",
             "parameters":search_parameters()
         }}));
     }
@@ -1465,7 +1468,7 @@ pub fn extract_html_fallback(html: &str) -> (Option<String>, String) {
     (title, lines.join("\n"))
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     if max_chars == 0 {
         return (String::new(), !text.is_empty());
     }
@@ -1717,6 +1720,97 @@ fn fetch_single_url(
     project_web_response(resp, query, max_chars, cancel)
 }
 
+/// Readable text extracted from one received response. The caller owns
+/// presentation and query-focused excerpting; this owner only decides whether
+/// the response can be read as source text.
+pub(super) struct ReadablePage {
+    pub title: Option<String>,
+    pub published: String,
+    pub text: String,
+    pub is_html: bool,
+}
+
+pub(super) fn readable_page(
+    resp: &HttpResponse,
+    cancel: &CancelToken,
+) -> Result<ReadablePage, String> {
+    if cancel.is_cancelled() {
+        return Err("__cancelled__".into());
+    }
+    let content_type = resp
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if resp.status >= 400 {
+        let preview = String::from_utf8_lossy(&resp.body);
+        let (short, _) = truncate_chars(&preview, 500);
+        return Err(format!(
+            "HTTP {} fetching {}: {}",
+            resp.status, resp.final_url, short
+        ));
+    }
+    if resp.body.starts_with(b"%PDF-")
+        || matches!(content_type.as_str(), "application/pdf" | "application/zip")
+        || (content_type != "image/svg+xml"
+            && ["image/", "audio/", "video/"]
+                .iter()
+                .any(|prefix| content_type.starts_with(prefix)))
+    {
+        return Err(format!(
+            "URL: {}\nStatus: {}\nContent-Type: {}\nNo text was extracted from this binary response. Use a document reader or find an original text or HTML edition.",
+            resp.final_url, resp.status, resp.content_type
+        ));
+    }
+    let charset = parse_charset_from_ct(&resp.content_type);
+    let (raw_text, _) = decode_html_bytes(&resp.body, charset.as_deref());
+    let is_html = resp.content_type.to_ascii_lowercase().contains("html")
+        || raw_text.trim_start().starts_with("<!")
+        || raw_text.trim_start().starts_with("<html");
+
+    let (title, text, published) = if is_html {
+        let document = extract_readable_document(&raw_text, &resp.final_url, None, true);
+        let issue = if document.quality.is_login_wall || document.quality.is_bot_challenge {
+            Some("The page requires sign-in or an access check.")
+        } else if document.quality.needs_js_rendering {
+            Some("The page requires browser rendering to read its content.")
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            return Err(format!(
+                "URL: {}\nStatus: {}\n{issue} Try the paired browser if available.",
+                resp.final_url, resp.status
+            ));
+        }
+        match document.text.filter(|text| !text.trim().is_empty()) {
+            Some(text) => (
+                Some(document.metadata.title).filter(|title| !title.is_empty()),
+                text,
+                document.metadata.publish_date,
+            ),
+            None => {
+                let (title, text) = extract_html_fallback(&raw_text);
+                (title, text, String::new())
+            }
+        }
+    } else {
+        (None, raw_text, String::new())
+    };
+
+    if cancel.is_cancelled() {
+        return Err("__cancelled__".into());
+    }
+    Ok(ReadablePage {
+        title,
+        published,
+        text,
+        is_html,
+    })
+}
+
 fn project_web_response(
     resp: HttpResponse,
     query: Option<&str>,
@@ -1733,17 +1827,6 @@ fn project_web_response(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if resp.status >= 400 {
-        let preview = String::from_utf8_lossy(&resp.body);
-        let (short, _) = truncate_chars(&preview, 500);
-        return ToolRun::Finished {
-            output: format!(
-                "HTTP {} fetching {}: {}",
-                resp.status, resp.final_url, short
-            ),
-            is_error: true,
-        };
-    }
     if !resp.truncated && resp.status == 200 && content_type == "application/json" {
         if let Some(posting) = greenhouse_posting(&resp.final_url, &resp.body) {
             return project_published_posting(
@@ -1756,59 +1839,24 @@ fn project_web_response(
         }
     }
 
-    if resp.body.starts_with(b"%PDF-")
-        || matches!(content_type.as_str(), "application/pdf" | "application/zip")
-        || (content_type != "image/svg+xml"
-            && ["image/", "audio/", "video/"]
-                .iter()
-                .any(|prefix| content_type.starts_with(prefix)))
-    {
-        return ToolRun::Finished {
-            output: format!(
-                "URL: {}\nStatus: {}\nContent-Type: {}\nNo text was extracted from this binary response. Use a document reader or find an original text or HTML edition.",
-                resp.final_url, resp.status, resp.content_type
-            ),
-            is_error: true,
-        };
-    }
-    let charset = parse_charset_from_ct(&resp.content_type);
-    let (raw_text, _) = decode_html_bytes(&resp.body, charset.as_deref());
-    let is_html = resp.content_type.to_ascii_lowercase().contains("html")
-        || raw_text.trim_start().starts_with("<!")
-        || raw_text.trim_start().starts_with("<html");
-
-    let (title, mut extracted) = if is_html {
-        let document = extract_readable_document(&raw_text, &resp.final_url, None, true);
-        let issue = if document.quality.is_login_wall || document.quality.is_bot_challenge {
-            Some("The page requires sign-in or an access check.")
-        } else if document.quality.needs_js_rendering {
-            Some("The page requires browser rendering to read its content.")
-        } else {
-            None
-        };
-        if let Some(issue) = issue {
+    let page = match readable_page(&resp, cancel) {
+        Ok(page) => page,
+        Err(output) if output == "__cancelled__" => {
+            return ToolRun::Cancelled { entered: true };
+        }
+        Err(output) => {
             return ToolRun::Finished {
-                output: format!(
-                    "URL: {}\nStatus: {}\n{issue} Try the paired browser if available.",
-                    resp.final_url, resp.status
-                ),
+                output,
                 is_error: true,
             };
         }
-        match document.text.filter(|text| !text.trim().is_empty()) {
-            Some(text) => (
-                Some(document.metadata.title).filter(|title| !title.is_empty()),
-                text,
-            ),
-            None => extract_html_fallback(&raw_text),
-        }
-    } else {
-        (None, raw_text)
     };
-
-    if cancel.is_cancelled() {
-        return ToolRun::Cancelled { entered: true };
-    }
+    let ReadablePage {
+        title,
+        text: mut extracted,
+        is_html,
+        ..
+    } = page;
 
     let mut excerpted = false;
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
@@ -1882,6 +1930,185 @@ mod evidence_tests {
             matches!(result, ToolRun::Finished { is_error: true, output }
             if output.contains("No text was extracted") && !output.contains("unreadable-stream"))
         );
+    }
+
+    fn spawn_search_fixture(
+        handle: impl Fn(&str, &str) -> (String, String) + Send + Sync + 'static,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = address.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (content_type, body) = handle(path, &server);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (address, thread)
+    }
+
+    #[test]
+    fn standard_search_reads_results_and_returns_exact_evidence() {
+        let (base, server) = spawn_search_fixture(
+            |path, base| {
+                if path.starts_with("/search") {
+                    (
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"WCAG target size\",\"url\":\"{base}/doc\",\"snippet\":\"Target size is 24 by 24 CSS pixels.\"}}]}}"
+                        ),
+                    )
+                } else {
+                    (
+                        "text/html".into(),
+                        "<html><body><article><h1>WCAG target size</h1><p>The default target size is 24 by 24 CSS pixels.</p><p>Other unrelated material.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            2,
+        );
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({
+                "query": "WCAG target size",
+                "max_chars": 8_000,
+            }),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(output.contains("## Evidence dossier"), "{output}");
+        let dossier = output.split("## Search receipt").next().unwrap();
+        assert!(dossier.contains("24 by 24 CSS pixels"), "{output}");
+        assert!(dossier.contains("Coverage:"), "{output}");
+        assert!(output.contains("## Search receipt"), "{output}");
+    }
+
+    #[test]
+    fn deep_search_follows_one_query_relevant_source_link() {
+        let (base, server) = spawn_search_fixture(
+            |path, base| {
+                if path.starts_with("/search") {
+                    (
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official portal\",\"url\":\"{base}/portal\",\"snippet\":\"Official documentation.\"}}]}}"
+                        ),
+                    )
+                } else if path == "/portal" {
+                    (
+                        "text/html".into(),
+                        format!(
+                            "<html><body><article><h1>Official portal</h1><p>This portal links to the controlling text.</p><p><a href=\"{base}/doc\">official target fact</a></p></article></body></html>"
+                        ),
+                    )
+                } else {
+                    (
+                        "text/html".into(),
+                        "<html><body><article><h1>Controlling text</h1><p>The official target fact is 42 units.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            3,
+        );
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({
+                "query": "official target fact",
+                "depth": "deep",
+                "max_chars": 8_000,
+            }),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(
+            output.contains("The official target fact is 42 units."),
+            "{output}"
+        );
+        assert!(output.contains(&format!("Via: {base}/portal")), "{output}");
+    }
+
+    #[test]
+    fn scan_search_keeps_discovery_only() {
+        let (base, server) = spawn_search_fixture(
+            |path, base| {
+                assert!(path.starts_with("/search"), "{path}");
+                (
+                    "application/json".into(),
+                    format!(
+                        "{{\"results\":[{{\"title\":\"A result\",\"url\":\"{base}/doc\",\"snippet\":\"Discovery snippet.\"}}]}}"
+                    ),
+                )
+            },
+            1,
+        );
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({"query": "anything", "depth": "scan"}),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(!output.contains("## Evidence dossier"), "{output}");
+        assert!(output.contains("Discovery snippet."), "{output}");
     }
 
     #[test]
@@ -2087,6 +2314,26 @@ fn execute_single_search(
                 if let (Some(output), Some(is_error)) =
                     (result["output"].as_str(), result["is_error"].as_bool())
                 {
+                    let hits: Vec<SearchHit> = result["results"]
+                        .as_array()
+                        .map(|rows| rows.iter().filter_map(SearchHit::from_json).collect())
+                        .unwrap_or_default();
+                    if !is_error && spec.depth != "scan" {
+                        if let Some(augmented) = augment_search(
+                            config,
+                            trimmed,
+                            &hits,
+                            output,
+                            max_chars,
+                            &spec.depth,
+                            cancel,
+                        ) {
+                            return ToolRun::Finished {
+                                output: augmented,
+                                is_error: false,
+                            };
+                        }
+                    }
                     return ToolRun::Finished {
                         output: output.to_owned(),
                         is_error,
@@ -2267,12 +2514,32 @@ fn execute_single_search(
                 "format-results",
                 json!({
                     "query": trimmed,
-                    "results": ranked,
+                    "results": &ranked,
                     "max_chars": max_chars as i64,
                 }),
                 cancel,
             ) {
                 if !formatted.trim().is_empty() {
+                    if spec.depth != "scan" {
+                        let hits: Vec<SearchHit> = ranked
+                            .iter()
+                            .filter_map(SearchHit::from_json)
+                            .collect();
+                        if let Some(augmented) = augment_search(
+                            config,
+                            trimmed,
+                            &hits,
+                            &formatted,
+                            max_chars,
+                            &spec.depth,
+                            cancel,
+                        ) {
+                            return ToolRun::Finished {
+                                output: augmented,
+                                is_error: false,
+                            };
+                        }
+                    }
                     return ToolRun::Finished {
                         output: formatted,
                         is_error: false,
@@ -2290,8 +2557,33 @@ fn execute_single_search(
     if let Some(max_results) = spec.max_results {
         rows.truncate(max_results);
     }
+    let output = format_search_results_fallback(trimmed, &rows, max_chars);
+    if spec.depth != "scan" {
+        let hits: Vec<SearchHit> = rows
+            .iter()
+            .map(|row| SearchHit {
+                title: row.title.clone(),
+                url: row.url.clone(),
+                published: String::new(),
+            })
+            .collect();
+        if let Some(augmented) = augment_search(
+            config,
+            trimmed,
+            &hits,
+            &output,
+            max_chars,
+            &spec.depth,
+            cancel,
+        ) {
+            return ToolRun::Finished {
+                output: augmented,
+                is_error: false,
+            };
+        }
+    }
     ToolRun::Finished {
-        output: format_search_results_fallback(trimmed, &rows, max_chars),
+        output,
         is_error: false,
     }
 }
@@ -2458,5 +2750,9 @@ pub fn tool_web_search(
         depth: default_depth,
         max_results: default_max_results,
     };
-    execute_single_search(config, search_cli, managed_search, &spec, max_chars, cancel)
+    let run = execute_single_search(config, search_cli, managed_search, &spec, max_chars, cancel);
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    run
 }

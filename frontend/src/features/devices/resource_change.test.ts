@@ -411,3 +411,33 @@ it('shows each approved scope and confirms a grouped review once', async () => {
     close();
   }
 });
+
+it('shows a replacement preview and confirms its new ID only on a separate click', async () => {
+  const intent = { operation: 'share_public_page', endpoint: 'https://example.test/report' } as const;
+  const stale: ResourceChange = {
+    id: 'rch-' + 'a'.repeat(32), state: 'revision_changed', base_revision: 3, revision: 4,
+    preview: { intent }, can_confirm: true,
+  };
+  const replacement: ResourceChange = {
+    ...stale, id: 'rch-' + 'b'.repeat(32), state: 'awaiting_confirmation', base_revision: 4, revision: null,
+    preview: { intent: { ...intent, endpoint: 'https://example.test/updated-report' } },
+  };
+  const refreshDraft = vi.fn().mockResolvedValue(replacement);
+  const confirm = vi.fn().mockResolvedValue({ ...replacement, state: 'applied', revision: 5 });
+  const client = { confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, stale.id,
+    vi.fn(), undefined, stale, refreshDraft);
+  const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+    .find(node => node.textContent === label);
+  try {
+    expect(button(t('devicesPage.wizard.confirm'))).toBeUndefined();
+    button(t('devicesPage.retry'))?.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://example.test/updated-report'));
+    expect(refreshDraft).toHaveBeenCalledExactlyOnceWith(stale.id);
+    expect(confirm).not.toHaveBeenCalled();
+    button(t('devicesPage.wizard.confirm'))?.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(replacement.id));
+  } finally {
+    close();
+  }
+});

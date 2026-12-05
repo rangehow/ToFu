@@ -613,6 +613,17 @@ export type ResourceChangeIntent = SingleResourceChangeIntent | {
 
 export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
 
+export interface ResourceReviewOrigin {
+  conversation_id: string;
+  turn_id: string;
+  round: number;
+}
+
+export type ResourceChangeDraftRequest = ResourceChangeRequest & {
+  review_origin?: ResourceReviewOrigin;
+  replace_review?: string;
+};
+
 export interface ResourceChange {
   id: string;
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';

@@ -479,6 +479,10 @@ async fn handle_get_server_config(
     context_policy.insert("per_model".to_owned(), json!({}));
 
     let feature_flags = read_features_flags(routes);
+    let external_runtimes: Vec<_> = super::oauth::antigravity_runtime_catalog(routes, principal)
+        .await
+        .into_iter()
+        .collect();
 
     let payload = json!({
         "providers": [],
@@ -489,7 +493,7 @@ async fn handle_get_server_config(
         "feishu": feishu_info,
         "mcp_tool_summary": {"servers": [], "total": 0},
         "feature_flags": feature_flags,
-        "external_runtimes": [],
+        "external_runtimes": external_runtimes,
         "dropdown_models": [],
         "model_folds": {},
         "hidden_models": saved.get("hidden_models").cloned().unwrap_or_else(|| json!([])),

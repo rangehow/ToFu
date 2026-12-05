@@ -148,6 +148,10 @@ impl Session for RmcpSession {
         }
     }
 
+    fn is_transport_closed(&self) -> bool {
+        self.peer.is_transport_closed()
+    }
+
     /// rmcp's client is the oracle's SDK-v2 `Client` analogue: its zero-argument
     /// probe is an uncached `tools/list` (`cache_mode='reload'`).
     fn probe_methods(&self) -> Vec<&'static str> {

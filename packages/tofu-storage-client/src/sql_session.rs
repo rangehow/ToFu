@@ -106,6 +106,7 @@ impl SessionConnector for SqlConnector {
             coordinator_report_publication: false,
             coordinator_board_write: false,
             coordinator_deadline_delivery: false,
+            coordinator_deadline_recovery: false,
             coordinator_live_guidance: false,
             managed_live_guidance: false,
             managed_late_guidance: false,
@@ -124,6 +125,7 @@ impl SessionConnector for SqlConnector {
             admin_user_directory: false,
             admin_user_patch: false,
             admin_user_key_mint: false,
+            operator_keys: false,
             admin_user_create: false,
             password_session: false,
             desktop_pairing: false,
@@ -188,6 +190,8 @@ impl SessionConnector for SqlConnector {
             && health[coordinator_board::CAPABILITY] == 1;
         session.coordinator_deadline_delivery = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_deadline::CAPABILITY] == 1;
+        session.coordinator_deadline_recovery = self.backend == "sqlite" && session.worker_owner_scope
+            && health[coordinator_deadline::RECOVERY_CAPABILITY] == 1;
         session.coordinator_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
             && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
         session.managed_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
@@ -221,6 +225,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.admin_user_key_mint = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
+        session.operator_keys = self.backend == "sqlite"
+            && health[tofu_db::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
         session.admin_user_create = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
         session.password_session = self.backend == "sqlite"
@@ -284,6 +290,7 @@ struct SqlSession {
     coordinator_report_publication: bool,
     coordinator_board_write: bool,
     coordinator_deadline_delivery: bool,
+    coordinator_deadline_recovery: bool,
     coordinator_live_guidance: bool,
     managed_live_guidance: bool,
     managed_late_guidance: bool,
@@ -302,6 +309,7 @@ struct SqlSession {
     admin_user_directory: bool,
     admin_user_patch: bool,
     admin_user_key_mint: bool,
+    operator_keys: bool,
     admin_user_create: bool,
     password_session: bool,
     desktop_pairing: bool,
@@ -1114,7 +1122,8 @@ impl SessionTransport for SqlSession {
         use tofu_db::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
-            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
+            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD, OperatorKeyMutation,
+            OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
         };
         let account_patch = if operation == ADMIN_USER_PATCH {
             if !self.admin_user_patch {
@@ -1134,7 +1143,22 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") {
+        let operator_key = if payload.contains_key(OPERATOR_KEY_FIELD) {
+            if !self.operator_keys {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator key management is unavailable"));
+            }
+            let key: OperatorKeyMutation = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(key) => key,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator key request")),
+            };
+            if key.sqlite_actor_owner(operation) != Some(self.owner) || command_id.is_none() {
+                return Ok(refusal("database_forbidden", "Administrator key request escaped the configured SQLite scope"));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") && operator_key.is_none() {
             if !self.admin_user_key_mint {
                 return Ok(refusal("database_unsupported", "SQL Sidecar administrator user key issuance is unavailable"));
             }
@@ -1196,7 +1220,7 @@ impl SessionTransport for SqlSession {
             }
         }
         let account_command = account_patch.is_some() || admin_user_key_mint.is_some()
-            || password_session_mint.is_some() || admin_user_create.is_some();
+            || password_session_mint.is_some() || admin_user_create.is_some() || operator_key.is_some();
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
@@ -1419,6 +1443,13 @@ impl SessionTransport for SqlSession {
         }
         let board_write = payload.contains_key(coordinator_board::WRITE);
         let deadline_delivery = payload.contains_key(coordinator_deadline::DELIVERY);
+        let deadline_recovery = payload.contains_key(coordinator_deadline::RECOVERY);
+        if deadline_recovery && (operation != "record.put" || !self.coordinator_deadline_recovery
+            || !coordinator_deadline::Recovery::from_payload(payload)
+                .is_some_and(|request| request.user_id == self.owner))
+        {
+            return Ok(refusal("database_forbidden", "Deadline recovery requires its owner execution scope"));
+        }
         if deadline_delivery && (operation != "record.put" || !self.coordinator_deadline_delivery
             || !coordinator_deadline::Delivery::from_payload(payload)
                 .is_some_and(|delivery| delivery.user_id == self.owner))
@@ -1466,14 +1497,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         };
         if owned_credential_operation.is_some()
-            && admin_user_key_mint.is_none() && password_session_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none() && operator_key.is_none()
             && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
         }
         if operation == "credential.create"
-            && admin_user_key_mint.is_none() && password_session_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none() && operator_key.is_none()
             && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
                 || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
         {
@@ -1913,7 +1944,7 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_command || board_write || deadline_delivery || report_read_update || report_link_create || live_guidance.is_some() {
+            || account_command || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
@@ -2088,7 +2119,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -2267,6 +2298,8 @@ impl SessionTransport for SqlSession {
         let account_proof = receipt.as_deref().and_then(|receipt| {
             if let Some(patch) = account_patch {
                 Some((ADMIN_USER_PATCH_PROOF_FIELD, patch.sqlite_proof_message(receipt)))
+            } else if let Some(key) = operator_key {
+                Some((OPERATOR_KEY_PROOF_FIELD, key.sqlite_proof_message(operation, receipt)))
             } else if let Some(mint) = admin_user_key_mint {
                 Some((ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt)))
             } else if let Some(create) = admin_user_create {

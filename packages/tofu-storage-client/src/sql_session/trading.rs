@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use crate::contract::{
-    trading_key_in_owner_scope, trading_owner_prefix, trading_storage_manifest, TRADING_BATCH, TRADING_GET,
+    trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix, trading_storage_manifest, TRADING_BATCH, TRADING_GET,
     TRADING_LIST, TRADING_PUT,
 };
 
@@ -49,12 +49,24 @@ pub(super) fn operation_kind(
         TRADING_LIST => {
             let filters = payload.get("filters").and_then(Value::as_object).ok_or(())?;
             let table = filters.get("logical_table").and_then(Value::as_str).ok_or(())?;
-            let prefix = trading_owner_prefix(owner, table).ok_or(())?;
-            if payload.get("key_prefix").and_then(Value::as_str) != Some(&prefix)
-                || filters.get("owner_user_id").and_then(Value::as_u64) != Some(owner)
+            let prefix = payload.get("key_prefix").and_then(Value::as_str).ok_or(())?;
+            let row_owner = filters.get("owner_user_id").and_then(Value::as_u64).ok_or(())?;
+            let archive = trading_market_archive();
+            if table == archive.table && row_owner == archive.owner {
+                if filters.len() == 2 && archive.contains_key_prefix(prefix)
+                    && payload.get("after_key").is_none_or(|cursor| {
+                        cursor.as_str().is_some_and(|key| key.starts_with(prefix) && archive.contains_key_prefix(key))
+                    })
+                {
+                    return Ok(Some("query"));
+                }
+                return Err(());
+            }
+            let owner_prefix = trading_owner_prefix(owner, table).ok_or(())?;
+            if prefix != owner_prefix || row_owner != owner
                 || payload.get("after_key").is_some_and(|cursor| {
                     cursor.as_str().is_none_or(|key| {
-                        !key.starts_with(&prefix) || !trading_key_in_owner_scope(owner, key)
+                        !key.starts_with(prefix) || !trading_key_in_owner_scope(owner, key)
                     })
                 })
             {

@@ -3135,10 +3135,21 @@ scheduler row and the durable Worker calendar. The resident verifies the live
 binding and current commitment before creating a proactive virtual-user Turn
 for the same owner. The Turn and its wake receipt commit together. The notice
 uses an owner-bound system identity with no tools or delegation rights. A busy
-lane defers this delivery to the next scheduler minute. Busy steers, open
-request continuation and startup recovery of retained rows still await native
-delivery support. A new assignment blocker requires the assignment evidence
-reader. Each owned binding and due minute retains one scheduler row and one
+lane defers this delivery to the next scheduler minute. Busy steers and open
+request continuation still await native delivery support.
+
+At startup, the resident adopts enabled legacy deadline rows for its storage
+owner. Both authorities verify the historical scheduler identity and current
+Coordinator binding, then reserve native work from the current board and
+disable the legacy row in the same transaction. Recovery preserves the
+retained schedule's earliest execution time and its row history. A changed
+binding or malformed schedule stays untouched. Restarting the legacy calendar
+alongside the native Worker could deliver the same commitment twice, so a
+retained row transfers to the existing Worker path before it can wake the lead.
+The current board's wake receipt still decides which commitments need delivery.
+
+A new assignment blocker requires the assignment evidence reader.
+Each owned binding and due minute retains one scheduler row and one
 Worker record. A representative reservation for `/fixture/project` with the
 37-character Coordinator identifier encodes as 228 JSON bytes, excluding the
 existing Worker envelope and indexes. Terminal records use the existing Worker

@@ -53,3 +53,17 @@ test('task replay ignores missing or invalid sequences and stops at a named term
   assert.equal(stateReads, 1);
   assert.deepEqual(events.at(-1), { seq: 0, event: 'done' });
 });
+
+test('reconnect settings never resubmit an ambiguous Agent start', async () => {
+  const requests = [];
+  const failure = new TypeError('transport dropped after submission');
+  const client = new Tofu({ baseUrl: 'https://sdk.test', fetchImpl: async (input, init) => {
+    requests.push([new URL(input).pathname, init.method]);
+    throw failure;
+  } });
+  const stream = client.agents.stream({
+    messages: [{ role: 'user', content: 'one submission' }],
+  }, { maxReconnects: 3 });
+  await assert.rejects(stream[Symbol.asyncIterator]().next(), error => error === failure);
+  assert.deepEqual(requests, [['/api/v4/agent/run', 'POST']]);
+});

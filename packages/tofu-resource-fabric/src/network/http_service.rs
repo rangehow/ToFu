@@ -104,6 +104,7 @@ pub fn place_http_service(
     inventory: &Inventory,
     consumer: &NodeId,
     id: &ServiceId,
+    shared_export: bool,
     now: f64,
 ) -> Option<(NodeId, HttpService)> {
     let service = inventory
@@ -122,7 +123,7 @@ pub fn place_http_service(
         data_classification: DataClassification::Internal,
         requires_source_egress: false,
         preferred_provider_nodes: Vec::new(),
-        excluded_provider_nodes: [consumer.clone()].into(),
+        excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
     };
     // The exact endpoint remains in the grant and observation. The alias is
     // only the caller's address and never a destination to dial.
@@ -130,7 +131,7 @@ pub fn place_http_service(
         inventory,
         &request,
         now,
-        PlacementPaths::Ordinary,
+        if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
         |_| false,
         |export| {
             export.data_policy.allowed_environments.is_empty()

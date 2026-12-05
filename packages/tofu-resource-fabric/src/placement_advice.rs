@@ -21,7 +21,7 @@ pub fn schema() -> Value {
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected paired workspace."},
-            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to approved tofu://service TCP addresses or public HTTP(S) URLs."},
+            "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to approved tofu://service addresses or public HTTP(S) URLs."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},

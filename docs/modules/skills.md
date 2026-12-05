@@ -151,8 +151,10 @@ paths they name are workspace files, not `skill://` resources.
 A package may opt out of implicit routing with `allow_implicit_invocation:
 false` in frontmatter (or Codex sidecar `agents/openai.yaml`
 `policy.allow_implicit_invocation`; frontmatter wins): it stays indexed as
-`explicit-only` and activates only on an exact user `$skill-id` mention. A
-same-id package is won by the highest-precedence root; the index names ids
+`explicit-only` and activates only on an exact user `$skill-id` mention.
+Native package listings parse nested YAML requirements and read the policy
+from regular files inside the installed package. A same-id package is won by
+the highest-precedence root; the index names ids
 shadowing masked duplicates. The header carries trigger rules: use a named or
 clearly matching guide this turn (explain skips), never carry guides across
 turns, announce usage, and read chosen guides fully, never via sub-agents.

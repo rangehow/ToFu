@@ -7,17 +7,18 @@ use std::io::{self, Cursor, Write};
 use std::sync::Arc;
 use tofu_resource_fabric::network::{
     public_page::{PeerPageRequest, PublicPage, PublicPageHead},
-    web_forward::{PageRead, PageReader, WebForward},
+    web_forward::{PageRead, PageReader, WebForward, WebTarget},
 };
 
 pub(super) fn listen(page: PublicPage, port: u16, home: Option<&str>) -> Result<(), String> {
+    let target = WebTarget::Public(page);
     let forward = WebForward::bind(
-        page.clone(),
+        target.clone(),
         port,
         reader(Arc::new(peer_page::paired_home(home)?), false),
     )
     .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
-    println!("{}", forward.url(&page));
+    println!("{}", forward.url(&target));
     io::stdout().flush().map_err(|error| error.to_string())?;
     forward.wait().map_err(|error| error.to_string())
 }
@@ -26,10 +27,10 @@ pub(super) fn reader(home: Arc<PairedHome>, shared_export: bool) -> PageReader {
     Arc::new(move |page| open(&home, page, shared_export))
 }
 
-fn open(home: &PairedHome, page: &PublicPage, shared_export: bool) -> PageRead {
+fn open(home: &PairedHome, target: &WebTarget, shared_export: bool) -> PageRead {
     let request = PeerPageRequest {
         node_id: home.node_id.clone(),
-        url: page.target().to_owned(),
+        url: target.address().into_owned(),
         shared_export,
     };
     match http::borrow_public_page(&home.base, &home.secret, &request, true) {

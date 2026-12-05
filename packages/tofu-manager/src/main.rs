@@ -137,9 +137,8 @@ fn main() {
             request.get("source").and_then(|v| v.as_str()).unwrap_or("")
         );
         server.prepare_exec();
-        let executable = std::env::current_exe().unwrap_or_else(|_| args[0].clone().into());
         use std::os::unix::process::CommandExt;
-        let error = std::process::Command::new(executable)
+        let error = std::process::Command::new(&server.executable)
             .args(&args[1..])
             .exec();
         slog!(Error, "re-exec failed: {error}");

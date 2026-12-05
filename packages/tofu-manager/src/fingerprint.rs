@@ -65,10 +65,7 @@ pub fn supervisor_source_fingerprint(project: &Path) -> String {
 }
 
 pub fn binary_sha256() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| crate::certification::sha256_file(&path).ok())
-        .unwrap_or_default()
+    crate::certification::sha256_file(Path::new("/proc/self/exe")).unwrap_or_default()
 }
 
 #[cfg(test)]

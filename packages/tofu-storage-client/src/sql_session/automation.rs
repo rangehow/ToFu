@@ -95,7 +95,18 @@ pub(super) fn operation_kind(
             Some("query")
         }
         "automation.definition.update" if field_owned("definition_key") => Some("command"),
-        "automation.project.update" if field_owned("project_key") => Some("command"),
+        "automation.project.update" => {
+            let root = payload.get("root")?.as_str()?;
+            // The SQLite session binds an owner and has no configured tenant.
+            if !tenant.is_empty()
+                || root.contains('\0')
+                || !std::path::Path::new(root).is_absolute()
+            {
+                return None;
+            }
+            let key = format!("{prefix}project_{:x}", Sha256::digest(root));
+            (payload.get("project_key")?.as_str()? == key).then_some("command")
+        }
         "automation.skills.source.update" if field_owned("source_key") => Some("command"),
         "automation.run.admit" if field_owned("run_key") && field_owned("definition_key") => {
             Some("command")

@@ -503,6 +503,8 @@ Decision: `automation.project.update` owns one bounded binding in the existing
 owner/tenant target namespace. `project_ + sha256(canonical root)` provides direct
 root lookup without a second index. Registration requires read/manage scope and an
 available canonical directory; this metadata confers no filesystem write grant.
+The SQLite registration session authorizes its configured owner and absent
+tenant, and verifies the project key against the submitted root hash.
 Root/owner/tenant identity is immutable; labels and active state use revision CAS
 and exact request replay. Retirement preserves metadata and history. Registration
 and replay use the same public record envelope (`value`, `version`,

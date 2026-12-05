@@ -1247,6 +1247,7 @@ pub enum TransactionIrStep {
         namespace: String,
         logical_key: String,
         expected_version: Option<u64>,
+        expected_value_json: Option<Vec<u8>>,
         slot: usize,
     },
     RecentProjectList {
@@ -5943,12 +5944,13 @@ impl TransactionIr {
                     logical_key,
                     ..
                 }
-                | TransactionIrStep::VersionedDocumentRequireVersion { namespace, logical_key, .. }
-                | TransactionIrStep::VersionedDocumentDelete {
+                | TransactionIrStep::VersionedDocumentRequireVersion { namespace, logical_key, .. } => namespace.len() + logical_key.len(),
+                TransactionIrStep::VersionedDocumentDelete {
                     namespace,
                     logical_key,
+                    expected_value_json,
                     ..
-                } => namespace.len() + logical_key.len(),
+                } => namespace.len() + logical_key.len() + expected_value_json.as_ref().map_or(0, Vec::len),
                 TransactionIrStep::VersionedDocumentList {
                     namespace, limit, ..
                 } => {
@@ -9428,15 +9430,17 @@ fn prepare_transaction_ir_mode(
                 namespace,
                 logical_key,
                 expected_version,
+                expected_value_json,
                 slot,
             } => {
-                slots[*slot] = Some(Some(crate::versioned_document::delete(
+                slots[*slot] = Some(Some(crate::versioned_document::delete_matching(
                     database,
                     &mut transaction,
                     key.clone(),
                     namespace,
                     logical_key,
                     *expected_version,
+                    expected_value_json.as_deref(),
                 )?));
             }
             TransactionIrStep::RecentProjectList { slot } => {

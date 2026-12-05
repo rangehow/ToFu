@@ -10,7 +10,7 @@
 use crate::auth::AuthContext;
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
-    validate_public_fetch_url, ResolvedProviderTarget,
+    validate_public_fetch_url, OutboundError, ResolvedProviderTarget,
 };
 use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
@@ -446,18 +446,8 @@ fn stream_headless_task(
         let (mut status, mut error) = if aborted {
             ("aborted", Some("Aborted by user".to_owned()))
         } else {
-            match result {
-                Ok(Ok(code)) if (200..300).contains(&code) => {
-                    if target.protocol == "anthropic" || terminal_chunk.is_some() {
-                        ("done", None)
-                    } else {
-                        ("error", Some("Provider stream closed before its completion frame.".to_owned()))
-                    }
-                }
-                Ok(Ok(code)) => ("error", Some(format!("Upstream provider returned HTTP {code}"))),
-                Ok(Err(error)) => ("error", Some(error.detail)),
-                Err(_) => ("error", Some("Provider stream closed before completion.".to_owned())),
-            }
+            let failure = provider_stream_failure(result, target.protocol == "anthropic" || terminal_chunk.is_some());
+            (if failure.is_some() { "error" } else { "done" }, failure)
         };
         let mut details = json!({"content": content, "error": error});
         if status == "done" {
@@ -493,6 +483,19 @@ fn sse_task_error(message: &str) -> Bytes {
     Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message}})))
 }
 
+fn provider_stream_failure(
+    result: Result<Result<u16, OutboundError>, tokio::task::JoinError>,
+    completed: bool,
+) -> Option<String> {
+    match result {
+        Ok(Ok(code)) if (200..300).contains(&code) => (!completed)
+            .then(|| "Provider stream closed before its completion frame.".to_owned()),
+        Ok(Ok(code)) => Some(format!("Upstream provider returned HTTP {code}")),
+        Ok(Err(error)) => Some(error.detail),
+        Err(_) => Some("Provider stream closed before completion.".to_owned()),
+    }
+}
+
 struct OpenAiRelayChunk {
     delta: Option<String>,
     frame: String,
@@ -518,6 +521,9 @@ fn translate_sse_line_to_openai_chunk(
         return None;
     }
     let parsed: Value = serde_json::from_str(data_str).ok()?;
+    if parsed.get("error").is_some_and(|error| !error.is_null()) {
+        return None;
+    }
     if protocol == "anthropic" {
         let kind = parsed.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "content_block_delta" {
@@ -865,7 +871,16 @@ async fn handle_chat_stream_direct(
             )
             .await
         });
+        let mut terminal_chunk = None;
+        let mut anthropic_stopped = false;
         while let Some(line) = line_rx.recv().await {
+            if protocol == "anthropic" {
+                anthropic_stopped |= line
+                    .trim()
+                    .strip_prefix("data:")
+                    .and_then(|data| serde_json::from_str::<Value>(data.trim()).ok())
+                    .is_some_and(|event| event["type"] == "message_stop");
+            }
             if let Some(chunk) = translate_sse_line_to_openai_chunk(
                 &protocol,
                 &line,
@@ -873,14 +888,18 @@ async fn handle_chat_stream_direct(
                 &model_id,
                 "chat.completion.chunk",
             ) {
-                if tx.send(Bytes::from(chunk.frame)).await.is_err() {
+                if chunk.finish_reason.is_some() {
+                    terminal_chunk = Some(chunk);
+                } else if tx.send(Bytes::from(chunk.frame)).await.is_err() {
                     break;
                 }
             }
         }
-        if let Ok(Err(e)) = fut.await {
-            let err_chunk = json!({"error": {"message": e.detail}});
-            let _ = tx.send(Bytes::from(format!("data: {err_chunk}\n\n"))).await;
+        drop(line_rx);
+        if let Some(failure) = provider_stream_failure(fut.await, anthropic_stopped || terminal_chunk.is_some()) {
+            let _ = tx.send(sse_task_error(&failure)).await;
+        } else if let Some(chunk) = terminal_chunk {
+            let _ = tx.send(Bytes::from(chunk.frame)).await;
         }
         let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
     });

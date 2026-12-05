@@ -113,17 +113,14 @@ pub(super) fn launch(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let mut jobs = Vec::with_capacity(plans.len());
     let mut spawned = Vec::with_capacity(plans.len());
     let group = plans.len() > 1;
+    let dependents: Vec<_> = plans.iter().filter(|plan| !plan.depends_on.is_empty()).collect();
     for plan in &plans {
         save_agent(session, &identity, plan, "pending", json!({}), now)?;
         let task = task_id(&digest, &plan.agent_id, group);
         spawned.push(json!({"agent_id":plan.agent_id,"role":plan.role,"status":"pending","task_id":task}));
         if plan.depends_on.is_empty() {
             let mut payload = worker_payload(&identity, plan, &caller);
-            if let Some(dependent) =
-                plans.iter().find(|dependent| dependent.depends_on.as_slice() == [plan.agent_id.as_str()])
-            {
-                payload["dependent"] = serde_json::to_value(dependent).expect("serializable Swarm plan");
-            }
+            NativeSwarmLaunch::freeze_dependents(&mut payload, &dependents).expect("serializable Swarm plans");
             jobs.push(enqueue_member(session, owner, &task, payload, now)?);
         }
     }
@@ -231,48 +228,52 @@ pub(super) fn worker_complete(session: &Session<'_>, payload: &Payload) -> OpRes
     }
     swarm_teardown::put_native_worker_archive(session, identity, &launch.agent_id, &outcome, &result, now)?;
     let mut terminated = swarm_teardown::finish_native_member(session, identity)?;
-    if let Some(frozen) = job["payload"].get("dependent") {
-        let Ok(dependent) = serde_json::from_value::<NativeSwarmLaunch>(frozen.clone()) else { return refusal() };
+    let dependents = launch.frozen_dependents(&job["payload"]).map_err(crate::error::StorageError::protocol)?;
+    if !dependents.is_empty() {
         let Some(digest) = identity["run_id"].as_str().and_then(native_run_digest) else { return refusal() };
-        if terminated || !dependent.is_direct_dependent_of(&launch) {
+        if terminated {
             return refusal();
         }
-        let task = task_id(digest, &dependent.agent_id, true);
         let caller = job["payload"]["caller_task_id"].as_str().unwrap_or("");
         let owner = identity["owner_id"].as_i64().unwrap_or(0);
         let archive = swarm_teardown::native_dependency_archive(session, identity, &launch.agent_id)?;
-        let mut payload = worker_payload(identity, &dependent, caller);
-        payload["prerequisite"] = dependency_proof(&archive, &launch.agent_id);
-        let accepted = enqueue_member(session, owner, &task, payload, now)?;
-        if accepted["status"] != "queued" || accepted["attempt"] != 0 {
-            return refusal();
-        }
         let parent = worker_jobs::worker_job_get(session, fields(&json!({"task_id":caller,"user_id":owner})))?;
         let parent_open = matches!(parent["status"].as_str(), Some("running" | "succeeded")) && bound_parent(&parent, &launch);
-        if !parent_open || matches!(result["recovery_reason"].as_str(), Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED)) {
-            let cancellation = worker_jobs::worker_job_request_cancel(
-                session,
-                fields(&json!({
-                    "task_id":task,"user_id":owner,"reason":DEPENDENCY_NOT_RELEASED,"now_ms":now,
-                })),
-            )?;
-            if !unentered_dependency(&cancellation["job"]) {
+        let block = !parent_open || matches!(result["recovery_reason"].as_str(), Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED));
+        let prerequisite = dependency_proof(&archive, &launch.agent_id);
+        for dependent in dependents {
+            let task = task_id(digest, &dependent.agent_id, true);
+            let mut payload = worker_payload(identity, &dependent, caller);
+            payload["prerequisite"] = prerequisite.clone();
+            let accepted = enqueue_member(session, owner, &task, payload, now)?;
+            if accepted["status"] != "queued" || accepted["attempt"] != 0 {
                 return refusal();
             }
-            let result = json!({
-                "recovery_reason":DEPENDENCY_NOT_RELEASED,
-                "error_message":"The Swarm prerequisite could not authorize dependent execution",
-            });
-            save_agent(session, identity, &dependent, "cancelled", result.clone(), now)?;
-            swarm_teardown::put_native_worker_archive(
-                session,
-                identity,
-                &dependent.agent_id,
-                "cancelled",
-                &result,
-                now,
-            )?;
-            terminated = swarm_teardown::finish_native_member(session, identity)?;
+            if block {
+                let cancellation = worker_jobs::worker_job_request_cancel(
+                    session,
+                    fields(&json!({
+                        "task_id":task,"user_id":owner,"reason":DEPENDENCY_NOT_RELEASED,"now_ms":now,
+                    })),
+                )?;
+                if !unentered_dependency(&cancellation["job"]) {
+                    return refusal();
+                }
+                let result = json!({
+                    "recovery_reason":DEPENDENCY_NOT_RELEASED,
+                    "error_message":"The Swarm prerequisite could not authorize dependent execution",
+                });
+                save_agent(session, identity, &dependent, "cancelled", result.clone(), now)?;
+                swarm_teardown::put_native_worker_archive(
+                    session,
+                    identity,
+                    &dependent.agent_id,
+                    "cancelled",
+                    &result,
+                    now,
+                )?;
+                terminated = swarm_teardown::finish_native_member(session, identity)?;
+            }
         }
     }
     if terminated {

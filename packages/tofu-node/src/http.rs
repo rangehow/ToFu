@@ -337,19 +337,46 @@ pub(crate) enum BorrowedPage {
     Stream(ureq::Response),
 }
 
+#[derive(Debug)]
+pub(crate) enum BorrowPageFailure {
+    PairingDenied,
+    NoRoute,
+    Upstream(&'static str),
+}
+
+impl BorrowPageFailure {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::PairingDenied => "This node has no active pairing with the selected Home.",
+            Self::NoRoute => "The selected Home has no authorized paired route for this page.",
+            Self::Upstream(message) => message,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::PairingDenied => 403,
+            Self::NoRoute => 404,
+            Self::Upstream(_) => 502,
+        }
+    }
+}
+
 pub(crate) fn borrow_public_page(
     base: &str,
     credential: &str,
     request: &PeerPageRequest,
     stream: bool,
-) -> Result<BorrowedPage, String> {
+) -> Result<BorrowedPage, BorrowPageFailure> {
+    use BorrowPageFailure::Upstream;
     let url = format!("{base}{PEER_PAGE_PATH}");
     let ttl = crate::contract::bridge()["x-resource-limits"]["replay_retention_seconds"]
         .as_f64()
         .expect("desktop command lifetime is a number");
     let timeout = Duration::from_secs_f64(ttl);
     let post = agent_with_policy(&url, false, stream.then_some(timeout))
-        .map_err(|_| "The paired Home route is unavailable.")?
+        .map_err(|_| Upstream("The paired Home route is unavailable."))?
         .post(&url);
     let post = if stream { post } else { post.timeout(timeout) };
     let body = serde_json::to_vec(request).expect("public page request serializes");
@@ -360,14 +387,12 @@ pub(crate) fn borrow_public_page(
             .set("X-Bridge-Secret", credential)
             .send_bytes(&body),
     )
-    .map_err(|_| "The paired Home route is unavailable.")?;
+    .map_err(|_| Upstream("The paired Home route is unavailable."))?;
     match reply.status() {
         200 => {}
-        401 | 403 => return Err("This node has no active pairing with the selected Home.".into()),
-        404 => {
-            return Err("The selected Home has no authorized paired route for this page.".into())
-        }
-        _ => return Err("The paired Home could not read this public page.".into()),
+        401 | 403 => return Err(BorrowPageFailure::PairingDenied),
+        404 => return Err(BorrowPageFailure::NoRoute),
+        _ => return Err(Upstream("The paired Home could not read this public page.")),
     }
     if stream && reply.header("Content-Type") == Some(STREAM_MEDIA_TYPE) {
         return Ok(BorrowedPage::Stream(reply));
@@ -377,13 +402,13 @@ pub(crate) fn borrow_public_page(
         .into_reader()
         .take(MAX_REPLY_BYTES as u64 + 1)
         .read_to_end(&mut body)
-        .map_err(|_| "The shared webpage response ended early.")?;
+        .map_err(|_| Upstream("The shared webpage response ended early."))?;
     if body.len() > MAX_REPLY_BYTES {
-        return Err("The shared webpage response exceeds the bridge limit.".into());
+        return Err(Upstream("The shared webpage response exceeds the bridge limit."));
     }
     serde_json::from_slice(&body)
         .map(BorrowedPage::Buffered)
-        .map_err(|_| "The paired Home returned an invalid public webpage response.".into())
+        .map_err(|_| Upstream("The paired Home returned an invalid public webpage response."))
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {

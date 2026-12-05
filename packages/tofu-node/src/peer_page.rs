@@ -86,7 +86,9 @@ fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, St
 fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result<u16, String> {
     let PairedHome { base, secret, node_id } = paired_home(home)?;
     let request = PeerPageRequest { node_id, url: url.into() };
-    match http::borrow_public_page(&base, &secret, &request, service || !as_json)? {
+    match http::borrow_public_page(&base, &secret, &request, service || !as_json)
+        .map_err(|failure| failure.message())?
+    {
         BorrowedPage::Buffered(reply) => display(reply, true, as_json),
         BorrowedPage::Stream(response) => {
             let mut body = response.into_reader();
@@ -161,7 +163,7 @@ fn display_stream(head: PublicPageHead, mut body: impl Read) -> Result<u16, Stri
     Ok(head.status)
 }
 
-fn copy_body(head: &PublicPageHead, body: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
+pub(crate) fn copy_body(head: &PublicPageHead, body: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
     let received = io::copy(body, output)
         .map_err(|error| format!("The webpage stream did not finish: {error}"))?;
     if !matches!(head.status, 204 | 304)

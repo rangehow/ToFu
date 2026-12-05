@@ -23,20 +23,30 @@ use tofu_resource_fabric::{
 mod command;
 #[cfg(target_os = "linux")]
 pub(crate) use command::bind_command_services;
+mod web;
 
 const USAGE: &str =
-    "usage: tofu node forward <service address or ID> [--port <port>] [--home <attachment ID or name>]";
+    "usage: tofu node forward <TCP service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]";
+
+enum Target {
+    Tcp(ServiceId),
+    Web(tofu_resource_fabric::network::public_page::PublicPage),
+}
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     if args == ["-h"] || args == ["--help"] {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let Some((service, port, home)) = parse_args(args) else {
+    let Some((target, port, home)) = parse_args(args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match listen(service, port, home) {
+    let result = match target {
+        Target::Tcp(service) => listen(service, port, home),
+        Target::Web(page) => web::listen(page, port, home),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tofu node forward: {error}");
@@ -45,7 +55,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_args(args: &[String]) -> Option<(ServiceId, u16, Option<&str>)> {
+fn parse_args(args: &[String]) -> Option<(Target, u16, Option<&str>)> {
     let mut service = None;
     let mut port = None;
     let mut home = None;
@@ -61,9 +71,11 @@ fn parse_args(args: &[String]) -> Option<(ServiceId, u16, Option<&str>)> {
             }
             arg if !arg.starts_with('-') && service.is_none() => {
                 service = Some(if arg.starts_with(ADDRESS_PREFIX) {
-                    parse_address(arg)?
+                    Target::Tcp(parse_address(arg)?)
+                } else if arg.contains("://") {
+                    Target::Web(tofu_resource_fabric::network::public_page::PublicPage::parse(arg)?)
                 } else {
-                    parse_address(&address(&ServiceId::parse(arg).ok()?))?
+                    Target::Tcp(parse_address(&address(&ServiceId::parse(arg).ok()?))?)
                 });
             }
             _ => return None,

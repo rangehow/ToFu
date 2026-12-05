@@ -70,6 +70,31 @@ impl PublicPage {
     pub fn protocol(&self) -> &str {
         self.0.scheme()
     }
+
+    pub fn path(&self) -> &str {
+        self.0.path()
+    }
+
+    /// An origin-form HTTP target on this page's exact origin.
+    pub fn on_same_origin(&self, path: &str) -> Option<Self> {
+        if !path.starts_with('/') || path.starts_with("//") || !path.is_ascii()
+            || path.bytes().any(|byte| byte.is_ascii_whitespace())
+        {
+            return None;
+        }
+        Self::parse(&format!("{}{path}", self.0.origin().ascii_serialization()))
+    }
+
+    /// Rebase a safe redirect onto this origin's local listener. A different
+    /// origin requires a separate route decision.
+    pub fn same_origin_redirect_path(&self, location: &str) -> Option<String> {
+        if location.bytes().any(|byte| byte.is_ascii_control()) || location.contains('\\') {
+            return None;
+        }
+        let destination = Self::parse(self.0.join(location).ok()?.as_str())?;
+        (destination.0.origin() == self.0.origin() && !destination.path().starts_with("//"))
+            .then(|| destination.path().to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

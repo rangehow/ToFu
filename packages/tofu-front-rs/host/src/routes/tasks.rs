@@ -3624,21 +3624,11 @@ async fn read_full_snapshot_events(
     let mut rows_out: Vec<StructuralEventRow> = Vec::new();
     let mut after = -1i64;
     let mut scanned = 0usize;
-    let page_limit = 1000i64;
-    let event_types = json!(tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES);
-
+    let mut page_limit = 1000;
     loop {
-        let mut payload = Map::new();
-        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        payload.insert("after_sequence".to_owned(), Value::from(after));
-        payload.insert("limit".to_owned(), Value::from(page_limit));
-        payload.insert("types".to_owned(), event_types.clone());
-        payload.insert("user_id".to_owned(), Value::from(owner));
-        payload.insert("conversation_id".to_owned(), Value::String(conversation.to_owned()));
-        let raw = routes.query("event.list", payload).await.map_err(|_| ())?;
-        let Value::Array(batch) = raw else {
-            return Err(());
-        };
+        let batch = conversation_wire::read_snapshot_page(
+            routes, owner, conversation, task_id, after, &mut page_limit,
+        ).await.map_err(|_| ())?;
         if batch.is_empty() {
             break;
         }
@@ -3687,12 +3677,11 @@ async fn read_full_snapshot_events(
             });
         }
         after = last_seq;
-        if batch_len < page_limit as usize {
+        if batch_len < page_limit {
             break;
         }
 
         if rows_out.len() >= 10_000 || scanned >= 100_000 {
-            // Huge stream: let Python's cached slice scanner handle it.
             return Ok(None);
         }
     }
@@ -3775,7 +3764,9 @@ async fn handle_task_request_payload(
 
     let events = match read_full_snapshot_events(routes, &task_id, owner, conversation).await {
         Ok(Some(rows)) => rows,
-        Ok(None) => return None,
+        Ok(None) => return Some(crate::routes::v4_service_unavailable(
+            method, "Round evidence exceeds the retained read budget", path, request_id,
+        )),
         Err(()) => {
             return Some(crate::routes::v4_service_unavailable(
                 method,

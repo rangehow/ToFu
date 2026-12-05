@@ -19,6 +19,35 @@ fn invalid_snapshot_page() -> RouteStorageError {
     )
 }
 
+pub(super) async fn read_snapshot_page(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    task: &str,
+    cursor: i64,
+    limit: &mut usize,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let mut request = Map::from_iter([
+        ("task_id".into(), json!(task)),
+        ("conversation_id".into(), json!(conversation)),
+        ("user_id".into(), json!(owner)),
+        ("types".into(), json!(WIRE_SNAPSHOT_TYPES)),
+        ("after_sequence".into(), json!(cursor)),
+        ("limit".into(), json!(*limit)),
+    ]);
+    loop {
+        match routes.query("event.list", request.clone()).await {
+            Ok(Value::Array(rows)) => return Ok(rows),
+            Ok(_) => return Err(invalid_snapshot_page()),
+            Err(error) if error.is_resource_bound_refusal() && *limit > 1 => {
+                *limit /= 2;
+                request.insert("limit".into(), json!(*limit));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn snapshots(
     routes: &NativeRoutes,
     owner: i64,
@@ -42,25 +71,8 @@ async fn read_snapshots(
     let mut read = 0;
     let mut snapshots = WireSnapshots::default();
     loop {
-        let mut request = Map::from_iter([
-            ("task_id".into(), json!(task)),
-            ("conversation_id".into(), json!(conversation)),
-            ("user_id".into(), json!(owner)),
-            ("types".into(), json!(WIRE_SNAPSHOT_TYPES)),
-            ("after_sequence".into(), json!(cursor)),
-            ("limit".into(), json!(limit)),
-        ]);
-        let rows = loop {
-            match routes.query("event.list", request.clone()).await {
-                Ok(Value::Array(rows)) => break rows,
-                Ok(_) => return Err(invalid_snapshot_page()),
-                Err(error) if error.is_resource_bound_refusal() && limit > 1 => {
-                    limit /= 2;
-                    request.insert("limit".into(), json!(limit));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let rows =
+            read_snapshot_page(routes, owner, conversation, task, cursor, &mut limit).await?;
         let full = rows.len() >= limit;
         for mut row in rows {
             cursor = row["sequence"]

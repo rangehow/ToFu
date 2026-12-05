@@ -97,5 +97,8 @@ fn verify(root: PathBuf, connection: Value) {
         &request_with_body(server.address, "POST", "/api/v4/users/logout", Some(token), "{}"),
         200,
     );
-    assert_eq!(identity(token)["data"]["authenticated"], false);
+    json_response(
+        &request_with_token(server.address, "GET", "/api/v4/keys/whoami", Some(token)),
+        401,
+    );
 }

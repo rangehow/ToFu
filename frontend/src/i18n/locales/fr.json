@@ -5957,6 +5957,7 @@
   "tool.hallucinatedTip": "Le modèle a appelé un outil qui n’existe pas pour ce tour — l’appel a été refusé et n’a jamais été exécuté.",
   "tool.noContent": "Aucun contenu renvoyé.",
   "tool.notStarted": "Non démarré",
+  "tool.workspaceExecutionApprovalRequired": "L’exécution de commandes dans cet espace de travail nécessite une approbation.",
   "tool.notStartedTip": "L’outil n’a pas été démarré. Développez les détails pour en connaître la raison.",
   "tool.outsideWorkspaceItem": "Refusé — hors de l’espace de travail (raison complète dans l’info-bulle).",
   "tool.repoMap.description": "Fichiers, fonctions et classes du projet en un coup d’œil",

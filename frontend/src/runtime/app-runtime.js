@@ -8240,7 +8240,14 @@ function _renderUnifiedGroup(allRounds, segments) {
 }
 
 document.addEventListener("click", handleToolExecutionDisclosureClick);
-document.addEventListener("click", (event) => handleToolCardClick(event, (conversationId) => loadConversation(conversationId)));
+document.addEventListener("click", (event) => handleToolCardClick(
+  event,
+  (conversationId) => loadConversation(conversationId),
+  (workspace, isCurrent) => loadLazyFeature(
+    "workspaceExecutionReview", () => import("../features/devices/workspace-execution-approval"))
+    .then((feature) => feature.openWorkspaceExecutionReview(workspace, isCurrent))
+    .catch(() => {}), // Lazy loading owns its recovery prompt.
+));
 
 /* Disclosure rows may contain a nested source/copy control, so the row cannot
  * itself be a native <button>. Give the ARIA button the same Enter/Space

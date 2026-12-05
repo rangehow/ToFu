@@ -19,13 +19,14 @@ const settlementLabel = {
 
 export function openResourceChange(
   store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
+  initial?: ResourceChange,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
     actions: [{ id: 'close', label: t('common.close') }] });
   const controller = new AbortController();
   let disposed = false;
-  let current: ResourceChange | null = null;
+  let current: ResourceChange | null = initial ?? null;
   let busy = false;
   let error = '';
 
@@ -407,7 +408,8 @@ export function openResourceChange(
   }
 
   void dialog.open().then(() => { if (!disposed) closed(); });
-  void load();
+  if (initial) render();
+  else void load();
   return () => {
     disposed = true;
     controller.abort();

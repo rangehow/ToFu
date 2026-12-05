@@ -1845,13 +1845,19 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
             pid == std::process::id()
         }).unwrap();
-        assert!(matches!(request_home_workspace_fixture(&data, "Project", None).await,
-            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })));
-        // Reuse the same registered root and owner grant to add execution.
+        let subdirectory = root.join("subdirectory");
+        std::fs::create_dir(&subdirectory).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
+        assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
+            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: None, .. })));
+        let WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: Some(approval), .. }) =
+            request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
+        else { panic!("Expected an execution review for the writable binding."); };
+        let request = &approval.refusal()["review_request"];
+        assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
+        assert_eq!(store.records.lock().unwrap().keys().filter(|(namespace, _)| namespace == "resource_fabric.change.v1").count(), 2);
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
-        let (status, upgrade) = resource_change_request(&routes, Method::POST, collection, &author,
-            json!({"operation":"register_workspace","name":"Project","workspace_root":root,
-                "workspace_write":true,"workspace_exec":true})).await;
+        let (status, upgrade) = resource_change_request(&routes, Method::POST, collection, &author, request.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{upgrade}");
         assert_eq!(upgrade["data"]["preview"]["workspace_id"], preview["workspace_id"]);
         let confirm = format!("{collection}/{}/confirm", upgrade["data"]["id"].as_str().unwrap());
@@ -1867,9 +1873,6 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
             "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
         })).await.unwrap_err();
         assert!(unavailable.message.contains("absent-fixture-toolchain"));
-        let subdirectory = root.join("subdirectory");
-        std::fs::create_dir(&subdirectory).unwrap();
-        std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
         assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
             WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })));
         let WorkspaceDispatch::Local(command) =

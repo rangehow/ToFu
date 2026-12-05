@@ -8,6 +8,8 @@ pub mod ingest;
 pub mod ocr;
 pub mod repository;
 pub mod resource_policy;
+#[cfg(unix)]
+pub mod source_files;
 pub mod search;
 pub mod store_domain;
 pub mod tables;

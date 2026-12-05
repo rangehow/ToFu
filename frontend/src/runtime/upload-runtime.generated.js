@@ -224,6 +224,30 @@ async function uploadImageToServer(imgObj) {
     debugLog("Image upload failed: " + e.message, "warn");
   }
 }
+
+async function _ensureComposerImageAttachment(image, signal) {
+  if (!image.attachmentId) {
+    const extension = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+    }[image.mediaType];
+    if (!extension || !image.base64) throw new Error('Image attachment bytes are unavailable');
+    const bytes = Uint8Array.from(atob(image.base64), (character) => character.charCodeAt(0));
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: image.mediaType }), `image.${extension}`);
+    const response = await Api.media.upload(form, { signal });
+    if (response?.attachment?.kind !== 'image' || !response.attachment.attachmentId) {
+      throw new Error('Image attachment upload failed');
+    }
+    image.attachmentId = response.attachment.attachmentId;
+  }
+  return { kind: 'image', attachmentId: image.attachmentId };
+}
+
+function _composerImageStillPending(image) {
+  return pendingImages.some((pending) =>
+    (image.attachmentId && pending?.attachmentId === image.attachmentId)
+    || (image.base64 && pending?.mediaType === image.mediaType && pending.base64 === image.base64));
+}
 /**
  * Client-side image pre-shrink. Downscales only when the image exceeds the
  * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
@@ -596,7 +620,12 @@ async function _processPendingImage(f, imgObj) {
     }
     imgObj.preview = d.preview;   // canonical data URL (survives reload)
     renderImagePreviews();
-    await uploadImageToServer(imgObj);   // sets imgObj.url on success
+    const attachment = await _ensureComposerImageAttachment(imgObj);
+    if (!_composerImageStillPending(imgObj)) {
+      void Api.media.remove(attachment.attachmentId).catch((error) => {
+        debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+      });
+    }
   } catch (e) {
     debugLog('Image processing failed: ' + e.message, 'warn');
   } finally {
@@ -1094,6 +1123,11 @@ function removeImage(i) {
   const gone = pendingImages.splice(i, 1)[0];
   if (gone && gone._objectUrl) {
     try { URL.revokeObjectURL(gone._objectUrl); } catch (e) { /* ignore */ }
+  }
+  if (gone?.attachmentId && !_composerImageStillPending(gone)) {
+    void Api.media.remove(gone.attachmentId).catch((error) => {
+      debugLog('Image attachment cleanup failed: ' + error.message, 'warn');
+    });
   }
   renderImagePreviews();
   if (typeof runtimeScope._igUpdateGenButton === 'function') {

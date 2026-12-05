@@ -10,6 +10,7 @@ pub const EVALUATION_CANCEL_REASON: &str = "Timer cancelled";
 pub const CREATE_NAME: &str = "timer_create";
 pub const CREATOR_EVIDENCE_NAMESPACE: &str = "timer.creator-evidence.v1";
 pub const MODEL_CHECK_REQUEST_PREFIX: &str = "timer-model-check:";
+pub const MODEL_TRANSPORT_NAMESPACE: &str = "timer.model-transport.v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -239,6 +240,37 @@ pub struct ModelCheckPayer {
     pub price: Option<crate::direct_model_pricing::DirectModelPriceWitness>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTransportAction {
+    Begin,
+    CancelUnstarted,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTransportRequest {
+    pub action: ModelTransportAction,
+    pub evaluation: EvaluationAdmission,
+}
+
+impl ModelTransportRequest {
+    pub fn valid(&self, owner: u64, timer: &str) -> bool {
+        self.evaluation.valid()
+            && self.evaluation.payer.as_ref().is_some_and(|payer| {
+                payer.price.is_some() && payer.matches(owner, timer, self.evaluation.poll_count)
+            })
+    }
+
+    pub fn record(&self, payer: &ModelCheckPayer, phase: &str) -> Value {
+        let claim = &self.evaluation.worker_claim;
+        json!({
+            "version":1,"request_id":payer.request_id,"poll_count":self.evaluation.poll_count,
+            "worker_id":claim.worker_id,"fencing_token":claim.fencing_token,"phase":phase,
+        })
+    }
+}
+
 impl ModelCheckPayer {
     pub fn matches(&self, owner: u64, timer: &str, poll_count: i64) -> bool {
         !self.wallet.is_empty()
@@ -261,13 +293,38 @@ impl ModelCheckPayer {
             })
         };
         let claim = format!("{}:{}", claim.worker_id, claim.fencing_token);
-        let admission = crate::direct_model_pricing::single_request_note(
-            &price.model, &price.provider, &claim,
-        );
+        let mut admission: Value = serde_json::from_str(
+            &crate::direct_model_pricing::single_request_note(&price.model, &price.provider, &claim),
+        ).ok()?;
+        admission["timer_transport_gate"] = json!(1);
         Some([
             entry("reserve", -held, "Direct request wallet hold", "hold"),
-            entry("request_admission", 0, &admission, "admit"),
+            entry("request_admission", 0, &admission.to_string(), "admit"),
         ])
+    }
+
+    pub fn transport_hold(&self, claim: &EvaluationClaim, reserve: &Value, admission: &Value) -> Option<(i64, bool)> {
+        let price = self.price.as_ref()?;
+        let amount = reserve["amount_micro"].as_i64()?.checked_neg().filter(|amount| *amount > 0)?;
+        let note: Value = serde_json::from_str(admission["note"].as_str()?).ok()?;
+        if reserve["kind"] != "reserve" || admission["kind"] != "request_admission"
+            || admission["amount_micro"] != 0 || note["format"] != crate::direct_model_pricing::SINGLE_REQUEST_FORMAT
+            || note["model"] != price.model || note["provider"] != price.provider
+            || note["claim"] != format!("{}:{}", claim.worker_id, claim.fencing_token)
+        {
+            return None;
+        }
+        [reserve, admission].into_iter().all(|row| {
+            row["user_id"] == self.wallet && row["ref_type"] == "reserve" && row["ref_id"] == self.request_id
+        }).then_some((amount, note["timer_transport_gate"] == 1))
+    }
+
+    pub fn zero_invoice(&self, owner: u64, held: i64) -> Value {
+        json!({
+            "version":1,"wallet_user_id":self.wallet,"owner_user_id":owner,
+            "request_id":self.request_id,"reserved_micro":held,"prepared_attempt_count":1,
+            "quotes":[],"cost_micro":0,
+        })
     }
 }
 

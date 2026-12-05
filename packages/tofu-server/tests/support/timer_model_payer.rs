@@ -420,4 +420,126 @@ fn exercise(sqlite: bool) {
         )["replayCursor"],
         0
     );
+
+    seed(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"topup","amount_micro":held * 2,"ref_type":"test",
+            "ref_id":"transport-fixture-credit","note":"Local fixture funding","ledger_id":"transport-fixture-credit",
+        }),
+        "transport-fixture-credit",
+    );
+    for (timer, entered) in [
+        ("attempted-model-poll", true),
+        ("unstarted-model-poll", false),
+    ] {
+        let task = format!("timer-poll:{owner}:0:{timer}");
+        let request = format!("timer-model-check:{owner}:0:{timer}");
+        let worker = format!("worker:{timer}");
+        let mut payer = bound["evaluation"]["payer"].clone();
+        payer["request_id"] = json!(request);
+        seed(
+            "timer.create",
+            json!({
+                "timer_id":timer,"user_id":owner,"conv_id":"model-check-conversation",
+                "condition_kind":"llm","check_instruction":"Observe the fixture.",
+                "continuation_message":"Never continue on unknown usage.",
+            }),
+            &format!("create:{timer}"),
+        );
+        command(
+            "worker_job.enqueue",
+            json!({
+                "task_id":task,"task_kind":"timer-poll","user_id":owner,
+                "idempotency_key":task,"now_ms":now,
+                "payload":{"timerId":timer,"pollCount":0,"payer":payer},
+            }),
+            &format!("enqueue:{timer}"),
+        )
+        .unwrap();
+        let claimed = command(
+            "worker_job.claim_next",
+            json!({
+                "user_id":owner,"worker_id":worker,"now_ms":now,"task_kinds":["timer-poll"],
+            }),
+            &format!("claim:{timer}"),
+        )
+        .unwrap();
+        assert_eq!(claimed["taskId"], task);
+        let evaluation = json!({
+            "poll_count":0,"payer":payer,
+            "worker_claim":{"worker_id":worker,"fencing_token":claimed["fencingToken"]},
+        });
+        let paid = command(
+            "timer.update",
+            json!({
+                "timer_id":timer,"user_id":owner,"evaluation":evaluation,
+            }),
+            &format!("reserve:{timer}"),
+        )
+        .unwrap();
+        assert_eq!(paid["held_micro"], held);
+        let transport = |action: &str, invocation: &str| {
+            command(
+                "timer.update",
+                json!({
+                    "timer_id":timer,"user_id":owner,"model_transport":{"action":action,"evaluation":evaluation},
+                }),
+                &format!("{invocation}:{timer}"),
+            )
+        };
+        let after_hold = balance();
+        if entered {
+            assert_eq!(transport("begin", "enter").unwrap()["outcome"], "entered");
+            assert_eq!(
+                transport("begin", "enter-again").unwrap()["outcome"],
+                "already_entered"
+            );
+        }
+        let cancel = request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/timer/{timer}/cancel"),
+            Some(token),
+            "{}",
+        );
+        json_response(&cancel, 200);
+        assert!(command(
+            "worker_job.complete",
+            json!({
+                "task_id":task,"user_id":owner,"worker_id":worker,
+                "fencing_token":claimed["fencingToken"],"terminal_status":"cancelled","now_ms":now,
+            }),
+            &format!("cancel-without-transport:{timer}"),
+        )
+        .is_err());
+        let settled = transport("cancel_unstarted", "cancel-transport").unwrap();
+        let billing = DirectRequestBilling::new(&client, owner, wallet, &request, held);
+        if entered {
+            assert_eq!(settled["outcome"], "pending_usage");
+            assert_eq!(
+                billing.recover().unwrap(),
+                DirectRequestRecovery::PendingUsage
+            );
+            assert_eq!(balance(), after_hold);
+        } else {
+            assert_eq!(settled["outcome"], "cancelled_unstarted");
+            assert_eq!(
+                transport("cancel_unstarted", "cancel-transport").unwrap(),
+                settled
+            );
+            assert!(transport("begin", "enter-after-cancel").is_err());
+            assert_eq!(
+                billing.recover().unwrap(),
+                DirectRequestRecovery::Settled { cost_micro: 0 }
+            );
+            assert_eq!(balance(), after_hold + held);
+        }
+        let state = query("worker_job.get", json!({"task_id":task,"user_id":owner}));
+        assert_eq!(state["status"], "cancelled");
+        assert_eq!(
+            query("timer.get", json!({"timer_id":timer,"user_id":owner}))["poll_count"],
+            0
+        );
+    }
 }

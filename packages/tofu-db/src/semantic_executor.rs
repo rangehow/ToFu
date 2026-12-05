@@ -7851,6 +7851,19 @@ fn compile_timer(
                 timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
             }
         }
+        "timer.update" if payload.contains_key("model_transport") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let timer_id = timer_id(&payload)?;
+            let request: tofu_contracts::timer_management::ModelTransportRequest =
+                serde_json::from_value(payload["model_transport"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !request.valid(owner_user_id, &timer_id) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            crate::timer::Request::ModelTransport { timer_id, request, updated_at_ms: now_unix_ms.max(1) }
+        }
         "timer.update" if payload.contains_key("evaluation") => {
             if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
                 return Err(SemanticExecutionError::InvalidPayload);

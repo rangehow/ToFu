@@ -1,0 +1,102 @@
+//! The paid timer's one-time provider entry and durable cancellation receipt.
+
+use std::io;
+
+use serde_json::{json, Value};
+use tofu_contracts::timer_management::{
+    evaluation_job_id, evaluation_refusal, ModelTransportAction, ModelTransportRequest,
+    MODEL_TRANSPORT_NAMESPACE,
+};
+
+use crate::{
+    authority::{AuthorityDatabase, AuthorityTransaction},
+    worker_job::{self, CompleteRequest},
+};
+
+use super::{conflict, invalid_data, invalid_input, owner_key, read_document};
+
+pub(super) fn execute(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    request: &ModelTransportRequest,
+    at_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let owner = tx.owner_user_id();
+    let evaluation = &request.evaluation;
+    let payer = evaluation
+        .payer
+        .as_ref()
+        .filter(|_| request.valid(owner, timer_id))
+        .ok_or_else(|| invalid_input("Invalid timer model transport request"))?;
+    let timer = read_document(database, tx, timer_id)?
+        .map(Value::Object)
+        .ok_or_else(|| conflict("Timer model transport target is missing"))?;
+    let cancelling = request.action == ModelTransportAction::CancelUnstarted;
+    let valid_status = if cancelling {
+        timer["status"] == "cancelled" && timer["poll_count"] == evaluation.poll_count
+    } else {
+        evaluation_refusal(&timer, evaluation.poll_count).is_none()
+    };
+    if !valid_status {
+        return Err(conflict("Timer model transport frontier changed"));
+    }
+    let claim = &evaluation.worker_claim;
+    if worker_job::timer_model_transport_cursor(database, tx, timer_id, evaluation, cancelling)?
+        != claim.fencing_token
+    {
+        return Err(conflict("Worker did not admit this paid model evaluation"));
+    }
+    let (held, gated) = crate::billing::timer_model_transport_hold(database, tx, payer, claim)?;
+    let key = owner_key(tx, MODEL_TRANSPORT_NAMESPACE, payer.request_id.as_bytes())?;
+    let previous: Option<Value> = database
+        .entity_get(tx, &key)?
+        .map(|raw| serde_json::from_slice(&raw))
+        .transpose()?;
+    let entered = request.record(payer, "entered");
+    if previous.as_ref().is_some_and(|record| record != &entered) {
+        return Err(conflict("Timer transport was already closed"));
+    }
+    let outcome = if cancelling {
+        let outcome = if previous.is_some() || !gated {
+            "pending_usage"
+        } else {
+            crate::billing::settle_unstarted_model_check(database, tx, payer, held, at_ms / 1000)?;
+            "cancelled_unstarted"
+        };
+        let task_id = evaluation_job_id(owner, timer_id, evaluation.poll_count);
+        let result = worker_job::complete_job(
+            database,
+            tx,
+            CompleteRequest {
+                task_id: &task_id,
+                worker_id: &claim.worker_id,
+                fence: claim.fencing_token,
+                now_ms: at_ms,
+                terminal_status: "cancelled",
+                result_ref: "",
+                replay_cursor: claim.fencing_token,
+                error: json!({}),
+            },
+        )?;
+        if serde_json::from_slice::<Value>(&result)?["ok"] != true {
+            return Err(invalid_data(
+                "Timer cancellation lost its model Worker fence",
+            ));
+        }
+        database.entity_put(
+            tx,
+            key,
+            serde_json::to_vec(&request.record(payer, outcome))?,
+        )?;
+        outcome
+    } else if !gated {
+        return Err(conflict("Timer payment predates the provider entry gate"));
+    } else if previous.is_some() {
+        "already_entered"
+    } else {
+        database.entity_put(tx, key, serde_json::to_vec(&entered)?)?;
+        "entered"
+    };
+    Ok(Some(serde_json::to_vec(&json!({"outcome":outcome}))?))
+}

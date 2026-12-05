@@ -1509,6 +1509,96 @@ async fn resource_routes_publish_owner_scoped_graph_and_reject_stale_configurati
 }
 
 #[tokio::test]
+async fn scoped_resource_observations_preserve_owner_and_selector() {
+    use http_body_util::BodyExt;
+
+    let store = Wave7MockStore::new();
+    store.records.lock().unwrap().insert(
+        ("resource_fabric_config".into(), "1".into()),
+        (json!({
+            "home_roots": [{
+                "resource_id": "project-files", "name": "Project files", "path": "/srv/work",
+                "filesystem_id": "persistent-volume"
+            }],
+            "grants": [{"id": "read", "node_id": "home", "resource_id": "project-files", "capabilities": ["workspace.read"]}],
+            "workspaces": [{
+                "id": "project", "name": "Example", "bindings": [{
+                    "alias": "files", "node_id": "home", "resource_id": "project-files",
+                    "mode": "read_only", "primary": true
+                }]
+            }]
+        }), 1),
+    );
+    let routes = NativeRoutes::with_store(store);
+    let owner = make_principal(1, "owner-1", &["capabilities"], false);
+    let another = make_principal(2, "owner-2", &["capabilities"], false);
+    let bridge = make_principal(1, "bridge-1", &["agents:bridge"], false);
+    let headers = HeaderMap::new();
+    let list = routes.handle(
+        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
+        Some(&owner), "list",
+    ).await.unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let bytes = list.into_body().collect().await.unwrap().to_bytes();
+    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    let home = snapshot["data"]["resource_center"]["nodes"][0]["id"].as_str().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("node", home).finish();
+    let get = async |method: &Method, query: Option<&str>, principal: &AuthContext| {
+        routes
+            .handle(
+                method,
+                "/api/v4/resources/observations",
+                query,
+                &headers,
+                bytes::Bytes::new(),
+                Some(principal),
+                "observe",
+            )
+            .await
+            .unwrap()
+    };
+
+    let response = get(&Method::GET, Some(&query), &owner).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["data"]["evidence"], "resource_observations");
+    let nodes = result["data"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["node_id"], home);
+    assert_eq!(nodes[0]["online"], true);
+    assert!(nodes[0].get("resources").is_none());
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(nodes[0]["report"]["source"], "local");
+        assert_eq!(nodes[0]["report"]["stale"], false);
+    }
+
+    let head = get(&Method::HEAD, Some(&query), &owner).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert_eq!(get(&Method::GET, Some(&query), &bridge).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(&Method::GET, Some("workspace=never-registered"), &owner).await.status(), StatusCode::NOT_FOUND);
+    for invalid in [None, Some("node="), Some("node=a&node=b"), Some("node=a&workspace=b")] {
+        assert_eq!(get(&Method::GET, invalid, &owner).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let workspace = snapshot["data"]["resource_center"]["workspaces"][0]["bindings"][0]["uri"]
+        .as_str().unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("workspace", workspace).finish();
+    let binding = get(&Method::GET, Some(&query), &owner).await;
+    assert_eq!(binding.status(), StatusCode::OK);
+    let bytes = binding.into_body().collect().await.unwrap().to_bytes();
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["data"]["workspace"], workspace);
+    assert_eq!(result["data"]["nodes"][0]["node_id"], home);
+    assert_eq!(get(&Method::GET, Some(&query), &another).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence() {
     use http_body_util::BodyExt;
     use std::time::{SystemTime, UNIX_EPOCH};

@@ -443,9 +443,17 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     };
     let mut input_projection = normalize_projection_document(&input_projection)?;
     if dispatch_principal.is_some() {
-        if let Some(attachments) = input_projection.get("attachments") {
-            let retained = crate::ops::knowledge::retain_turn_documents(session, user_id, attachments)?;
-            input_projection.insert("attachments".into(), Value::Array(retained));
+        use tofu_contracts::turn_attachments::TurnAttachmentKind;
+        for (field, kind) in [
+            ("attachments", TurnAttachmentKind::Document),
+            ("images", TurnAttachmentKind::Image),
+        ] {
+            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+                let retained = crate::ops::knowledge::retain_turn_attachments(
+                    session, user_id, kind, attachments,
+                )?;
+                input_projection.insert(field.into(), Value::Array(retained));
+            }
         }
     }
     session.fetch_one(

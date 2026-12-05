@@ -9,6 +9,8 @@ pub mod conversation_task_read;
 pub mod desktop_device_waits;
 pub mod desktop_pairing;
 pub mod document_attachments;
+pub mod image_attachments;
+pub mod turn_attachments;
 pub mod generated_api_v1;
 pub mod generated_events_v1;
 pub mod live_guidance;

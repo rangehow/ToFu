@@ -4,12 +4,26 @@ use serde_json::{json, Value};
 /// Extract checked opaque identities from the browser's attachment entries.
 /// Every other browser-supplied field is discarded by admission.
 pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static str> {
+    submitted_ids(
+        attachments,
+        "document",
+        "attachments must be an array",
+        "Invalid document attachment identity",
+        "Only distinct indexed document attachments are supported",
+    )
+}
+
+pub(crate) fn submitted_ids<'a>(
+    attachments: &'a Value,
+    kind: &str,
+    invalid_list: &'static str,
+    invalid_id: &'static str,
+    invalid_kind: &'static str,
+) -> Result<Vec<&'a str>, &'static str> {
     if attachments.is_null() {
         return Ok(Vec::new());
     }
-    let entries = attachments
-        .as_array()
-        .ok_or("attachments must be an array")?;
+    let entries = attachments.as_array().ok_or(invalid_list)?;
     let mut seen = std::collections::BTreeSet::new();
     entries
         .iter()
@@ -23,9 +37,9 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
                 })
-                .ok_or("Invalid document attachment identity")?;
-            if entry["kind"] != "document" || !seen.insert(id) {
-                return Err("Only distinct indexed document attachments are supported");
+                .ok_or(invalid_id)?;
+            if entry["kind"] != kind || !seen.insert(id) {
+                return Err(invalid_kind);
             }
             Ok(id)
         })
@@ -33,7 +47,11 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
 }
 
 pub fn retained_document_digest(entry: &Value) -> Option<&str> {
-    entry["documentDigest"]
+    retained_digest(entry, "documentDigest")
+}
+
+pub(crate) fn retained_digest<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
+    entry[field]
         .as_str()
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
@@ -90,7 +108,7 @@ pub fn references_document(
     document_id: &str,
     digest: &str,
 ) -> bool {
-    projection
+    let document = projection
         .get("attachments")
         .and_then(Value::as_array)
         .is_some_and(|entries| {
@@ -102,6 +120,16 @@ pub fn references_document(
                         Some(Value::String(stored)) => stored == digest,
                         _ => false,
                     }
+            })
+        });
+    document || projection
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["kind"] == "image"
+                    && entry["attachmentId"] == document_id
+                    && super::image_attachments::retained_image_digest(entry) == Some(digest)
             })
         })
 }

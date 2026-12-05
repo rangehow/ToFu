@@ -7,7 +7,7 @@ const PNG_BASE64: &str =
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDAT\x78\xda\x63\x64\xf8\x0f\0\x01\x05\x01\x01\x27\x18\xe3\x66\0\0\0\0IEND\xae\x42\x60\x82";
 
 #[test]
-fn native_image_draft_uses_owned_knowledge_source_in_tofu_db() {
+fn native_image_turn_retains_owned_knowledge_source_in_tofu_db() {
     let root = scratch("image-draft-tofudb");
     let database = Arc::new(Mutex::new(
         AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -16,21 +16,21 @@ fn native_image_draft_uses_owned_knowledge_source_in_tofu_db() {
     let connection = json!({
         "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
     });
-    assert_image_draft(&start_server_at_connection(root, connection, |_, _| {}));
+    assert_owned_image_turn(&start_server_at_connection(root, connection, |_, _| {}));
 }
 
 #[test]
-fn native_image_draft_uses_owned_knowledge_source_in_sqlite() {
+fn native_image_turn_retains_owned_knowledge_source_in_sqlite() {
     let root = scratch("image-draft-sqlite");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    assert_image_draft(&start_server_at_connection(root, connection, |_, _| {}));
+    assert_owned_image_turn(&start_server_at_connection(root, connection, |_, _| {}));
 }
 
-fn assert_image_draft(server: &RunningServer) {
+fn assert_owned_image_turn(server: &RunningServer) {
     let upload = |bytes: &[u8], expected_status: u16| {
         let mut body = b"--image-draft\r\nContent-Disposition: form-data; name=\"file\"; filename=\"example.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
         body.extend_from_slice(bytes);
@@ -70,6 +70,41 @@ fn assert_image_draft(server: &RunningServer) {
     let delete = format!("/api/v4/media/attachments/{}?draft=1", attachment["attachmentId"].as_str().unwrap());
     assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 200 "));
     assert!(request(server.address, "GET", source).starts_with("HTTP/1.1 404 "));
+
+    let fresh = upload(PNG_BYTES, 200);
+    let attachment = &fresh["data"]["attachment"];
+    let id = attachment["attachmentId"].as_str().unwrap();
+    let send = |command: &str, images: Value, status: u16| {
+        let response = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/conversations/owned-image/turns",
+            None,
+            &json!({
+                "commandId":command,"message":{"text":"","images":images},
+                "conversation":{"allowCreate":true},"config":{"model":"gpt-4.1"},
+            }).to_string(),
+        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    send("missing-source", json!([{"kind":"image","attachmentId":"missing-image"}]), 409);
+    let input = json!([{
+        "kind":"image","attachmentId":id,"sourceUrl":"file:///forged.png","imageDigest":"forged",
+    }]);
+    let admitted = send("owned-image", input.clone(), 200);
+    let stored = &admitted["data"]["submittedTurn"]["projection"]["images"][0];
+    assert_eq!(stored["attachmentId"], id);
+    assert_eq!(stored["sourceUrl"], attachment["sourceUrl"]);
+    assert_eq!(
+        stored["imageDigest"],
+        "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460"
+    );
+    assert!(stored.get("base64").is_none());
+    let retry = send("owned-image", input, 200);
+    assert_eq!(retry["data"]["attempt"], admitted["data"]["attempt"]);
+    let delete = format!("/api/v4/media/attachments/{id}?draft=1");
+    assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 409 "));
 }
 
 #[test]

@@ -5691,11 +5691,17 @@ pub(crate) fn create_pair(
     }
     let mut input_projection = request.input_projection.clone();
     if request.dispatch_principal.is_some() {
-        if let Some(attachments) = input_projection.get("attachments") {
-            let retained = crate::knowledge::retain_turn_documents(
-                database, transaction, attachments, request.committed_at_ms,
-            )?;
-            input_projection.insert("attachments".into(), Value::Array(retained));
+        use tofu_contracts::turn_attachments::TurnAttachmentKind;
+        for (field, kind) in [
+            ("attachments", TurnAttachmentKind::Document),
+            ("images", TurnAttachmentKind::Image),
+        ] {
+            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+                let retained = crate::knowledge::retain_turn_attachments(
+                    database, transaction, kind, attachments, request.committed_at_ms,
+                )?;
+                input_projection.insert(field.into(), Value::Array(retained));
+            }
         }
     }
     let output_ordinal = input_ordinal

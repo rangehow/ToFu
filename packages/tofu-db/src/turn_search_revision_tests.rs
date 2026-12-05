@@ -26,7 +26,7 @@ const WRITERS: &[(&str, &str, Revision)] = &[
     ("turn.rs", "clone_conversation_turns", Revision::Creates),
     (
         "turn.rs",
-        "append_settled_with_receipt_proof",
+        "append_settled_with_config",
         Revision::Creates,
     ),
     ("turn.rs", "stage_created_turn", Revision::Creates),
@@ -194,7 +194,7 @@ fn writers_that_advance_the_revision_store_the_advanced_value() {
         let (_, body) = writer_functions(source)
             .into_iter()
             .find(|(writer, _)| writer == name)
-            .unwrap();
+            .unwrap_or_else(|| panic!("{file}::{name} is no longer a Turn-document writer"));
         match revision {
             Revision::Creates => assert!(
                 body.contains("encode_updated_index_value(") && body.contains(", 1)?"),

@@ -673,7 +673,7 @@ const DEFER_FIELDS: &[&str] = &[
 
 /// Release a proved claim into indexed durable nonterminal waiting. An exact
 /// lost-ACK replay performs no write.
-fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     defer_job(session, payload, false)
 }
 

@@ -2,6 +2,7 @@
 
 use chrono::NaiveDate;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
@@ -9,12 +10,15 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tofu_db::authority::AuthorityDatabase;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_sql_authority::backend::{Backend, Config};
 use tofu_sql_authority::server::Server;
-use tofu_storage_client::contract::{trading_storage_manifest, TRADING_GET, TRADING_PUT};
+use tofu_storage_client::contract::{
+    trading_market_archive, trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST,
+    TRADING_PUT,
+};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageBackend, StorageV2Client};
 use tofu_trading::fees::FeeBook;
 use tofu_trading::market::{Bar, MarketHistory};
@@ -27,6 +31,8 @@ use uuid::Uuid;
 const TOKEN: &str = "trading-repository-loopback-fixture-token";
 const OWNER: u64 = 41;
 const TABLE: &str = "trading_holdings";
+const PRICE_KEY: &str =
+    "row|trading_sim_prices|00000000000000000000|WyI2MDA1MTkiLCIyMDI0LTAxLTA4Il0";
 const LEGACY_KEY: &str = "row|trading_holdings|00000000000000000041|Wzdd";
 
 fn client(
@@ -339,20 +345,23 @@ fn sqlite_reads_legacy_rows_and_reopens_cas_writes() {
     });
 }
 
+fn sqlite_connection_file(root: &Path, port: u16) -> std::path::PathBuf {
+    let config = root.join("storage.json");
+    std::fs::write(
+        &config,
+        json!({"backend":"sqlite", "protocol":"storage.v1", "host":"127.0.0.1",
+        "port":port, "owner_user_id":OWNER,"token":TOKEN})
+        .to_string(),
+    )
+    .unwrap();
+    config
+}
+
 #[test]
 fn trading_cli_runs_and_replays_an_owned_scenario_without_emitting_twice() {
     let root = tempfile::tempdir().unwrap();
     sqlite(root.path(), |port| {
-        let config_path = root.path().join("storage.json");
-        std::fs::write(
-            &config_path,
-            json!({
-                "backend": "sqlite", "protocol": "storage.v1", "host": "127.0.0.1",
-                "port": port, "owner_user_id": OWNER, "token": TOKEN,
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let config_path = sqlite_connection_file(root.path(), port);
         let run_id = Uuid::from_u128(20).to_string();
         let spec_path = root.path().join("historical replay.json");
         let (_, config) = replay_input();
@@ -449,6 +458,77 @@ fn trading_cli_runs_and_replays_an_owned_scenario_without_emitting_twice() {
 }
 
 #[test]
+fn trading_operator_cancels_an_owned_replay_with_an_inflight_day() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite(root.path(), |port| {
+        let repository =
+            TradingRepository::register(client(StorageBackend::Sqlite, port, OWNER, None)).unwrap();
+        let storage = root.path().join("storage.json");
+        let (market, config) = replay_input();
+        let run_id = Uuid::from_u128(220);
+        let fees = FeeBook::cost_free();
+        let mut session =
+            ReplaySession::open(&repository, run_id, &market, config.clone()).unwrap();
+        let date_one = session
+            .settle_day(date(5), Uuid::from_u128(221), &fees, |_| {
+                Ok(vec![decision(Intent::Buy { amount: 300.0 })])
+            })
+            .unwrap();
+        let use_owner =
+            |owner| {
+                std::fs::write(&storage, json!({
+            "backend":"sqlite", "protocol":"storage.v1", "host":"127.0.0.1", "port":port,
+            "owner_user_id":owner, "token":TOKEN,
+        }).to_string()).unwrap()
+            };
+        let command = |action: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_tofu-trading"))
+                .arg(action)
+                .arg(&storage)
+                .arg(run_id.to_string())
+                .output()
+                .unwrap()
+        };
+
+        use_owner(OWNER + 1);
+        let denied = command("cancel");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("unavailable"));
+        assert_eq!(
+            tofu_trading::session::read_replay_status(&repository, run_id).unwrap(),
+            Some(Status::Running)
+        );
+        use_owner(OWNER);
+        let unsettled = session.settle_day(date(8), Uuid::from_u128(222), &fees, |_| {
+            let cancelled = command("cancel");
+            assert!(
+                cancelled.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cancelled.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&cancelled.stdout).unwrap()["status"],
+                "cancelled"
+            );
+            Ok(Vec::new())
+        });
+        assert!(
+            matches!(unsettled, Err(SessionError::Storage(RepositoryError::Storage(error)))
+            if error.code == "database_conflict")
+        );
+        let reopened = ReplaySession::open(&repository, run_id, &market, config).unwrap();
+        assert_eq!(reopened.status(), Status::Cancelled);
+        assert_eq!(reopened.read_step(date(5)).unwrap(), Some(date_one));
+        assert!(reopened.read_step(date(8)).unwrap().is_none());
+        let cancelled_again = command("cancel");
+        assert!(cancelled_again.status.success());
+        let status = command("status");
+        assert!(status.status.success());
+        assert_eq!(cancelled_again.stdout, status.stdout);
+    });
+}
+
+#[test]
 fn tofudb_reads_legacy_rows_and_reopens_cas_writes() {
     let root = tempfile::tempdir().unwrap();
     drop(AuthorityDatabase::initialize(root.path()).unwrap());
@@ -461,13 +541,17 @@ fn tofudb_reads_legacy_rows_and_reopens_cas_writes() {
 }
 
 fn sqlite(root: &Path, test: impl FnOnce(u16)) {
+    sqlite_with_authority(root, |port, _| test(port));
+}
+
+fn sqlite_with_authority(root: &Path, test: impl FnOnce(u16, &Backend)) {
     let backend = Arc::new(Backend::start(Config::for_data_dir(root.to_owned())).unwrap());
     let server = Server::new(backend.clone(), TOKEN.into(), false);
     let listener = Server::bind().unwrap();
     let port = listener.local_addr().unwrap().port();
     let worker = server.clone();
     let accept = thread::spawn(move || worker.serve(listener));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(port)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(port, &backend)));
     server.stop();
     let _ = TcpStream::connect(("127.0.0.1", port));
     accept.join().unwrap();
@@ -499,4 +583,194 @@ fn tofudb(root: &Path, test: impl FnOnce(u16)) {
         std::panic::resume_unwind(panic);
     }
     stopped.unwrap();
+}
+
+fn archived_price(symbol: &str, day: u32, open: f64, nav: f64) -> Value {
+    let archive = trading_market_archive();
+    let date = date(day).to_string();
+    let key = archive.row_key(symbol, &date).unwrap();
+    json!({"document": {
+        "key":key, "logical_table":"trading_sim_prices", "owner_user_id":0,
+        "row":{"id":day,"symbol":symbol,"date":date,"open":open,"nav":nav,"close":19.0},
+        "source":"legacy-sidecar-import", "schema_version":1,
+    }, "expected_version":0})
+}
+
+fn seed_prices(mut store: impl FnMut(&Value)) {
+    let legacy = archived_price("600519", 8, 15.0, 17.0);
+    assert_eq!(legacy["document"]["key"], PRICE_KEY);
+    for row in [
+        archived_price("600519", 4, 11.0, 12.0),
+        archived_price("600519", 5, 10.0, 10.0),
+        legacy,
+        archived_price("600519", 9, 0.0, 21.0),
+        archived_price("600519A", 9, 4.0, 5.0),
+    ] {
+        store(&row);
+    }
+}
+
+fn assert_archived_history(repository: &TradingRepository) {
+    let bars = repository
+        .archived_bars(&["600519".into()], date(5), date(9))
+        .unwrap();
+    assert_eq!(
+        bars.iter()
+            .map(|bar| (bar.date, bar.open, bar.close))
+            .collect::<Vec<_>>(),
+        vec![
+            (date(5), Some(10.0), Some(10.0)),
+            (date(8), Some(15.0), Some(17.0)),
+            (date(9), None, Some(21.0))
+        ],
+    );
+    assert!(repository
+        .archived_bars(&["UNKNOWN".into()], date(5), date(9))
+        .is_err());
+    assert!(repository
+        .archived_bars(&["600519".into()], date(9), date(5))
+        .is_err());
+}
+
+#[test]
+fn sqlite_reads_retained_market_archive_without_granting_shared_writes() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite_with_authority(root.path(), |port, authority| {
+        let storage = client(StorageBackend::Sqlite, port, OWNER, None);
+        let repository = TradingRepository::register(storage.clone()).unwrap();
+        let seed = tofu_sql_authority::ops::plugins::dynamic(TRADING_PUT, "command")
+            .unwrap()
+            .after
+            .unwrap();
+        // This synthetic authority owns the legacy import. The application
+        // client below has authentic owner access with no archive write port.
+        seed_prices(|payload| {
+            let key = payload["document"]["key"].as_str().unwrap();
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(payload).unwrap()));
+            authority
+                .command(
+                    TRADING_PUT,
+                    &digest,
+                    Some(key),
+                    &|session| {
+                        seed(
+                            session,
+                            TRADING_PUT,
+                            payload.as_object().unwrap(),
+                            Value::Null,
+                        )
+                    },
+                    Instant::now() + Duration::from_secs(30),
+                    true,
+                    None,
+                )
+                .unwrap();
+        });
+        assert_archived_history(&repository);
+        let archive = trading_market_archive();
+        let other = client(StorageBackend::Sqlite, port, OWNER + 1, None);
+        assert_archived_history(&TradingRepository::register(other).unwrap());
+        let forged_read = json!({"key_prefix":archive.symbol_prefix("600519").unwrap(),
+            "filters":{"logical_table":"trading_holdings","owner_user_id":0},"limit":5});
+        assert_eq!(
+            storage
+                .query(TRADING_LIST, forged_read.as_object(), None, None)
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+        let attempted_write = archived_price("600519", 8, 900.0, 900.0);
+        assert_eq!(
+            storage
+                .command(
+                    TRADING_PUT,
+                    attempted_write.as_object(),
+                    Some("archive-put"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+        let attempted_batch = json!({"mutations":[{
+            "action":"put", "document":attempted_write["document"], "expected_version":1,
+        }]});
+        assert_eq!(
+            storage
+                .command(
+                    TRADING_BATCH,
+                    attempted_batch.as_object(),
+                    Some("archive-batch"),
+                    None
+                )
+                .unwrap_err()
+                .code,
+            "database_forbidden"
+        );
+        assert_archived_history(&repository);
+
+        let config_path = sqlite_connection_file(root.path(), port);
+        let spec_path = root.path().join("market replay.json");
+        let run_id = Uuid::from_u128(30);
+        let (_, config) = replay_input();
+        let mut scenario = json!({
+            "run_id":run_id.to_string(), "config":config, "zero_cost":true,
+            "archive_symbols":["600519"],
+            "decisions":{"2024-01-05":[decision(Intent::Buy { amount:300.0 })]},
+        });
+        let run = |scenario: &Value| {
+            std::fs::write(&spec_path, scenario.to_string()).unwrap();
+            std::process::Command::new(env!("CARGO_BIN_EXE_tofu-trading"))
+                .arg("run")
+                .arg(&config_path)
+                .arg(&spec_path)
+                .output()
+                .unwrap()
+        };
+        let result = run(&scenario);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8(result.stdout).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[3]["status"], "complete");
+        assert_eq!(events[2]["receipt"]["report"]["cash"], 1120.0);
+
+        let retry = run(&scenario);
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert_eq!(String::from_utf8(retry.stdout).unwrap().lines().count(), 1);
+        scenario["bars"] = json!([]);
+        let mixed = run(&scenario);
+        assert!(!mixed.status.success());
+        assert!(String::from_utf8_lossy(&mixed.stderr).contains("exactly one"));
+    });
+}
+
+#[test]
+fn tofudb_reads_retained_market_archive_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    drop(AuthorityDatabase::initialize(root.path()).unwrap());
+    tofudb(root.path(), |port| {
+        let storage = client(StorageBackend::TofuDb, port, OWNER, Some(3));
+        TradingRepository::register(storage.clone()).unwrap();
+        seed_prices(|payload| {
+            let key = payload["document"]["key"].as_str().unwrap();
+            storage
+                .command(TRADING_PUT, payload.as_object(), Some(key), None)
+                .unwrap();
+        });
+    });
+    tofudb(root.path(), |port| {
+        let storage = client(StorageBackend::TofuDb, port, OWNER, Some(3));
+        assert_archived_history(&TradingRepository::register(storage).unwrap());
+    });
 }

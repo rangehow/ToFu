@@ -1825,13 +1825,15 @@ fn durable_human_effect(
     opening: &[Value],
     gate: &Value,
 ) -> Option<String> {
+    use tofu_contracts::orchestration_human_gate::same_branch_events;
     use tofu_orchestration::journal::read_journal_segment;
     use tofu_orchestration::recovery_runtime::build_human_request;
 
     let (effect_key, digest) = flow.effect_identity();
     let expected =
         build_human_request(run_id, &effect_key, &flow.node, &flow.context, &digest, 0.0);
-    if !["request_id", "node_id", "name", "mode"]
+    if !same_branch_events(flow.before_gate(), opening.get(3..opening.len().checked_sub(2)?)?)
+        || !["request_id", "node_id", "name", "mode"]
         .into_iter()
         .all(|field| expected[field] == gate[field])
         || !["key", "input_hash", "context"]
@@ -1865,6 +1867,7 @@ fn human_gate_decision_payload(
     run: &Value,
     page: &Value,
     gate: &Value,
+    flow: &tofu_orchestration::engine_runtime::HumanGateFlow,
     now: f64,
     settlement: HumanGateSettlement<'_>,
 ) -> Option<(Value, String)> {
@@ -1910,11 +1913,19 @@ fn human_gate_decision_payload(
         HumanGateSettlement::Expiry { event, .. } => event,
         _ => &decision["resolved_request"],
     };
+    let mut events = vec![decision["claim"].clone(), resolved.clone()];
+    if engine_status == "completed" {
+        events.extend_from_slice(flow.after_gate());
+    }
+    events.push(finish["flow_complete_event"].clone());
     let mut proof = json!({
         "source_created_at":run["created_at"],"source_cursor":page["next_cursor"],
         "request_id":gate_id,"mode":mode,"answer":answer,
-        "events":[decision["claim"],resolved,finish["flow_complete_event"]],
+        "events":events,
     });
+    if flow.has_branches() {
+        proof["first_edge_branch"] = json!(true);
+    }
     match settlement {
         HumanGateSettlement::Expiry { legacy: true, .. } => proof["legacy_expiry"] = json!(true),
         HumanGateSettlement::Stop => proof["owner_cancel"] = json!(true),
@@ -1977,7 +1988,7 @@ async fn stop_paused_human_gate(
     }
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let Some((proof, receipt)) =
-        human_gate_decision_payload(run, &page, gate, now, HumanGateSettlement::Stop)
+        human_gate_decision_payload(run, &page, gate, &flow, now, HumanGateSettlement::Stop)
     else {
         return Ok(None);
     };
@@ -2065,6 +2076,7 @@ async fn observe_human_gate_expiry(
                 &latest,
                 &page,
                 gate,
+                &flow,
                 now,
                 HumanGateSettlement::Expiry { event: expiry_event, legacy },
             ) else {
@@ -2187,7 +2199,8 @@ async fn resolve_durable_human_gate(
     else {
         return unsupported();
     };
-    let Some(opening) = events.get(..5) else {
+    let opening_len = flow.opening_event_count();
+    let Some(opening) = events.get(..opening_len) else {
         return unsupported();
     };
     let Some(gate) = pause(opening) else {
@@ -2214,8 +2227,8 @@ async fn resolve_durable_human_gate(
             request_id,
         )
     };
-    let tail = &events[5..];
-    if let [decision, resolved, complete] = tail {
+    let tail = &events[opening_len..];
+    if let [decision, resolved, picks @ .., complete] = tail {
         if decision["type"] != "execution_effect_completed"
             || decision["kind"] != "human"
             || decision["key"] != effect_key
@@ -2230,6 +2243,10 @@ async fn resolve_durable_human_gate(
         let Some(status @ ("done" | "aborted")) = complete["lifecycle_status"].as_str() else {
             return conflict();
         };
+        let expected = if status == "done" { flow.after_gate() } else { &[] };
+        if !tofu_contracts::orchestration_human_gate::same_branch_events(expected, picks) {
+            return conflict();
+        }
         return match routes.query("orchestration.run.get", scope).await {
             Ok(settled)
                 if settled["created_at"] == run["created_at"] && settled["status"] == status =>
@@ -2245,7 +2262,7 @@ async fn resolve_durable_human_gate(
     }
     let now = crate::routes::now_millis() as f64 / 1000.0;
     let Some((proof, receipt_id)) =
-        human_gate_decision_payload(&run, &page, gate, now, HumanGateSettlement::Answer(&answer))
+        human_gate_decision_payload(&run, &page, gate, &flow, now, HumanGateSettlement::Answer(&answer))
     else {
         return conflict();
     };

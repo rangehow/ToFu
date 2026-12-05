@@ -225,3 +225,272 @@ fn verify(sqlite: bool) {
     assert_eq!(reopened["data"]["events"], durable_poll["events"]);
     assert_eq!(reopened["data"]["status"], "done");
 }
+
+#[test]
+fn sqlite_orchestration_human_gate_follows_first_edge() {
+    verify_human_gate(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_human_gate_follows_first_edge() {
+    verify_human_gate(false);
+}
+
+fn verify_human_gate(sqlite: bool) {
+    let root = scratch("orchestration-human-gate-branch");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = if let Some(sql) = &sql {
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":native.as_ref().unwrap().address.port(),
+            "token":TOKEN,"tenantId":1,"ownerId":1})
+    };
+    let start = |root, connection| {
+        start_server_at_connection(root, connection, |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let server = start(root.clone(), connection.clone());
+    let definition = json!({
+        "schema":"tofu.orchestration/v1","name":"Review with first-edge routing",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"before","type":"control","kind":"branch"},
+            {"id":"gate","type":"control","kind":"human","params":{"mode":"approve","timeout_sec":300}},
+            {"id":"unused-before","type":"control","kind":"barrier"},
+            {"id":"after","type":"control","kind":"branch"},
+            {"id":"chosen","type":"control","kind":"barrier"},
+            {"id":"unused-after","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[
+            {"from":"start","to":"before"},{"from":"before","to":"gate"},
+            {"from":"before","to":"unused-before"},{"from":"unused-before","to":"gate"},
+            {"from":"gate","to":"after"},{"from":"after","to":"chosen"},
+            {"from":"after","to":"unused-after"},{"from":"chosen","to":"stop"},
+            {"from":"unused-after","to":"stop"}
+        ]
+    });
+    let launch = |address, graph: &Value| {
+        let run = json_response(
+            &request_with_body(
+                address,
+                "POST",
+                DURABLE,
+                None,
+                &json!({"definition":graph,"input":"review this"}).to_string(),
+            ),
+            201,
+        );
+        assert_eq!(run["data"]["start"]["kind"], "durable");
+        run["data"]["start"]["id"].as_str().unwrap().to_owned()
+    };
+    let replay = |address, run_id: &str| {
+        json_response(&get(address, &format!("{DURABLE}/{run_id}/events")), 200)["data"].clone()
+    };
+    let open_gate = |page: &Value| {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "human_request")
+            .unwrap()
+            .clone()
+    };
+    let answer = |address, mode, gate: &Value, response| {
+        let body = if mode == "approve" {
+            json!({"requestId":gate["request_id"], "approved":response})
+        } else {
+            json!({"requestId":gate["request_id"], "response":response})
+        };
+        request_with_body(
+            address,
+            "POST",
+            &format!("{LIVE}/human-{mode}"),
+            None,
+            &body.to_string(),
+        )
+    };
+    let timeline = |page: &Value| {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|event| {
+                let kind = event["type"].as_str()?;
+                match kind {
+                    "branch_pick" => Some(format!(
+                        "{}:{}",
+                        event["node_id"].as_str()?,
+                        event["chosen"].as_str()?
+                    )),
+                    "human_request" | "human_resolved" | "flow_complete" => Some(kind.to_owned()),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let approval = launch(server.address, &definition);
+    let paused = replay(server.address, &approval);
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(timeline(&paused), ["before:gate", "human_request"]);
+    let gate = open_gate(&paused);
+    drop(server);
+    let server = start(root.clone(), connection.clone());
+    assert_eq!(
+        replay(server.address, &approval)["events"],
+        paused["events"]
+    );
+    json_response(&answer(server.address, "approve", &gate, json!(true)), 200);
+    let settled = replay(server.address, &approval);
+    assert_eq!(settled["status"], "done");
+    assert_eq!(
+        timeline(&settled),
+        [
+            "before:gate",
+            "human_request",
+            "human_resolved",
+            "after:chosen",
+            "flow_complete",
+        ]
+    );
+    drop(server);
+    let server = start(root, connection);
+    json_response(&answer(server.address, "approve", &gate, json!(true)), 200);
+    json_response(&answer(server.address, "approve", &gate, json!(false)), 409);
+    assert_eq!(
+        replay(server.address, &approval)["events"],
+        settled["events"]
+    );
+
+    let mut input = definition.clone();
+    input["nodes"][1]["kind"] = json!("barrier");
+    input["nodes"][2]["params"]["mode"] = json!("input");
+    input["nodes"].as_array_mut().unwrap().remove(3);
+    input["edges"].as_array_mut().unwrap().drain(2..4);
+    let input_run = launch(server.address, &input);
+    let waiting = replay(server.address, &input_run);
+    assert_eq!(timeline(&waiting), ["human_request"]);
+    let gate = open_gate(&waiting);
+    assert_eq!(gate["continuation"]["expires_at"], 0);
+    json_response(
+        &answer(server.address, "input", &gate, json!("The retained answer")),
+        200,
+    );
+    let answered = replay(server.address, &input_run);
+    assert_eq!(
+        timeline(&answered),
+        [
+            "human_request",
+            "human_resolved",
+            "after:chosen",
+            "flow_complete"
+        ]
+    );
+    assert!(answered["run"]["final"]
+        .as_str()
+        .unwrap()
+        .contains("The retained answer"));
+
+    let mut expiry = definition.clone();
+    expiry["nodes"][2]["params"]["timeout_sec"] = json!(if sqlite { 5 } else { 1 });
+    let overdue = launch(server.address, &expiry);
+    let paused = replay(server.address, &overdue);
+    let gate = open_gate(&paused);
+    let deadline = Duration::from_secs_f64(gate["continuation"]["expires_at"].as_f64().unwrap());
+    let await_deadline = || {
+        if let Some(remaining) = deadline.checked_sub(std::time::UNIX_EPOCH.elapsed().unwrap()) {
+            thread::sleep(remaining + Duration::from_millis(10));
+        }
+    };
+    if let Some(sql) = &sql {
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *sql.authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation: "orchestration.run.update_status",
+            kind: None,
+            disconnect: false,
+            arrived,
+            release: released,
+        });
+        thread::scope(|scope| {
+            let approval = scope.spawn(|| answer(server.address, "approve", &gate, json!(true)));
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            let seen = sql.authority.seen.lock().unwrap();
+            assert!(seen.iter().any(|(operation, body)| {
+                operation == "orchestration.run.update_status"
+                    && body["run_id"] == overdue
+                    && body["native_human_gate_decision"]["events"][1]["resolution"] == "approved"
+                    && body["native_human_gate_decision"]["events"][2]["chosen"] == "chosen"
+            }));
+            drop(seen);
+            await_deadline();
+            release.send(()).unwrap();
+            json_response(&approval.join().unwrap(), 409);
+        });
+    } else {
+        await_deadline();
+    }
+    let cancelled = replay(server.address, &overdue);
+    assert_eq!(cancelled["status"], "aborted");
+    assert_eq!(
+        timeline(&cancelled),
+        [
+            "before:gate",
+            "human_request",
+            "human_resolved",
+            "flow_complete"
+        ]
+    );
+    assert!(cancelled["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "human_resolved" && event["continuation_expired"] == true));
+    json_response(&answer(server.address, "approve", &gate, json!(true)), 409);
+
+    let stopped = launch(server.address, &definition);
+    let paused = replay(server.address, &stopped);
+    assert_eq!(paused["status"], "paused");
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("{DURABLE}/{stopped}/abort"),
+            None,
+            "{}",
+        ),
+        200,
+    );
+    let stopped = replay(server.address, &stopped);
+    assert_eq!(stopped["status"], "aborted");
+    assert_eq!(
+        timeline(&stopped),
+        [
+            "before:gate",
+            "human_request",
+            "human_resolved",
+            "flow_complete"
+        ]
+    );
+
+    let mut effect = definition;
+    effect["nodes"][5] = json!({"id":"chosen","type":"role","role":"worker"});
+    let denied = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            DURABLE,
+            None,
+            &json!({"definition":effect}).to_string(),
+        ),
+        501,
+    );
+    assert_eq!(denied["code"], "execution_operation_unsupported");
+}

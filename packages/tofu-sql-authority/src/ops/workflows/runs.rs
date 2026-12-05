@@ -559,7 +559,7 @@ fn settle_human_gate(
         return fail("database_conflict", "Durable human decision source changed");
     }
     let page = event_page(session, &scoped)?;
-    let Some(status) = proof.terminal_status(&page, now_ms() as f64 / 1000.0) else {
+    let Some(status) = proof.terminal_status(&source["definition"], &page, now_ms() as f64 / 1000.0) else {
         return fail(
             "database_conflict",
             "Durable human decision no longer matches the pause",

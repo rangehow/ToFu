@@ -198,16 +198,17 @@ async fn start_human_gate(
     let Ok(opening) = gate.open(&run_id, input, now) else {
         return runtime_unavailable(method, path, request_id);
     };
+    let mut opening_payload = json!({"definition":opening.definition,"events":opening.events});
+    if opening.first_edge_branch {
+        opening_payload["first_edge_branch"] = json!(true);
+    }
     payload.extend([
         ("run_id".into(), json!(run_id)),
         ("orch_id".into(), json!(orch_id)),
         ("name".into(), opening.definition["name"].clone()),
         ("input".into(), json!(input)),
         ("created_by".into(), json!(created_by)),
-        (
-            OPEN_FIELD.into(),
-            json!({"definition":opening.definition,"events":opening.events}),
-        ),
+        (OPEN_FIELD.into(), opening_payload),
     ]);
     match routes
         .command(

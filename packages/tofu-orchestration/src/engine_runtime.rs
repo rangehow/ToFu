@@ -510,7 +510,7 @@ struct LinearFlow {
     start_event: Value,
     role_nodes: Vec<Value>,
     branch_events: Vec<Value>,
-    human_gate: Option<String>,
+    human_gate: Option<(String, usize)>,
 }
 
 fn prepare_linear_flow(
@@ -579,7 +579,7 @@ fn prepare_linear_flow(
                 role_nodes.push(graph.nodes[node_id].clone());
             }
             (Some("control"), Some("human"), 1) if admit_human && human_gate.is_none() => {
-                human_gate = Some(node_id.to_owned());
+                human_gate = Some((node_id.to_owned(), branch_events.len()));
             }
             _ => return Err(RequiresResidentExecutor),
         }
@@ -609,15 +609,34 @@ pub struct HumanGateFlow {
     definition: Value,
     inspection: Value,
     start_event: Value,
+    before_gate: Vec<Value>,
+    after_gate: Vec<Value>,
 }
 
 pub struct HumanGateOpening {
     pub definition: Value,
     pub inspection: Value,
-    pub events: [Value; 5],
+    pub events: Vec<Value>,
+    pub first_edge_branch: bool,
 }
 
 impl HumanGateFlow {
+    pub fn opening_event_count(&self) -> usize {
+        5 + self.before_gate.len()
+    }
+
+    pub fn before_gate(&self) -> &[Value] {
+        &self.before_gate
+    }
+
+    pub fn after_gate(&self) -> &[Value] {
+        &self.after_gate
+    }
+
+    pub fn has_branches(&self) -> bool {
+        !self.before_gate.is_empty() || !self.after_gate.is_empty()
+    }
+
     pub fn effect_identity(&self) -> (String, String) {
         let id = self.node["id"].as_str().unwrap_or_default();
         let key = crate::journal::format_identity("root", "human", id, 0, 1);
@@ -654,16 +673,13 @@ impl HumanGateFlow {
         );
         let entered =
             json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest});
+        let first_edge_branch = self.has_branches();
         Ok(HumanGateOpening {
             definition,
             inspection: self.inspection,
-            events: [
-                opening[0].clone(),
-                opening[1].clone(),
-                self.start_event,
-                entered,
-                request,
-            ],
+            events: [opening[0].clone(), opening[1].clone(), self.start_event]
+                .into_iter().chain(self.before_gate).chain([entered, request]).collect(),
+            first_edge_branch,
         })
     }
 }
@@ -679,8 +695,8 @@ pub fn prepare_human_gate_continuation(
     if original_nodes.iter().any(|node| node["type"] == "subflow") {
         return Err(RequiresResidentExecutor);
     }
-    let plan = prepare_linear_flow(definition, input, false, false, true)?;
-    let Some(id) = plan.human_gate else {
+    let mut plan = prepare_linear_flow(definition, input, false, true, true)?;
+    let Some((id, branch_split)) = plan.human_gate else {
         return Err(RequiresResidentExecutor);
     };
     let node = original_nodes
@@ -699,6 +715,8 @@ pub fn prepare_human_gate_continuation(
         definition: plan.definition,
         inspection: plan.inspection,
         start_event: plan.start_event,
+        after_gate: plan.branch_events.split_off(branch_split),
+        before_gate: plan.branch_events,
     })
 }
 

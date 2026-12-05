@@ -2954,7 +2954,9 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
             wait_until("interrupted result wake settled", || {
                 let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
                 let state = client.query("conversation.get", scope.as_object(), None, None).ok()?;
-                state.to_string().contains("Background result reviewed.").then_some(())
+                let health = CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).ok()?;
+                (state.to_string().contains("Background result reviewed.") && health["activeTurns"] == 0)
+                    .then_some(())
             });
             assert!(!stop_from(conversation, "stop-already-finished").contains("kill signalled"));
             child.terminate_and_expect_clean_exit();

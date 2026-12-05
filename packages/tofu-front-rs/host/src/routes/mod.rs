@@ -292,6 +292,16 @@ const PAPER_TASK_LIVENESS_WINDOW_MS: u64 = 3_600_000;
 const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
+fn paper_build_instance() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        now_millis(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 pub struct NativeRoutes {
     store: RouteStore,
     restart_supervisor_port: OnceLock<u16>,
@@ -338,6 +348,7 @@ pub struct NativeRoutes {
     slide_page_patch: Option<Arc<slides::PatchPage>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
+    paper_build_instance: String,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
@@ -458,6 +469,7 @@ impl NativeRoutes {
             slide_page_patch: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
+            paper_build_instance: paper_build_instance(),
             dispatch_effects: None,
             license_store: OnceLock::new(),
         })

@@ -264,6 +264,8 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
         let (task, request, worker, fence, now) = prepare("model-only");
         let (cancel_task, cancel_request, cancel_worker, cancel_fence, cancel_now) =
             prepare("model-cancelled");
+        let (replaced_task, replaced_request, replaced_worker, replaced_fence, replaced_now) =
+            prepare("model-unknown-usage");
         let mut new_catalog = catalog.clone();
         new_catalog["revision"] = json!(2);
         new_catalog["offerings"][0]["actual_pricing"]["input"] = json!(100);
@@ -279,6 +281,12 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
         for (task, worker, fence, now) in [
             (&task, &worker, fence, now),
             (&cancel_task, &cancel_worker, cancel_fence, cancel_now),
+            (
+                &replaced_task,
+                &replaced_worker,
+                replaced_fence,
+                replaced_now,
+            ),
         ] {
             loop {
                 let state = query(
@@ -388,8 +396,50 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
             }),
         );
         assert_eq!(cancelled_debit["amount_micro"], -12);
+        let replacement = command(
+            "worker_job.claim_next",
+            json!({
+                "worker_id":"timer-check:replacement-worker","user_id":owner,"task_kinds":["timer-poll"],"now_ms":replaced_now,
+            }),
+            "reclaim-observed-timer-worker",
+        ).unwrap();
+        assert_eq!(replacement["taskId"], replaced_task);
+        assert!(replacement["fencingToken"].as_u64().unwrap() > replaced_fence);
+        let reply = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/timer/model-unknown-usage/check",
+            Some(token),
+            "{}",
+        );
+        assert_eq!(json_response(&reply, 503)["code"], "timer_usage_pending");
+        let replaced_timer = query(
+            "timer.get",
+            json!({"timer_id":"model-unknown-usage","user_id":owner}),
+        );
+        assert_eq!(replaced_timer["poll_count"], 0);
+        assert!(replaced_timer["execution_task_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
+        let replaced_debit = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"debit","ref_type":"task","ref_id":replaced_request,
+            }),
+        );
+        assert!(replaced_debit.is_null());
+        let retained = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"reserve","ref_type":"reserve","ref_id":replaced_request,
+            }),
+        )["amount_micro"]
+            .as_i64()
+            .unwrap();
+        assert!(retained < 0);
         let balance = query("billing.wallet.get", json!({"user_id":wallet}));
-        assert_eq!(balance["balance_micro"], 100_000 - 24);
+        assert_eq!(balance["balance_micro"], 100_000 - 24 + retained);
         assert_eq!(
             provider_listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

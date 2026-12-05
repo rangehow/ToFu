@@ -1022,7 +1022,11 @@ The owner lists pending waits (`GET /api/v4/desktop/device-waits`, which pages
 the pending index; `includeClosed=true` pages every record in registration
 order) and cancels one (`POST /api/v4/desktop/device-waits/<waitId>/cancel`,
 idempotent; another owner's wait is not found) through the API. The configured
-SQLite owner session scopes wait rows, pending pointers and cursors. An owner
+SQLite owner session scopes wait rows, pending pointers and cursors. TofuDB
+reads those records in the authenticated owner partition. The same public
+projection supplies the GET and HEAD ETag, and HEAD sends an empty body.
+The composed HTTP fixtures exercise both stores with pending and closed
+history and records from another owner. An owner
 cancellation closes the wait and removes its matching pending pointer in one
 transaction, preserving a pointer that already names another wait. The Settings
 → Devices list left the UI with computer control on 2026-11-17. Deleting

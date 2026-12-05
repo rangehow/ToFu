@@ -93,7 +93,13 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
-                if ns == "desktop.node.v1" || ns == "resource_fabric.ssh_observation.v1" {
+                if matches!(
+                    ns,
+                    "desktop.node.v1"
+                        | "resource_fabric.ssh_observation.v1"
+                        | tofu_contracts::desktop_device_waits::WAITS
+                        | tofu_contracts::desktop_device_waits::PENDING
+                ) {
                     return Ok(json!(items));
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
@@ -578,6 +584,33 @@ fn audit_mock_accepts_an_unversioned_document_write() {
     assert_eq!(receipt["version"], 1);
     let stored = store.query("record.get", identity.as_object().unwrap()).unwrap();
     assert_eq!(stored["value"], request["value"]);
+}
+
+#[tokio::test]
+async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
+    let store = Wave7MockStore::new();
+    let generic = json!({"namespace":"audit.test","prefix":"1:"});
+    assert_eq!(
+        store.query("record.list", generic.as_object().unwrap()).unwrap(),
+        json!({"items":[],"next_cursor":null})
+    );
+    let routes = NativeRoutes::with_store(store);
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    for query in [None, Some("includeClosed=true")] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/desktop/device-waits",
+                query,
+                &HeaderMap::new(),
+                bytes::Bytes::new(),
+                Some(&admin),
+                "device-wait-audit",
+            )
+            .await
+            .expect("desktop wait route");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]

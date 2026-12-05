@@ -28,19 +28,32 @@ fn verify_activity_timeline(sqlite: bool) {
     }
     let storage = swarm_dispatch::connect_authority(&root, &connection);
     let seed = |operation: &str, payload: Value, command: &str| {
-        storage.command(operation, payload.as_object(), Some(command), None).unwrap()
+        storage
+            .command(operation, payload.as_object(), Some(command), None)
+            .unwrap()
     };
-    seed("conversation.create", json!({"user_id":1,"conv_id":"archived-source"}), "archive-conversation");
-    let saved = seed("turn.append_settled", json!({
-        "user_id":1,"conversation_id":"archived-source","command_id":"archive-turn",
-        "turn_id":"archived-timeline","actor":"assistant","kind":"reply",
-        "projection":{"content":"Archived answer","segments":[{"type":"text",
-            "text":"Archived answer","blockId":"text:terminal","terminal":true,"deliverable":true}],
-            "activityTimeline":{"blockId":"activity-timeline","version":1,"entries":[
-                {"id":"model-end","spanId":"model","seq":1,"occurredAt":1700000000000,
-                 "kind":"model","status":"succeeded","severity":"info","count":1}]}}
-    }), "archive-turn");
-    assert_eq!(saved["turn"]["projection"]["activityTimeline"]["entries"][0]["id"], "model-end");
+    seed(
+        "conversation.create",
+        json!({"user_id":1,"conv_id":"archived-source"}),
+        "archive-conversation",
+    );
+    let saved = seed(
+        "turn.append_settled",
+        json!({
+            "user_id":1,"conversation_id":"archived-source","command_id":"archive-turn",
+            "turn_id":"archived-timeline","actor":"assistant","kind":"reply",
+            "projection":{"content":"Archived answer","segments":[{"type":"text",
+                "text":"Archived answer","blockId":"text:terminal","terminal":true,"deliverable":true}],
+                "activityTimeline":{"blockId":"activity-timeline","version":1,"entries":[
+                    {"id":"model-end","spanId":"model","seq":1,"occurredAt":1700000000000_i64,
+                     "kind":"model","status":"succeeded","severity":"info","count":1}]}}
+        }),
+        "archive-turn",
+    );
+    assert_eq!(
+        saved["turn"]["projection"]["activityTimeline"]["entries"][0]["id"],
+        "model-end"
+    );
 
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
@@ -48,9 +61,15 @@ fn verify_activity_timeline(sqlite: bool) {
     let path = "/api/v4/conversations/archived-source/turns/archived-timeline";
     let reply = json_response(&get(server.address, path), 200);
     assert_eq!(reply["contract"], "tofu.conversation-sync.turn-read/v1");
-    assert_eq!(reply["turn"]["projectionRevision"], saved["turn"]["projectionRevision"]);
+    assert_eq!(
+        reply["turn"]["projectionRevision"],
+        saved["turn"]["projectionRevision"]
+    );
     let projection = &reply["turn"]["projection"];
-    assert_eq!(projection["activityTimeline"]["entries"][0]["id"], "model-end");
+    assert_eq!(
+        projection["activityTimeline"]["entries"][0]["id"],
+        "model-end"
+    );
     assert_eq!(projection["segments"][0]["text"], "Archived answer");
     assert_eq!(projection["segments"][0]["blockId"], "text:terminal");
 }

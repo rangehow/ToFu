@@ -449,7 +449,9 @@ fn verify_attended_resume(operation: &str) {
         .to_string(),
     )
     .unwrap();
-    let log = std::fs::File::create(root.join("resident.stderr")).unwrap();
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident.stderr");
+    let log = std::fs::File::create(&log_path).unwrap();
     let mut resident = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -460,7 +462,8 @@ fn verify_attended_resume(operation: &str) {
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
-            .stdout(Stdio::null())
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
             .stderr(log)
             .spawn()
             .unwrap(),
@@ -468,6 +471,7 @@ fn verify_attended_resume(operation: &str) {
         data_dir: root.clone(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         let good_state = read_attempt(&client, 1, &good, false).unwrap();
@@ -488,7 +492,7 @@ fn verify_attended_resume(operation: &str) {
         assert!(
             Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
             "good={good_state} held={held_state}\n{}",
-            std::fs::read_to_string(root.join("resident.stderr")).unwrap()
+            std::fs::read_to_string(&log_path).unwrap()
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -652,6 +656,7 @@ fn verify_guidance_http(late: bool) {
     )
     .unwrap();
     let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident.stderr");
     let spawn_worker = || RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -663,8 +668,8 @@ fn verify_guidance_http(late: bool) {
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(root.join("resident.stderr")).unwrap())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log_path).unwrap())
             .spawn()
             .unwrap(),
         address,
@@ -672,6 +677,7 @@ fn verify_guidance_http(late: bool) {
         stderr: Arc::new(Mutex::new(String::new())),
     };
     let mut worker = spawn_worker();
+    wait_for_resident_ready(&mut worker, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     let (current_turn, guidance_id) = loop {
         let current = read_turn_record(&client, 1, conversation, turn_id).unwrap();
@@ -689,7 +695,8 @@ fn verify_guidance_http(late: bool) {
         }
         assert!(
             Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "{current}"
+            "waiting for initial guidance: {current}\n{}",
+            std::fs::read_to_string(&log_path).unwrap(),
         );
         thread::sleep(Duration::from_millis(25));
     };
@@ -740,6 +747,7 @@ fn verify_guidance_http(late: bool) {
         request["humanResponse"] = json!("Different answer");
         post(&server, &route, &request, 409);
         worker = spawn_worker();
+        wait_for_resident_ready(&mut worker, &state, &log_path);
         next
     } else {
         let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
@@ -793,7 +801,7 @@ fn verify_guidance_http(late: bool) {
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["status"] != "failed" && turn["status"] != "interrupted", "{turn}");
         assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "No provider continuation for {turn}\n{}", std::fs::read_to_string(root.join("resident.stderr")).unwrap());
+            "No provider continuation for {turn}\n{}", std::fs::read_to_string(&log_path).unwrap());
         thread::sleep(Duration::from_millis(25));
     };
     if late {

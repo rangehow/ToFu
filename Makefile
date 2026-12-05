@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -43,7 +43,7 @@ test: ## Run the root Cargo workspace tests
 
 test-full: test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp ## Run the standalone runtime suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-ops-tools ## Run the standalone native suites
 
 test-unit: test ## Run the root workspace tests
 
@@ -80,6 +80,9 @@ test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) --manifest-path packages/tofu-mcp/Cargo.toml
+
+test-ops-tools: ## Verify native packaging and operational tools
+	$(RUST_TEST) --manifest-path packages/tofu-ops-tools/Cargo.toml
 
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 

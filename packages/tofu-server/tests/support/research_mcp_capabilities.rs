@@ -31,11 +31,25 @@ fn research_capabilities_explicitly_reports_unavailable_enabled_mcp_inventory() 
         json_response(&get(server.address, TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
     );
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        assert_eq!(
+            json_response(&get(server.address, path), 503)["code"],
+            "mcp_runtime_unavailable",
+        );
+    }
     std::fs::write(server.data_dir.join("config/mcp_servers/1.json"), "{}").unwrap();
     let empty = json_response(&get(server.address, TOOLS), 200);
     assert_eq!(empty["data"]["tools"], json!([]));
     assert_eq!(empty["data"]["total"], 0);
     assert_eq!(empty["data"]["servers_connected"], 0);
+    assert_eq!(
+        json_response(&get(server.address, "/api/v4/mcp/servers"), 200)["data"]["servers"],
+        json!([]),
+    );
+    assert_eq!(
+        json_response(&get(server.address, "/api/v4/mcp/catalog"), 200)["data"]["mcp_tool_summary"],
+        json!({"servers":[],"total":0}),
+    );
 }
 
 #[cfg(target_os = "linux")]

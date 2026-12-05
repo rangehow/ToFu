@@ -36,6 +36,8 @@ async fn run_fixture_workspace(
         services: Default::default(),
         uri: cwd.into(),
         selection: None,
+        workspace_candidates: None,
+        home_runtime_path: None,
         runtimes: Default::default(),
         command: command.into(),
         home_only: false,
@@ -494,7 +496,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             assert_eq!(approved["data"]["preview"]["address"], cwd);
             let result = run_fixture_workspace(data.clone(), cwd, "pwd").await;
             match result {
-                WorkspaceExecReply::Finished { node, output } => {
+                WorkspaceExecReply::Finished { node, output, .. } => {
                     assert_eq!(node.as_str(), "fixture-native");
                     assert_eq!(output.exit_code, Some(0));
                     assert_eq!(output.stdout.trim(), target.to_str().unwrap());
@@ -509,6 +511,8 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 services: Default::default(),
                 uri: String::new(),
                 selection: Some(WorkspaceSelector { workspace: "Fixture".into(), path: Some("files/tool check".into()) }),
+                workspace_candidates: None,
+                home_runtime_path: None,
                 runtimes: [runtime.into()].into(),
                 command: command.into(),
                 home_only: false,
@@ -519,7 +523,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 if detail.contains("fixture-toolchain-not-installed")));
             assert!(!subdirectory.join("should-not-run").exists());
             let named = submit_fixture_workspace(data.clone(), named_request("git", "pwd && git --version")).await;
-            assert!(matches!(&named, WorkspaceExecReply::Finished { node, output }
+            assert!(matches!(&named, WorkspaceExecReply::Finished { node, output, .. }
                 if node.as_str() == "fixture-native" && output.exit_code == Some(0)
                     && output.stdout.starts_with(subdirectory.to_str().unwrap())
                     && output.stdout.contains("git version ")), "{named:?}");
@@ -539,6 +543,8 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 services: Default::default(),
                 uri: cwd.into(),
                 selection: None,
+                workspace_candidates: None,
+                home_runtime_path: None,
                 runtimes: Default::default(),
                 home_only: false,
                 command: r#"sh -c 'printf "%s" $$ > entering.pid; mv entering.pid entering; while test ! -e release; do sleep 0.03; done; touch escaped' & wait"#.into(),

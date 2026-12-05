@@ -21,11 +21,21 @@ use std::time::Duration;
 pub struct HomeWorkspaceCommand {
     directory: OwnedFd,
     lease: OwnedFd,
+    workspace_address: Option<String>,
 }
 
 impl HomeWorkspaceCommand {
     pub fn new(directory: OwnedFd, lease: OwnedFd) -> Self {
-        Self { directory, lease }
+        Self { directory, lease, workspace_address: None }
+    }
+
+    pub fn with_workspace_address(mut self, address: String) -> Self {
+        self.workspace_address = Some(address);
+        self
+    }
+
+    pub fn workspace_address(&self) -> Option<&str> {
+        self.workspace_address.as_deref()
     }
 
     pub fn directory_path(&self) -> std::path::PathBuf {
@@ -44,7 +54,8 @@ impl HomeWorkspaceCommand {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-        match sendmsg(stream, &[IoSlice::new(b"L")], &mut control, SendFlags::NOSIGNAL)? {
+        let tag = if self.workspace_address.is_some() { b"W" } else { b"L" };
+        match sendmsg(stream, &[IoSlice::new(tag)], &mut control, SendFlags::NOSIGNAL)? {
             1 => Ok(()),
             _ => Err(io::ErrorKind::WriteZero.into()),
         }
@@ -76,7 +87,7 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
         return Err(io::ErrorKind::InvalidData.into());
     }
     match first[0] {
-        b'L' => {
+        b'L' | b'W' => {
             let [directory, lease] = <[OwnedFd; 2]>::try_from(fds)
                 .map_err(|_| io::ErrorKind::InvalidData)?;
             if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&directory)?.st_mode)
@@ -86,7 +97,16 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(WorkspaceDispatch::Local(HomeWorkspaceCommand::new(directory, lease)))
+            let mut command = HomeWorkspaceCommand::new(directory, lease);
+            if first[0] == b'W' {
+                let mut address = String::new();
+                stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_string(&mut address)?;
+                if address.len() > MAX_REPLY_BYTES || crate::workspace::parse_workspace_uri(&address).is_err() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                command = command.with_workspace_address(address);
+            }
+            Ok(WorkspaceDispatch::Local(command))
         }
         b'{' if fds.is_empty() => {
             let mut reply = Vec::from(first);

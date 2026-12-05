@@ -677,6 +677,34 @@ toolchains before reserving a command. For a Home workspace, the resident
 checks the actual command's executable search path before starting it.
 Read-only placement uses Home's own search path for local toolchain advice.
 
+**Problem.** Flexible jobs needed a placement tool call followed by a
+second call that copied the selected workspace and its command inputs.
+
+**Decision.** Pass `workspace_candidates` directly to `run_command` when
+the command can use any of the listed workspaces. The same selector as
+read-only placement accepts registered names, IDs, or exact binding
+addresses in order. The `"registered"` form considers execution grants
+already in effect. A direct request checks toolchains, the workspace
+transport, and declared services before dispatch. A request with custom
+environment variables or background execution searches the Home candidates.
+Only an explicitly ordered candidate list can surface a missing grant
+review when no candidate is ready.
+
+Home holds a shared migration lease while admitting each candidate and
+checks the owner configuration revision after acquiring it. A busy,
+unavailable, or ineligible binding releases its lease before the next
+check. The first admitted command continues with its binding and lease
+through completion or cancellation. A completed result names the selected node and
+logical workspace address. Once dispatched, a command has the normal
+completion and reconciliation rules even when it returns an error. Skipped
+candidates create no draft or command record. They use the existing
+zero-byte migration lease file for their binding.
+
+**Alternatives considered.** Dispatching to a preferred node before
+checking its dependencies could start a command on a workspace that cannot
+complete it. Trying another workspace after losing a completion receipt
+could repeat an effect in a different directory.
+
 `run_command.services` accepts `tofu://service/<id>` and approved public
 HTTP(S) URLs on a Linux Home and on paired Linux workspaces. Home selects the
 protocol from the approvals that cover the command's node. For example, map

@@ -7754,6 +7754,24 @@ fn compile_timer(
         .tenant_id
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
     let request = match admitted.operation.name {
+        "timer.create" if payload.contains_key("literal_creation") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "user_id" | "literal_creation")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let creation: tofu_contracts::timer_management::LiteralTimerCreation =
+                serde_json::from_value(payload["literal_creation"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !creation.valid() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let now = tofu_contracts::utc::format_utc_iso8601((now_unix_ms / 1000) as i64);
+            let fields = creation.storage_fields(owner_user_id, &now);
+            crate::timer::Request::CreateLiteral {
+                document: timer_create_document(fields.as_object().unwrap(), &creation.timer_id, owner_user_id)?,
+                creation,
+                updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "timer.create" => {
             let timer_id = timer_id(&payload)?;
             crate::timer::Request::Create {

@@ -154,6 +154,9 @@ fn timer_active_count(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 }
 
 fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(creation) = payload.get("literal_creation") {
+        return timer_create_literal(session, payload, creation);
+    }
     let timer_id = timer_id(payload)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     for key in ["conv_id", "continuation_message"] {
@@ -204,6 +207,39 @@ fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let row = session.fetch_one(&format!("SELECT {columns} FROM storage_timers WHERE id = ?"), &params![&timer_id])?;
     let Some(row) = row else { return crate::error::internal("created timer is missing") };
     Ok(json!({"applied": true, "timer": timer_document(&row)?}))
+}
+
+fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Value) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        permits_literal_conversation, permits_literal_creation, LiteralTimerCreation,
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "user_id" | "literal_creation")) {
+        return fail("database_protocol_error", "Conflicting literal timer creation fields");
+    }
+    let Ok(request) = serde_json::from_value::<LiteralTimerCreation>(creation.clone()) else {
+        return fail("database_protocol_error", "Invalid literal timer creation");
+    };
+    if !request.valid() {
+        return fail("database_protocol_error", "Invalid literal timer creation");
+    }
+    let owner = timer_owner(payload)?;
+    let task_id = request.task_id();
+    super::turns::require_owner_publication_claim(
+        session, &request.attempt_id, &task_id, owner, &request.worker_claim,
+    )?;
+    let Some((config, settings, mode)) = super::turns::current_main_attempt(
+        session, owner, &request.conversation_id, &request.turn_id, &request.attempt_id, &task_id,
+    )? else {
+        return fail("database_conflict", "Timer creation requires the current owner conversation attempt");
+    };
+    if mode != "conversation_executor" || !permits_literal_creation(&config)
+        || !permits_literal_conversation(&request.conversation_id, &settings)
+    {
+        return fail("database_forbidden", "Timer creation requires an enabled owner conversation");
+    }
+    let now = tofu_contracts::utc::format_utc_iso8601(super::core::records::now_ms() / 1000);
+    let fields = request.storage_fields(owner as u64, &now);
+    timer_create(session, fields.as_object().unwrap())
 }
 
 fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

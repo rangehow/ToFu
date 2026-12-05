@@ -12598,20 +12598,36 @@ pub(crate) fn desktop_wait_attempt_config(
     request: &tofu_contracts::desktop_device_waits::Registration,
     task_id: &str,
 ) -> io::Result<Option<Value>> {
-    let Some(attempt) = load_attempt_for_update(database, transaction, &request.attempt_id)? else {
+    current_main_attempt_config(
+        database, transaction, &request.conversation_id, &request.turn_id,
+        &request.attempt_id, task_id, None,
+    )
+}
+
+pub(crate) fn current_main_attempt_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    dispatch_mode: Option<&str>,
+) -> io::Result<Option<Value>> {
+    let Some(attempt) = load_attempt_for_update(database, transaction, attempt_id)? else {
         return Ok(None);
     };
     let document = &attempt.document;
-    if attempt.conversation_id != request.conversation_id
-        || document["turnId"] != request.turn_id
+    if attempt.conversation_id != conversation_id
+        || document["turnId"] != turn_id
         || document["taskId"] != task_id
         || document["status"] != "running"
         || document["_queueState"] != ""
+        || dispatch_mode.is_some_and(|mode| document["_dispatchMode"] != mode)
     {
         return Ok(None);
     }
     let Some(turn) = load_current_turn_header_for_attempt(
-        database, transaction, &request.attempt_id, document, &attempt.conversation_id,
+        database, transaction, attempt_id, document, &attempt.conversation_id,
     )? else {
         return Ok(None);
     };

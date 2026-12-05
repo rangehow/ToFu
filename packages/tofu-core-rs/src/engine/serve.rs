@@ -2601,6 +2601,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
         builtins.insert(super::tools::device_wait::NAME.to_owned());
+        builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
         builtins.extend(ProductionToolPort::resource_specs().into_iter()
             .chain([ProductionToolPort::resource_execute_spec()])
@@ -2624,6 +2625,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         && !attended_checkpoint
         && !conversation_id.is_empty()
         && ProductionToolPort::permits_timer_management(Some(&attempt_config));
+    let timer_creation_allowed = timer_management_allowed
+        && tofu_contracts::timer_management::permits_literal_creation(&Value::Object(attempt_config.clone()))
+        && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+            .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         ProductionToolPort::project_timer_management(specs, timer_management_allowed);
     } else if timer_management_allowed {
@@ -2631,6 +2636,13 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             "tools".into(),
             json!([tofu_contracts::timer_management::specification()]),
         );
+    }
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
+        specs.retain(|spec| spec["function"]["name"] != CREATE_NAME);
+        if timer_creation_allowed {
+            specs.push(create_specification());
+        }
     }
 
     let device_wait_allowed = ctx.device_wait_available
@@ -2814,6 +2826,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     if timer_management_allowed {
         tools = tools.with_timer_management(Some(&attempt_config));
+    }
+    if timer_creation_allowed {
+        tools = tools.with_timer_creation(super::tools::timer_create::Binding {
+            attempt: attempt_id.to_owned(), turn: turn_id.to_owned(), worker_claim: claim.to_json(),
+        });
     }
     if resource_tools_allowed {
         tools = tools.with_resource_tools();

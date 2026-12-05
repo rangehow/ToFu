@@ -24,6 +24,10 @@ use crate::formatting::{
     EngineErrorFact, FormatOptions, SearchDiagnostics, UnverifiedCandidate, VerificationSummary,
     VerificationVerdict,
 };
+use crate::free_references::{
+    positive_site_hosts, wikipedia_reference_language, wikipedia_reference_page,
+    wikipedia_reference_rows, JournalIssue,
+};
 use crate::fusion::{
     attach_similar_snippets, dedup_candidates_by_full_content, group_candidates_by_content,
     rank_candidates, CandidateAccumulator, SearchCandidate,
@@ -2063,6 +2067,28 @@ impl SearchRuntime {
             "Brave" => self.search_brave(q, limit, freshness).await,
             "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
             "Marginalia" => self.search_marginalia(q, limit).await,
+            "EU Official Journal" => {
+                let Some(issue) = JournalIssue::from_query(&plan_query(q, &self.config.language))
+                else {
+                    return Ok((Vec::new(), Vec::new()));
+                };
+                let url = issue.url();
+                let response = self
+                    .fetch_raw(Method::GET, &url, &[], &[], None, None, false)
+                    .await
+                    .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+                if response.status != 200 {
+                    return Err(format!("EUR-Lex original issue HTTP {}", response.status));
+                }
+                let (text, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
+                let row = issue
+                    .canonical_row(&text, &response.final_url)
+                    .ok_or("EUR-Lex did not confirm the requested original edition")?;
+                return Ok((vec![row], Vec::new()));
+            }
+            "Wikipedia references" => {
+                return self.search_wikipedia_references(q, limit, freshness).await
+            }
             "Ashby public board" => {
                 let scopes = site_scopes(q);
                 let boards: std::collections::BTreeSet<_> = scopes
@@ -2145,6 +2171,62 @@ impl SearchRuntime {
         Ok((rows, Vec::new()))
     }
 
+    async fn search_wikipedia_references(
+        &self,
+        query: &str,
+        limit: usize,
+        freshness: &str,
+    ) -> Result<(Vec<EngineRow>, Vec<String>), String> {
+        let plan = plan_query(query, &self.config.language);
+        if positive_site_hosts(&plan.site_scopes).is_empty() || plan.subject.trim().is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let language = wikipedia_reference_language(&plan, &self.config.language);
+        let base = format!("https://api.wikimedia.org/core/v1/wikipedia/{language}");
+        let search_url = format!("{base}/search/page");
+        let headers = [
+            ("User-Agent".into(), DEFAULT_API_UA.into()),
+            ("Accept".into(), "application/json".into()),
+        ];
+        let search = [("q".into(), plan.subject)];
+        let response = self
+            .fetch_raw(
+                Method::GET,
+                &search_url,
+                &headers,
+                &search,
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 {
+            return Err(format!("Wikimedia search HTTP {}", response.status));
+        }
+        let Some(page) = wikipedia_reference_page(&response.body)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let url = page.render_url(&base)?;
+        let headers = [("User-Agent".into(), DEFAULT_API_UA.into())];
+        let response = self
+            .fetch_raw(Method::GET, url.as_str(), &headers, &[], None, None, false)
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 {
+            return Err(format!("Wikimedia article HTTP {}", response.status));
+        }
+        let (html, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
+        let rows =
+            wikipedia_reference_rows(&html, page.id, &plan.site_scopes, language, query, limit);
+        let warnings = if freshness.is_empty() {
+            Vec::new()
+        } else {
+            vec!["freshness_unsupported".into()]
+        };
+        Ok((rows, warnings))
+    }
+
     pub async fn web_search(&self, req: &SearchRequest) -> SearchResponse {
         let plan = plan_query(&req.query, &self.config.language);
         let max_results = req.max_results.clamp(1, 20);
@@ -2206,12 +2288,16 @@ impl SearchRuntime {
             list.push("Brave".into());
             list.push("Marginalia".into());
             list.push("Mwmbl".into());
-            if plan
+            let has_ashby_board = plan
                 .site_scopes
                 .iter()
-                .any(|scope| !scope.excluded && ashby_board_scope(&scope.scope).is_some())
-            {
+                .any(|scope| !scope.excluded && ashby_board_scope(&scope.scope).is_some());
+            if has_ashby_board {
                 list.push("Ashby public board".into());
+            } else if JournalIssue::from_query(&plan).is_some() {
+                list.push("EU Official Journal".into());
+            } else if !positive_site_hosts(&plan.site_scopes).is_empty() {
+                list.push("Wikipedia references".into());
             }
             list
         };

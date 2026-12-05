@@ -5,18 +5,27 @@
 //! searches) follows the single strongest source link from each page. It never
 //! fetches inside the managed search transport: candidate-page reading keeps
 //! its existing public/browser network authority.
+//!
+//! Reads are written through the owner-scoped evidence archive. A later query
+//! can surface prior evidence locally, and a cached page is revalidated with
+//! its stored HTTP validators instead of being downloaded again.
 
 use std::collections::HashSet;
 use std::thread;
 
 use serde_json::Value;
-use tofu_search_native::evidence::{build_dossier, format_dossier, EvidencePage};
+use tofu_search_native::chars;
+use tofu_search_native::evidence::{
+    build_dossier, build_facets, format_dossier, EvidencePage, FacetKind,
+};
 use tofu_search_native::lexical;
 use tofu_search_native::quality::{harvest_links, score_deepen_candidate};
+use tofu_search_native::structured::decode_xml_entities;
 
 use crate::engine::cancel::CancelToken;
 
 use super::web::{http_fetch, readable_page, truncate_chars, HttpFetchError, WebToolConfig};
+use super::web_archive::{ArchivedPage, EvidenceArchive};
 
 /// One discovery row returned by a search provider or the managed search host.
 #[derive(Debug, Clone, Default)]
@@ -64,31 +73,64 @@ pub(super) fn augment_search(
     depth: &str,
     cancel: &CancelToken,
 ) -> Option<String> {
-    if hits.is_empty() || max_chars == 0 {
+    if max_chars == 0 {
         return None;
     }
+    let archive = EvidenceArchive::open(config);
     let mut seen: HashSet<String> = hits.iter().map(|hit| hit.url.clone()).collect();
-    let mut pages = fetch_targets(
-        config,
-        &hits
-            .iter()
-            .map(|hit| Target {
-                url: hit.url.clone(),
-                title: hit.title.clone(),
-                published: hit.published.clone(),
-                via: None,
-            })
-            .collect::<Vec<_>>(),
-        cancel,
-    );
+    let targets: Vec<Target> = hits
+        .iter()
+        .map(|hit| Target {
+            url: hit.url.clone(),
+            title: hit.title.clone(),
+            published: hit.published.clone(),
+            via: None,
+            source: "search".into(),
+        })
+        .collect();
+    let (mut pages, official_pages) = if depth == "deep" {
+        thread::scope(|scope| {
+            let official =
+                scope.spawn(|| official_pages_for_query(config, query, archive.as_ref(), cancel));
+            let pages = fetch_targets(config, &targets, archive.as_ref(), cancel);
+            (pages, official.join().unwrap_or_default())
+        })
+    } else {
+        (
+            fetch_targets(config, &targets, archive.as_ref(), cancel),
+            Vec::new(),
+        )
+    };
+    for page in official_pages {
+        if seen.insert(page.url.clone()) {
+            pages.push(page);
+        }
+    }
+
+    if let Some(archive) = archive.as_ref() {
+        for prior in archive.search(query, hits.len().max(1)) {
+            if !seen.insert(prior.meta.url.clone()) {
+                continue;
+            }
+            let source = if prior.meta.source.is_empty() {
+                "archive".to_string()
+            } else {
+                format!("archive ({})", prior.meta.source)
+            };
+            pages.push(page_from_archive(prior, &source, None, Some(archive)));
+        }
+    }
 
     if depth == "deep" {
         let targets = deepen_targets(&pages, query, &mut seen);
         if !targets.is_empty() {
-            pages.extend(fetch_targets(config, &targets, cancel));
+            pages.extend(fetch_targets(config, &targets, archive.as_ref(), cancel));
         }
     }
 
+    if pages.is_empty() && base_output.trim().is_empty() {
+        return None;
+    }
     let dossier = build_dossier(query, &pages, max_chars);
     let mut output = format_dossier(&dossier);
     if !base_output.trim().is_empty() {
@@ -108,11 +150,13 @@ struct Target {
     title: String,
     published: String,
     via: Option<String>,
+    source: String,
 }
 
 fn fetch_targets(
     config: &WebToolConfig,
     targets: &[Target],
+    archive: Option<&EvidenceArchive>,
     cancel: &CancelToken,
 ) -> Vec<EvidencePage> {
     if targets.is_empty() {
@@ -123,7 +167,7 @@ fn fetch_targets(
             .iter()
             .enumerate()
             .map(|(index, target)| {
-                scope.spawn(move || (index, fetch_target(config, target, cancel)))
+                scope.spawn(move || (index, fetch_target(config, target, archive, cancel)))
             })
             .collect();
         handles
@@ -151,67 +195,604 @@ fn fetch_targets(
     ordered
 }
 
-fn fetch_target(config: &WebToolConfig, target: &Target, cancel: &CancelToken) -> EvidencePage {
-    let response = match http_fetch(config, "GET", &target.url, &[], None, false, cancel) {
+fn fetch_target(
+    config: &WebToolConfig,
+    target: &Target,
+    archive: Option<&EvidenceArchive>,
+    cancel: &CancelToken,
+) -> EvidencePage {
+    let cached = archive.and_then(|archive| archive.get(&target.url));
+    let headers = cached
+        .as_ref()
+        .map(ArchivedPage::conditional_headers)
+        .unwrap_or_default();
+    let response = match http_fetch(config, "GET", &target.url, &headers, None, false, cancel) {
         Ok(response) => response,
         Err(HttpFetchError::Cancelled) => {
-            return EvidencePage {
-                url: target.url.clone(),
-                title: target.title.clone(),
-                published: target.published.clone(),
-                text: None,
-                failure: "cancelled".into(),
-                via: target.via.clone(),
-            };
+            return failed_page(target, "cancelled");
+        }
+        Err(HttpFetchError::Refused(reason)) => {
+            return failed_page(target, &format!("refused: {reason}"));
         }
         Err(error) => {
-            return EvidencePage {
-                url: target.url.clone(),
-                title: target.title.clone(),
-                published: target.published.clone(),
-                text: None,
-                failure: error.to_string(),
-                via: target.via.clone(),
-            };
+            if let Some(page) = browser_page(config, target, archive, cancel) {
+                return page;
+            }
+            if let Some(page) = wayback_page(config, target, archive, cancel) {
+                return page;
+            }
+            if let Some(cached) = cached.as_ref() {
+                return page_from_archive(
+                    cached.clone(),
+                    "cache (could not revalidate)",
+                    target.via.clone(),
+                    archive,
+                );
+            }
+            return failed_page(target, &error.to_string());
         }
     };
+    if response.status == 304 {
+        if let Some(cached) = cached {
+            return page_from_archive(cached, "cache", target.via.clone(), archive);
+        }
+    }
     let page = match readable_page(&response, cancel) {
         Ok(page) => page,
         Err(error) if error == "__cancelled__" => {
-            return EvidencePage {
-                url: target.url.clone(),
-                title: target.title.clone(),
-                published: target.published.clone(),
-                text: None,
-                failure: "cancelled".into(),
-                via: target.via.clone(),
-            };
+            return failed_page(target, "cancelled");
         }
         Err(error) => {
-            return EvidencePage {
-                url: target.url.clone(),
-                title: target.title.clone(),
-                published: target.published.clone(),
-                text: None,
-                failure: first_line(&error),
-                via: target.via.clone(),
-            };
+            if let Some(page) = browser_page(config, target, archive, cancel) {
+                return page;
+            }
+            if let Some(page) = wayback_page(config, target, archive, cancel) {
+                return page;
+            }
+            if let Some(cached) = cached.as_ref() {
+                return page_from_archive(
+                    cached.clone(),
+                    "cache (source unreadable)",
+                    target.via.clone(),
+                    archive,
+                );
+            }
+            return failed_page(target, &first_line(&error));
         }
     };
+    let title = page
+        .title
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| target.title.clone());
+    let published = if page.published.is_empty() {
+        target.published.clone()
+    } else {
+        page.published
+    };
+    if let Some(archive) = archive {
+        archive.record(
+            &target.url,
+            &response.final_url,
+            &title,
+            &published,
+            &page.text,
+            &response.etag,
+            &response.last_modified,
+            &target.source,
+            "",
+        );
+    }
     EvidencePage {
         url: response.final_url,
-        title: page
-            .title
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| target.title.clone()),
-        published: if page.published.is_empty() {
-            target.published.clone()
-        } else {
-            page.published
-        },
+        title,
+        published,
         text: Some(page.text),
         failure: String::new(),
         via: target.via.clone(),
+        source: target.source.clone(),
+        archived: String::new(),
+    }
+}
+
+/// Recovery entry for the public `web_fetch` tool: try the paired browser,
+/// then a public Internet Archive snapshot. The caller keeps the returned
+/// provenance labels and never uses this for a typed URL refusal.
+pub(super) fn fallback_page(
+    config: &WebToolConfig,
+    url: &str,
+    title: &str,
+    published: &str,
+    cancel: &CancelToken,
+) -> Option<EvidencePage> {
+    let archive = EvidenceArchive::open(config);
+    let target = Target {
+        url: url.to_string(),
+        title: title.to_string(),
+        published: published.to_string(),
+        via: None,
+        source: "fetch".into(),
+    };
+    browser_page(config, &target, archive.as_ref(), cancel)
+        .or_else(|| wayback_page(config, &target, archive.as_ref(), cancel))
+}
+
+/// Read a source through the paired browser when the public reader was
+/// refused or could not extract it. The browser owns read grants, redaction
+/// and tab cleanup; this owner only turns its text into an evidence page.
+fn browser_page(
+    config: &WebToolConfig,
+    target: &Target,
+    archive: Option<&EvidenceArchive>,
+    cancel: &CancelToken,
+) -> Option<EvidencePage> {
+    let reader = config.browser_reader.as_ref()?;
+    let owner = config.home_resources.as_ref()?.owner;
+    let text = reader.read_page(owner, &target.url, cancel).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    if let Some(archive) = archive {
+        archive.record(
+            &target.url,
+            &target.url,
+            &target.title,
+            &target.published,
+            &text,
+            "",
+            "",
+            "browser",
+            "",
+        );
+    }
+    Some(EvidencePage {
+        url: target.url.clone(),
+        title: target.title.clone(),
+        published: target.published.clone(),
+        text: Some(text),
+        failure: String::new(),
+        via: target.via.clone(),
+        source: "browser".into(),
+        archived: String::new(),
+    })
+}
+
+/// Fetch the closest public Internet Archive snapshot when the live source is
+/// blocked or unreadable. The snapshot URL is read through the same public
+/// page authority, and `Refused` targets never reach this fallback.
+fn wayback_page(
+    config: &WebToolConfig,
+    target: &Target,
+    archive: Option<&EvidenceArchive>,
+    cancel: &CancelToken,
+) -> Option<EvidencePage> {
+    if config.wayback_endpoint.trim().is_empty() {
+        return None;
+    }
+    let mut endpoint = url::Url::parse(&config.wayback_endpoint).ok()?;
+    endpoint.query_pairs_mut().append_pair("url", &target.url);
+    let availability =
+        http_fetch(config, "GET", endpoint.as_str(), &[], None, false, cancel).ok()?;
+    if availability.status != 200 {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&availability.body).ok()?;
+    let closest = &json["archived_snapshots"]["closest"];
+    if closest["available"].as_bool() != Some(true) || closest["status"].as_str() != Some("200") {
+        return None;
+    }
+    let snapshot = closest["url"].as_str()?.trim();
+    if snapshot.is_empty() {
+        return None;
+    }
+    let timestamp = closest["timestamp"].as_str().unwrap_or("").to_string();
+    let response = http_fetch(config, "GET", snapshot, &[], None, false, cancel).ok()?;
+    let page = readable_page(&response, cancel).ok()?;
+    let title = page
+        .title
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| target.title.clone());
+    let published = if page.published.is_empty() {
+        target.published.clone()
+    } else {
+        page.published
+    };
+    if let Some(archive) = archive {
+        archive.record(
+            &target.url,
+            &target.url,
+            &title,
+            &published,
+            &page.text,
+            "",
+            "",
+            "wayback",
+            &timestamp,
+        );
+    }
+    Some(EvidencePage {
+        url: target.url.clone(),
+        title,
+        published,
+        text: Some(page.text),
+        failure: String::new(),
+        via: target.via.clone(),
+        source: "Internet Archive".into(),
+        archived: timestamp,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct OfficialEntity {
+    qid: String,
+    label: String,
+    website: String,
+}
+
+/// Resolve the likely named entity in the query through Wikidata and read the
+/// relevant page from its official website. This is a discovery route, not a
+/// truth claim: the passage still has to support a query facet in the dossier.
+fn official_pages_for_query(
+    config: &WebToolConfig,
+    query: &str,
+    archive: Option<&EvidenceArchive>,
+    cancel: &CancelToken,
+) -> Vec<EvidencePage> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let language = if query.chars().any(lexical::is_cjk) {
+        "zh"
+    } else {
+        "en"
+    };
+    for candidate in entity_candidates(query) {
+        let Some(entity) = lookup_entity(config, &candidate, language, cancel) else {
+            continue;
+        };
+        if let Some(targets) = official_targets(config, &entity, query, cancel) {
+            let pages = fetch_targets(config, &targets, archive, cancel);
+            if !pages.is_empty() {
+                return pages;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn entity_candidates(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for facet in build_facets(query) {
+        if matches!(facet.kind, FacetKind::Quoted | FacetKind::Identifier) {
+            push_unique(&mut out, facet.label);
+        }
+    }
+    let subject = lexical::query_subject(query);
+    for raw in subject.split_whitespace() {
+        let token = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        if token.chars().count() < 2 || !token.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
+        let letters: Vec<char> = token.chars().filter(|c| c.is_alphabetic()).collect();
+        let all_caps = letters.len() >= 2 && letters.iter().all(|c| c.is_uppercase());
+        let camel = token.chars().any(|c| c.is_uppercase())
+            && token.chars().any(|c| c.is_lowercase())
+            && !all_caps;
+        let mixed_digit =
+            token.chars().any(|c| c.is_ascii_digit()) && token.chars().any(|c| c.is_alphabetic());
+        if all_caps || camel || mixed_digit {
+            push_unique(&mut out, token.to_string());
+        }
+    }
+    if out.is_empty() {
+        let subject = subject.trim().to_string();
+        if subject.chars().count() >= 2 && subject.chars().count() <= 80 {
+            out.push(subject);
+        }
+    }
+    out
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !value.trim().is_empty() && !values.iter().any(|seen| seen.eq_ignore_ascii_case(&value)) {
+        values.push(value);
+    }
+}
+
+fn lookup_entity(
+    config: &WebToolConfig,
+    candidate: &str,
+    language: &str,
+    cancel: &CancelToken,
+) -> Option<OfficialEntity> {
+    let mut search = url::Url::parse(&config.wikidata_api).ok()?;
+    search
+        .query_pairs_mut()
+        .append_pair("action", "wbsearchentities")
+        .append_pair("search", candidate)
+        .append_pair("language", language)
+        .append_pair("uselang", language)
+        .append_pair("format", "json")
+        .append_pair("limit", "5");
+    let response = http_fetch(config, "GET", search.as_str(), &[], None, false, cancel).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&response.body).ok()?;
+    let candidate_lower = chars::lower(candidate);
+    let row = json["search"].as_array()?.iter().find(|row| {
+        let mut haystack = String::new();
+        for value in [
+            row.get("label"),
+            row.get("match").and_then(|value| value.get("text")),
+            row.get("display")
+                .and_then(|value| value.get("label"))
+                .and_then(|value| value.get("value")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(text) = value.as_str() {
+                haystack.push_str(text);
+                haystack.push(' ');
+            }
+        }
+        for alias in row["aliases"].as_array().into_iter().flatten() {
+            if let Some(text) = alias.as_str() {
+                haystack.push_str(text);
+                haystack.push(' ');
+            }
+        }
+        let haystack = chars::lower(&haystack);
+        !haystack.trim().is_empty()
+            && (haystack.contains(&candidate_lower) || candidate_lower.contains(haystack.trim()))
+    })?;
+    let qid = row["id"].as_str()?.to_string();
+    let label = row["label"].as_str().unwrap_or(candidate).to_string();
+
+    let entity_url = format!(
+        "{}/{}.json",
+        config.wikidata_entity.trim_end_matches('/'),
+        qid
+    );
+    let response = http_fetch(config, "GET", &entity_url, &[], None, false, cancel).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&response.body).ok()?;
+    let claims = &json["entities"][qid.as_str()]["claims"];
+    let website = claim_string(claims, "P856")?;
+    let parsed = url::Url::parse(&website).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(OfficialEntity {
+        qid,
+        label,
+        website,
+    })
+}
+
+fn claim_string(claims: &Value, property: &str) -> Option<String> {
+    let rows = claims[property].as_array()?;
+    let row = rows
+        .iter()
+        .find(|row| row["rank"].as_str() == Some("preferred"))
+        .or_else(|| {
+            rows.iter()
+                .find(|row| row["rank"].as_str() != Some("deprecated"))
+        })?;
+    row["mainsnak"]["datavalue"]["value"]
+        .as_str()
+        .map(str::to_string)
+}
+
+fn official_targets(
+    config: &WebToolConfig,
+    entity: &OfficialEntity,
+    query: &str,
+    cancel: &CancelToken,
+) -> Option<Vec<Target>> {
+    let website = url::Url::parse(&entity.website).ok()?;
+    let host = website.host_str()?.to_string();
+    let origin = format!("{}://{}", website.scheme(), host);
+    let source = format!("official site (Wikidata {})", entity.qid);
+    let mut targets = Vec::new();
+    if let Some(url) = llms_target(config, &origin, query, cancel) {
+        targets.push(Target {
+            url,
+            title: entity.label.clone(),
+            published: String::new(),
+            via: None,
+            source: source.clone(),
+        });
+    } else if let Some(url) = sitemap_target(config, &origin, query, cancel) {
+        targets.push(Target {
+            url,
+            title: entity.label.clone(),
+            published: String::new(),
+            via: None,
+            source: source.clone(),
+        });
+    } else if let Some(url) = root_target(config, &entity.website, query, cancel) {
+        targets.push(Target {
+            url,
+            title: entity.label.clone(),
+            published: String::new(),
+            via: None,
+            source: source.clone(),
+        });
+    }
+    if targets.is_empty() && entity.website.trim_end_matches('/') != origin.trim_end_matches('/') {
+        targets.push(Target {
+            url: entity.website.clone(),
+            title: entity.label.clone(),
+            published: String::new(),
+            via: None,
+            source,
+        });
+    }
+    if targets.is_empty() {
+        None
+    } else {
+        Some(targets)
+    }
+}
+
+fn llms_target(
+    config: &WebToolConfig,
+    origin: &str,
+    query: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let response = http_fetch(
+        config,
+        "GET",
+        &format!("{origin}/llms.txt"),
+        &[],
+        None,
+        false,
+        cancel,
+    )
+    .ok()?;
+    if response.status != 200 || response.body.len() > config.max_body_bytes {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&response.body);
+    let terms = lexical::subject_terms(query);
+    let mut best: Option<(f64, String)> = None;
+    for line in text.lines() {
+        let Some(url) = line_url(line) else {
+            continue;
+        };
+        let score = score_deepen_candidate(&terms, line, &url);
+        if score > 0.0 && best.as_ref().is_none_or(|(best, _)| score > *best) {
+            best = Some((score, url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn sitemap_target(
+    config: &WebToolConfig,
+    origin: &str,
+    query: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let text = fetch_text(config, &format!("{origin}/sitemap.xml"), cancel)?;
+    let text = if text.contains("<sitemapindex") {
+        let child = sitemap_locations(&text).into_iter().next()?;
+        fetch_text(config, &child, cancel)?
+    } else {
+        text
+    };
+    let terms = lexical::subject_terms(query);
+    let mut best: Option<(f64, String)> = None;
+    for url in sitemap_locations(&text) {
+        let score = score_deepen_candidate(&terms, "", &url);
+        if score > 0.0 && best.as_ref().is_none_or(|(best, _)| score > *best) {
+            best = Some((score, url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn root_target(
+    config: &WebToolConfig,
+    website: &str,
+    query: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let response = http_fetch(config, "GET", website, &[], None, false, cancel).ok()?;
+    let page = readable_page(&response, cancel).ok()?;
+    let terms = lexical::subject_terms(query);
+    let links = harvest_links(&[(website, "lexical_match", &page.text)]);
+    let mut best: Option<(f64, String)> = None;
+    for link in links {
+        let score = score_deepen_candidate(&terms, &link.anchor, &link.url);
+        if score > 0.0 && best.as_ref().is_none_or(|(best, _)| score > *best) {
+            best = Some((score, link.url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn fetch_text(config: &WebToolConfig, url: &str, cancel: &CancelToken) -> Option<String> {
+    let response = http_fetch(config, "GET", url, &[], None, false, cancel).ok()?;
+    if response.status != 200 || response.body.len() > config.max_body_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+fn sitemap_locations(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<loc>") {
+        rest = &rest[start + "<loc>".len()..];
+        let Some(end) = rest.find("</loc>") else {
+            break;
+        };
+        let value = decode_xml_entities(rest[..end].trim());
+        if value.starts_with("http://") || value.starts_with("https://") {
+            out.push(value);
+        }
+        rest = &rest[end + "</loc>".len()..];
+    }
+    out
+}
+
+fn line_url(line: &str) -> Option<String> {
+    let marker = line.find("](http");
+    let start = marker
+        .map(|index| index + 2)
+        .or_else(|| line.find("http://").or_else(|| line.find("https://")))?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']' | '"'))
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn failed_page(target: &Target, failure: &str) -> EvidencePage {
+    EvidencePage {
+        url: target.url.clone(),
+        title: target.title.clone(),
+        published: target.published.clone(),
+        text: None,
+        failure: failure.to_string(),
+        via: target.via.clone(),
+        source: target.source.clone(),
+        archived: String::new(),
+    }
+}
+
+fn page_from_archive(
+    cached: ArchivedPage,
+    source: &str,
+    via: Option<String>,
+    archive: Option<&EvidenceArchive>,
+) -> EvidencePage {
+    if let Some(archive) = archive {
+        archive.touch(&cached.meta.url);
+    }
+    EvidencePage {
+        url: if cached.meta.final_url.is_empty() {
+            cached.meta.url.clone()
+        } else {
+            cached.meta.final_url.clone()
+        },
+        title: cached.meta.title.clone(),
+        published: cached.meta.published.clone(),
+        text: Some(cached.text),
+        failure: String::new(),
+        via,
+        source: source.to_string(),
+        archived: cached.meta.archived.clone(),
     }
 }
 
@@ -253,6 +834,7 @@ fn deepen_targets(pages: &[EvidencePage], query: &str, seen: &mut HashSet<String
                     title: anchor,
                     published: String::new(),
                     via: Some(page.url.clone()),
+                    source: "deep".into(),
                 });
             }
         }

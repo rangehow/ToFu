@@ -10,9 +10,86 @@ use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 
 use super::super::{cancel::CancelToken, types::ToolRun};
 
+#[derive(Clone)]
 pub struct BrowserTools {
     pub bridge: Arc<BrowserBridge>,
     pub preferred_device: Option<String>,
+}
+
+/// Last-resort page reader for sources that block the public HTTP reader.
+/// Implementations must use the same owner, read grants and cancellation
+/// boundary as the browser tools.
+pub trait BrowserPageReader: Send + Sync {
+    fn read_page(&self, owner: u64, url: &str, cancel: &CancelToken) -> Result<String, String>;
+}
+
+/// Paired-extension implementation: open the URL in an automation tab, read
+/// its visible text, and close that tab. Navigation, read grants and redaction
+/// stay in [`BrowserTools`].
+pub struct ExtensionBrowserReader {
+    tools: BrowserTools,
+}
+
+impl ExtensionBrowserReader {
+    pub fn new(tools: BrowserTools) -> Self {
+        Self { tools }
+    }
+}
+
+impl BrowserPageReader for ExtensionBrowserReader {
+    fn read_page(&self, owner: u64, url: &str, cancel: &CancelToken) -> Result<String, String> {
+        let navigate = self
+            .tools
+            .run(owner, "browser_navigate", &json!({"url": url}), cancel);
+        let value = browser_json(navigate)?;
+        let tab_id = tab_id(&value)
+            .ok_or_else(|| "browser navigation did not return a tab id".to_string())?;
+        let read = self.tools.run(
+            owner,
+            "browser_get_text",
+            &json!({"tab_id": tab_id}),
+            cancel,
+        );
+        let value = browser_json(read)?;
+        let text = value["text"].as_str().unwrap_or_default().to_string();
+        let _ = self
+            .tools
+            .run(owner, "browser_close", &json!({"tab_id": tab_id}), cancel);
+        if text.trim().is_empty() {
+            Err("browser returned no text".into())
+        } else {
+            Ok(text)
+        }
+    }
+}
+
+fn tab_id(value: &Value) -> Option<u64> {
+    value["tabId"]
+        .as_u64()
+        .or_else(|| value["tab_id"].as_u64())
+        .or_else(|| value["id"].as_u64())
+        .or_else(|| {
+            ["tab", "result", "value"]
+                .iter()
+                .find_map(|key| value.get(*key).and_then(tab_id))
+        })
+}
+
+fn browser_json(run: ToolRun) -> Result<Value, String> {
+    match run {
+        ToolRun::Finished {
+            output,
+            is_error: false,
+        } => serde_json::from_str(&output).map_err(|_| "invalid browser result".to_string()),
+        ToolRun::Finished {
+            output,
+            is_error: true,
+        } => Err(output),
+        ToolRun::RefusedBeforeEntry { reason } => Err(reason),
+        ToolRun::Cancelled { .. } => Err("cancelled".into()),
+        ToolRun::LostAfterEntry { detail } => Err(detail),
+        ToolRun::Raised { detail, .. } => Err(detail),
+    }
 }
 
 pub(crate) fn specifications() -> Vec<(&'static str, Value)> {

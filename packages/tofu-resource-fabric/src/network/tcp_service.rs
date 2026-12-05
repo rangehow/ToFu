@@ -12,6 +12,37 @@ pub const PROTOCOL: &str = "tcp";
 pub const FEATURE: &str = "fabric_tcp_service";
 pub const OPEN_COMMAND: &str = "resource_tcp_open";
 pub const OPEN_PATH: &str = "/api/desktop/tcp-forward";
+/// Which clients the owner approved to use a named TCP service. Older
+/// reviews cover their original paired-node audience.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    #[default]
+    PairedNodes,
+    HomeCommands,
+    HomeAndPairedNodes,
+}
+
+impl Audience {
+    pub fn includes_home_commands(self) -> bool {
+        matches!(self, Self::HomeCommands | Self::HomeAndPairedNodes)
+    }
+
+    pub fn includes_paired_nodes(self) -> bool {
+        matches!(self, Self::PairedNodes | Self::HomeAndPairedNodes)
+    }
+}
+
+/// Home command access must be explicit. An empty consumer set is the
+/// paired-node audience used by existing TCP reviews.
+pub fn allows_consumer(export: &NetworkServiceExport, consumer: &NodeId, home: &NodeId) -> bool {
+    if consumer == home {
+        export.allowed_consumers.contains(home)
+    } else {
+        export.allows_consumer(consumer)
+    }
+}
+
 const TARGET_PREFIX: &str = "tcp-service:";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -164,6 +195,49 @@ impl TunnelStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_tcp_grant_has_the_same_audience_in_advice_and_execution() {
+        let home = NodeId::parse("home").unwrap();
+        let peer = NodeId::parse("peer").unwrap();
+        let provider = NodeId::parse("provider").unwrap();
+        let service =
+            TcpService::parse(&ServiceId::parse("db").unwrap(), "tcp://localhost:5432").unwrap();
+        for (audience, home_allowed, peer_allowed) in [
+            (Audience::PairedNodes, false, true),
+            (Audience::HomeCommands, true, false),
+            (Audience::HomeAndPairedNodes, true, true),
+        ] {
+            let config = crate::changes::share_tcp_service(
+                Default::default(),
+                &service,
+                &home,
+                [provider.clone()],
+                audience,
+            )
+            .unwrap();
+            let exports: Vec<NetworkServiceExport> =
+                crate::registered::config_list(&config, "network_exports").unwrap();
+            for (consumer, allowed) in [(&home, home_allowed), (&peer, peer_allowed)] {
+                assert_eq!(
+                    exports.iter().any(|export| {
+                        super::super::evaluate_export_permission(
+                            export,
+                            &home,
+                            consumer,
+                            None,
+                            None,
+                            &[],
+                            0.0,
+                        )
+                        .0
+                        .effective
+                    }),
+                    allowed
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_an_exact_canonical_host_and_port_can_be_offered() {

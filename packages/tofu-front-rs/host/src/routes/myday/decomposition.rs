@@ -368,6 +368,7 @@ async fn authorized_text_target(
                     .flatten()
                     .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
                     .collect(),
+                paid_chat: None,
             };
             let outputs = info["max_output_tokens"]
                 .as_u64()

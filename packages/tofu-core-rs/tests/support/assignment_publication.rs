@@ -5,14 +5,15 @@ use super::*;
 #[test]
 fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
     use tofu_contracts::assignment_publication::{
-        Progress, WorktreeReceipt, JOB_KIND, PROGRESS_FIELD, WORKSPACE_PUBLICATION_FIELD,
+        DeliveryMode, Progress, WorktreeReceipt, JOB_KIND, PROGRESS_FIELD,
+        WORKSPACE_PUBLICATION_FIELD,
     };
     use tofu_contracts::integration_execution::IntegrationLease;
     use tofu_contracts::project_dispatch::result_revision;
     use tofu_core_rs::engine::events::Emitter;
     use tofu_core_rs::engine::storage_v2::complete_worker_job;
 
-    for sqlite in [false, true] {
+    for (sqlite, committed) in [(false, false), (false, true), (true, false), (true, true)] {
         let root = unique_test_dir("native-assignment-publication");
         let project = root.join("project");
         let writer = root.join("writer");
@@ -37,6 +38,12 @@ fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "-b", "main"]);
+        git(&[
+            "config",
+            "--local",
+            "tofu.linearCheckpoint",
+            if committed { "true" } else { "false" },
+        ]);
         fs::write(project.join("readme.txt"), "Initial\n").unwrap();
         git(&["add", "--", "readme.txt"]);
         git(&["commit", "-m", "Initial"]);
@@ -238,17 +245,35 @@ fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
             409,
         );
         let reference = job_id.split_once(':').unwrap().1;
-        let effect = tofu_project::git_landing_engine::publication::deliver_worktree_delta(
+        use tofu_project::git_landing_engine::publication::{
+            deliver_assignment_delta, AssignmentDelta,
+        };
+        let effect = deliver_assignment_delta(
             &project,
-            &base,
-            &checkpoint,
-            reference,
+            AssignmentDelta {
+                base: &base,
+                checkpoint: &checkpoint,
+                delivery_id: reference,
+                workspace: &phase,
+            },
             |path| path == "deliver.txt",
             &Default::default(),
         )
         .unwrap();
         assert_eq!(effect["status"], "delivered", "{effect}");
+        let mode = if committed {
+            DeliveryMode::Committed
+        } else {
+            DeliveryMode::WorkingTree
+        };
+        assert_eq!(effect["mode"], json!(mode));
         let receipt_id = effect["commit"].as_str().unwrap();
+        git(&[
+            "config",
+            "--local",
+            "tofu.linearCheckpoint",
+            if committed { "false" } else { "true" },
+        ]);
         let before_receipt = client
             .query("integration.workspace.get", scope.as_object(), None, None)
             .unwrap();
@@ -284,7 +309,7 @@ fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
         );
         let stale = json!({"user_id":OWNER_ID,"now":now_unix_ms() as f64 / 1000.0,
         (PROGRESS_FIELD):Progress{lease,receipt:Some(WorktreeReceipt {
-            commit:receipt_id.to_owned(),head:base.clone(),checkpoint:checkpoint.clone(),
+            commit:receipt_id.to_owned(),head:base.clone(),checkpoint:checkpoint.clone(),mode,
         })}});
         let refusal = client
             .command(
@@ -303,8 +328,24 @@ fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
             fs::read_to_string(project.join("deliver.txt")).unwrap(),
             "Authorized file bytes\n"
         );
-        assert_eq!(fs::read(project.join(".git/index")).unwrap(), index);
-        assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        assert_eq!(git(&["show", ":readme.txt"]), "Staged owner edit");
+        if committed {
+            assert_eq!(
+                settled["origin"]["delivery"]["publicationMode"],
+                "committed"
+            );
+            assert_eq!(git(&["rev-parse", "HEAD"]), receipt_id);
+            assert_eq!(git(&["show", "HEAD:deliver.txt"]), "Authorized file bytes");
+            assert_eq!(git(&["diff", "--cached", "--name-only"]), "readme.txt");
+            assert!(git(&["log", "-1", "--format=%B"]).contains("Tofu-Assignment: file-assignment"));
+        } else {
+            assert_eq!(
+                settled["origin"]["delivery"]["publicationMode"],
+                "working_tree"
+            );
+            assert_eq!(fs::read(project.join(".git/index")).unwrap(), index);
+            assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        }
         fs::write(
             project.join("deliver.txt"),
             "Owner changed bytes after publication\n",

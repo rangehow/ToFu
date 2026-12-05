@@ -30,6 +30,7 @@ use tofu_resource_fabric::{
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
 mod tcp;
+pub(in crate::routes) use tcp::TcpAdmission;
 
 use tokio::{
     io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},

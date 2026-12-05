@@ -332,9 +332,17 @@ fn reap_process_group(
 /// process-group reaping, orthogonal outcome reporting, and optional live
 /// `command_control_v1` handoff support.
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
+    execute_shell(spec, cancel, None)
+}
+
+fn execute_shell(
+    spec: &CommandSpec,
+    cancel: &CancelToken,
+    services: Option<super::command_services::CommandServiceLease>,
+) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(&spec.command);
-    execute_prepared_command(&mut command, spec, cancel, false)
+    execute_prepared_command(&mut command, spec, cancel, false, services)
 }
 
 /// Run one configured Git project gate with literal arguments.
@@ -365,7 +373,7 @@ pub fn execute_project_gate(
         ]),
         owner_user_id: 0, task_id: String::new(), tool_call_id: String::new(), registry: None,
     };
-    let outcome = execute_prepared_command(&mut command, &spec, cancel, true);
+    let outcome = execute_prepared_command(&mut command, &spec, cancel, true, None);
     if outcome.is_error() {
         return Err("The configured project gate did not pass");
     }
@@ -407,7 +415,7 @@ pub(super) fn execute_registered_checker_with_cancel(
             extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
             tool_call_id: String::new(), registry: None,
         };
-        Ok(execute_prepared_command(&mut command, &spec, cancel, true))
+        Ok(execute_prepared_command(&mut command, &spec, cancel, true, None))
     })();
     let elapsed = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
     match outcome {
@@ -499,7 +507,7 @@ fn check_javascript_syntax(
         extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
         tool_call_id: String::new(), registry: None,
     };
-    let outcome = execute_prepared_command(&mut command, &spec, cancel, true);
+    let outcome = execute_prepared_command(&mut command, &spec, cancel, true, None);
     if outcome.is_error() && outcome.error_kind.as_deref() != Some("spawn_failed") {
         return Err(ProjectError::value(format!("JavaScript syntax check failed for {name}")));
     }
@@ -534,7 +542,7 @@ pub fn execute_native_program(
         tool_call_id: String::new(),
         registry: None,
     };
-    let outcome = execute_prepared_command(command, &spec, cancel, false);
+    let outcome = execute_prepared_command(command, &spec, cancel, false, None);
     let failure = if outcome.cancelled {
         Some(std::io::ErrorKind::Interrupted)
     } else if outcome.timed_out {
@@ -570,6 +578,7 @@ fn execute_prepared_command(
     spec: &CommandSpec,
     cancel: &CancelToken,
     clean_git_environment: bool,
+    mut services: Option<super::command_services::CommandServiceLease>,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -717,6 +726,7 @@ fn execute_prepared_command(
                 if let Some(ref reg) = spec.registry {
                     reg.clear_foreground_command(&spec.task_id, pid);
                 }
+                drop(services.take());
                 let stdout = stdout_handle
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
@@ -827,6 +837,7 @@ fn execute_prepared_command(
                         child,
                         stdout_handle,
                         stderr_handle,
+                        services.take(),
                     ));
                     state.completed = Some((claimed_at, bg_id.clone()));
                     state.closed = true;
@@ -850,6 +861,7 @@ fn execute_prepared_command(
         reg.clear_foreground_command(&spec.task_id, pid);
     }
 
+    drop(services.take());
     let stdout = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -927,6 +939,8 @@ pub fn tool_run_command(
     registry: Option<Arc<ActiveTurnRegistry>>,
     default_timeout: Option<Duration>,
     scratch_env: Option<[(&'static str, String); 3]>,
+    home_resources: Option<&super::web::HomeResourceEndpoint>,
+    resource_timeout: Duration,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -979,6 +993,13 @@ pub fn tool_run_command(
         }
     }
 
+    let services = match super::command_services::bind(
+        args.get("services"), &mut extra_env, home_resources, resource_timeout, cancel,
+    ) {
+        Ok(services) => services,
+        Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },
+        Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+    };
     let spec = CommandSpec {
         command: command.to_owned(),
         cwd,
@@ -990,7 +1011,7 @@ pub fn tool_run_command(
         registry,
     };
 
-    let outcome = execute_command(&spec, cancel);
+    let outcome = execute_shell(&spec, cancel, services);
     if outcome.cancelled && cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }

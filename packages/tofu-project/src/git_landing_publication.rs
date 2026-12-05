@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use tofu_contracts::assignment_publication::DeliveryMode;
+
+#[path = "git_landing_publication/assignment.rs"]
+mod assignment;
+pub use assignment::{deliver_assignment_delta, AssignmentDelta};
 
 const PENDING: &str = "tofu-landing-pending.json";
 
@@ -100,6 +105,8 @@ struct PendingLanding {
     steps: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "DeliveryMode::is_working_tree")]
+    delivery_mode: DeliveryMode,
 }
 
 fn read(path: &Path) -> ProjectResult<Vec<u8>> {
@@ -252,14 +259,26 @@ fn finish(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let root = Path::new(top);
+    if let Some(reference) = &record.delivery_ref {
+        if let Some(published) = assignment::delivery_ref(root, reference, env)? {
+            if published != record.commit {
+                return Ok(conflicts(Vec::new()));
+            }
+            let receipt = assignment::delivery_receipt(
+                root, record.delivery_mode, &record.commit, &record.head, &record.source, env,
+            )?;
+            fs::remove_file(record_path)?;
+            sync(record_path.parent().expect("recovery record has a parent"))?;
+            return Ok(receipt);
+        }
+    }
     let branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?.stdout_str();
     if branch.trim() != record.branch_ref || !cl_operations_in_progress(root, env)?.is_empty() {
         return Ok(conflicts(Vec::new()));
     }
     let head = cl_rev(root, &record.branch_ref, env)?;
     let index_hash = hash(&read(index)?);
-    let working_tree = record.delivery_ref.is_some();
-    if (working_tree && head != record.head)
+    if (record.delivery_ref.is_some() && head != record.head)
         || (head != record.head && head != record.commit)
         || (index_hash != record.index_before && index_hash != record.index_after)
         || (head == record.commit && index_hash != record.index_after)
@@ -348,24 +367,7 @@ fn finish(
         write_atomic(index, &bytes, mode)?;
     }
     if let Some(reference) = &record.delivery_ref {
-        let observed = delivery_ref(root, reference, env)?;
-        if observed.as_deref() != Some(record.commit.as_str()) {
-            if observed.is_some() {
-                return Ok(conflicts(Vec::new()));
-            }
-            let update = format!(
-                "verify {} {}\noption no-deref\ncreate {reference} {}\n",
-                record.branch_ref, record.head, record.commit,
-            );
-            cl_git(
-                root,
-                &["update-ref", "--stdin"],
-                env,
-                &[],
-                Some(update.as_bytes()),
-                true,
-            )?;
-        }
+        assignment::publish_delivery_ref(root, record, reference, env)?;
     } else if head != record.commit {
         cl_git(
             root,
@@ -392,8 +394,15 @@ fn finish(
         .filter(|step| step["carried"] == true)
         .map(|step| &step["path"])
         .collect();
+    if record.delivery_ref.is_some() {
+        let mut receipt = assignment::delivery_receipt(
+            root, record.delivery_mode, &record.commit, &record.head, &record.source, env,
+        )?;
+        receipt["carried_paths"] = json!(carried);
+        return Ok(receipt);
+    }
     Ok(
-        json!({"status": if working_tree { "delivered" } else { "landed" }, "commit": record.commit,
+        json!({"status": "landed", "commit": record.commit,
         "previous_head": record.head, "source": record.source, "carried_paths": carried}),
     )
 }
@@ -952,6 +961,7 @@ fn publish(
         prepared_index: encode_b64(&index_bytes),
         steps,
         delivery_ref: None,
+        delivery_mode: DeliveryMode::WorkingTree,
     };
     write_atomic(
         &record_path,
@@ -959,296 +969,6 @@ fn publish(
         0o600,
     )?;
     finish(&top, &index, &record_path, &record, env)
-}
-
-fn delivery_ref(
-    root: &Path,
-    reference: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Option<String>> {
-    if !reference
-        .strip_prefix("refs/tofu/worktree-delivery/")
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(landing_err("invalid owned worktree delivery reference"));
-    }
-    if cl_git(
-        root,
-        &["symbolic-ref", "--quiet", reference],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .code
-        == 0
-    {
-        return Err(landing_err("worktree delivery reference is symbolic"));
-    }
-    let result = cl_git(
-        root,
-        &["rev-parse", "--verify", "--quiet", reference],
-        env,
-        &[],
-        None,
-        false,
-    )?;
-    match result.code {
-        0 => Ok(Some(result.stdout_str().trim().to_owned())),
-        1 if result.stderr.is_empty() => Ok(None),
-        _ => Err(landing_err("cannot read worktree delivery reference")),
-    }
-}
-
-/// Apply an approved checkpoint's delta using the ordinary landing journal
-/// and path preimages. The Git receipt ties publication to the approved delta.
-pub fn deliver_worktree_delta(
-    checkout_root: &Path,
-    base: &str,
-    checkpoint: &str,
-    approved_delivery: &str,
-    allow_path: impl Fn(&str) -> bool,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Value> {
-    let (top, index) = checkout(checkout_root, env)?;
-    let root = Path::new(&top);
-    let reference = format!("refs/tofu/worktree-delivery/{approved_delivery}");
-    let validate_oid = |oid: &str| {
-        matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    if !validate_oid(base) || !validate_oid(checkpoint) || base.len() != checkpoint.len() {
-        return Err(landing_err("invalid worktree delivery revisions"));
-    }
-    let record_path = pending_path(&index);
-    if record_path.exists() || delivery_ref(root, &reference, env)?.is_some() {
-        let _lock = IndexLock::acquire(&index)?;
-        if let Some(receipt) = previous_delivery(
-            &top,
-            &index,
-            &record_path,
-            &reference,
-            base,
-            checkpoint,
-            env,
-        )? {
-            return Ok(receipt);
-        }
-    }
-    let branch_output = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?;
-    if branch_output.code != 0 {
-        return Err(ProjectError::workspace_busy(
-            "Canonical worktree delivery requires an attached branch",
-        ));
-    }
-    let branch = branch_output.stdout_str();
-    let branch = branch.trim();
-    let head = cl_rev(root, branch, env)?;
-    if cl_git(
-        root,
-        &["merge-base", "--is-ancestor", base, checkpoint],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .code
-        != 0
-    {
-        return Err(landing_err(
-            "checkpoint does not contain its registered delivery base",
-        ));
-    }
-    let approved = cl_git(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            checkpoint,
-            "--",
-        ],
-        env,
-        &[],
-        None,
-        true,
-    )?;
-    let approved = std::str::from_utf8(&approved.stdout)
-        .map_err(|_| landing_err("worktree delivery contains a non-UTF-8 path"))?;
-    if approved
-        .split_terminator('\0')
-        .any(|path| !valid_landing_path(path) || !allow_path(path))
-    {
-        return Err(landing_err(
-            "worktree delivery exceeds the approved file scope",
-        ));
-    }
-    let merge = cl_git(
-        root,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            "--merge-base",
-            base,
-            &head,
-            checkpoint,
-        ],
-        env,
-        &[],
-        None,
-        false,
-    )?;
-    if merge.code == 1 {
-        let stdout = merge.stdout_str();
-        let paths = stdout
-            .split('\0')
-            .skip(1)
-            .take_while(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
-        return Ok(refused_json(
-            "checkpoint overlaps canonical changes",
-            paths,
-            "",
-        ));
-    }
-    let output = merge.stdout_str();
-    let tree = output.split('\0').next().unwrap_or_default().trim();
-    if merge.code != 0 || !validate_oid(tree) {
-        return Err(landing_err("Git could not prepare the worktree delivery"));
-    }
-    let plan = cl_plan_steps_rust(&top, &head, tree, true, &[], &Map::new(), None, env)?;
-    if !plan["refusals"].as_array().is_some_and(Vec::is_empty) {
-        return Ok(refused_json(
-            "local checkout changes overlap the delivery",
-            Vec::new(),
-            "",
-        ));
-    }
-    let steps = plan["steps"]
-        .as_array()
-        .ok_or_else(|| landing_err("Git delivery returned no steps"))?;
-    for step in steps {
-        let path = string(step, "path")?;
-        if !valid_landing_path(path) || !allow_path(path) {
-            return Err(landing_err(
-                "worktree delivery exceeds the approved file scope",
-            ));
-        }
-    }
-    let message = delivery_message(base, checkpoint);
-    let mut args = vec!["commit-tree", tree, "-p", &head];
-    if head != checkpoint {
-        args.extend(["-p", checkpoint]);
-    }
-    args.extend(["-m", &message]);
-    let identity = [
-        ("GIT_AUTHOR_NAME", "Tofu Workspace Delivery"),
-        ("GIT_AUTHOR_EMAIL", "delivery@tofu.local"),
-        ("GIT_COMMITTER_NAME", "Tofu Workspace Delivery"),
-        ("GIT_COMMITTER_EMAIL", "delivery@tofu.local"),
-    ];
-    let commit = cl_git(root, &args, env, &identity, None, true)?
-        .stdout_str()
-        .trim()
-        .to_owned();
-    let _lock = IndexLock::acquire(&index)?;
-    if let Some(receipt) = previous_delivery(
-        &top,
-        &index,
-        &record_path,
-        &reference,
-        base,
-        checkpoint,
-        env,
-    )? {
-        return Ok(receipt);
-    }
-    let revalidation = cl_revalidate_rust(
-        &top,
-        branch,
-        &head,
-        &paths(steps),
-        &Map::new(),
-        &[],
-        &[],
-        env,
-    )?;
-    if !ok(&revalidation) {
-        return Ok(revalidation);
-    }
-    let index_hash = hash(&read(&index)?);
-    let record = PendingLanding {
-        branch_ref: branch.to_owned(),
-        head,
-        commit,
-        source: checkpoint.to_owned(),
-        index_before: index_hash.clone(),
-        index_after: index_hash,
-        prepared_index: String::new(),
-        steps: steps.clone(),
-        delivery_ref: Some(reference),
-    };
-    write_atomic(
-        &record_path,
-        &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-        0o600,
-    )?;
-    finish(&top, &index, &record_path, &record, env)
-}
-
-fn delivery_message(base: &str, checkpoint: &str) -> String {
-    format!("Record worktree delivery\n\nTofu-Base: {base}\nTofu-Checkpoint: {checkpoint}")
-}
-
-fn previous_delivery(
-    top: &str,
-    index: &Path,
-    record_path: &Path,
-    reference: &str,
-    base: &str,
-    checkpoint: &str,
-    env: &HashMap<String, String>,
-) -> ProjectResult<Option<Value>> {
-    let root = Path::new(top);
-    let existing = if record_path.exists() {
-        let record: PendingLanding = serde_json::from_slice(&read(record_path)?)
-            .map_err(|error| landing_err(format!("invalid landing recovery record: {error}")))?;
-        if record.delivery_ref.as_deref() != Some(reference) || record.source != checkpoint {
-            return Err(ProjectError::workspace_busy(
-                "Another checkout change requires recovery",
-            ));
-        }
-        Some((record.commit.clone(), Some(record)))
-    } else {
-        delivery_ref(root, reference, env)?.map(|commit| (commit, None))
-    };
-    let Some((commit, pending)) = existing else {
-        return Ok(None);
-    };
-    let proof = cl_git(
-        root,
-        &["show", "-s", "--format=%B", &commit],
-        env,
-        &[],
-        None,
-        true,
-    )?;
-    if proof.stdout_str().trim_end() != delivery_message(base, checkpoint) {
-        return Err(landing_err(
-            "worktree delivery receipt belongs to another checkpoint",
-        ));
-    }
-    if let Some(record) = pending {
-        return finish(top, index, record_path, &record, env).map(Some);
-    }
-    let head = cl_rev(root, &format!("{commit}^1"), env)?;
-    Ok(Some(
-        json!({"status":"delivered","commit":commit,"previous_head":head,"source":checkpoint}),
-    ))
 }
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
@@ -1295,22 +1015,21 @@ mod tests {
         fs::write(root.join("unchanged.txt"), "staged by the owner\n").unwrap();
         git(root, &["add", "--", "unchanged.txt"]);
         fs::write(root.join("private.txt"), "untracked owner bytes\n").unwrap();
-        let env = std::env::vars().collect();
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert("TOFU_LINEAR_GIT_CHECKPOINT".into(), "false".into());
         let key = "a".repeat(64);
         let (_, index) = checkout(root, &env).unwrap();
         let before = fs::read(index).unwrap();
-        assert!(deliver_worktree_delta(root, &base, &checkpoint, &key, |_| false, &env).is_err());
+        let delta = || AssignmentDelta {
+            base: &base,
+            checkpoint: &checkpoint,
+            delivery_id: &key,
+            workspace: &Value::Null,
+        };
+        assert!(deliver_assignment_delta(root, delta(), |_| false, &env).is_err());
         assert!(!root.join("delivered.txt").exists());
         let apply = || {
-            deliver_worktree_delta(
-                root,
-                &base,
-                &checkpoint,
-                &key,
-                |path| path == "delivered.txt",
-                &env,
-            )
-            .unwrap()
+            deliver_assignment_delta(root, delta(), |path| path == "delivered.txt", &env).unwrap()
         };
         let delivered = apply();
         assert_eq!(delivered["status"], "delivered", "{delivered}");
@@ -1338,6 +1057,44 @@ mod tests {
             fs::read_to_string(root.join("delivered.txt")).unwrap(),
             "owner edited after publication\n"
         );
+    }
+
+    #[test]
+    fn owned_branch_delivery_records_already_contained_delta_without_empty_commit() {
+        let repo = fixture();
+        let root = repo.path();
+        git(root, &["commit", "--allow-empty", "-qm", "Base"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("delivered.txt"), "already published\n").unwrap();
+        git(root, &["add", "--", "delivered.txt"]);
+        git(root, &["commit", "-qm", "Reviewed changes"]);
+        let checkpoint = git(root, &["rev-parse", "HEAD"]);
+        let delivery_id = "b".repeat(64);
+        let workspace = json!({"task_id":"work","origin":{
+            "_projectDispatchAdmission":{"assignmentId":"assignment"}
+        }});
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert("TOFU_LINEAR_GIT_CHECKPOINT".into(), "true".into());
+        let apply = || {
+            deliver_assignment_delta(
+                root,
+                AssignmentDelta {
+                    base: &base,
+                    checkpoint: &checkpoint,
+                    delivery_id: &delivery_id,
+                    workspace: &workspace,
+                },
+                |path| path == "delivered.txt",
+                &env,
+            )
+        };
+        let delivered = apply().unwrap();
+        assert_eq!(delivered["mode"], "unchanged", "{delivered}");
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), checkpoint);
+        assert_eq!(apply().unwrap()["commit"], delivered["commit"]);
+        git(root, &["update-ref", "refs/heads/main", &base, &checkpoint]);
+        assert!(apply().is_err());
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
     }
 
     #[test]
@@ -1734,6 +1491,7 @@ mod tests {
             prepared_index: encode_b64(&index_bytes),
             steps,
             delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
         };
         let journal = index.with_file_name(PENDING);
         write_atomic(&journal, &serde_json::to_vec(&record).unwrap(), 0o600).unwrap();

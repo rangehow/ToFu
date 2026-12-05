@@ -579,6 +579,11 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        let timer_watch = self.worker_owner_scope
+            && operation == crate::contract::contract().worker_watch_operation
+            && command_id.is_none()
+            && payload.len() == 2 && payload.contains_key("cursor")
+            && payload.get("timer_schedule") == Some(&Value::Bool(true));
         let is_chain_id = |id: &Value| {
             id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
         };
@@ -847,7 +852,7 @@ impl SessionTransport for SqlSession {
             _ => None,
         }
         .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
-        let kind = if conversation_attempt_scope.is_some() {
+        let kind = if timer_watch || conversation_attempt_scope.is_some() {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1002,6 +1007,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if timer_watch {
+            body.remove("timer_schedule");
+        }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));
         }
@@ -1032,7 +1040,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !wallet
+        if !timer_watch && !wallet
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1084,6 +1092,9 @@ impl SessionTransport for SqlSession {
                 payload: Vec::new(),
                 payload_value: Some({
                     let mut value = response["result"].clone();
+                    if timer_watch {
+                        value = json!({"cursor":value["cursor"]});
+                    }
                     // The existing schema marker only describes durable
                     // staging. Advertise dispatch after the authenticated
                     // SQLite handshake also verifies the resident path.

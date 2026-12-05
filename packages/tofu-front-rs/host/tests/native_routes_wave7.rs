@@ -99,6 +99,7 @@ impl ApiStoragePort for Wave7MockStore {
                         | "resource_fabric.ssh_observation.v1"
                         | tofu_contracts::desktop_device_waits::WAITS
                         | tofu_contracts::desktop_device_waits::PENDING
+                        | tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE
                         | "automation.definitions.v1"
                         | "automation.targets.v1"
                 ) {

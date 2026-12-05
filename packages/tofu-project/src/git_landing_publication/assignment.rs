@@ -1,6 +1,7 @@
 //! Git preparation and replay for a scoped, approved project assignment.
 
 use super::*;
+use crate::git_lanes_engine::linear_checkpoint;
 
 pub struct AssignmentDelta<'a> {
     pub base: &'a str,
@@ -312,43 +313,6 @@ pub fn deliver_assignment_delta(
         0o600,
     )?;
     finish(&top, &index, &record_path, &record, env)
-}
-
-fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> ProjectResult<bool> {
-    let explicit = env
-        .get("TOFU_LINEAR_GIT_CHECKPOINT")
-        .cloned()
-        .or_else(|| std::env::var("TOFU_LINEAR_GIT_CHECKPOINT").ok());
-    if let Some(explicit) = explicit
-        .as_deref()
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-    {
-        return Ok(matches!(
-            explicit.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ));
-    }
-    let mode = cl_git(
-        root,
-        &[
-            "config",
-            "--local",
-            "--no-includes",
-            "--type=bool",
-            "--get-all",
-            "tofu.linearCheckpoint",
-        ],
-        env,
-        &[],
-        None,
-        false,
-    )?;
-    match (mode.code, mode.stdout_str().trim_end()) {
-        (0, "true") => Ok(true),
-        (0, "false") | (1, "") => Ok(false),
-        _ => Err(landing_err("Invalid repository delivery policy")),
-    }
 }
 
 fn delivery_branch(root: &Path, env: &HashMap<String, String>) -> ProjectResult<String> {

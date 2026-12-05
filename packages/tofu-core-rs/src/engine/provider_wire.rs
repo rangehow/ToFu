@@ -2033,6 +2033,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         target: &WireEndpointTarget,
         require_metered_chat: bool,
+        output_cap: Option<u64>,
     ) -> Result<PreparedRequest, String> {
         let wire_request = ProviderRequest {
             model: target.wire_model_id.clone(),
@@ -2051,7 +2052,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let options = RequestOptions {
             protocol: target.protocol,
             route,
-            max_tokens: target.max_tokens,
+            max_tokens: output_cap.map_or(target.max_tokens, |cap| cap.min(target.max_tokens)),
             temperature: self.temperature,
             tools: self.tools.as_deref(),
             reasoning: self.reasoning.as_ref(),
@@ -2087,7 +2088,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, on_item, cancel, false)
+        self.stream_with_policy(request, on_item, cancel, false, None)
     }
 
     /// A durable physical intent permits exactly one metered chat request.
@@ -2105,7 +2106,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, &mut |_| {}, cancel, true)
+        self.stream_with_policy(request, &mut |_| {}, cancel, true, None)
+    }
+
+    pub(super) fn stream_metered_chat_with_cap(
+        &self, request: &ProviderRequest, on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken, output_cap: u64,
+    ) -> (ProviderOutcome, u32) {
+        self.stream_with_policy(request, on_item, cancel, true, Some(output_cap))
     }
 
     fn stream_with_policy(
@@ -2114,6 +2122,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
         require_metered_chat: bool,
+        output_cap: Option<u64>,
     ) -> (ProviderOutcome, u32) {
         let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
             return (
@@ -2156,7 +2165,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let prepared = match self.prepare_for_target(request, target, require_metered_chat) {
+                let prepared = match self.prepare_for_target(request, target, require_metered_chat, output_cap) {
                     Ok(p) => p,
                     Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
                 };

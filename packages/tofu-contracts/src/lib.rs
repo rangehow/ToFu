@@ -29,6 +29,8 @@ pub mod orchestration_human_gate;
 pub mod orchestration_role_chain;
 pub mod pending_guidance;
 pub mod project_dispatch;
+pub mod project_file_completion;
+pub mod project_file_grant;
 pub mod project_model_settlement;
 pub mod project_dispatch_cutover;
 pub mod project_responsibility;

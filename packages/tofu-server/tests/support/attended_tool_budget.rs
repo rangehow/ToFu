@@ -211,6 +211,15 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
     )
     .unwrap();
     let successor = retry["attempt"]["attemptId"].as_str().unwrap();
+    let accepted = read_attempt(&client, 1, successor, true).unwrap();
+    assert_eq!(
+        accepted["config"]["_resumeSource"]["attemptId"], abandoned_attempt,
+        "{accepted}"
+    );
+    assert!(
+        accepted["config"]["executionLimits"].is_null(),
+        "{accepted}"
+    );
     dispatch_attempt_worker(
         &client,
         1,
@@ -300,6 +309,17 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             "{tools:?}"
         );
     }
+    let actual = outcome_rows["capped-read"]["projection"]["toolRounds"]
+        .as_array()
+        .unwrap();
+    assert!(
+        actual.iter().any(|tool| tool["toolCallId"] == "read-first"
+            && tool["executionEffect"]["state"] == "returned"
+            && tool["toolContent"]
+                .as_str()
+                .is_some_and(|body| body.contains(FIRST_FILE))),
+        "{actual:?}"
+    );
     assert_eq!(
         outcome_rows["uncapped-read"]["status"], "completed",
         "{outcome_rows:?}"

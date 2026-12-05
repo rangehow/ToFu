@@ -14,6 +14,8 @@
     "automation.run.admit",
     "automation.run.approve",
     "automation.run.cancel",
+    "integration.workspace.submit",
+    "integration.workspace.retry",
     "turn.attempt.start",
     "worker_job.defer",
     "worker_job.enqueue",

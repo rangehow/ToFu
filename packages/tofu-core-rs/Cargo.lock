@@ -2270,6 +2270,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tofu-agent-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+]
+
+[[package]]
 name = "tofu-agent-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2393,6 +2404,7 @@ dependencies = [
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
+ "tofu-agent-core",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-channels-router",

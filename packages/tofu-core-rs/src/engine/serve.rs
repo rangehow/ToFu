@@ -93,6 +93,7 @@ const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
+pub(super) mod attended_deadline;
 mod automation;
 mod assignment_delivery;
 mod integration;
@@ -955,6 +956,7 @@ impl StorageProjection for LiveProjection {
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
         }
+        let mut attempt_error = Value::Null;
         let (status, event_type, settlement) = if let Some(summary) = terminal {
             let status = match summary.get("status").and_then(Value::as_str) {
                 Some("aborted" | "interrupted") => "interrupted",
@@ -970,7 +972,22 @@ impl StorageProjection for LiveProjection {
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
             settlement_map.insert("finishReason".into(), finish_reason);
-            settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+            if summary["usageComplete"] == false {
+                projection.insert("usageComplete".into(), Value::Bool(false));
+                if guard.usage.rounds == 0 {
+                    projection.remove("usage");
+                } else {
+                    settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+                }
+            } else {
+                settlement_map.insert("usage".into(), guard.usage.to_projection_json());
+            }
+            let error = &event["error"];
+            if error["kind"] == "budget_exceeded" && error["detail"] == attended_deadline::EXCEEDED {
+                settlement_map.insert("cause".into(), json!(attended_deadline::EXCEEDED));
+                attempt_error = json!({"code":"budget_exceeded","detail":attended_deadline::EXCEEDED});
+                settlement_map.insert("error".into(), attempt_error.clone());
+            }
             if status == "interrupted" {
                 let (cause, evidence) = if user_stopped {
                     ("user_abort", "user_abort")
@@ -1004,7 +1021,7 @@ impl StorageProjection for LiveProjection {
             base_revision,
             status,
             settlement,
-            error: Value::Null,
+            error: attempt_error,
             event_type,
             event_payload: json!({"updateKind": event["type"]})
                 .as_object()
@@ -2746,6 +2763,36 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         return;
     }
 
+    let identity = StorageIdentity {
+        owner_user_id: ctx.owner_user_id,
+        conversation_id: conversation_id.to_owned(),
+        task_id: task_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+    };
+    let deadline = (!staged_consultation && !staged_file_grant && !staged_automation_agent && !deadline_notice)
+        .then(|| attended_deadline::Deadline::read(&attempt, &job, ctx.owner_user_id))
+        .flatten();
+    let deadline = match deadline {
+        Some(deadline) => match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
+            Ok(turn) if turn["laneId"] == "main" => Some(deadline),
+            Ok(_) => None,
+            Err(error) => {
+                settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code, &error.message,
+                    "execution_deadline_scope_unavailable");
+                return;
+            }
+        },
+        None => None,
+    };
+    if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
+        settle_attempt_refusal(
+            ctx, &identity, &claim, "error", "budget_exceeded",
+            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+        );
+        return;
+    }
+
     let mut attempt_config = attempt
         .get("config")
         .and_then(Value::as_object)
@@ -2832,6 +2879,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if ctx.shutdown.load(Ordering::SeqCst) {
         cancel.cancel("server_shutdown");
     }
+    let deadline_watch = deadline.as_ref().and_then(|deadline| deadline.arm(&cancel));
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         task_id.to_owned(),
@@ -2839,13 +2887,6 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         cancel.clone(),
     );
 
-    let identity = StorageIdentity {
-        owner_user_id: ctx.owner_user_id,
-        conversation_id: conversation_id.to_owned(),
-        task_id: task_id.to_owned(),
-        turn_id: turn_id.to_owned(),
-        attempt_id: attempt_id.to_owned(),
-    };
     let file_worker = if staged_file_grant {
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
             Ok(worker) => Some(worker),
@@ -3160,6 +3201,13 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
     if let Some(scope) = &automation_mcp {
         attempt_config.insert("tools".into(), json!(scope.specs()));
+    }
+    if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
+        settle_attempt_refusal(
+            ctx, &identity, &claim, "error", "budget_exceeded",
+            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+        );
+        return;
     }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
@@ -3669,9 +3717,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }
     };
 
+    drop(deadline_watch);
     match outcome {
         Ok(session_outcome) => {
-            let cancelled = cancel.is_cancelled()
+            let cancelled = (cancel.is_cancelled()
+                && cancel.reason().as_deref() != Some(attended_deadline::EXCEEDED))
                 || session_outcome.finish_reason.as_deref() == Some("aborted");
             let terminal_status = if !session_outcome.terminal_committed {
                 "failed"
@@ -3699,7 +3749,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     }
                 }
             }
-            finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
+                finish_deadline_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+            } else {
+                finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+            }
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
@@ -3738,6 +3792,23 @@ fn settle_checkpoint_refusal(
     code: &str,
     detail: &str,
 ) {
+    settle_attempt_refusal(ctx, identity, claim, "checkpoint_refused", code, detail, "checkpoint_refused");
+}
+
+fn settle_attempt_refusal(
+    ctx: &ServeContext,
+    identity: &StorageIdentity,
+    claim: &WorkerClaim,
+    finish_reason: &str,
+    code: &str,
+    detail: &str,
+    cause: &str,
+) {
+    let command_prefix = if cause == "checkpoint_refused" {
+        "checkpoint-refused"
+    } else {
+        cause
+    };
     let settled = (|| {
         let turn = read_turn_record(
             &ctx.client,
@@ -3781,7 +3852,7 @@ fn settle_checkpoint_refusal(
             .emit(
                 "done",
                 json!({
-                    "finishReason":"checkpoint_refused","error":{"kind":code,"detail":detail},
+                    "finishReason":finish_reason,"error":{"kind":code,"detail":detail},
                 }),
             )
             .ok()?;
@@ -3791,8 +3862,12 @@ fn settle_checkpoint_refusal(
             "event_type":"terminal_settlement","error":error,
             "task_event":{"task_id":identity.task_id,"sequence":1,"user_id":identity.owner_user_id,
                 "event":terminal_event},
-            "settlement":{"outcome":"failed","cause":"checkpoint_refused","error":error,
-                "resumeOptions":[{"operation":"regenerate","anchor":{}}]},
+            "settlement":{"outcome":"failed","cause":cause,"error":error,
+                "resumeOptions":if cause == "checkpoint_refused" {
+                    json!([{"operation":"regenerate","anchor":{}}])
+                } else {
+                    json!([])
+                }},
             "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision.checked_add(1)?,
                 "operations":[{"op":"set","path":[],"value":turn["projection"]}]},
         });
@@ -3801,7 +3876,7 @@ fn settle_checkpoint_refusal(
                 "turn.event.record",
                 payload.as_object(),
                 Some(&format!(
-                    "checkpoint-refused:{}:{}",
+                    "{command_prefix}:{}:{}",
                     identity.attempt_id, claim.fencing_token
                 )),
                 None,
@@ -3812,12 +3887,33 @@ fn settle_checkpoint_refusal(
     })();
     if let Some((status, error)) = settled {
         ctx.registry.set_status(&identity.task_id, status);
-        finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+        if cause == attended_deadline::EXCEEDED {
+            finish_deadline_worker_job(ctx, &identity.task_id, claim, status, error);
+        } else {
+            finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+        }
     } else {
         eprintln!(
-            "tofu-engine serve: checkpoint refusal could not settle {}",
+            "tofu-engine serve: {cause} refusal could not settle {}",
             identity.attempt_id
         );
+    }
+}
+
+fn finish_deadline_worker_job(
+    ctx: &ServeContext,
+    task: &str,
+    claim: &WorkerClaim,
+    status: &str,
+    error: Value,
+) {
+    if finish_worker_job(&ctx.client, task, claim, status, error.clone()).is_none()
+        && status != "cancelled"
+        && verify_worker_claim_state(&ctx.client, task, claim, now_unix_ms())
+            .is_ok_and(|active| active["ok"] == true && worker_cancellation_requested(&active))
+        && finish_worker_job(&ctx.client, task, claim, "cancelled", error).is_some()
+    {
+        ctx.registry.set_status(task, "cancelled");
     }
 }
 

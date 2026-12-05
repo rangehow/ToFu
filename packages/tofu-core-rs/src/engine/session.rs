@@ -205,6 +205,7 @@ struct Loop<'a> {
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
     live_text: String,
+    deadline_usage_unconfirmed: bool,
     trace: SessionOutcome,
 }
 
@@ -264,6 +265,7 @@ pub fn run_with_runtime(
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
+        deadline_usage_unconfirmed: false,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -508,6 +510,12 @@ impl Loop<'_> {
             &mut summary_usage,
             scheduled,
         );
+        if summary_usage.is_none()
+            && matches!(outcome, ContextEnforcement::Cancelled)
+            && self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED)
+        {
+            self.deadline_usage_unconfirmed = true;
+        }
         if let Some(usage) = summary_usage {
             let fields = self.trace.usage_totals.record_round(round, model, "SUMMARY", &usage);
             self.trace.usage_rounds.push(usage);
@@ -675,6 +683,19 @@ impl Loop<'_> {
             });
 
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
+                if self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED) {
+                    match &outcome {
+                        ProviderOutcome::Completed { usage, .. }
+                            if ["prompt_tokens", "input_tokens", "promptTokenCount"]
+                                .iter().any(|key| usage[*key].is_u64())
+                            && ["completion_tokens", "output_tokens", "candidatesTokenCount"]
+                                .iter().any(|key| usage[*key].is_u64()) =>
+                        {
+                            self.record_reply_usage(round, &request.model, usage);
+                        }
+                        _ => self.deadline_usage_unconfirmed = true,
+                    }
+                }
                 return RoundEnd::Stopped { partial: streamed };
             }
             let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
@@ -707,26 +728,7 @@ impl Loop<'_> {
                     if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
                         self.ports.tools.confirm_working_fact_input(input, self.cancel);
                     }
-                    let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
-                    if has_usage {
-                        self.trace.usage_rounds.push(usage.clone());
-                    }
-                    let tag = if request.model != self.config.primary_model {
-                        "FALLBACK".to_owned()
-                    } else {
-                        format!("R{round}")
-                    };
-                    if has_usage || self.runtime.emit_round_usage {
-                        let ev_fields = self.trace.usage_totals.record_round(
-                            round,
-                            &request.model,
-                            &tag,
-                            &usage,
-                        );
-                        if self.runtime.emit_round_usage {
-                            self.emit("round_usage", ev_fields);
-                        }
-                    }
+                    self.record_reply_usage(round, &request.model, &usage);
                     if !tool_calls.is_empty() {
                         let streamed_live = attempt == 0 && !announced.is_empty();
                         self.announce_tools(round, &tool_calls, attempt == 0, streamed_live);
@@ -814,6 +816,29 @@ impl Loop<'_> {
 
     /// Streamed calls are announced as they arrive on a round's first
     /// attempt; a retried attempt announces them after its reset.
+    fn record_reply_usage(&mut self, round: u32, model: &str, usage: &Value) {
+        let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
+        if has_usage {
+            self.trace.usage_rounds.push(usage.clone());
+        }
+        let tag = if model != self.config.primary_model {
+            "FALLBACK".to_owned()
+        } else {
+            format!("R{round}")
+        };
+        if has_usage || self.runtime.emit_round_usage {
+            let ev_fields = self.trace.usage_totals.record_round(
+                round,
+                model,
+                &tag,
+                usage,
+            );
+            if self.runtime.emit_round_usage {
+                self.emit("round_usage", ev_fields);
+            }
+        }
+    }
+
     fn announce_tools(
         &mut self,
         round: u32,
@@ -1439,7 +1464,10 @@ impl Loop<'_> {
         envelope.insert("detail".into(), Value::from(detail));
         let fields = json!({"finishReason": finish_reason, "error": Value::Object(envelope)});
         let done = serde_json::from_value(fields).expect("DoneEvent fields");
-        let projection = self.projection("error");
+        let mut projection = self.projection("error");
+        if self.deadline_usage_unconfirmed {
+            projection["usageComplete"] = Value::Bool(false);
+        }
         self.commit_terminal(TerminalCandidate::done(done, projection));
     }
 
@@ -1450,8 +1478,11 @@ impl Loop<'_> {
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
         let reason = self.cancel.reason().unwrap_or_default();
-        let plan = settle_plan(Some(&reason), false);
         let round = self.trace.requests.last().map_or(1, |r| r.round);
+        if reason == super::serve::attended_deadline::EXCEEDED {
+            return self.settle_failed(round, "error", "budget_exceeded", &reason);
+        }
+        let plan = settle_plan(Some(&reason), false);
         self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
         if plan.save_checkpoint_first {
             self.checkpoint(Some(&reason));

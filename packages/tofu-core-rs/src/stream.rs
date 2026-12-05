@@ -31,6 +31,7 @@ use crate::wire::Protocol;
 
 pub use errors::{LearnedLimit, Raised};
 pub use usage::Normalized;
+pub(crate) use anthropic::verified_stream_usage as verified_anthropic_stream_usage;
 
 use anthropic::AnthropicTranslator;
 use errors::{handle_sse_error, ErrorContext, Flow, Stop};

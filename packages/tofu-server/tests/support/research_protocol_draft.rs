@@ -9,7 +9,7 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 enum PaidEndpoint {
     ResearchProtocolDraft,
     DirectChat,
-    AgentTools,
+    AgentTools { anthropic: bool },
 }
 
 #[test]
@@ -34,23 +34,36 @@ fn tofudb_paid_direct_chat_charges_exact_verified_usage() {
 
 #[test]
 fn sqlite_paid_headless_settles_each_client_tool_round() {
-    verify(true, PaidEndpoint::AgentTools);
+    verify(true, PaidEndpoint::AgentTools { anthropic: false });
 }
 
 #[test]
 fn tofudb_paid_headless_settles_each_client_tool_round() {
-    verify(false, PaidEndpoint::AgentTools);
+    verify(false, PaidEndpoint::AgentTools { anthropic: false });
+}
+
+#[test]
+fn sqlite_paid_headless_settles_anthropic_tool_rounds() {
+    verify(true, PaidEndpoint::AgentTools { anthropic: true });
+}
+
+#[test]
+fn tofudb_paid_headless_settles_anthropic_tool_rounds() {
+    verify(false, PaidEndpoint::AgentTools { anthropic: true });
 }
 
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
+    let anthropic = matches!(endpoint, PaidEndpoint::AgentTools { anthropic: true });
     let directory = scratch(match (sqlite, endpoint) {
         (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
         (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
         (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
-        (true, PaidEndpoint::AgentTools) => "sqlite-paid-headless-tools",
-        (false, PaidEndpoint::AgentTools) => "tofudb-paid-headless-tools",
+        (true, PaidEndpoint::AgentTools { anthropic: false }) => "sqlite-paid-headless-tools",
+        (false, PaidEndpoint::AgentTools { anthropic: false }) => "tofudb-paid-headless-tools",
+        (true, PaidEndpoint::AgentTools { anthropic: true }) => "sqlite-paid-anthropic-tools",
+        (false, PaidEndpoint::AgentTools { anthropic: true }) => "tofudb-paid-anthropic-tools",
     });
     let owner = 2;
     let wallet = "research-protocol-wallet";
@@ -114,7 +127,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "owner_user_id":owner,"tenant_id":"","credential_id":"protocol-test-key","account_user_id":wallet,
             "name":"Protocol fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
             "scopes": match endpoint {
-                PaidEndpoint::AgentTools => json!(["agents:run", "tasks"]),
+                PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
                 PaidEndpoint::DirectChat => json!(["chat"]),
                 PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
             },
@@ -134,10 +147,12 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
         "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
         "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,
-            "protocol":if direct_chat { "openai" } else { "local_serve" },"priority":1,"enabled":true}],
+            "protocol":if anthropic { "anthropic" } else if direct_chat { "openai" } else { "local_serve" },"priority":1,"enabled":true}],
         "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"protocol"}]},"quota_policy":{}}],
         "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"protocol"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
-            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,
+                "output":if anthropic {1} else {0},"cache_read":if anthropic {0.25} else {0.0},
+                "cache_write":if anthropic {0.5} else {0.0}}}],
         "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
         "revocation_history":[]
     });
@@ -147,8 +162,8 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         "document":routing.clone(),"updated_at":11.0}),
         "protocol-provider",
     );
-    if endpoint == PaidEndpoint::AgentTools {
-        verify_paid_headless_tools(directory, connection, provider, owner, wallet, token, &seed, Arc::clone(&client), routing);
+    if let PaidEndpoint::AgentTools { anthropic } = endpoint {
+        verify_paid_headless_tools(directory, connection, provider, owner, wallet, token, &seed, Arc::clone(&client), routing, anthropic);
         return;
     }
     if direct_chat {
@@ -640,10 +655,15 @@ fn verify_paid_headless_tools(
     seed: &impl Fn(&str, Value, &str) -> Value,
     client: Arc<StorageV2Client>,
     mut routing: Value,
+    anthropic: bool,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const HOLD: i64 = 16384;
+    let (hold, first_cost, second_cost) = if anthropic {
+        (16384 + 64 + 1, 800 + 49 + 3 + 5, 900 + 49 + 3 + 5)
+    } else {
+        (16384, 800, 900)
+    };
     const CALLBACK: &str = "Handoff accepted by its owner.";
     const OTHER_TENANT: &str = "tofu_live_headless_paid_another_tenant";
     let use_tofudb = client.backend() == tofu_storage_client::StorageBackend::TofuDb;
@@ -696,8 +716,10 @@ fn verify_paid_headless_tools(
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
             socket.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /v1/chat/completions "));
+            let endpoint = if anthropic { "/v1/messages" } else { "/v1/chat/completions" };
+            assert!(line.starts_with(&format!("POST {endpoint} ")), "{line}");
             let mut length = None;
+            let mut anthropic_version = None;
             loop {
                 line.clear();
                 assert!(socket.read_line(&mut line).unwrap() > 0);
@@ -705,6 +727,9 @@ fn verify_paid_headless_tools(
                 if let Some((key, value)) = line.split_once(':') {
                     if key.eq_ignore_ascii_case("content-length") {
                         length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                    if key.eq_ignore_ascii_case("anthropic-version") {
+                        anthropic_version = Some(value.trim().to_owned());
                     }
                 }
             }
@@ -715,9 +740,25 @@ fn verify_paid_headless_tools(
             let before_send = balance(&client, &wallet);
             assert_eq!(
                 (body["stream_options"]["include_usage"].as_bool(), before_send),
-                (metered.then_some(true), held_balance),
+                ((!anthropic && metered).then_some(true), held_balance),
                 "model request did not carry both the metering option and the prior wallet hold",
             );
+            if anthropic {
+                assert_eq!(anthropic_version.as_deref(), Some("2023-06-01"));
+                assert_eq!(body["max_tokens"], 64);
+                assert_eq!(body["tools"][0]["name"], "custom__handoff");
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                assert_eq!(last["role"], "user");
+                if round == 2 {
+                    let result = last["content"].as_array().unwrap().iter()
+                        .find(|block| block["type"] == "tool_result").expect("own callback");
+                    assert_eq!(result["tool_use_id"], "handoff-call");
+                    assert_eq!(result["content"], CALLBACK);
+                }
+                let output = anthropic_tool_round(round, include_usage);
+                write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
+                return;
+            }
             assert_eq!(body["tools"][0]["function"]["name"], "custom__handoff");
             let (delta, finish, tokens) = if round == 1 {
                 assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
@@ -770,25 +811,25 @@ fn verify_paid_headless_tools(
     let mut initial = topup;
     for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
         let earlier = physical_requests.load(Ordering::SeqCst);
-        let first = respond(1, initial - HOLD, true, true);
+        let first = respond(1, initial - hold, true, true);
         let (left, right) = thread::scope(|threads| {
             let left = threads.spawn(|| send(server.address, key, &request));
             let right = send(server.address, key, &request);
             (left.join().unwrap(), right)
         });
-        first.join().unwrap();
-        assert_eq!(physical_requests.load(Ordering::SeqCst), earlier + 1);
-        provider.set_nonblocking(true).unwrap();
-        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
-        provider.set_nonblocking(false).unwrap();
         let admitted = json_response(&left, 202);
         let replay = json_response(&right, 202);
         assert_eq!(admitted["data"], replay["data"]);
         assert_ne!(left.contains("idempotency-replay: true"), right.contains("idempotency-replay: true"));
         let task = admitted["data"]["task_id"].as_str().unwrap();
         let call = wait_event(server.address, task, "custom_tool_call");
-        assert_eq!(balance(&client, wallet), initial - 800);
-        let second = respond(2, initial - 800 - HOLD, known, true);
+        first.join().unwrap();
+        assert_eq!(physical_requests.load(Ordering::SeqCst), earlier + 1);
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        provider.set_nonblocking(false).unwrap();
+        assert_eq!(balance(&client, wallet), initial - first_cost);
+        let second = respond(2, initial - first_cost - hold, known, true);
         let callback = format!("/api/v4/tasks/{task}/tool_result");
         let reply = json!({"call_id":call["callId"],"content":CALLBACK,"is_error":false}).to_string();
         if use_tofudb {
@@ -809,10 +850,10 @@ fn verify_paid_headless_tools(
         assert_eq!(physical_requests.load(Ordering::SeqCst), earlier + 2);
         if known {
             assert_eq!(final_event["content"], "Handoff complete.");
-            initial -= 800 + 900;
+            initial -= first_cost + second_cost;
         } else {
             assert!(final_event.to_string().contains("billing_pending_usage"), "{final_event}");
-            initial -= 800 + HOLD;
+            initial -= first_cost + hold;
         }
         assert_eq!(balance(&client, wallet), initial);
         drop(server);
@@ -828,8 +869,15 @@ fn verify_paid_headless_tools(
         provider.set_nonblocking(false).unwrap();
         assert_eq!(balance(&client, wallet), initial);
     }
+    if anthropic && !use_tofudb {
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        return;
+    }
     routing["revision"] = json!(2);
-    routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+    for counter in ["input", "output", "cache_read", "cache_write"] {
+        routing["offerings"][0]["actual_pricing"][counter] = json!(0);
+    }
     seed("model_routing.commit", json!({
         "owner_user_id":owner,"tenant_id":"","expected_revision":1,
         "document":routing.clone(),"updated_at":12.0,
@@ -854,17 +902,42 @@ fn verify_paid_headless_tools(
     if use_tofudb {
         routing["revision"] = json!(3);
         routing["offerings"][0]["actual_pricing"]["input"] = json!(1);
-        routing["connections"][0]["protocol"] = json!("anthropic");
+        routing["connections"][0]["protocol"] = json!("openai_responses");
         seed("model_routing.commit", json!({
             "owner_user_id":owner,"tenant_id":"","expected_revision":2,
             "document":routing,"updated_at":13.0,
-        }), "headless-wallet-unsupported-anthropic");
+        }), "headless-wallet-unsupported-paid-protocol");
         let refused = send(server.address, "unsupported-paid-agent", &request);
         assert_eq!(json_response(&refused, 503)["code"], "headless_wallet_route_unavailable");
         assert_eq!(balance(&client, wallet), initial);
     }
     provider.set_nonblocking(true).unwrap();
     assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+fn anthropic_tool_round(round: u32, include_usage: bool) -> String {
+    let (block, finish, input) = if round == 1 {
+        (json!({"type":"tool_use","id":"handoff-call","name":"custom__handoff","input":{}}), "tool_use", 800)
+    } else {
+        (json!({"type":"text","text":"Handoff complete."}), "end_turn", 900)
+    };
+    let mut terminal = json!({"type":"message_delta","delta":{"stop_reason":finish,"stop_sequence":null}});
+    if include_usage {
+        terminal["usage"] = json!({"output_tokens":49});
+    }
+    let mut output = String::new();
+    for event in [
+        json!({"type":"message_start","message":{"id":format!("message-{round}"),"type":"message",
+            "role":"assistant","model":"protocol-wire","content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":input,"output_tokens":1,"cache_read_input_tokens":12,"cache_creation_input_tokens":10}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"content_block_stop","index":0}),
+        terminal,
+        json!({"type":"message_stop"}),
+    ] {
+        output.push_str(&format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+    }
+    output
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

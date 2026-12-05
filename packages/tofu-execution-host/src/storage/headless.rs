@@ -3,7 +3,7 @@
 
 use super::*;
 use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest, StreamItem};
-use tofu_core_rs::engine::storage_v2::{owns_sqlite_headless_tool_record, owns_tofudb_headless_tool_record, paid_headless_round_id, PAID_CONTEXT};
+use tofu_core_rs::engine::storage_v2::{owns_sqlite_headless_tool_record, owns_tofudb_headless_tool_record, paid_headless_round_id, PaidHeadlessProtocol, PAID_CONTEXT};
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::types::ProviderOutcome;
 
@@ -28,13 +28,19 @@ impl ProviderPort for PaidHeadlessProvider {
             return ProviderOutcome::Internal { detail: "headless_billing_route_changed".into() };
         }
         let mut settlement = None;
-        let (outcome, evidence) = self.provider.stream_authorized_metered_chat(
-            request, on_item, cancel, self.route.price.output_tokens,
-            &mut || {
-                settlement = Some((self.admit)(&self.route, &request_id)?);
-                Ok(())
-            },
-        );
+        let mut authorize = || {
+            settlement = Some((self.admit)(&self.route, &request_id)?);
+            Ok(())
+        };
+        let output_tokens = self.route.price.output_tokens;
+        let (outcome, evidence) = match self.route.protocol {
+            PaidHeadlessProtocol::OpenAi => self.provider.stream_authorized_metered_chat(
+                request, on_item, cancel, output_tokens, &mut authorize,
+            ),
+            PaidHeadlessProtocol::Anthropic => self.provider.stream_authorized_metered_messages(
+                request, on_item, cancel, output_tokens, &mut authorize,
+            ),
+        };
         if !evidence.entered_transport {
             return outcome;
         }

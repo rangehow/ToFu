@@ -66,10 +66,10 @@ impl AuthorityBackend {
         }
     }
 
-    pub fn health(&self) -> Value {
+    pub fn health(&self, deadline: Instant) -> Value {
         match self {
             AuthorityBackend::Sqlite(b) => b.health(),
-            AuthorityBackend::Postgres(b) => b.health(),
+            AuthorityBackend::Postgres(b) => b.health(deadline),
         }
     }
 
@@ -440,7 +440,7 @@ impl Server {
         }
         match (kind.as_str(), operation.as_str()) {
             ("health", "system.health") => {
-                let mut health = self.backend.health();
+                let mut health = self.backend.health(deadline);
                 health["ownerScopedWorkerClaims"] = json!(1);
                 if self.backend.backend_name() == "sqlite" {
                     health["ownerScopedProjectIntegration"] = json!(1);
@@ -522,7 +522,10 @@ impl Server {
                 return Ok(metrics);
             }
             ("maintenance", "system.integrity_check") => return self.backend.integrity_check(deadline),
-            ("maintenance", "system.preflight") => return Ok(self.backend.health()["preflight"].clone()),
+            ("maintenance", "system.preflight") => return Ok(match &self.backend {
+                AuthorityBackend::Sqlite(backend) => backend.health()["preflight"].clone(),
+                AuthorityBackend::Postgres(backend) => backend.startup_preflight().clone(),
+            }),
             ("maintenance", "system.backup") => return self.backend.backup(deadline),
             ("maintenance", "system.baseline") => return self.backend.baseline(deadline),
             _ => {}

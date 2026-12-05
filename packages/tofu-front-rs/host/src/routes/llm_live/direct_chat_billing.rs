@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
-use tofu_contracts::headless_client_sqlite::{PaidRoute, TASK_PREFIX};
+use tofu_contracts::headless_client_sqlite::{PaidProtocol, PaidRoute, TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
@@ -79,8 +79,13 @@ pub(super) fn paid_headless_route(
     offer: &PaidChatRoute, output_tokens: u64, storage_tenant: Option<u64>,
 ) -> Option<PaidRoute> {
     let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)?;
+    let protocol = match target.protocol.as_str() {
+        "openai" => PaidProtocol::OpenAi,
+        "anthropic" => PaidProtocol::Anthropic,
+        _ => return None,
+    };
     Some(PaidRoute {
-        owner, wallet: auth.account_user_id.clone(), storage_tenant,
+        owner, wallet: auth.account_user_id.clone(), storage_tenant, protocol,
         price: price_witness(routes, "", target, offer, output_tokens),
     })
 }

@@ -67,6 +67,13 @@ struct BranchPick {
     options: usize,
 }
 
+pub fn first_edge_branch_event(node_id: &str, chosen: &str, options: usize) -> Value {
+    json!({
+        "type":"branch_pick","node_id":node_id,"chosen":chosen,
+        "options":options,"how":"first-edge",
+    })
+}
+
 impl Cursor {
     pub fn new(definition: &Map<String, Value>) -> Option<Self> {
         let cursor = selected_roles(definition, false, false)?;
@@ -106,12 +113,7 @@ impl Cursor {
             .get(&after)
             .into_iter()
             .flatten()
-            .map(|pick| {
-                json!({
-                    "type":"branch_pick","node_id":pick.node_id,"chosen":pick.chosen,
-                    "options":pick.options,"how":"first-edge",
-                })
-            })
+            .map(|pick| first_edge_branch_event(&pick.node_id, &pick.chosen, pick.options))
     }
 
     pub fn remaining_branch_count(&self) -> usize {

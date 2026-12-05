@@ -1146,7 +1146,7 @@ async fn handle_agent_run(
                 Ok(target) => target,
                 Err(detail) if tofudb_tenant.is_some() => return v4_problem_with_code(
                     method, StatusCode::SERVICE_UNAVAILABLE, "headless_wallet_route_unavailable",
-                    &format!("{detail} Standalone wallet requests need an explicit zero-price deployment or a priced OpenAI Chat deployment on a local identity."),
+                    &format!("{detail} Standalone wallet requests need an explicit zero-price deployment or a priced OpenAI Chat or Anthropic Messages deployment on a local identity."),
                     path, request_id,
                 ),
                 Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),

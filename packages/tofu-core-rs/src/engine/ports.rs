@@ -60,6 +60,20 @@ pub trait ProviderPort: Send + Sync {
             MeteredChatEvidence::default(),
         )
     }
+
+    fn stream_authorized_metered_messages(
+        &self,
+        _request: &ProviderRequest,
+        _on_item: &mut dyn FnMut(StreamItem),
+        _cancel: &CancelToken,
+        _output_cap: u64,
+        _authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        (
+            ProviderOutcome::Internal { detail: "The metered provider is unavailable".into() },
+            MeteredChatEvidence::default(),
+        )
+    }
 }
 
 /// A waiting tool whose request must be committed and published before it runs.

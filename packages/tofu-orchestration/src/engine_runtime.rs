@@ -563,10 +563,10 @@ fn prepare_linear_flow(
             (Some("control"), Some("branch"), count) if admit_branch && count > 0
                 && (count == 1 || classifier.is_null() || classifier == "") =>
             {
-                branch_events.push(json!({
-                    "type":"branch_pick","node_id":node_id,"chosen":step["next"],
-                    "options":count,"how":"first-edge",
-                }));
+                let chosen = step["next"].as_str().ok_or(RequiresResidentExecutor)?;
+                branch_events.push(tofu_contracts::orchestration_role_chain::first_edge_branch_event(
+                    node_id, chosen, count,
+                ));
             }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
@@ -1069,7 +1069,7 @@ fn start_passive_loop(
         return Err(RequiresResidentExecutor);
     }
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
-    walk_passive_segment(&graph, proof.start_id, proof.loop_id)?;
+    walk_passive_segment(&graph, proof.start_id, proof.loop_id, None)?;
     let init = init_loop_state(
         proof.loop_id,
         None,
@@ -1086,7 +1086,12 @@ fn start_passive_loop(
         events.push(json!({
             "type":"loop_iteration","node_id":proof.loop_id,"iteration":iteration,"max":state["cap"],
         }));
-        walk_passive_segment(&graph, proof.body_id, proof.loop_id)?;
+        events.extend(walk_passive_segment(
+            &graph,
+            proof.body_id,
+            proof.loop_id,
+            proof.branch.as_ref(),
+        )?);
         // A barrier produces no evidence and there is no verifier in this topology.
         let step = evaluate_iteration(&state, "", "", None, None, None, None, 0, 0, false, 0)
             .map_err(|_| RequiresResidentExecutor)?;
@@ -1099,7 +1104,7 @@ fn start_passive_loop(
     if reason != MAX_ITERATIONS_REASON {
         return Err(RequiresResidentExecutor);
     }
-    walk_passive_segment(&graph, proof.exit_id, proof.stop_id)?;
+    walk_passive_segment(&graph, proof.exit_id, proof.stop_id, None)?;
     let receipt = json!({
         "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
     });
@@ -1118,11 +1123,13 @@ fn walk_passive_segment<'a>(
     graph: &'a GraphNavigator,
     node: &'a str,
     stop: &str,
-) -> Result<(), ControlFlowRunError> {
+    branch: Option<&tofu_contracts::orchestration_passive_loop::PassiveBranch<'_>>,
+) -> Result<Option<Value>, ControlFlowRunError> {
     use ControlFlowRunError::RequiresResidentExecutor;
 
     let mut node = node;
     let mut guard = 0;
+    let mut branch_event = None;
     while node != stop {
         let step = walk_step(
             &graph.nodes,
@@ -1133,8 +1140,21 @@ fn walk_passive_segment<'a>(
             graph.nodes.len(),
         )
         .map_err(|_| RequiresResidentExecutor)?;
-        if step["action"] != "advance" {
-            return Err(RequiresResidentExecutor);
+        match step["action"].as_str() {
+            Some("advance") => {}
+            Some("branch") => {
+                let pick = branch
+                    .filter(|pick| {
+                        pick.node_id == node
+                            && step["next"] == pick.chosen
+                            && graph.fwd[node]
+                                .as_array()
+                                .is_some_and(|edges| edges.len() == pick.options)
+                    })
+                    .ok_or(RequiresResidentExecutor)?;
+                branch_event = Some(pick.event());
+            }
+            _ => return Err(RequiresResidentExecutor),
         }
         node = step["next"]
             .as_str()
@@ -1143,7 +1163,10 @@ fn walk_passive_segment<'a>(
             .ok_or(RequiresResidentExecutor)?;
         guard += 1;
     }
-    Ok(())
+    if branch_event.is_some() != branch.is_some() {
+        return Err(RequiresResidentExecutor);
+    }
+    Ok(branch_event)
 }
 
 fn start_parallel_control_flow(

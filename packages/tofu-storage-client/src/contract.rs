@@ -438,3 +438,6 @@ mod contract_tests {
         }
     }
 }
+
+/// Owner-scoped native paper build task records.
+pub const PAPER_BUILD_TASK_NAMESPACE: &str = "paper.build.task.v1";

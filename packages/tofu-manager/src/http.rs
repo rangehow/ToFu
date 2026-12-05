@@ -195,6 +195,8 @@ pub struct Server {
     pub managers: BTreeMap<String, Arc<LifecycleManager>>,
     pub started_at: f64,
     pub source_fingerprint: String,
+    pub executable: PathBuf,
+    binary_sha256: String,
     reload_request: Mutex<Option<Object>>,
     deferred: Mutex<BTreeSet<String>>,
     shutdown: AtomicBool,
@@ -322,11 +324,14 @@ impl Server {
             }
         }
         let source_fingerprint = fingerprint::supervisor_source_fingerprint(&config.source_root);
+        let executable = std::env::current_exe().map_err(|error| format!("Resolve manager executable: {error}"))?;
         Ok(Arc::new(Server {
             config,
             managers,
             started_at: now(),
             source_fingerprint,
+            executable,
+            binary_sha256: fingerprint::binary_sha256(),
             reload_request: Mutex::new(None),
             deferred: Mutex::new(BTreeSet::new()),
             shutdown: AtomicBool::new(false),
@@ -392,7 +397,7 @@ impl Server {
                     "sourceFingerprint": self.source_fingerprint,
                     "sourceProjectPath": self.config.source_root.to_string_lossy(),
                     "startedAt": self.started_at, "implementation": "rust",
-                    "binarySha256": fingerprint::binary_sha256(),
+                    "binarySha256": self.binary_sha256,
                 }),
             ),
             "/status" => {
@@ -539,10 +544,14 @@ impl Server {
                        "expectedFingerprint": expected, "diskFingerprint": disk}),
             );
         }
-        if expected == self.source_fingerprint {
+        let Ok(candidate_sha256) = crate::certification::sha256_file(&self.executable) else {
+            return (409, json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}));
+        };
+        if expected == self.source_fingerprint && candidate_sha256 == self.binary_sha256 {
             return (
                 200,
-                json!({"ok": true, "reloading": false, "sourceFingerprint": expected}),
+                json!({"ok": true, "reloading": false, "sourceFingerprint": expected,
+                       "binarySha256": candidate_sha256}),
             );
         }
         let mut pending = self.reload_request.lock().unwrap();
@@ -552,7 +561,8 @@ impl Server {
                 json!({"ok": false, "reloading": false, "sourceFingerprint": expected, "message": "Supervisor reload is already in progress."}),
             );
         }
-        let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected, "source": source, "requestedAt": now()});
+        let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected,
+            "binarySha256": candidate_sha256, "source": source, "requestedAt": now()});
         audit_log("supervisor_reload_requested", request.clone());
         *pending = request.as_object().cloned();
         drop(pending);
@@ -560,7 +570,8 @@ impl Server {
         self.request_shutdown();
         (
             202,
-            json!({"ok": true, "reloading": true, "sourceFingerprint": expected}),
+            json!({"ok": true, "reloading": true, "sourceFingerprint": expected,
+                   "binarySha256": candidate_sha256}),
         )
     }
 
@@ -778,6 +789,32 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {
+        let root = std::env::temp_dir().join(format!("tofu-manager-reload-image-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config {
+            source_root: root.clone(), allowlist: BTreeSet::new(), host: "127.0.0.1".into(),
+            port: 0, python: String::new(), owner_pid: None,
+        };
+        let mut server = Server::new(config).unwrap();
+        let instance = Arc::get_mut(&mut server).unwrap();
+        instance.executable = root.join("tofu-manager");
+        std::fs::write(&instance.executable, b"loaded image").unwrap();
+        instance.binary_sha256 = crate::certification::sha256_file(&instance.executable).unwrap();
+        let payload = json!({"expectedFingerprint": instance.source_fingerprint});
+        let (status, unchanged) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 200);
+        assert_eq!(unchanged["reloading"], false);
+        std::fs::write(&server.executable, b"replacement image").unwrap();
+        let (status, changed) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 202);
+        assert_eq!(changed["reloading"], true);
+        assert_ne!(changed["binarySha256"], unchanged["binarySha256"]);
+        assert_eq!(server.reload_request().unwrap()["binarySha256"], changed["binarySha256"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_sources_cannot_target_a_production_checkout() {

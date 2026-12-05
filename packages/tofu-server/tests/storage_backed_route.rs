@@ -1642,9 +1642,10 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(partial, replay);
 
     let endpoint = "/api/v4/project/coordination/assignments";
+    let address = server.address;
     let authorize = |input: &Value, status| {
         let body = input.to_string();
-        let mut stream = TcpStream::connect(server.address).unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
         stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
         write!(stream,
             "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: browser-assignment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1656,10 +1657,13 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let requested = request("browser-worker");
-    let created = authorize(&requested, 200);
+    let (created, retry) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| authorize(&requested, 200));
+        let second = authorize(&requested, 200);
+        (first.join().unwrap(), second)
+    });
     let id = created["data"]["assignmentId"].as_str().unwrap();
     assert_eq!(created["data"]["dispatch"], "accepted");
-    let retry = authorize(&requested, 200);
     assert_eq!(retry["data"], created["data"]);
     let mut changed = requested;
     changed["model"] = json!("changed-model");

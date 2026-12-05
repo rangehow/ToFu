@@ -43,6 +43,7 @@ authorities:
       - tenant.user.create
       - tenant.user.get
       - tenant.user.list
+      - tenant.user.patch
       - tenant.user.set_status
       - tenant.user.set_role
       - tenant.user.authentication

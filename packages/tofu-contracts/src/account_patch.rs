@@ -1,0 +1,83 @@
+//! Private storage command behind the administrator account PATCH.
+
+use serde::{Deserialize, Serialize};
+
+pub const ADMIN_USER_PATCH: &str = "tenant.user.patch";
+pub const ADMIN_USER_PATCH_HEALTH_FIELD: &str = "ownerScopedAdminUserPatch";
+pub const ADMIN_USER_PATCH_PROOF_FIELD: &str = "_nativeAdminUserPatchProof";
+pub const USER_ROLES: [&str; 2] = ["user", "admin"];
+pub const USER_STATUSES: [&str; 3] = ["active", "suspended", "deleted"];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccountPatchActor {
+    Credential {
+        owner_user_id: u64,
+        credential_id: String,
+        tenant_id: String,
+    },
+    PersonalOpen,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountPatch {
+    pub user_id: String,
+    pub target_owner_user_id: u64,
+    pub actor: AccountPatchActor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl AccountPatch {
+    pub fn valid(&self) -> bool {
+        positive_owner(self.target_owner_user_id)
+            && nonempty_text(&self.user_id, 256)
+            && (self.role.is_some() || self.status.is_some())
+            && self
+                .role
+                .as_deref()
+                .is_none_or(|role| USER_ROLES.contains(&role))
+            && self
+                .status
+                .as_deref()
+                .is_none_or(|status| USER_STATUSES.contains(&status))
+            && match &self.actor {
+                AccountPatchActor::Credential {
+                    owner_user_id,
+                    credential_id,
+                    tenant_id,
+                } => {
+                    positive_owner(*owner_user_id)
+                        && nonempty_text(credential_id, 128)
+                        && tenant_id.chars().count() <= 256
+                }
+                AccountPatchActor::PersonalOpen => true,
+            }
+    }
+
+    pub fn sqlite_actor_owner(&self) -> Option<u64> {
+        match &self.actor {
+            AccountPatchActor::Credential {
+                owner_user_id,
+                tenant_id,
+                ..
+            } if tenant_id.is_empty() => Some(*owner_user_id),
+            _ => None,
+        }
+    }
+
+    pub fn sqlite_proof_message(&self, command_id: &str) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&("tofu.sqlite.admin-user-patch/v1", command_id, self))
+    }
+}
+
+fn positive_owner(owner: u64) -> bool {
+    i64::try_from(owner).is_ok_and(|owner| owner > 0)
+}
+
+fn nonempty_text(value: &str, maximum: usize) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= maximum
+}

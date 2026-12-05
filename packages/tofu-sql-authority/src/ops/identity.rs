@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec;
-use crate::error::{fail, OpResult};
+use crate::error::{fail, OpResult, StorageError};
 use crate::json::{float_value, truthy};
 use crate::params;
 use crate::payload::{char_len, get, integer, number, required_text, Payload};
@@ -16,6 +16,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "tenant.user.create", OperationSpec::command(true, tenant_user_create));
     add(registry, "tenant.user.get", OperationSpec::query(tenant_user_get));
     add(registry, "tenant.user.list", OperationSpec::query(tenant_user_list));
+    add(registry, tofu_contracts::account_patch::ADMIN_USER_PATCH, OperationSpec::command(true, tenant_user_patch));
     add(registry, "tenant.user.set_status", OperationSpec::command(true, tenant_user_set_status));
     add(registry, "tenant.user.set_role", OperationSpec::command(true, tenant_user_set_role));
     add(registry, "tenant.user.authentication", OperationSpec::query(tenant_user_authentication));
@@ -286,6 +287,57 @@ WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         )?
     };
     Ok(Value::Array(rows.iter().map(tenant_user_document).collect::<OpResult<_>>()?))
+}
+
+fn tenant_user_patch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::{AccountPatch, AccountPatchActor};
+    let request: AccountPatch = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator account patch"))?;
+    if !request.valid() {
+        return protocol("Invalid administrator account patch");
+    }
+    let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &request.actor else {
+        return fail("database_forbidden", "Account patch requires an active administrator");
+    };
+    if !tenant_id.is_empty() {
+        return fail("database_forbidden", "Account patch is outside the supported tenant");
+    }
+    let owner_user_id = *owner_user_id as i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| StorageError::new("database_integrity", "Invalid account authority clock"))?
+        .as_secs_f64();
+    let actor = session.fetch_one(
+        "SELECT account_user_id, scopes FROM auth_credentials \
+WHERE id = ? AND owner_user_id = ? AND tenant_id = ? AND disabled = 0 \
+AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
+    )?;
+    let Some(actor) = actor else {
+        return fail("database_forbidden", "Account patch requires an active administrator");
+    };
+    let scopes = codec::load(actor.require("scopes")?)?;
+    let account_user_id = actor.text("account_user_id");
+    if !scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
+        || (!account_user_id.is_empty() && account_rejected(session, &account_user_id, owner_user_id)?)
+    {
+        return fail("database_forbidden", "Account patch requires an active administrator");
+    }
+    let Some(target) = tenant_user_by_id(session, &request.user_id)? else {
+        return Ok(Value::Null);
+    };
+    let target_owner = request.target_owner_user_id as i64;
+    if target.int("owner_user_id")? != target_owner {
+        return fail("database_forbidden", "Account patch target owner changed");
+    }
+    session.execute(
+        "UPDATE tenant_users SET role = COALESCE(?, role), status = COALESCE(?, status) \
+WHERE id = ? AND owner_user_id = ?",
+        &params![request.role.as_deref(), request.status.as_deref(), request.user_id.as_str(), target_owner],
+    )?;
+    let updated = tenant_user_by_id(session, &request.user_id)?
+        .ok_or_else(|| StorageError::new("database_integrity", "Account patch target disappeared"))?;
+    tenant_user_document(&updated)
 }
 
 fn tenant_user_set_status(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

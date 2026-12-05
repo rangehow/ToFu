@@ -3,13 +3,15 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+use tofu_db::account_patch::ADMIN_USER_PATCH;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageBackend, StorageV2Client};
 
 const OWNER: u64 = 2;
 const ACCOUNT: &str = "admin-user-fixture-owner";
 const NEIGHBOR: &str = "admin-user-fixture-neighbor";
 const ADMIN_TOKEN: &str = "tofu_live_admin_user_fixture_admin";
 const USER_TOKEN: &str = "tofu_live_admin_user_fixture_member";
+const NAMED_TENANT_ADMIN: &str = "tofu_live_admin_user_fixture_named_tenant";
 
 #[test]
 fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
@@ -22,7 +24,6 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
-        false,
     );
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -76,7 +77,6 @@ fn tofudb_admin_user_detail_keeps_directory_scope() {
     verify(
         root,
         json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
-        true,
     );
 }
 
@@ -92,15 +92,16 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
         );
         assert_eq!(row["owner_user_id"], owner);
     }
-    for (id, token, scope) in [
-        ("admin-user-fixture-admin", ADMIN_TOKEN, "admin"),
-        ("admin-user-fixture-member", USER_TOKEN, "conversations"),
+    for (id, token, scope, tenant) in [
+        ("admin-user-fixture-admin", ADMIN_TOKEN, "admin", ""),
+        ("admin-user-fixture-member", USER_TOKEN, "conversations", ""),
+        ("admin-user-fixture-named-tenant", NAMED_TENANT_ADMIN, "admin", "named-fixture-tenant"),
     ] {
         command(
             "credential.create",
             json!({
                 "owner_user_id":OWNER,"credential_id":id,"account_user_id":ACCOUNT,
-                "tenant_id":"","name":id,"prefix":"tofu_live_","scopes":[scope],
+                "tenant_id":tenant,"name":id,"prefix":"tofu_live_","scopes":[scope],
                 "secret_hash":format!("{:x}", Sha256::digest(token)),
                 "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
             }),
@@ -109,7 +110,19 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
     }
 }
 
-fn verify(root: PathBuf, connection: Value, supports_account_patch: bool) {
+fn verify(root: PathBuf, connection: Value) {
+    let mut config = ClientConfig::new(
+        "127.0.0.1",
+        u16::try_from(connection["port"].as_u64().unwrap()).unwrap(),
+        TOKEN.as_bytes(),
+        OWNER,
+        connection["tenantId"].as_u64(),
+    );
+    if connection["backend"] == "sqlite" {
+        config.backend = StorageBackend::Sqlite;
+    }
+    let client = StorageV2Client::new(config).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
@@ -154,16 +167,59 @@ fn verify(root: PathBuf, connection: Value, supports_account_patch: bool) {
         other["data"]
     );
 
-    let response = patch(ADMIN_TOKEN, valid);
+    let denied = json_response(&patch(NAMED_TENANT_ADMIN, valid), 403);
+    assert_eq!(denied["code"], "permission_denied");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let patched = json_response(&patch(ADMIN_TOKEN, valid), 200);
     let stored = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
-    if supports_account_patch {
-        let patched = json_response(&response, 200);
-        assert_eq!(patched["data"], stored["data"]);
-        assert_eq!(stored["data"]["role"], "admin");
-        assert_eq!(stored["data"]["status"], "suspended");
-    } else {
-        let rejected = json_response(&response, 403);
-        assert_eq!(rejected["code"], "storage_unavailable");
-        assert_eq!(stored["data"], other["data"]);
-    }
+    assert_eq!(patched["data"], stored["data"]);
+    assert_eq!(stored["data"]["role"], "admin");
+    assert_eq!(stored["data"]["status"], "suspended");
+
+    verify_authority_receipts(&client);
+    let final_account = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(final_account["data"]["role"], "user");
+    assert_eq!(final_account["data"]["status"], "active");
+}
+
+fn verify_authority_receipts(client: &StorageV2Client) {
+    let write = |payload: &Value, id| client.command(ADMIN_USER_PATCH, payload.as_object(), Some(id), None);
+    let mut patch = json!({
+        "user_id":NEIGHBOR,
+        "target_owner_user_id":OWNER + 1,
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-admin","tenant_id":""},
+        "role":"user",
+    });
+    let first = write(&patch, "admin-patch:set-role").unwrap();
+    assert_eq!(first["role"], "user");
+    assert_eq!(first["status"], "suspended");
+
+    let mut status = patch.clone();
+    status.as_object_mut().unwrap().remove("role");
+    status["status"] = json!("active");
+    let second = write(&status, "admin-patch:set-status").unwrap();
+    assert_eq!(second["role"], "user");
+    assert_eq!(second["status"], "active");
+    assert_eq!(write(&patch, "admin-patch:set-role").unwrap(), first);
+
+    patch["role"] = json!("admin");
+    assert_eq!(
+        write(&patch, "admin-patch:set-role").unwrap_err().code,
+        "database_conflict"
+    );
+    let mut wrong_owner = patch.clone();
+    wrong_owner["target_owner_user_id"] = json!(OWNER);
+    assert_eq!(
+        write(&wrong_owner, "admin-patch:wrong-owner").unwrap_err().code,
+        "database_forbidden",
+    );
+    patch["actor"]["credential_id"] = json!("admin-user-fixture-member");
+    assert_eq!(
+        write(&patch, "admin-patch:member").unwrap_err().code,
+        "database_forbidden",
+    );
 }

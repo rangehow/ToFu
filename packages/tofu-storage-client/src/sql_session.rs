@@ -99,6 +99,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             billing_read: false,
             admin_user_read: false,
+            admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -166,6 +167,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_patch = self.backend == "sqlite"
+            && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -225,6 +228,7 @@ struct SqlSession {
     manual_compaction: bool,
     billing_read: bool,
     admin_user_read: bool,
+    admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -756,6 +760,32 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        use tofu_db::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
+        let account_patch_proof = if operation == ADMIN_USER_PATCH {
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+            if !self.admin_user_patch {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator account patch is unavailable"));
+            }
+            let Some(command_id) = command_id else {
+                return Ok(refusal("database_protocol_error", "Administrator account patch requires a command receipt"));
+            };
+            let patch: AccountPatch = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(patch) => patch,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator account patch")),
+            };
+            if !patch.valid() || patch.sqlite_actor_owner() != Some(self.owner) {
+                return Ok(refusal("database_forbidden", "Administrator account patch escaped the configured SQLite scope"));
+            }
+            let message = patch.sqlite_proof_message(command_id)
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            mac.update(&message);
+            Some(format!("{:x}", mac.finalize().into_bytes()))
+        } else {
+            None
+        };
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             PAYMENT_LIST, REDEEM_CODE_LIST,
@@ -1176,7 +1206,7 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command {
+        } else if integration_command || account_patch_proof.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
@@ -1360,6 +1390,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if let Some(proof) = account_patch_proof {
+            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(proof));
+        }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);
         }

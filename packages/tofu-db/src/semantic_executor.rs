@@ -11170,6 +11170,25 @@ fn compile_tenant_user(
                 },
             )
         }
+        tofu_contracts::account_patch::ADMIN_USER_PATCH => {
+            let request: tofu_contracts::account_patch::AccountPatch =
+                serde_json::from_value(Value::Object(payload.clone()))
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !request.valid() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            (
+                vec![TransactionIrStep::TenantUserPatch {
+                    request,
+                    authority_now_ms,
+                    slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: b"null".to_vec(),
+                },
+            )
+        }
         "tenant.user.set_status" => (
             vec![TransactionIrStep::TenantUserSetStatus {
                 user_id: required_text(&payload, "user_id", 256)?.to_owned(),

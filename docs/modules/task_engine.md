@@ -480,6 +480,15 @@ A restart can publish results already staged by the original resident.
 Recovery discards unstaged handoff journals because their pipes belonged
 to the previous resident.
 
+The Linux resident exposes `poll` for immediate local-command snapshots
+in the originating saved conversation. Passing no handle lists active
+commands. Passing handles looks up the live registry or the storage
+authority's committed completion receipts in the same owner and tenant
+scope. Completed snapshots include the recorded output and exit outcome
+after the resident restarts. Conversation-latched callers can use
+`check_background_command`. The native scope covers command snapshots.
+Blocking waits and the other handle families remain separate migration work.
+
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected
 original attempt's configuration and uses the same stable owner, conversation,

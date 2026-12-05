@@ -111,22 +111,25 @@ impl NativeRoutes {
         pages: Vec<PublicPage>,
     ) -> std::io::Result<()> {
         let mut checked = BTreeSet::new();
-        let failed = BTreeSet::new();
         for page in pages {
-            if !checked.insert(page.target().to_owned()) {
-                continue;
-            }
-            if self.select_public_web_provider(owner, "", source, &page, WebRead {
-                prefers_stream: true, shared_export: source.is_some(),
-            }, &failed).await
-                .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
-                .is_none()
-            {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                    format!("No authorized webpage route is available to the command for {}.", page.target())));
+            if checked.insert(page.target().to_owned()) {
+                self.command_web_provider(owner, source, &page).await?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn command_web_provider(
+        &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage,
+    ) -> std::io::Result<NodeId> {
+        self.select_public_web_provider(owner, "", source, page, WebRead {
+            prefers_stream: true, shared_export: source.is_some(),
+        }, &BTreeSet::new()).await
+            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+            .map(|provider| provider.node)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                format!("No authorized webpage route is available to the command for {}.", page.target())))
     }
 
     async fn read_public_web_for(
@@ -352,17 +355,21 @@ impl NativeRoutes {
     pub(super) async fn check_command_http(
         &self, owner: i64, source: Option<(&NodeId, &str)>, ids: BTreeSet<ServiceId>,
     ) -> std::io::Result<()> {
-        let failed = BTreeSet::new();
         for id in ids {
-            if self.select_http_service(owner, "", source, &id, source.is_some(), &failed).await
-                .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
-                .is_none()
-            {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                    format!("No authorized HTTP route is available to the command for {}.", http_service::address(&id))));
-            }
+            self.command_http_provider(owner, source, &id).await?;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn command_http_provider(
+        &self, owner: i64, source: Option<(&NodeId, &str)>, id: &ServiceId,
+    ) -> std::io::Result<(NodeId, HttpService)> {
+        self.select_http_service(owner, "", source, id, source.is_some(), &BTreeSet::new()).await
+            .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
+            .map(|(provider, service, _)| (provider, service))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                format!("No authorized HTTP route is available to the command for {}.", http_service::address(id))))
     }
 
     #[cfg(unix)]

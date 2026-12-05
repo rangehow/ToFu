@@ -369,12 +369,12 @@ struct ForegroundCommandSlot {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) struct BackgroundStopScope {
+pub(super) struct BackgroundCommandScope {
     backend: StorageBackend,
     tenant: Option<u64>,
 }
 
-impl BackgroundStopScope {
+impl BackgroundCommandScope {
     #[cfg(target_os = "linux")]
     pub(super) fn from_storage(storage: &StorageV2Client) -> Option<Self> {
         let backend = storage.backend();
@@ -388,7 +388,7 @@ impl BackgroundStopScope {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(super) struct HandoffStop {
-    scope: Option<BackgroundStopScope>,
+    scope: Option<BackgroundCommandScope>,
     requests: mpsc::Sender<mpsc::Sender<bool>>,
 }
 
@@ -480,6 +480,8 @@ pub struct BackgroundCommandHandle {
     supervisor_identity: Option<Value>,
     #[cfg(target_os = "linux")]
     handoff_stop: Option<HandoffStop>,
+    #[cfg(target_os = "linux")]
+    source_scope: Option<BackgroundCommandScope>,
 }
 
 // BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
@@ -493,6 +495,13 @@ fn background_start_instant(started_at_ms: u64) -> Instant {
 
 #[cfg(target_os = "linux")]
 pub(super) struct RecoveredBackgroundObservation(Arc<BackgroundCommandHandle>);
+
+#[cfg(target_os = "linux")]
+impl RecoveredBackgroundObservation {
+    pub(super) fn mark_exited(&self) {
+        self.0.running.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for RecoveredBackgroundObservation {
@@ -518,7 +527,7 @@ impl BackgroundCommandHandle {
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
-        handoff_scope: Option<BackgroundStopScope>,
+        handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         Self::spawn_tracker_with_completion(
             owner_user_id, task_id, conversation_id, command_id, command, pid, child,
@@ -539,7 +548,7 @@ impl BackgroundCommandHandle {
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
         completion: Option<super::tools::command_background::Completion>,
-        handoff_scope: Option<BackgroundStopScope>,
+        handoff_scope: Option<BackgroundCommandScope>,
     ) -> Arc<Self> {
         let started_at_ms = completion.as_ref()
             .and_then(super::tools::command_background::Completion::started_at_ms)
@@ -553,6 +562,9 @@ impl BackgroundCommandHandle {
         #[cfg(target_os = "linux")]
         let supervisor_identity = completion.as_ref()
             .and_then(super::tools::command_background::Completion::supervisor_identity);
+        #[cfg(target_os = "linux")]
+        let source_scope = completion.as_ref()
+            .and_then(super::tools::command_background::Completion::storage_scope);
         #[cfg(target_os = "linux")]
         let (handoff_stop, handoff_receiver) = (handoff_scope.is_some()
             || completion.as_ref().is_some_and(super::tools::command_background::Completion::captures_handoff))
@@ -617,6 +629,8 @@ impl BackgroundCommandHandle {
             supervisor_identity,
             #[cfg(target_os = "linux")]
             handoff_stop,
+            #[cfg(target_os = "linux")]
+            source_scope,
         })
     }
 
@@ -688,7 +702,7 @@ struct ActiveTurnEntry {
     pid: Option<u32>,
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
-    handoff_stop_scope: Option<BackgroundStopScope>,
+    handoff_stop_scope: Option<BackgroundCommandScope>,
     #[cfg(target_os = "linux")]
     handoff_delivery: Option<super::tools::command_background::Delivery>,
     command_rounds: HashMap<String, u32>,
@@ -1012,7 +1026,7 @@ impl ActiveTurnRegistry {
     #[cfg(target_os = "linux")]
     pub(super) fn bind_handoff_delivery(
         &self, owner: u64, task: &str, conversation: &str,
-        delivery: super::tools::command_background::Delivery, stop_scope: Option<BackgroundStopScope>,
+        delivery: super::tools::command_background::Delivery, stop_scope: Option<BackgroundCommandScope>,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(task).filter(|turn| {
@@ -1040,7 +1054,7 @@ impl ActiveTurnRegistry {
         task_id: &str,
         pid: u32,
         deadline: Option<Instant>,
-    ) -> Option<(Instant, String, Option<BackgroundStopScope>)> {
+    ) -> Option<(Instant, String, Option<BackgroundCommandScope>)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
         let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
@@ -1070,6 +1084,7 @@ impl ActiveTurnRegistry {
     pub(super) fn observe_recovered_background_command(
         &self, owner: u64, conversation: &str, command_id: &str, command: &str,
         pid: u32, started_at_ms: u64, supervisor_identity: &Value,
+        source_scope: BackgroundCommandScope,
     ) -> Option<RecoveredBackgroundObservation> {
         let mut commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
         commands.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
@@ -1091,6 +1106,7 @@ impl ActiveTurnRegistry {
             reaper: Mutex::new(None),
             supervisor_identity: Some(supervisor_identity.clone()),
             handoff_stop: None,
+            source_scope: Some(source_scope),
         });
         entry.insert(Arc::clone(&handle));
         Some(RecoveredBackgroundObservation(handle))
@@ -1098,7 +1114,7 @@ impl ActiveTurnRegistry {
 
     #[cfg(target_os = "linux")]
     pub(super) fn owned_background_stop(
-        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundStopScope,
+        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundCommandScope,
     ) -> Option<BackgroundStopTarget> {
         let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
         let handle = commands.get(command_id).filter(|handle| {
@@ -1166,6 +1182,26 @@ impl ActiveTurnRegistry {
             .collect();
         rows.sort_by(|a, b| a["command_id"].as_str().cmp(&b["command_id"].as_str()));
         rows
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn background_commands_in_conversation(
+        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope,
+    ) -> BTreeMap<String, Value> {
+        let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        commands.values().filter_map(|handle| {
+            if handle.owner_user_id != owner || handle.conversation_id != conversation
+                || handle.source_scope != Some(scope)
+                || handle.reaped.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            let mut info = handle.to_activity_json();
+            if info["status"] == "exited" {
+                info["status"] = json!("publishing");
+            }
+            Some((handle.command_id.clone(), info))
+        }).collect()
     }
 
     /// Reap all tracked background commands during host shutdown.
@@ -3378,7 +3414,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let registry = ActiveTurnRegistry::new();
-        let scope = BackgroundStopScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
+        let scope = BackgroundCommandScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
         let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let handle = BackgroundCommandHandle::spawn_tracker(
@@ -3392,9 +3428,9 @@ mod tests {
         assert!(matches!(target(7, "conv", scope), Some(BackgroundStopTarget::Handoff(_))));
         assert!(target(8, "conv", scope).is_none());
         assert!(target(7, "other", scope).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { tenant: Some(4), ..scope }).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { tenant: None, ..scope }).is_none());
-        assert!(target(7, "conv", BackgroundStopScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { tenant: Some(4), ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { tenant: None, ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundCommandScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
         drop(input);
         registry.shutdown_background_commands();
     }

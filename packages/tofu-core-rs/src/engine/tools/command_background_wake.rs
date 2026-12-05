@@ -17,7 +17,7 @@ fn invalid(message: &str) -> StorageError {
     StorageError::new("database_protocol_error", message)
 }
 
-fn background_rows(
+pub(super) fn background_rows(
     storage: &StorageV2Client,
     conversation: &str,
     selected: &BTreeSet<String>,

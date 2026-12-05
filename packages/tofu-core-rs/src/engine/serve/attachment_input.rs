@@ -30,44 +30,57 @@ impl ProviderPort for OwnedAttachmentProvider<'_> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        if !request
-            .messages
-            .iter()
-            .any(|message| !message.images.is_empty() || !message.videos.is_empty())
-        {
-            return self.provider.stream(request, on_item, cancel);
+        match self.resolve_request(request, cancel) {
+            Ok(request) => self.provider.stream(&request, on_item, cancel),
+            Err(outcome) => outcome,
+        }
+    }
+
+    fn stream_with_working_fact_input(
+        &self,
+        request: &ProviderRequest,
+        input: &mut crate::engine::ports::WorkingFactWireInput<'_>,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        match self.resolve_request(request, cancel) {
+            Ok(request) => self.provider.stream_with_working_fact_input(&request, input, on_item, cancel),
+            Err(outcome) => outcome,
+        }
+    }
+}
+
+impl OwnedAttachmentProvider<'_> {
+    fn resolve_request<'request>(
+        &self,
+        request: &'request ProviderRequest,
+        cancel: &CancelToken,
+    ) -> Result<std::borrow::Cow<'request, ProviderRequest>, ProviderOutcome> {
+        if !request.messages.iter().any(|message| !message.images.is_empty() || !message.videos.is_empty()) {
+            return Ok(std::borrow::Cow::Borrowed(request));
         }
         let mut hydrated = request.clone();
         let mut inline_video_budget = GEMINI_INLINE_VIDEO_REQUEST_BYTES;
         for message in &mut hydrated.messages {
             for image in &mut message.images {
                 if cancel.is_cancelled() {
-                    return ProviderOutcome::Cancelled {
-                        partial_text: String::new(),
-                    };
+                    return Err(ProviderOutcome::Cancelled { partial_text: String::new() });
                 }
-                let Some(verified) = self.resolve_image(image.reference()) else {
-                    return ProviderOutcome::Internal {
-                        detail: "A submitted image is no longer available in the owner's Knowledge sources".into(),
-                    };
-                };
-                *image = verified;
+                *image = self.resolve_image(image.reference()).ok_or_else(|| ProviderOutcome::Internal {
+                    detail: "A submitted image is no longer available in the owner's Knowledge sources".into(),
+                })?;
             }
             for video in &mut message.videos {
                 if cancel.is_cancelled() {
-                    return ProviderOutcome::Cancelled { partial_text: String::new() };
+                    return Err(ProviderOutcome::Cancelled { partial_text: String::new() });
                 }
-                match self.resolve_video(video.reference(), &mut inline_video_budget) {
-                    Ok(verified) => *video = verified,
-                    Err(detail) => return ProviderOutcome::Internal { detail: detail.into() },
-                }
+                *video = self.resolve_video(video.reference(), &mut inline_video_budget)
+                    .map_err(|detail| ProviderOutcome::Internal { detail: detail.into() })?;
             }
         }
-        self.provider.stream(&hydrated, on_item, cancel)
+        Ok(std::borrow::Cow::Owned(hydrated))
     }
-}
 
-impl OwnedAttachmentProvider<'_> {
     #[cfg(unix)]
     fn retained_record(&self, id: &str) -> Option<Value> {
         if self.client.owner_id() != self.owner {

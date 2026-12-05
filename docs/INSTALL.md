@@ -29,6 +29,8 @@ with the lifecycle preflight and prepares the selected storage layout. A fresh
 TofuDB authority is initialized through its own binary. SQLite and externally
 configured storage retain their declared authority. The installer reuses
 `tofu ctl start` and the runtime healthcheck to verify launch.
+The runtime check verifies the public index or the sign-in page for a private
+workspace.
 
 `--no-launch` prepares the source, frontend and storage without starting a
 manager or application. A completion receipt reports `installed`, `ready` or

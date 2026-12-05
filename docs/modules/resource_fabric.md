@@ -949,6 +949,29 @@ unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
 leave a private `.tofu-migration-*` directory beside the target.
 
+### Moving a named service to another paired node
+
+For an already approved named HTTP or TCP service, ask in ordinary chat
+to move its service ID or `tofu://service/<id>` address to a paired node by
+name. `move_service` with `destination_node` reads the destination's
+current declaration and prepares one approval. If several endpoints or
+transports match, include the exact advertised endpoint. The review shows
+the current providers and the destination. Confirmation checks the
+reviewed provider's current pairing, egress ceiling, exact offer and
+fresh reachability evidence before the existing configuration CAS
+publishes the move. The previous route stays active if the review fails.
+Consumers keep their logical address and the existing audience, task
+scope, expiry and data policy. A TCP connection tied to a replaced route
+closes and the next connection resolves the new provider.
+
+The change moves the service reference to an already running service.
+Re-sharing from scratch would replace the access policy and could include
+other nodes that advertise the same endpoint. The pinned destination and
+existing export policies let the owner review one provider change. The
+existing resource-change record keeps the approved plan for retries. The
+single-source fixture stores a 256-byte JSON plan and the same number of
+network exports before and after the move.
+
 ### Switching a prepared external service endpoint
 
 Ask in chat to move the existing service ID to the new HTTP(S) URL.

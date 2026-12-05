@@ -21,7 +21,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use tofu_resource_fabric::changes::{
-    change_key, ChangeIntent, ChangeRecord, DraftRequest, PairedWorkspaceRequest,
+    change_key, select_paired_node, ChangeIntent, ChangeRecord, DraftRequest, NamedServiceMoveRequest, PairedWorkspaceRequest,
     PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 
@@ -124,6 +124,33 @@ async fn paired_workspace_intent(
     Ok(request.resolve(id, name, credential, observation.as_ref().map(|(observed, _)| observed), now))
 }
 
+async fn named_service_move(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    config: &serde_json::Map<String, Value>,
+    request: NamedServiceMoveRequest,
+) -> Result<Result<ChangeIntent, String>, RouteStorageError> {
+    let nodes = list_node_records(routes, owner).await?;
+    let candidates = nodes.iter()
+        .filter(|node| node["state"] == "active" && node["tenantId"].as_str().unwrap_or_default() == tenant)
+        .filter_map(|node| {
+            let id = node["nodeId"].as_str()?;
+            let name = node["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+            Some((id, name))
+        });
+    let (id, name) = match select_paired_node(&request.destination_node, candidates) {
+        Ok(node) => node,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let credential = nodes.iter().find(|node| node["nodeId"] == id)
+        .and_then(|node| node["credentialId"].as_str()).unwrap_or_default();
+    let observation = read_observation(routes, owner, id).await?;
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    Ok(request.resolve(config, (id, name, credential), observation.as_ref().map(|(value, _)| value), now)
+        .map(|plan| ChangeIntent::MoveNamedService { plan }))
+}
+
 pub(in crate::routes::devices) async fn create(
     routes: &NativeRoutes,
     method: &Method,
@@ -159,6 +186,13 @@ pub(in crate::routes::devices) async fn create(
     };
     let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
         DraftRequest::Exact(intent) => (intent, None, None, None),
+        DraftRequest::MoveNamedService(request) => match Box::pin(named_service_move(
+            routes, user, &tenant_id_str(principal), &config, request,
+        )).await {
+            Ok(Ok(intent)) => (intent, None, None, None),
+            Ok(Err(detail)) => return v4_bad_request(method, &detail, path, request_id),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        },
         DraftRequest::ShareNamedService(request) => {
             let providers = match super::public_page::available_web_providers(
                 routes, user, &tenant_id_str(principal),
@@ -484,7 +518,15 @@ pub(in crate::routes::devices) async fn confirm(
             #[cfg(not(unix))]
             let tcp_candidate = matches!(record.intent, ChangeIntent::ShareTcpService { .. })
                 .then(|| Err("TCP forwarding requires a POSIX Home.".into()));
-            let candidate = if let Some(candidate) = tcp_candidate {
+            let candidate = if let ChangeIntent::MoveNamedService { plan } = &record.intent {
+                match Box::pin(super::public_page::verify_named_service_move(
+                    routes, owner, &tenant_id_str(Some(principal)), plan,
+                )).await {
+                    Ok(Ok(now)) => plan.apply(existing, now),
+                    Ok(Err(message)) => Err(message),
+                    Err(error) => return storage(error),
+                }
+            } else if let Some(candidate) = tcp_candidate {
                 candidate
             } else if let ChangeIntent::ShareHttpService { service_id, endpoint, paired_nodes } = &record.intent {
                 match super::public_page::approve_http_service(

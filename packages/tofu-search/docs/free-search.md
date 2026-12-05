@@ -689,3 +689,57 @@ public SearXNG mirrors; disabling SSRF checks behind proxies; relaxing
 `max_chars=0` preview-cache isolation (would risk stale truncated previews for
 direct full-source reads); authoring new backend parsers in Python instead of
 Rust.
+
+## Evidence-first search depth (2026-12-05)
+
+**Problem:** the native `web_search` adapter parsed `scan|standard|deep` but
+only `scan` had behavior on the production path: managed search returned six
+snippets, and the model had to discover, choose and fetch each page in later
+turns. The depth controls restored on 2026-12-01 were not wired to native page
+reads. Discovery metrics such as reference-URL hit@6 cannot show whether the
+returned pages contain the asked fact, so a ranking win could still deliver a
+shallow answer.
+
+**Decision:** `standard` now reads every returned result through the separate
+public/browser page reader and returns an evidence dossier before the ordinary
+search receipt. The dossier contains:
+
+- query facets: quoted phrases, numeric/version identifiers (`2.5.8`,
+  `39/2015`, `2023-2854`) and the remaining subject terms;
+- exact supporting passages with character offsets into the extracted text;
+- per-facet coverage, explicit gaps and conservative year-value conflicts;
+- one additional passage from an independent host when the output budget
+  permits corroboration;
+- the failure reason for each unreadable source.
+
+`deep` adds one hop: from each read page it follows the strongest outbound
+link whose URL or anchor matches the query, and labels the resulting evidence
+with its parent (`Via:`). The bound is structural—one link per parent page—not
+a tuned top-k cutoff. `scan` keeps the previous snippets-only behavior.
+Resident search still obtains candidate URLs from the managed host; the host
+returns structured rows and never fetches candidate pages through the search
+transport, preserving the network authority split in `docs/NETWORK.md`.
+The pure-Rust `evidence` module owns facet extraction, passage selection,
+coverage, conflicts and formatting; the core tool owns network reads.
+
+**Alternatives rejected:** enabling page fetches inside managed search would
+reuse the search-provider route for arbitrary public reading, which the network
+authority assigns to the public/browser reader. Keeping snippets as the default
+saves bandwidth but spends a model turn per source and still answers from
+teasers. Asking a model to summarize each page would invent a second evidence
+owner and could not preserve exact offsets. A fixed number of second-hop pages
+would add a tuning knob; one strongest link per parent is derived from the
+source graph itself.
+
+**Limits:** lexical facet matching is not semantic entailment. Extraction can
+omit a sentence, a page can be blocked, and the output budget can drop
+corroboration; a missing facet is unknown coverage, never proof that the fact is
+absent. The dossier is a reading aid, not a truth verdict. Cost moves from one
+model/tool turn per source to one parallel page-read pass over the caller's
+existing `max_results`; `scan` is the zero-page-read mode and no new depth
+budget was added. `evidence.rs` unit tests check exact offsets, gaps, CJK
+offsets, independent-host corroboration and year conflicts; core-rs tests cover
+standard, deep and scan against a local fixture, plus the managed-host
+structured-result path. No live comparison is claimed by these tests. The
+existing paired holdout remains the discovery measure; an answer-level
+comparison must additionally grade the exact passages in the delivered dossier.

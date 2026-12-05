@@ -971,6 +971,14 @@ pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 /// `_turn_steer_commit`.
 pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    turn_steer_commit_with_report(session, payload, None)
+}
+
+pub(super) fn turn_steer_commit_with_report(
+    session: &Session<'_>,
+    payload: &Payload,
+    report: Option<&tofu_contracts::router_report_notice::SteerWitness>,
+) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let command_id = required_text(payload, "command_id", 256)?;
@@ -995,7 +1003,12 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         Some(Value::Array(items)) => items.clone(),
         _ => vec![],
     };
-    let block_id = format!("injection:user-steer:{command_id}");
+    let block_prefix = if report.is_some() {
+        tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX
+    } else {
+        tofu_contracts::turn_steer::BLOCK_PREFIX
+    };
+    let block_id = format!("{block_prefix}{command_id}");
     let exists = records.iter().any(
         |item| matches!(item, Value::Object(record) if record.get("blockId") == Some(&Value::String(block_id.clone()))),
     );
@@ -1013,6 +1026,9 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         record.insert("deliveryState".into(), json!("pending"));
         if author.is_object() {
             record.insert("author".into(), author.clone());
+        }
+        if let Some(witness) = report {
+            record.insert(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD.into(), json!(witness));
         }
         records.push(Value::Object(record));
     }

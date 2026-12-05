@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::coordinator_report::ReportScope;
-use tofu_contracts::router_report_notice::{exact_steer_text, Delivery, Reservation, JOB_KIND};
+use tofu_contracts::router_report_notice::{Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::error::{fail, OpResult, StorageError};
 use crate::ops::worker_jobs::{claimed_job, complete_job, has_live_router_attempt_job, worker_job_enqueue_owned};
@@ -60,7 +60,8 @@ fn steer_running_router(
         "command_id":command,"text":text,
     });
     let payload = payload.as_object().expect("Router report steer payload");
-    let result = super::write::turn_steer_commit(session, payload)?;
+    let witness = SteerWitness::for_text(&reservation.source, text, digest);
+    let result = super::write::turn_steer_commit_with_report(session, payload, witness.as_ref())?;
     super::capture(session, "turn.steer.commit", payload, result).map(Some)
 }
 
@@ -138,16 +139,16 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
                 "user_id":owner, "conversation_id":reservation.destination.coordinator_id, "command_id":request.task_id,
                 "turn_id":request.task_id, "actor":"human", "kind":"router_report_notice", "projection":projection,
             }).as_object().expect("Router notice append payload"))?;
-            if let Some(text) = exact_steer_text(&projection) {
-                if let Some(mut steered) =
-                    steer_running_router(session, owner, &reservation, &request.task_id, text)?
-                {
-                    let events = appended["events"].as_array_mut()
-                        .ok_or_else(|| StorageError::protocol("Router notice produced no sync event"))?;
-                    let next = steered["events"].as_array_mut()
-                        .ok_or_else(|| StorageError::protocol("Router steer produced no sync event"))?;
-                    events.append(next);
-                }
+            let text = projection["content"].as_str()
+                .ok_or_else(|| StorageError::protocol("Router notice content is missing"))?;
+            if let Some(mut steered) =
+                steer_running_router(session, owner, &reservation, &request.task_id, text)?
+            {
+                let events = appended["events"].as_array_mut()
+                    .ok_or_else(|| StorageError::protocol("Router notice produced no sync event"))?;
+                let next = steered["events"].as_array_mut()
+                    .ok_or_else(|| StorageError::protocol("Router steer produced no sync event"))?;
+                events.append(next);
             }
             notice = Some(appended);
             json!({"outcome":"delivered","turnId":request.task_id})

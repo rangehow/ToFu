@@ -146,8 +146,9 @@ pauses. Chapter positions and duration come from measured frames. A new audio
 file is durable in the exact owner's paper directory before the selected
 authority publishes its path. Polling returns completion only after the
 authority acknowledges the row. An acknowledged audio row adds one PCM
-artifact bounded by the existing assembly limit. A later forced run writes a
-different artifact so a failed or unconfirmed replacement cannot remove a
+artifact bounded by the existing assembly limit. The five-part regression
+writes a 51,264-byte WAV in each storage configuration, including pauses. A
+later forced run writes a different artifact so a failed or unconfirmed replacement cannot remove a
 prior file. The exact transcript and byte-range audio remain available after
 API restart. In-flight work runs in the API process and can be interrupted by
 a restart. Paid model and speech routes require their charging owners.

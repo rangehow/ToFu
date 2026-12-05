@@ -329,9 +329,12 @@ tofu://home/workspace/<resource>/<relative>
   existing chat tools a portable directory and file target.
 
 Ordinary `write_file`, `edit_file` and `multi_edit` also accept a logical
-file address when its binding is backed by Home storage. Home resolves the
-binding under the same lease used for migration, checks the live
-`workspace.write` path grant and requires a read-write binding and root.
+file address on Home storage, a paired POSIX node advertising
+`workspace_mutation`, or a pinned SSH node with a current
+`tofu-fabric workspace-transport-v1` helper. Home resolves the binding under
+the same lease used for migration, checks the live `workspace.write` path
+grant and requires a read-write binding and root. Paired writes also require
+the Home and node write ceilings and a matching local write share.
 Exact text edits also require `workspace.read`.
 Registered writes may create a file in an existing directory, replace it
 or append to it. An edit can apply several exact text replacements to one
@@ -339,10 +342,34 @@ file in a single call. All anchors must match before publication. Home
 serializes registered changes in the target directory, rechecks the file
 before atomic publication and refuses symlinks. An unconfirmed write is
 reported as an unknown effect for the conversation to reconcile by reading
-the file. A binding uses one empty lease file shared by writes and
-migrations. Paired and SSH routes currently provide browsing and reading for
-ordinary chat. Their file updates need a receipt that survives a disconnect
-and fences migration until the write settles.
+the file.
+
+**Problem.** A remote write may finish after the link drops. If migration
+switches the logical address first, the late write can land on the old copy.
+
+**Decision.** Home reserves a numbered write in its storage authority before
+dispatch. The serving process persists that number under an exclusive lock
+before applying the existing confined file operation. The same check serves
+paired nodes and SSH. A lost reply leaves the number pending. The next file
+read or migration contacts the original provider to recover its receipt or
+seal the number so a delayed request cannot apply. A stopped provider may
+report that the result is unknown even after sealing the number. Reads then
+show the actual file and migration measures the current tree. An unreachable
+original provider leaves migration pending. Reconnecting the registered
+pairing or pinned SSH account lets Home continue. Direct registry updates
+that remove or retarget a binding pass through the same check before saving.
+
+**Alternatives considered.** A connection timeout cannot prove that the
+provider stopped. Repeating an append can duplicate it. Holding just an
+in-memory lock loses the protection when Home restarts.
+
+The Home retains one small storage record and one empty write lock per
+remotely edited binding, in addition to its migration lease. A provider
+retains one checkpoint and one empty lock per Home binding it has served.
+Each checkpoint replaces its previous sequence and contains only the last
+receipt. The per-binding sequence and the provider identity must survive
+restarts. File payloads travel on the authenticated paired stream or SSH
+stdin and are absent from both receipt stores.
 
 ## SSH adapter & agentless discovery
 

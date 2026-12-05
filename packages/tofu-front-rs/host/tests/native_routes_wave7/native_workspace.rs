@@ -143,9 +143,9 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     });
 
     let log_path = scratch.path().join("native-node.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let mut node = FixtureNode(
-        Command::new(binary)
+    let start_node = || {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
+        FixtureNode(Command::new(&binary)
             .env("TOFU_DESKTOP_CONFIG", &node_config)
             .args([
                 "--server",
@@ -158,8 +158,9 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             .stderr(log)
             .stdin(Stdio::null())
             .spawn()
-            .unwrap(),
-    );
+            .unwrap())
+    };
+    let mut node = start_node();
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -310,6 +311,34 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             original,
         );
         std::fs::write(source.join("payload.bin"), &payload).unwrap();
+
+        use tofu_resource_fabric::workspace_mutation::{FileMutation, TextEdit};
+        let uri = "tofu://workspace/fixture-project/files/notes.txt";
+        let text = "before".repeat(16 * 1024);
+        assert_eq!(mutate_fixture_file(&data, uri, FileMutation::Write {
+            content: text.clone(), append: false, overwrite: false,
+        }).await.unwrap(), format!("wrote {} bytes to {uri}", text.len()));
+        assert!(!source.join("notes.txt").exists());
+        assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), text);
+        store.lose_workspace_write_clear.store(true, Ordering::SeqCst);
+        mutate_fixture_file(&data, uri, FileMutation::Edit { edits: vec![TextEdit {
+            target: "before".into(), replacement: "after".into(), replace_all: true,
+        }]}).await.unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "after".repeat(16 * 1024));
+        let key = ("resource_fabric.workspace_write.v1".into(), "1:fixture-project:files".into());
+        assert_eq!(store.records.lock().unwrap()[&key].0["pending"]["node"], "fixture-native");
+        drop(node);
+        node = start_node();
+        read_fixture_workspace(&data, 1).await.unwrap();
+        assert!(store.records.lock().unwrap()[&key].0["pending"].is_null());
+
+        // Lose the next Home-side settlement. Rollback must query the
+        // original provider even after the caller has its file write receipt.
+        store.lose_workspace_write_clear.store(true, Ordering::SeqCst);
+        mutate_fixture_file(&data, uri, FileMutation::Write {
+            content: " appended".into(), append: true, overwrite: false,
+        }).await.unwrap();
+        std::fs::remove_file(target.join("notes.txt")).unwrap();
     }
 
     let (status, _, draft) = send_raw(
@@ -327,6 +356,32 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         "{collection}/{}/confirm",
         draft["data"]["id"].as_str().unwrap()
     );
+    #[cfg(target_os = "linux")]
+    {
+        let key = ("resource_fabric.workspace_write.v1".into(), "1:fixture-project:files".into());
+        let original = {
+            let mut records = store.records.lock().unwrap();
+            let stream = &mut records.get_mut(&key).unwrap().0;
+            let saved = stream["pending"]["credential_id"].clone();
+            stream["pending"]["credential_id"] = json!("other-bridge");
+            saved
+        };
+        let (status, _, refusal) = send_raw(address, "POST", &rollback, &admin, b"{}").await;
+        assert_eq!(status, 503, "{refusal}");
+        assert!(refusal.to_string().contains("previous write is unconfirmed"), "{refusal}");
+        let direct = json!({"workspaces":[{
+            "id":"fixture-project","name":"Fixture","bindings":[
+                {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
+            ]
+        }]});
+        let (status, _, refusal) = send_raw(address, "PUT", "/api/v4/resources", &admin,
+            direct.to_string().as_bytes()).await;
+        assert_eq!(status, 503, "{refusal}");
+        assert!(refusal.to_string().contains("resource_workspace_write_unsettled"), "{refusal}");
+        let saved = store.records.lock().unwrap()[&key].0.to_string().len();
+        eprintln!("Pending native workspace write metadata: {saved} JSON bytes");
+        store.records.lock().unwrap().get_mut(&key).unwrap().0["pending"]["credential_id"] = original;
+    }
     let (status, _, receipt) = send_raw(address, "POST", &rollback, &admin, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied", "{receipt}");

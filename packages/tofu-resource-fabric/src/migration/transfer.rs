@@ -11,6 +11,7 @@ use crate::{
         TransportError,
     },
     workspace_file::{validate_limit, WorkspaceReadOperation},
+    workspace_mutation::{apply_remote_mutation, seal_remote_mutation, MutationTicket, RemoteMutation},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
@@ -29,6 +30,8 @@ enum Operation {
     Receive,
     Read,
     List,
+    Mutate,
+    SealMutation,
 }
 
 impl Operation {
@@ -39,6 +42,8 @@ impl Operation {
             Self::Receive => "receive",
             Self::Read => "read",
             Self::List => "list",
+            Self::Mutate => "mutate",
+            Self::SealMutation => "seal-mutation",
         }
     }
 }
@@ -55,10 +60,10 @@ pub fn endpoint_version(root: &Path, access: Option<&SshAccess>) -> io::Result<T
     parse_version(&reply.stdout)
 }
 
-/// Holds the exact registered host key for the life of a workspace read process.
-pub struct SshWorkspaceReader(PinnedHost);
+/// Holds the exact registered host key for a workspace operation.
+pub struct SshWorkspaceConnection(PinnedHost);
 
-impl SshWorkspaceReader {
+impl SshWorkspaceConnection {
     pub fn prepare(access: &SshAccess) -> io::Result<Self> {
         pin(access).map(Self)
     }
@@ -76,6 +81,23 @@ impl SshWorkspaceReader {
 
     pub fn check_status(&self, status: ExitStatus) -> io::Result<()> {
         check_status(status)
+    }
+
+    pub fn mutation_command(&self, root: &Path, request: &RemoteMutation) -> io::Result<Command> {
+        request.ticket.validate()?;
+        let data = serde_json::to_vec(request).map_err(io::Error::other)?;
+        let mut command = remote_with_operand(&self.0, Operation::Mutate, root, Some(data))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        Ok(command)
+    }
+
+    pub fn seal_mutation_command(&self, ticket: &MutationTicket) -> io::Result<Command> {
+        ticket.validate()?;
+        let data = serde_json::to_vec(ticket).map_err(io::Error::other)?;
+        let mut command =
+            remote_with_operand(&self.0, Operation::SealMutation, Path::new("/"), Some(data))?;
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        Ok(command)
     }
 }
 
@@ -317,6 +339,22 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
         (b"receive", [version]) => {
             let expected = parse_version(&decode(version)?)?;
             import_tree(root, &expected, input)?
+        }
+        (b"mutate" | b"seal-mutation", [operand]) => {
+            let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
+                .ok_or_else(|| io::Error::other("The SSH account has no absolute home directory."))?;
+            let directory = Path::new(&home).join(".tofu-workspace-mutations");
+            let operand = decode(operand)?;
+            let receipt = if op == b"mutate" {
+                let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
+                let operation = serde_json::from_reader(BufReader::new(input)).map_err(|_| bad_request())?;
+                apply_remote_mutation(&directory, root, &request, operation).map_err(io::Error::other)?
+            } else {
+                let ticket = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
+                seal_remote_mutation(&directory, &ticket)?
+            };
+            serde_json::to_writer(&mut output, &receipt).map_err(io::Error::other)?;
+            return output.flush().map_err(io::Error::other);
         }
         _ => return Err(bad_request()),
     };

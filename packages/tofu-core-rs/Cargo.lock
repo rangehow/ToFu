@@ -2355,6 +2355,7 @@ dependencies = [
  "tofu-business-domains",
  "tofu-contracts",
  "tofu-conversation-sync",
+ "tofu-core-lib",
  "tofu-core-utils",
  "tofu-db",
  "tofu-front-host",

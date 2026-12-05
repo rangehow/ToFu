@@ -88,6 +88,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            project_integration: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -147,6 +148,7 @@ impl SessionConnector for SqlConnector {
             ));
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
+        session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -212,6 +214,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    project_integration: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -1150,10 +1153,22 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
+        let integration_command = match operation {
+            "integration.workspace.submit" | "integration.workspace.retry" => {
+                payload.get("workspace_witness").is_some_and(Value::is_object)
+                    && payload.get("queue_request_id").and_then(Value::as_str).is_some_and(|id| Some(id) == command_id)
+            }
+            "integration.workspace.claim_next" => {
+                payload.get("native_advance").is_some_and(Value::is_object)
+            }
+            _ => false,
+        } && self.project_integration && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner);
         let kind = if automation_kind.is_some() {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
+        } else if integration_command {
+            Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {

@@ -11,7 +11,9 @@ use std::{
 };
 
 mod checkpoint;
-pub use checkpoint::prepare_integration_checkpoint;
+mod candidate;
+pub use candidate::{CandidatePreparation, CandidateTransaction};
+pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();
@@ -99,7 +101,7 @@ pub fn integration_status_facts(path: &Path) -> ProjectResult<Value> {
     let candidate_ref = revision("refs/tofu/candidate")?;
     let stable_ref = revision("refs/tofu/stable")?;
     let candidate = candidate_ref.as_ref().or(head.as_ref());
-    let stable = stable_ref.as_ref().or(candidate);
+    let stable = stable_ref.as_ref().or(head.as_ref());
     let distance = |left: Option<&String>, right: Option<&String>| -> ProjectResult<(u64, u64)> {
         let Some((left, right)) = left.zip(right).filter(|(left, right)| left != right) else {
             return Ok((0, 0));

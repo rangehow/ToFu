@@ -334,7 +334,42 @@ fn reap_process_group(
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(&spec.command);
-    execute_prepared_command(&mut command, spec, cancel)
+    execute_prepared_command(&mut command, spec, cancel, false)
+}
+
+/// Run one configured Git project gate with literal arguments.
+pub fn execute_project_gate(
+    configured: &str, checkout: &Path, base: &str, target: &str, cancel: &CancelToken,
+) -> Result<(), &'static str> {
+    const PROJECT_GATE_DEADLINE: Duration = Duration::from_secs(600);
+    let workspace = checkout.to_str().ok_or("Verification path is not UTF-8")?;
+    let words = tofu_project::shlex_compat::shlex_split(configured)
+        .map_err(|_| "Invalid integration gate syntax")?;
+    let mut args = words.into_iter().map(|word| word.replace("{base}", base)
+        .replace("{target}", target).replace("{workspace}", workspace));
+    let program = args.next().filter(|program| !program.is_empty()).ok_or("Integration gate is empty")?;
+    let path = Path::new(&program);
+    let mut command = if path.is_relative() && path.components().count() > 1 {
+        Command::new(checkout.join(path))
+    } else {
+        Command::new(path)
+    };
+    command.args(args);
+    let spec = CommandSpec {
+        command: String::new(),
+        cwd: checkout.to_owned(),
+        timeout: Some(PROJECT_GATE_DEADLINE),
+        extra_env: BTreeMap::from([
+            ("TOFU_INTEGRATION_GATE_BASE_SHA".into(), base.into()),
+            ("TOFU_INTEGRATION_GATE_TARGET_SHA".into(), target.into()),
+        ]),
+        owner_user_id: 0, task_id: String::new(), tool_call_id: String::new(), registry: None,
+    };
+    let outcome = execute_prepared_command(&mut command, &spec, cancel, true);
+    if outcome.is_error() {
+        return Err("The configured project gate did not pass");
+    }
+    Ok(())
 }
 
 /// Execute an owner-selected binary with literal arguments and the same
@@ -365,7 +400,7 @@ pub fn execute_native_program(
         tool_call_id: String::new(),
         registry: None,
     };
-    let outcome = execute_prepared_command(command, &spec, cancel);
+    let outcome = execute_prepared_command(command, &spec, cancel, false);
     let failure = if outcome.cancelled {
         Some(std::io::ErrorKind::Interrupted)
     } else if outcome.timed_out {
@@ -400,6 +435,7 @@ fn execute_prepared_command(
     cmd: &mut Command,
     spec: &CommandSpec,
     cancel: &CancelToken,
+    clean_git_environment: bool,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -434,6 +470,9 @@ fn execute_prepared_command(
     }
 
     let mut env = scrubbed_child_environment();
+    if clean_git_environment {
+        env.retain(|key, _| !key.to_ascii_uppercase().starts_with("GIT_"));
+    }
     for (k, v) in &spec.extra_env {
         env.insert(k.clone(), v.clone());
     }

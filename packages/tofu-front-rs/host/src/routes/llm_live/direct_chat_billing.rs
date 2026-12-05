@@ -2,15 +2,15 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
-    direct_model_pricing::{direct_chat_request_id, DirectModelPriceWitness},
     DirectChatAdmission, DirectChatSettlement, SharedTaskExecutionPort, TaskExecutionFailure,
+    direct_model_pricing::{DirectModelPriceWitness, direct_chat_request_id},
 };
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
-use crate::routes::{billing, sha256_hex, NativeRoutes};
+use crate::routes::{NativeRoutes, billing, sha256_hex};
 
 pub(super) fn has_wallet(auth: &AuthContext) -> bool {
     !auth.via_open_mode && !auth.account_user_id.is_empty()
@@ -93,66 +93,28 @@ pub(super) fn unavailable() -> TaskExecutionFailure {
     )
 }
 
-#[derive(Default)]
-pub(super) struct StreamUsage {
-    done: bool,
-    value: Option<Value>,
-    ambiguous: bool,
-}
-
-impl StreamUsage {
-    pub(super) fn observe(&mut self, line: &str) {
-        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
-            return;
-        };
-        if data == "[DONE]" {
-            self.done = true;
-        } else if let Ok(event) = serde_json::from_str::<Value>(data) {
-            if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
-                if self.done
-                    || self
-                        .value
-                        .as_ref()
-                        .is_some_and(|observed| observed != usage)
-                {
-                    self.ambiguous = true;
-                } else if self.value.is_none() {
-                    self.value = Some(usage.clone());
-                }
-            }
-            if event.get("error").is_some_and(|error| !error.is_null()) {
-                self.ambiguous = true;
-            }
-        }
-    }
-
-    pub(super) async fn finish(
-        self,
-        settlement: Box<dyn DirectChatSettlement>,
-        completed: bool,
-    ) -> Result<(), TaskExecutionFailure> {
-        let Some(usage) = self
-            .value
-            .filter(|_| completed && self.done && !self.ambiguous)
-        else {
-            return Err(TaskExecutionFailure::new(
+pub(super) async fn settle_stream_usage(
+    settlement: Box<dyn DirectChatSettlement>,
+    usage: Option<Value>,
+) -> Result<(), TaskExecutionFailure> {
+    let usage = usage.ok_or_else(|| {
+        TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_pending_usage",
+            "Direct chat usage pending",
+            "The upstream stream did not establish complete usage.",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || settlement.settle(usage))
+        .await
+        .map_err(|_| {
+            TaskExecutionFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "billing_pending_usage",
-                "Direct chat usage pending",
-                "The upstream stream did not establish complete usage.",
-            ));
-        };
-        tokio::task::spawn_blocking(move || settlement.settle(usage))
-            .await
-            .map_err(|_| {
-                TaskExecutionFailure::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "billing_pending_settlement",
-                    "Direct chat settlement pending",
-                    "The wallet settlement acknowledgement is unavailable.",
-                )
-            })?
-    }
+                "billing_pending_settlement",
+                "Direct chat settlement pending",
+                "The wallet settlement acknowledgement is unavailable.",
+            )
+        })?
 }
 
 pub(super) fn error_event(failure: &TaskExecutionFailure) -> Bytes {

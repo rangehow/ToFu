@@ -449,11 +449,9 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&connect("owner-scope", "reenable"), 200)["data"]["execution"]["reused"],
         true
     );
+    let enabled_trace = std::fs::read_to_string(&enabled_wire).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&enabled_wire)
-            .unwrap()
-            .matches("\"method\":\"initialize\"")
-            .count(),
+        enabled_trace.matches("\"method\":\"initialize\"").count(),
         1
     );
     assert_eq!(
@@ -532,6 +530,7 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(card("fixture")["connected"], true);
     assert_eq!(card("fixture")["tools_count"], 2);
     assert_eq!(card("fixture")["disabled_tools"], json!(["disabled"]));
+    assert_eq!(card("fixture")["server_impl_name"], "tofu-replay");
     assert_eq!(card("reenable")["installed"], true);
     assert_eq!(card("reenable")["connected"], true);
     assert_eq!(card("reenable")["tools_count"], 0);
@@ -561,12 +560,18 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
             );
         }
     }
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        let foreign = request_with_token(
+            server.address,
+            "GET",
+            path,
+            Some("tofu_live_research_mcp_different-owner"),
+        );
+        json_response(&foreign, 401);
+    }
     assert_eq!(
-        std::fs::read_to_string(&enabled_wire)
-            .unwrap()
-            .matches("\"method\":\"initialize\"")
-            .count(),
-        1,
+        std::fs::read_to_string(&enabled_wire).unwrap(),
+        enabled_trace
     );
 
     let disconnect = |key: &str| {

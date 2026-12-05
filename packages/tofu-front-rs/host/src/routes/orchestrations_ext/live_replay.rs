@@ -50,6 +50,10 @@ impl ReplayState {
     }
 }
 
+fn terminal_status(result: &Value) -> &str {
+    result["outcome"]["lifecycle_status"].as_str().unwrap_or("done")
+}
+
 impl CompletedReplays {
     pub(super) fn process_id(&self) -> Option<&str> {
         if self.process_id.get().is_none() {
@@ -89,7 +93,8 @@ pub(super) fn publish(
     result: Value,
     mut events: Vec<Value>,
 ) {
-    events.push(json!({"type":"done","status":"done","workerActive":false,"result":result}));
+    let status = terminal_status(&result);
+    events.push(json!({"type":status,"status":status,"workerActive":false,"result":result}));
     for (seq, event) in events.iter_mut().enumerate() {
         event["seq"] = json!(seq);
         event["taskId"] = json!(task_id);
@@ -173,7 +178,7 @@ pub(crate) async fn poll_completed(
         "format":TASK_REPLAY_FORMAT,
         "events":run.events[effective as usize..],
         "next_cursor":next,
-        "status":"done",
+        "status":terminal_status(&run.result),
         "done":true,
         "cursor":{"requested":requested,"next":next,"reset":requested != effective},
         "taskId":id,

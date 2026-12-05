@@ -157,10 +157,23 @@ pub(in crate::routes::devices) async fn create(
     } else {
         (serde_json::Map::new(), 0)
     };
-    let (intent, workspace_move_review, paired_workspace_review) = match request {
-        DraftRequest::Exact(intent) => (intent, None, None),
+    let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
+        DraftRequest::Exact(intent) => (intent, None, None, None),
+        DraftRequest::ShareNamedService(request) => {
+            let providers = match super::public_page::available_web_providers(
+                routes, user, &tenant_id_str(principal),
+            ).await {
+                Ok(providers) => providers,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            let now = crate::routes::now_millis() as f64 / 1000.0;
+            match request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now) {
+                Ok(intent) => (intent, None, None, Some(request)),
+                Err(message) => return v4_bad_request(method, &message, path, request_id),
+            }
+        }
         DraftRequest::RegisterPairedWorkspace(request) => match paired_workspace_intent(routes, user, &request).await {
-            Ok(Ok((intent, review))) => (intent, None, Some(review)),
+            Ok(Ok((intent, review))) => (intent, None, Some(review), None),
             Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         },
@@ -172,7 +185,7 @@ pub(in crate::routes::devices) async fn create(
             };
             let now = crate::routes::now_millis() as f64 / 1000.0;
             match selection.resolve(&inventory, now) {
-                Ok((intent, review)) => (intent, Some(review), None),
+                Ok((intent, review)) => (intent, Some(review), None, None),
                 Err(error) => return v4_bad_request(method, &error.to_string(), path, request_id),
             }
         }
@@ -191,6 +204,7 @@ pub(in crate::routes::devices) async fn create(
         intent,
         workspace_move_review,
         paired_workspace_review,
+        named_service_request,
         settlement: Settlement::AwaitingConfirmation,
     };
     match write_change(routes, &record, 0).await {

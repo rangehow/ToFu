@@ -204,6 +204,7 @@ async fn report_links(
         let mut request = Map::from_iter([
             ("namespace".into(), json!(REPORT_LINK_NAMESPACE)),
             ("prefix".into(), json!(prefix)),
+            ("user_id".into(), json!(owner)),
             ("limit".into(), json!(PAGE_SIZE)),
         ]);
         if !after.is_empty() {

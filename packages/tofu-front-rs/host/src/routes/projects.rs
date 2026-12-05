@@ -4943,6 +4943,7 @@ async fn read_progress_current(
         Value::String(PROGRESS_HEAD_NAMESPACE.to_owned()),
     );
     gp.insert("key".to_owned(), Value::String(key));
+    gp.insert("user_id".to_owned(), Value::from(owner));
     let raw = routes.query("record.get", gp).await?;
     let head = raw
         .as_object()
@@ -5142,6 +5143,7 @@ async fn load_committed_history_entries(
                 Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
             );
             lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
+            lp.insert("user_id".to_owned(), Value::from(owner));
             lp.insert("limit".to_owned(), Value::from(1000));
             if !after.is_empty() {
                 lp.insert("after_key".to_owned(), Value::String(after.clone()));

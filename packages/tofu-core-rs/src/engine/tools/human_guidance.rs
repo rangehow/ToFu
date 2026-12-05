@@ -88,11 +88,14 @@ impl ProductionToolPort {
         mut self,
         gates: Arc<PendingHumanGateRegistry>,
         turn_id: impl Into<String>,
-        managed_owner_guidance: bool,
     ) -> Self {
         self.human_gates = Some(gates);
         self.guidance_turn_id = Some(turn_id.into());
-        self.managed_owner_guidance = managed_owner_guidance;
+        self
+    }
+
+    pub(in crate::engine) fn with_managed_owner_guidance(mut self, admitted: bool) -> Self {
+        self.managed_owner_guidance = admitted;
         self
     }
 

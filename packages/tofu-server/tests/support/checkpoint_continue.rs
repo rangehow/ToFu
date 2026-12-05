@@ -596,6 +596,12 @@ fn sqlite_ordinary_live_human_guidance() {
 }
 
 #[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_ordinary_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::TofuDbOrdinary);
+}
+
+#[test]
 fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
     verify_guidance_http(true, GuidanceFixture::Ordinary);
 }
@@ -630,6 +636,7 @@ fn tofudb_coordinator_late_human_guidance() {
 enum GuidanceFixture {
     Ordinary,
     SqliteOrdinary,
+    TofuDbOrdinary,
     Coordinator { sqlite: bool },
     ReboundCoordinator { sqlite: bool },
 }
@@ -657,9 +664,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
         | GuidanceFixture::ReboundCoordinator { sqlite: true } | GuidanceFixture::SqliteOrdinary);
     let rebound = matches!(fixture, GuidanceFixture::ReboundCoordinator { .. });
+    let standalone_tofudb = !sqlite && (coordinator || matches!(fixture, GuidanceFixture::TofuDbOrdinary));
+    let registered_model = sqlite || standalone_tofudb;
     let sql = sqlite.then(|| Sidecar::start(&root));
-    let standalone = (coordinator && !sqlite).then(|| start_native_authority(&root, false));
-    let native = (!coordinator && !sqlite).then(|| {
+    let standalone = standalone_tofudb.then(|| start_native_authority(&root, false));
+    let native = (!registered_model).then(|| {
         authority_with_database(Some(Arc::new(Mutex::new(
             AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
         ))))
@@ -677,7 +686,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         (connection.clone(), connect_authority(&root, &connection))
     };
     let conversation = if coordinator { "coordinator-actual-guidance" } else { "guide-actual-resident" };
-    let model = if coordinator || sqlite { super::swarm_dispatch::MODEL } else { "gpt-4.1" };
+    let model = if registered_model { super::swarm_dispatch::MODEL } else { "gpt-4.1" };
     let project = root.join("project");
     let mut config = json!({"model":model});
     if coordinator {
@@ -713,7 +722,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     if coordinator {
         bind_coordinator(0, "coordinator-guidance-binding");
     }
-    if coordinator || sqlite {
+    if registered_model {
         let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
         catalog["document"]["models"][0]["context_window"] = json!(32768);
         catalog["document"]["offerings"][0]["context_window"] = json!(32768);
@@ -808,7 +817,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log_path).unwrap());
-        if coordinator || sqlite {
+        if registered_model {
             command.env_remove("TOFU_CHECKPOINT_MOCK");
         } else {
             command.env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"));

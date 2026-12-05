@@ -3271,7 +3271,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         tools = tools.with_command_stdin().with_owner_command_background(
             &attempt_config, &ctx.data_root, attempt_id, Arc::clone(&ctx.shutdown),
         )
-            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id, managed_owner_guidance);
+            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id)
+            .with_managed_owner_guidance(managed_owner_guidance);
     }
     let no_tools = project_consultation::NoTools;
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {

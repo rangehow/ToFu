@@ -17,10 +17,12 @@ use crate::params;
 use crate::pg_wire::{PgConfig, PgConnection, PgPool};
 use crate::receipt;
 use crate::schema;
-use crate::session::{Session, SqlValue};
+use crate::session::{Row, Session, SqlValue};
 use crate::turn_projection_cache::TurnProjectionCache;
 
 const MAX_DSN_FILE_BYTES: u64 = 16 * 1024;
+const POSTGRES_INTEGRITY_QUERY: &str =
+    "SELECT NOT pg_is_in_recovery() AS ok, current_setting('data_checksums') AS checksums";
 
 // ── SQLite → PostgreSQL Dialect Translator ──────────────────────────────────
 
@@ -804,20 +806,7 @@ impl PgBackend {
     pub fn integrity_check(&self, deadline: Instant) -> Result<Value, StorageError> {
         self.query(
             "system.integrity_check",
-            |session| {
-                let row = session
-                    .fetch_one(
-                        "SELECT NOT pg_is_in_recovery() AS ok, current_setting('data_checksums') AS checksums",
-                        &[],
-                    )?
-                    .ok_or_else(|| {
-                        StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows")
-                    })?;
-                Ok(json!({
-                    "ok": row.get("ok").truthy(),
-                    "checksums": row.text("checksums"),
-                }))
-            },
+            |session| Ok(postgres_integrity_report(session.fetch_one(POSTGRES_INTEGRITY_QUERY, &[])?)?),
             deadline,
         )
     }
@@ -881,6 +870,34 @@ impl PgBackend {
 }
 
 // ── One-shot External PostgreSQL Migration & Cutover Quiescence ─────────────
+
+fn postgres_integrity_report(row: Option<Row>) -> Result<Value, StorageError> {
+    let row = row.ok_or_else(|| {
+        StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows")
+    })?;
+    Ok(json!({"ok": row.get("ok").truthy(), "checksums": row.text("checksums")}))
+}
+
+/// Report the existing primary and checksums witness from a configured external store.
+pub fn inspect_external_postgres_integrity(dsn: &str) -> Result<Value, StorageError> {
+    let cfg = PgConfig::parse_dsn(dsn)
+        .map_err(|error| error.to_storage_error())?
+        .with_application_name("tofu-storage-integrity-check")
+        .with_connect_timeout(Duration::from_secs(10));
+    let mut connection = PgConnection::connect(&cfg).map_err(|error| error.to_storage_error())?;
+    let outcome = connection
+        .query_one(POSTGRES_INTEGRITY_QUERY, &[])
+        .map_err(|error| error.to_storage_error())
+        .and_then(postgres_integrity_report);
+    connection.terminate();
+
+    let mut report = outcome?;
+    if report["ok"] != true {
+        return Err(StorageError::new("database_unavailable", "PostgreSQL is in recovery"));
+    }
+    report["backend"] = json!("postgres");
+    Ok(report)
+}
 
 /// `lib/storage_authority_sql/migrate.py::migrate_external_postgres`.
 pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {

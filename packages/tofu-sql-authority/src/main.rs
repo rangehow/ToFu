@@ -11,6 +11,7 @@
 //! - `tofu-sql-authority backup [--root <project_root>] [--json]`
 //! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
+//! - `tofu-sql-authority pg-integrity-check --dsn-file <path> [--json]`
 //! - `tofu-sql-authority restore --backup <path> --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority retire-fastpath --confirm [--root <project_root>] [--json]`
 //! - `tofu-sql-authority cutover-check [--root <project_root>] [--json]`
@@ -41,6 +42,12 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 }
 
 #[derive(Debug, PartialEq)]
+enum PgMaintenanceAction {
+    Migrate,
+    IntegrityCheck,
+}
+
+#[derive(Debug, PartialEq)]
 enum Command {
     Serve {
         root: Option<PathBuf>,
@@ -50,7 +57,8 @@ enum Command {
         allow_schema_migration: bool,
     },
     Unported,
-    PgMigrate {
+    PgMaintenance {
+        action: PgMaintenanceAction,
         dsn: Option<String>,
         dsn_file: Option<PathBuf>,
         json_output: bool,
@@ -267,7 +275,7 @@ where
             }
             return Ok(Command::Unported);
         }
-        "pg-migrate" => {
+        operation @ ("pg-migrate" | "pg-integrity-check") => {
             let mut dsn = None;
             let mut dsn_file = None;
             let mut json_output = false;
@@ -285,9 +293,14 @@ where
                 }
             }
             if dsn.is_none() && dsn_file.is_none() {
-                return Err("pg-migrate requires --dsn or --dsn-file".into());
+                return Err(format!("{operation} requires --dsn or --dsn-file"));
             }
-            return Ok(Command::PgMigrate { dsn, dsn_file, json_output });
+            let action = if operation == "pg-migrate" {
+                PgMaintenanceAction::Migrate
+            } else {
+                PgMaintenanceAction::IntegrityCheck
+            };
+            return Ok(Command::PgMaintenance { action, dsn, dsn_file, json_output });
         }
         "init-sqlite" => {
             let mut db = None;
@@ -860,7 +873,7 @@ where
                 || other == "--allow-schema-migration" => {}
         other => {
             return Err(format!(
-                "unknown command {other:?}; expected serve, unported, pg-migrate, resolve-sqlite-authority, \
+                "unknown command {other:?}; expected serve, unported, pg-migrate, pg-integrity-check, resolve-sqlite-authority, \
                  sqlite-cutover, status, preflight, backup, baseline, integrity-check, restore, \
                  retire-fastpath, cutover-check, handoff, integration-status, inspect, or deep-clean"
             ));
@@ -1221,10 +1234,12 @@ fn main() {
             }
             0
         }
-        Command::PgMigrate { dsn, dsn_file, json_output } => {
-            let outcome = load_cli_dsn(dsn, dsn_file)
-                .and_then(|d| pg_backend::migrate_external_postgres(&d))
-                .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version}));
+        Command::PgMaintenance { action, dsn, dsn_file, json_output } => {
+            let outcome = load_cli_dsn(dsn, dsn_file).and_then(|dsn| match action {
+                PgMaintenanceAction::Migrate => pg_backend::migrate_external_postgres(&dsn)
+                    .map(|version| json!({"ok": true, "backend": "postgres", "schema_version": version})),
+                PgMaintenanceAction::IntegrityCheck => pg_backend::inspect_external_postgres_integrity(&dsn),
+            });
             emit_maintenance_result(outcome, json_output)
         }
         Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
@@ -1442,10 +1457,20 @@ mod tests {
         );
         assert_eq!(
             parse_args(["pg-migrate", "--dsn", "postgresql://127.0.0.1/tofu", "--json"]),
-            Ok(Command::PgMigrate {
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::Migrate,
                 dsn: Some("postgresql://127.0.0.1/tofu".into()),
                 dsn_file: None,
                 json_output: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["pg-integrity-check", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]),
+            Ok(Command::PgMaintenance {
+                action: PgMaintenanceAction::IntegrityCheck,
+                dsn: None,
+                dsn_file: Some(PathBuf::from("/run/secrets/tofu/postgres-dsn")),
+                json_output: false,
             })
         );
         assert_eq!(

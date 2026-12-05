@@ -340,11 +340,25 @@
         let receipt = execute(&mut database, &claim, 2_000).unwrap();
         assert_eq!(receipt["version"], 2);
         assert_eq!(execute(&mut database, &claim, 2_000).unwrap(), receipt);
-        let get = request("record.get", 11, selector, None);
+        let get = request("record.get", 11, selector.clone(), None);
         let stored = execute(&mut database, &get, 2_000).unwrap();
         assert_eq!(stored["value"]["requestId"], "after-cancel");
         assert_eq!(stored["value"]["claim"]["attemptId"], worker["attemptId"]);
         assert_eq!(stored["value"]["claim"]["workerId"], worker["workerClaim"]["worker_id"]);
+        let mut duplicate: Value = serde_json::from_slice(&claim.payload).unwrap();
+        duplicate["expected_version"] = stored["version"].clone();
+        duplicate["expected_value"] = stored["value"].clone();
+        let duplicate = put(duplicate, "duplicate-applying-worker");
+        assert_eq!(execute(&mut database, &duplicate, 2_000).unwrap_err().code(), "database_conflict");
+        let mut cancel = selector;
+        cancel["expected_version"] = stored["version"].clone();
+        cancel["expected_value"] = stored["value"].clone();
+        let cancel = request("record.delete", 11, cancel, Some("cancel-while-applying"));
+        assert_eq!(
+            execute(&mut database, &cancel, 2_000).unwrap(),
+            json!({"deleted":false,"applying":true}),
+        );
+        assert_eq!(execute(&mut database, &get, 2_000).unwrap(), stored);
     }
 
     #[test]

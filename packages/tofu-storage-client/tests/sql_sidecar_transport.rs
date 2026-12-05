@@ -400,12 +400,22 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     assert_eq!(query(&owner, "record.get", selector.clone())["value"], marker("after-replacement"));
     let stored = command(&owner, "record.put", "claim-scheduled", claim_marker.clone());
     assert_eq!(stored["version"], 2);
-    assert_eq!(command(&owner, "record.put", "claim-scheduled", claim_marker), stored);
-    let stored = query(&owner, "record.get", selector);
+    assert_eq!(command(&owner, "record.put", "claim-scheduled", claim_marker.clone()), stored);
+    let stored = query(&owner, "record.get", selector.clone());
     assert_eq!(stored["value"]["requestId"], "after-replacement");
     assert_eq!(stored["value"]["claim"]["attemptId"], attempt);
     assert_eq!(stored["value"]["claim"]["turnId"], turn);
     assert_eq!(stored["value"]["claim"]["fencingToken"], job["fencingToken"]);
+    claim_marker["expected_version"] = stored["version"].clone();
+    claim_marker["expected_value"] = stored["value"].clone();
+    assert_eq!(refuse_claim(&owner, &claim_marker, "duplicate-applying-worker"), "database_conflict");
+    let mut cancel_claim = selector;
+    cancel_claim["expected_version"] = stored["version"].clone();
+    cancel_claim["expected_value"] = stored["value"].clone();
+    assert_eq!(
+        command(&owner, "record.delete", "cancel-applying", cancel_claim.clone()),
+        json!({"deleted":false,"applying":true}),
+    );
     let read_owned_turn = || {
         query(
             &owner,
@@ -568,6 +578,10 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     let done = write(&owner, "turn.event.record", "finish-events", &terminal).unwrap();
     assert_eq!(done["status"], "completed");
     assert_eq!(done["model_continuation_status"], "stored");
+    assert_eq!(
+        command(&owner, "record.delete", "cancel-settled", cancel_claim)["deleted"],
+        true,
+    );
     assert_eq!(
         write(&owner, "turn.event.record", "finish-events", &terminal).unwrap(),
         done

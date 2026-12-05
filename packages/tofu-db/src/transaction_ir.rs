@@ -8895,6 +8895,11 @@ fn prepare_transaction_ir_mode(
                         "Scheduled compaction marker changed",
                     ));
                 }
+                if crate::versioned_document::scheduled_compaction_applying(database, &mut transaction, expected)? {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Scheduled compaction is already applying",
+                    ));
+                }
             }
             TransactionIrStep::EntityRequireAbsent { key } => {
                 if database.entity_get(&mut transaction, key)?.is_some() {

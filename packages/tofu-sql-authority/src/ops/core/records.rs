@@ -805,11 +805,41 @@ fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpRes
     {
         return fail("database_conflict", "Scheduled compaction marker changed");
     }
+    if scheduled_compaction_applying(session, claim.expected, &key)? {
+        return fail("database_conflict", "Scheduled compaction is already applying");
+    }
     let put = json!({
         "namespace": namespace, "key": key,
         "value": claim.claimed_value(), "expected_version": claim.version,
     });
     record_put_owned(session, put.as_object().expect("scheduled compaction put"))
+}
+
+fn scheduled_compaction_applying(
+    session: &Session<'_>,
+    marker: &Value,
+    key: &str,
+) -> OpResult<bool> {
+    let claim = match scheduled_compaction::LiveClaim::from_marker(marker) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return Ok(false),
+        Err(detail) => return protocol(detail),
+    };
+    let expected_key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if key != expected_key {
+        return protocol("Scheduled compaction claim key does not match its conversation");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    let proof = json!({"worker_id":claim.worker,"fencing_token":claim.token});
+    if !crate::ops::turns::owner_worker_can_settle(session, claim.attempt, &task, owner, &proof)? {
+        return Ok(false);
+    }
+    Ok(crate::ops::turns::current_main_attempt(
+        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
+    )?.is_some())
 }
 
 pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -903,6 +933,11 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         if current.int("version")? != version || load(raw)? != *expected_value {
             return fail("database_conflict", "Storage record witness conflict");
         }
+        if namespace == scheduled_compaction::NAMESPACE
+            && scheduled_compaction_applying(session, expected_value, &key)?
+        {
+            return Ok(json!({"deleted":false,"applying":true}));
+        }
         // Compare the observed storage value in the write itself, including
         // when a delete/recreate has reused the same version.
         if session.execute(
@@ -912,6 +947,13 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
             return fail("database_conflict", "Storage record witness conflict");
         }
         return Ok(json!({"deleted":true}));
+    }
+    if namespace == scheduled_compaction::NAMESPACE {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let row = record_get_owned(session, payload)?;
+        if row["value"].get("claim").is_some() {
+            return protocol("Claimed scheduled compaction requires an exact cancellation witness");
+        }
     }
     let count = match expected {
         None => session.execute(

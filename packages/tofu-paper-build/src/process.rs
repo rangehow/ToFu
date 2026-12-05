@@ -8,12 +8,11 @@
 //! on Windows). Output goes to the caller's log file, never to memory.
 
 use super::{check_cancelled, Cancel, Fault, Outcome};
-use crate::commands::exec;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,30 +33,6 @@ pub(crate) struct Bounds<'a> {
     pub inspect_output: Option<&'a dyn Fn() -> Outcome<()>>,
 }
 
-static DIRECT: AtomicBool = AtomicBool::new(false);
-
-/// Host builds run in a server process that is not the node supervisor. The
-/// caller enables this mode only for a build it owns; the node worker keeps
-/// the supervised path.
-pub(crate) fn set_direct(enabled: bool) {
-    DIRECT.store(enabled, Ordering::SeqCst);
-}
-
-pub(crate) struct DirectMode;
-
-impl DirectMode {
-    pub(crate) fn enter() -> Self {
-        set_direct(true);
-        Self
-    }
-}
-
-impl Drop for DirectMode {
-    fn drop(&mut self) {
-        set_direct(false);
-    }
-}
-
 /// Run `argv` in `cwd` with `envs` added, writing stdout and stderr to `log`.
 /// Returns the command's exit code (128+signal for a signalled command).
 pub(crate) fn run_command(
@@ -68,13 +43,13 @@ pub(crate) fn run_command(
     bounds: Bounds,
     cancel: Cancel,
 ) -> Outcome<i64> {
-    if DIRECT.load(Ordering::SeqCst) {
+    let Some(supervisor) = crate::supervisor() else {
         return run_direct(argv, cwd, envs, log, bounds, cancel);
-    }
+    };
     check_cancelled(cancel)?;
     let mut output = File::create(log)?;
     let cwd = super::sources::canonical(cwd)?;
-    let mut child = exec::spawn_supervised_argv(argv, &cwd, envs)?;
+    let mut child = supervisor.spawn(argv, &cwd, envs)?;
     let written = Arc::new(AtomicU64::new(0));
     // A sentinel byte past the limit distinguishes a complete maximum-sized
     // log from a truncated one, as RLIMIT_FSIZE does for the Python worker.
@@ -83,7 +58,7 @@ pub(crate) fn run_command(
     let reader = child.stdout.take().map(|pipe| {
         let written = written.clone();
         std::thread::spawn(move || {
-            let status = exec::read_supervised(pipe, |_, bytes| {
+            let status = supervisor.read(pipe, &mut |_, bytes| {
                 let so_far = written.load(Ordering::SeqCst);
                 let room = keep.map_or(bytes.len() as u64, |k| k.saturating_sub(so_far));
                 let take = (bytes.len() as u64).min(room) as usize;

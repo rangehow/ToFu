@@ -13,7 +13,7 @@ use super::process::{run_command, Bounds};
 use super::sources::{hex, SourceSnapshot};
 use super::toolchain::prepare_toolchain;
 use super::{check_cancelled, Cancel, Fault, Outcome};
-use crate::commands::project::realpath;
+use crate::realpath;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -26,20 +26,20 @@ use std::sync::OnceLock;
 /// `_diagnostics`' lookahead window for a following `l.N` record.
 const LOOKAHEAD_LINES: usize = 8;
 
-pub(crate) struct Identity {
+pub struct Identity {
     pub owner_user_id: i64,
     pub document_id: String,
     pub build_id: String,
     pub engine: String,
 }
 
-pub(crate) struct CompiledBuild {
+pub struct CompiledBuild {
     pub receipt: Map<String, Value>,
     pub directory: PathBuf,
 }
 
 fn now_ms() -> i64 {
-    (crate::util::unix_now() * 1000.0) as i64
+    (crate::now_seconds() * 1000.0) as i64
 }
 
 fn output_bytes(directory: &Path) -> Outcome<u64> {
@@ -327,7 +327,7 @@ fn failure_row(code: &str, message: &str, severity: &str) -> Value {
 
 /// Return a terminal build receipt. `directory` must be fresh and outside
 /// the frozen source root.
-pub(crate) fn compile_snapshot(
+pub fn compile_snapshot(
     snapshot: &SourceSnapshot,
     directory: &Path,
     identity: &Identity,

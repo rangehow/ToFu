@@ -208,6 +208,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         claim,
         swarm,
         run,
+        #[cfg(target_os = "linux")]
+        conversation: &launch.conversation_id,
         agent_id: &launch.agent_id,
     };
     let Some(target) = bound_target(ctx, price) else {
@@ -409,6 +411,8 @@ struct WorkerStore<'a> {
     claim: &'a WorkerClaim,
     swarm: &'a str,
     run: &'a str,
+    #[cfg(target_os = "linux")]
+    conversation: &'a str,
     agent_id: &'a str,
 }
 
@@ -435,6 +439,12 @@ impl WorkerStore<'_> {
             } else {
                 self.ctx.swarms.settle_native_member(
                     self.ctx.owner_user_id, self.swarm, self.run, self.agent_id, status,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(scope) = super::super::resident::BackgroundCommandScope::from_storage(&self.ctx.client) {
+                self.ctx.registry.background_poll_events.swarm_changed(
+                    self.ctx.owner_user_id, self.conversation, scope, self.swarm, self.run,
                 );
             }
             Ok(())

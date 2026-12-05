@@ -817,7 +817,7 @@ impl TaskExecutionPort for NativeExecution {
         } else {
             request.engine.as_str()
         };
-        let result = match tofu_node::commands::paper::build_project_explicit(
+        let result = match tofu_paper_build::build_project_explicit(
             std::path::Path::new(&request.project_root),
             &request.main_file,
             request.owner_user_id,

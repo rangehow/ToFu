@@ -18,6 +18,7 @@ struct Listener {
     scope: BackgroundCommandScope,
     task: String,
     changed: Mutex<BTreeSet<String>>,
+    swarm: Mutex<Option<(String, String)>>,
     wake: mpsc::SyncSender<()>,
 }
 
@@ -39,6 +40,7 @@ impl BackgroundPollEvents {
             scope,
             task: task.to_owned(),
             changed: Mutex::new(BTreeSet::new()),
+            swarm: Mutex::new(None),
             wake,
         });
         let mut listeners = self.listeners.lock().unwrap_or_else(|error| error.into_inner());
@@ -72,12 +74,28 @@ impl BackgroundPollEvents {
         );
     }
 
+    pub(in crate::engine) fn swarm_changed(
+        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope,
+        swarm_key: &str, run: &str,
+    ) {
+        self.notify(|listener| {
+            listener.owner == owner && listener.conversation == conversation && listener.scope == scope
+                && listener.swarm.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
+                    .is_some_and(|(key, bound)| key == swarm_key && bound == run)
+        }, None);
+    }
+
     pub(in crate::engine) fn steer_queued(&self, owner: u64, task: &str) {
         self.notify(|listener| listener.owner == owner && listener.task == task, None);
     }
 }
 
 impl BackgroundPollSubscription {
+    pub(super) fn bind_swarm(&self, key: &str, run: &str) {
+        *self.listener.swarm.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some((key.to_owned(), run.to_owned()));
+    }
+
     pub(super) fn cancel_waker(&self) -> impl FnOnce() + Send + 'static {
         let wake = self.listener.wake.clone();
         move || { let _ = wake.try_send(()); }

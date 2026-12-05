@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use super::errors::{unsupported, Flow};
+use super::framer::{frame, Frame};
 use super::py::{self, truthy, IntError};
 use super::usage::convert_anthropic_usage;
 use super::Translated;
@@ -53,6 +54,135 @@ fn map_stop_reason(stop: &str) -> &str {
         "tool_use" => "tool_calls",
         "refusal" => "content_filter",
         other => other,
+    }
+}
+
+/// Authenticated usage for one completed Messages exchange. The stream
+/// projection accepts some truncated and compatibility responses that cannot
+/// authorize a debit. Keep these counters in Anthropic's native partitions.
+pub(crate) fn verified_stream_usage(
+    body: &[u8],
+    expected_model: &str,
+    finish_reason: &str,
+) -> Option<Value> {
+    let (frames, truncated) = frame(body).ok()?;
+    if truncated {
+        return None;
+    }
+    let mut usage = None;
+    let mut terminal_reason = None;
+    let mut terminal_output = false;
+    let mut stopped = false;
+    for frame in frames {
+        let Frame::Event(data) = frame else {
+            return None;
+        };
+        if stopped {
+            return None;
+        }
+        let event: Value = serde_json::from_str(&data).ok()?;
+        match event.get("type")?.as_str()? {
+            "message_start" if usage.is_none() => {
+                let message = event.get("message")?;
+                if message.get("role")?.as_str()? != "assistant"
+                    || message.get("model")?.as_str()? != expected_model
+                    || message.get("id")?.as_str()?.is_empty()
+                {
+                    return None;
+                }
+                let reported = message.get("usage")?.as_object()?;
+                reported.get("input_tokens")?.as_u64()?;
+                let mut retained = Map::new();
+                update_billing_usage(&mut retained, reported)?;
+                usage = Some(retained);
+            }
+            "message_delta" => {
+                let retained = usage.as_mut()?;
+                if let Some(reason) = event.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
+                    let reason = reason.as_str()?;
+                    match reason {
+                        "end_turn" | "stop_sequence" | "max_tokens" | "tool_use" => (),
+                        _ => return None,
+                    }
+                    if map_stop_reason(reason) != finish_reason
+                        || terminal_reason.as_ref().is_some_and(|seen| seen != reason)
+                    {
+                        return None;
+                    }
+                    terminal_reason = Some(reason.to_owned());
+                }
+                if let Some(reported) = event.get("usage") {
+                    let reported = reported.as_object()?;
+                    update_billing_usage(retained, reported)?;
+                    terminal_output |= terminal_reason.is_some() && reported.contains_key("output_tokens");
+                }
+            }
+            "message_stop" if terminal_output => stopped = true,
+            "content_block_start" | "content_block_delta" | "content_block_stop"
+                if usage.is_some() && terminal_reason.is_none() => (),
+            "ping" => (),
+            _ => return None,
+        }
+    }
+    stopped.then_some(Value::Object(usage?))
+}
+
+fn update_billing_usage(retained: &mut Map<String, Value>, reported: &Map<String, Value>) -> Option<()> {
+    for field in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] {
+        if let Some(value) = reported.get(field) {
+            let count = value.as_u64()?;
+            if retained.get(field).and_then(Value::as_u64).is_some_and(|earlier| count < earlier) {
+                return None;
+            }
+            retained.insert(field.to_owned(), value.clone());
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod billing_usage_tests {
+    use super::*;
+
+    const START: &str = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+        "\"model\":\"wire\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1,",
+        "\"cache_read_input_tokens\":12,\"cache_creation_input_tokens\":10}}}\r\n\r\n",
+    );
+    const DELTA: &str = concat!(
+        ": keepalive\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\n",
+        "data: \"usage\":{\"output_tokens\":15}}\n\n",
+    );
+    const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn verified_anthropic_usage_keeps_native_partitions_and_cumulative_output() {
+        let body = format!("{START}{DELTA}{STOP}");
+        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "tool_calls"), Some(json!({
+            "input_tokens": 25, "output_tokens": 15,
+            "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
+        })));
+        assert_eq!(verified_stream_usage(body.as_bytes(), "other", "tool_calls"), None);
+        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "stop"), None);
+    }
+
+    #[test]
+    fn verified_anthropic_usage_rejects_truncation_conflicts_and_trailing_data() {
+        for body in [
+            format!("{START}{DELTA}"),
+            format!("{START}{DELTA}{}", STOP.trim_end()),
+            format!("{START}{DELTA}{STOP}data: garbage\n\n"),
+            format!("{START}{DELTA}{STOP}{STOP}"),
+            format!("{START}{START}{DELTA}{STOP}"),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":0")),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":null")),
+            format!("{START}{}{STOP}", DELTA.replace("\"output_tokens\":15", "")),
+            format!("{START}{DELTA}{}{STOP}", DELTA.replace("tool_use", "end_turn")),
+        ] {
+            assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "tool_calls"), None, "{body:?}");
+        }
     }
 }
 

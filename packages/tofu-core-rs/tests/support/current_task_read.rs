@@ -1741,6 +1741,15 @@ fn exercise_blocking_provider_terminal_evidence(
                     "finish_reason": "tool_calls",
                 }],
             }),
+            Some("valid Anthropic completion") => json!({
+                "type": "message",
+                "content": [{"type": "text", "text": "A complete Anthropic response."}],
+                "stop_reason": "end_turn",
+            }),
+            Some("missing Anthropic stop reason") => json!({
+                "type": "message",
+                "content": [{"type": "text", "text": "A fragment."}],
+            }),
             unexpected => panic!("Unexpected provider request {unexpected:?}"),
         }
         .to_string();
@@ -1762,7 +1771,7 @@ fn exercise_blocking_provider_terminal_evidence(
         "terminal-evidence-catalog",
         json!({
             "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 0,
-            "updated_at": 11.0, "document": catalog,
+            "updated_at": 11.0, "document": catalog.clone(),
         }),
     );
     let create_request = |prompt| json!({
@@ -1784,11 +1793,31 @@ fn exercise_blocking_provider_terminal_evidence(
     let tool_result = app.request("POST", "/api/v4/chat/completions", TOKEN, Some(tool_request), 200);
     assert_eq!(tool_result["data"]["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(tool_result["data"]["choices"][0]["message"]["tool_calls"][0]["id"], "call_123");
+    catalog["revision"] = json!(2);
+    catalog["connections"][0]["protocol"] = json!("anthropic");
+    command(
+        "model_routing.commit",
+        "anthropic-terminal-evidence-catalog",
+        json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 1,
+            "updated_at": 12.0, "document": catalog,
+        }),
+    );
+    let completion = app.request(
+        "POST", "/api/v4/chat/completions", TOKEN,
+        Some(create_request("valid Anthropic completion")), 200,
+    );
+    assert_eq!(completion["data"]["choices"][0]["finish_reason"], "end_turn");
+    assert_eq!(completion["data"]["choices"][0]["message"]["content"], "A complete Anthropic response.");
+    app.request(
+        "POST", "/api/v4/chat/completions", TOKEN,
+        Some(create_request("missing Anthropic stop reason")), 502,
+    );
     drop(app);
 
     let summaries = inspect("task_results.summary_list", json!({"user_id": OWNER_ID, "limit": 8}));
     let tasks = summaries["records"].as_array().unwrap();
-    assert_eq!(tasks.len(), 5);
+    assert_eq!(tasks.len(), 7);
     let reopened = ComposedHttp::start(root, storage);
     let mut failures = 0;
     for task in tasks {
@@ -1804,10 +1833,10 @@ fn exercise_blocking_provider_terminal_evidence(
         } else {
             assert_eq!(task["status"], "done");
             assert_eq!(rows[1]["type"], "done");
-            assert_eq!(rows[1]["finishReason"], "tool_calls");
+            assert!(matches!(rows[1]["finishReason"].as_str(), Some("tool_calls" | "end_turn")));
         }
     }
-    assert_eq!(failures, 4);
+    assert_eq!(failures, 5);
 }
 
 #[test]

@@ -7401,6 +7401,7 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::coordinator_board::CAPABILITY): 1,
                         (tofu_contracts::coordinator_deadline::CAPABILITY): 1,
                         (tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY): 1,
+                        (tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY): 1,
                         (tofu_contracts::router_report_notice::CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,

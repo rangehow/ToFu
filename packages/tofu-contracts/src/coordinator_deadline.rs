@@ -9,6 +9,7 @@ use super::utc::{format_utc_iso8601, local_utc_offset_seconds, parse_timestamp_m
 
 pub const CAPABILITY: &str = "ownerScopedCoordinatorDeadline";
 pub const RECOVERY_CAPABILITY: &str = "ownerScopedCoordinatorDeadlineRecovery";
+pub const DUE_WITNESS_CAPABILITY: &str = "ownerScopedCoordinatorDueWitness";
 pub const DELIVERY: &str = "coordinator_deadline_delivery";
 pub const RECOVERY: &str = "coordinator_deadline_recovery";
 pub const TASK_TYPE: &str = "coordinator_commitment_due";

@@ -3156,8 +3156,9 @@ source, with its grant active and its request unsettled. If a promise is
 re-dated or its source settles while the proposal is being prepared, the
 authority declines the CAS before changing the request or its indexes.
 Rechecking only the Turn or binding would miss a concurrent board edit.
-This witness provides a precondition for a future continuation producer. The
-native request approval and Coordinator birth path still need their own
+This witness provides a precondition for a future continuation producer,
+which must check the selected authority's `ownerScopedCoordinatorDueWitness`
+capability. Native request approval and Coordinator birth still need their own
 admission checks.
 
 A new assignment blocker requires the assignment evidence reader.

@@ -178,7 +178,8 @@ pub(super) async fn execute(
         .await
     {
         Ok(Value::Object(mut result)) => {
-            if result["aborted"] != true {
+            let aborted = result.get("aborted") == Some(&Value::Bool(true));
+            if !aborted {
                 if result["submittedTurn"]["projection"]["planExecution"] != handoff {
                     return stale("The command ID already identifies a different Turn");
                 }
@@ -189,7 +190,7 @@ pub(super) async fn execute(
                     return AdmissionError::Unavailable.response(method, path, request_id);
                 }
             }
-            if result["aborted"] == true && !result.contains_key("conversationRevision") {
+            if aborted && !result.contains_key("conversationRevision") {
                 let revision = metadata
                     .and_then(|metadata| metadata.get("rev"))
                     .cloned()

@@ -2279,6 +2279,7 @@ dependencies = [
  "tofu-knowledge-studio",
  "tofu-orchestration",
  "tofu-paper",
+ "tofu-process-identity",
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",
@@ -2429,6 +2430,14 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "url",
+]
+
+[[package]]
+name = "tofu-process-identity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

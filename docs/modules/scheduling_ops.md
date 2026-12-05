@@ -708,8 +708,7 @@ he checks items off himself.
   when everything counted is done. The server computes it on every view.
 - Linked goal decomposition reads the exact source and Coordinator cohort
   before requesting suggestions. The response projects current Worker evidence
-  with the saved suggestions. A changed goal title or link invalidates the
-  pending suggestion write.
+  with the saved suggestions.
 - The My Day request picker walks the owner's Coordinator bindings and reads
   each project's newest assignment history page. SQLite restricts the binding
   list and its cursors to that owner. A storage failure produces an API error

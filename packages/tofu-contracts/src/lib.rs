@@ -13,6 +13,7 @@ pub mod continuation_policy;
 pub mod conversation_dispatch;
 pub mod conversation_task_read;
 pub mod desktop_device_waits;
+pub mod scheduled_compaction;
 pub mod desktop_pairing;
 pub mod document_attachments;
 pub mod paper_library;

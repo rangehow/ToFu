@@ -5957,6 +5957,7 @@
   "tool.hallucinatedTip": "モデルがこのターンに存在しないツールを呼び出しました。呼び出しは拒否され、実行されていません。",
   "tool.noContent": "返された内容はありません。",
   "tool.notStarted": "未開始",
+  "tool.workspaceExecutionApprovalRequired": "このワークスペースでコマンドを実行するには承認が必要です。",
   "tool.notStartedTip": "ツールは開始されませんでした。詳細を展開して理由を確認してください。",
   "tool.outsideWorkspaceItem": "拒否 — ワークスペース外です（詳しい理由はツールチップを参照してください）。",
   "tool.repoMap.description": "プロジェクトのファイル、関数、クラスの構成を一覧表示",

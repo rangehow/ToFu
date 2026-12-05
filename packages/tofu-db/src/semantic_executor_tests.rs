@@ -287,6 +287,102 @@
     }
 
     #[test]
+    fn scheduled_compaction_marker_requires_current_worker_and_exact_old_value() {
+        use tofu_contracts::{desktop_device_waits, scheduled_compaction};
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let (existing_worker, start, _) = seed_desktop_wait_registration(&mut database);
+        let body: Value = serde_json::from_slice(&existing_worker.payload).unwrap();
+        let worker = &body[desktop_device_waits::REGISTER];
+        let conversation = worker["conversationId"].as_str().unwrap();
+        let selector = json!({
+            "namespace":scheduled_compaction::NAMESPACE,
+            "key":format!("11:{:x}", Sha256::digest(conversation.as_bytes())),
+            "conversation_id":conversation,"user_id":11,
+        });
+        let marker = |id: &str| json!({
+            "owner":11,"conversationId":conversation,"requestId":id,"requestedAt":2_000,
+            "reason":"compaction_conversation_busy",
+        });
+        let schedule = |database: &mut AuthorityDatabase, id: &str| {
+            let mut put = selector.clone();
+            put["expected_version"] = json!(0);
+            put["value"] = marker(id);
+            execute(database, &request("record.put", 11, put, Some(id)), 2_000).unwrap()
+        };
+        assert_eq!(schedule(&mut database, "before-cancel")["version"], 1);
+        let mut claim = selector.clone();
+        claim["expected_version"] = json!(1);
+        claim["expected_value"] = marker("before-cancel");
+        claim[scheduled_compaction::CLAIM] = json!({
+            "turn_id":worker["turnId"],"attempt_id":worker["attemptId"],"worker_claim":worker["workerClaim"],
+        });
+        let put = |payload, id| request("record.put", 11, payload, Some(id));
+        let pending = put(claim.clone(), "not-started");
+        let error = execute(&mut database, &pending, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_conflict", "{error:?}");
+        assert_eq!(execute(&mut database, &start, 2_000).unwrap()["status"], "running");
+        let mut generic_update = selector.clone();
+        generic_update["expected_version"] = json!(1);
+        generic_update["value"] = marker("different-request");
+        let generic_update = put(generic_update, "unfenced-replace-marker");
+        let error = execute(&mut database, &generic_update, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_protocol_error", "{error:?}");
+
+        let mut cancel = selector.clone();
+        cancel["expected_version"] = json!(1);
+        cancel["expected_value"] = marker("before-cancel");
+        let remove = request("record.delete", 11, cancel, Some("cancel-old"));
+        assert_eq!(execute(&mut database, &remove, 2_000).unwrap()["deleted"], true);
+        let mut generic_claim = selector.clone();
+        generic_claim["expected_version"] = json!(0);
+        generic_claim["value"] = marker("forged-claim");
+        generic_claim["value"]["claim"] = json!({
+            "turnId":worker["turnId"],"attemptId":worker["attemptId"],
+            "workerId":worker["workerClaim"]["worker_id"],
+            "fencingToken":worker["workerClaim"]["fencing_token"],
+        });
+        let generic_claim = put(generic_claim, "unfenced-create-marker");
+        let error = execute(&mut database, &generic_claim, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_protocol_error", "{error:?}");
+        assert_eq!(schedule(&mut database, "after-cancel")["version"], 1);
+        let raced = put(claim.clone(), "raced-replacement");
+        assert_eq!(execute(&mut database, &raced, 2_000).unwrap_err().code(), "database_conflict");
+
+        claim["expected_value"] = marker("after-cancel");
+        let mut foreign = put(claim.clone(), "wrong-tenant");
+        foreign.tenant_id = Some(8);
+        assert_eq!(execute(&mut database, &foreign, 2_000).unwrap_err().code(), "database_conflict");
+        let mut stale = claim.clone();
+        stale[scheduled_compaction::CLAIM]["worker_claim"]["fencing_token"] = json!(99);
+        let stale = put(stale, "stale-worker");
+        assert_eq!(execute(&mut database, &stale, 2_000).unwrap_err().code(), "database_conflict");
+        let claim = put(claim, "authorized-worker");
+        let receipt = execute(&mut database, &claim, 2_000).unwrap();
+        assert_eq!(receipt["version"], 2);
+        assert_eq!(execute(&mut database, &claim, 2_000).unwrap(), receipt);
+        let get = request("record.get", 11, selector.clone(), None);
+        let stored = execute(&mut database, &get, 2_000).unwrap();
+        assert_eq!(stored["value"]["requestId"], "after-cancel");
+        assert_eq!(stored["value"]["claim"]["attemptId"], worker["attemptId"]);
+        assert_eq!(stored["value"]["claim"]["workerId"], worker["workerClaim"]["worker_id"]);
+        let mut duplicate: Value = serde_json::from_slice(&claim.payload).unwrap();
+        duplicate["expected_version"] = stored["version"].clone();
+        duplicate["expected_value"] = stored["value"].clone();
+        let duplicate = put(duplicate, "duplicate-applying-worker");
+        assert_eq!(execute(&mut database, &duplicate, 2_000).unwrap_err().code(), "database_conflict");
+        let mut cancel = selector;
+        cancel["expected_version"] = stored["version"].clone();
+        cancel["expected_value"] = stored["value"].clone();
+        let cancel = request("record.delete", 11, cancel, Some("cancel-while-applying"));
+        assert_eq!(
+            execute(&mut database, &cancel, 2_000).unwrap(),
+            json!({"deleted":false,"applying":true}),
+        );
+        assert_eq!(execute(&mut database, &get, 2_000).unwrap(), stored);
+    }
+
+    #[test]
     fn desktop_wait_registration_requires_a_live_owned_attempt_and_replays() {
         use tofu_contracts::desktop_device_waits::REGISTER;
         let directory = tempfile::tempdir().unwrap();

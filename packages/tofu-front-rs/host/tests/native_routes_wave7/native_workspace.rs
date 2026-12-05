@@ -446,8 +446,11 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             use std::io::Write;
             use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
             let cwd = "tofu://workspace/fixture-project/files/";
-            assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
-                WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
+            let WorkspaceExecReply::Refused { approval: Some(approval), .. } =
+                run_fixture_workspace(data.clone(), cwd, "pwd").await
+            else { panic!("Expected an execution review after migration."); };
+            let request = &approval.refusal()["review_request"];
+            assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":cwd}));
             let mut execution_grant = adopt.clone();
             execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
             let (status, _, draft) = send_raw(address, "POST", collection, &admin,
@@ -461,7 +464,6 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             } else {
                 assert!(draft["data"]["preview"]["address"].is_null());
             }
-            let request = json!({"operation":"enable_workspace_execution","workspace":"Fixture"});
             let (status, _, mut logical) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
             assert_eq!(status, 201, "{logical}");
             assert_eq!(logical["data"]["preview"]["address"], cwd);
@@ -474,7 +476,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 assert_eq!(status, 200, "{rejected}");
                 assert_eq!(rejected["data"]["state"], "revision_changed");
                 assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
-                    WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
+                    WorkspaceExecReply::Refused { approval: Some(_), .. }));
                 let (status, _, fresh) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
                 assert_eq!(status, 201, "{fresh}");
                 logical = fresh;
@@ -507,7 +509,7 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 timeout_seconds: Some(15.0),
             };
             let refused = submit_fixture_workspace(data.clone(), named_request("fixture-toolchain-not-installed", "touch should-not-run")).await;
-            assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+            assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
                 if detail.contains("fixture-toolchain-not-installed")));
             assert!(!subdirectory.join("should-not-run").exists());
             let named = submit_fixture_workspace(data.clone(), named_request("git", "pwd && git --version")).await;

@@ -2678,36 +2678,36 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(false, false, false, false);
+    exercise_resident_local_background(false, false, false, BackgroundTrigger::Explicit);
 }
 
 #[test]
 fn sqlite_resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(true, false, false, false);
+    exercise_resident_local_background(true, false, false, BackgroundTrigger::Explicit);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(false, true, false, false);
+    exercise_resident_local_background(false, true, false, BackgroundTrigger::Explicit);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(true, true, false, false);
+    exercise_resident_local_background(true, true, false, BackgroundTrigger::Explicit);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_stops_a_verified_recovered_background_command() {
-    exercise_resident_local_background(false, true, true, false);
+    exercise_resident_local_background(false, true, true, BackgroundTrigger::Explicit);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_stops_a_verified_recovered_background_command() {
-    exercise_resident_local_background(true, true, true, false);
+    exercise_resident_local_background(true, true, true, BackgroundTrigger::Explicit);
 }
 
 #[test]
@@ -2854,16 +2854,44 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_publishes_and_wakes_after_a_manual_handoff() {
-    exercise_resident_local_background(true, false, false, true);
+    exercise_resident_local_background(true, false, false, BackgroundTrigger::Manual);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_publishes_and_wakes_after_a_manual_handoff() {
-    exercise_resident_local_background(false, false, false, true);
+    exercise_resident_local_background(false, false, false, BackgroundTrigger::Manual);
 }
 
-fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, manual: bool) {
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_automatically_hands_off_a_running_owned_command() {
+    exercise_resident_local_background(true, false, false, BackgroundTrigger::Elapsed);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_automatically_hands_off_a_running_owned_command() {
+    exercise_resident_local_background(false, false, false, BackgroundTrigger::Elapsed);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackgroundTrigger {
+    Explicit,
+    #[cfg(target_os = "linux")]
+    Manual,
+    #[cfg(target_os = "linux")]
+    Elapsed,
+}
+
+fn exercise_resident_local_background(
+    sqlite: bool, crash: bool, stop: bool, trigger: BackgroundTrigger,
+) {
+    #[cfg(target_os = "linux")]
+    let (manual, elapsed) = (trigger == BackgroundTrigger::Manual, trigger == BackgroundTrigger::Elapsed);
+    #[cfg(not(target_os = "linux"))]
+    let (manual, elapsed) = (false, false);
+    let handoff_enabled = manual || elapsed;
     struct ReleaseGate(PathBuf);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -2914,7 +2942,7 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
             let _ = resumed_tx.send(result["content"].clone());
             sse_text("Command accepted.") + &sse_finish("stop")
         } else {
-            let command = if manual {
+            let command = if handoff_enabled {
                 "printf before-handoff; printf 'launched\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
             } else if stop {
                 "printf 'launched\\n' >> background-started; (trap '' TERM; exec /bin/sleep 120) & printf '%s' \"$!\" > resistant-child; printf captured-before-stop; until test -f background-release; do sleep .05; done"
@@ -2923,7 +2951,7 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
             };
             let args = json!({
                 "command": command,
-                "background": !manual,
+                "background": trigger == BackgroundTrigger::Explicit,
             });
             sse_tool_call("explicit-background", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
@@ -2938,6 +2966,7 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
     let gate = ReleaseGate(data.join("background-release"));
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "conv-explicit-background";
+    let handoff_clock_started = Instant::now();
     let (turn, attempt, task) = enqueue_turn(
         &client, conversation, "Run the detached command.",
         json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key","temperature":0.31}),
@@ -2956,10 +2985,13 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
     });
     let pending = resumed_rx.recv_timeout(WATCHDOG).expect("command receipt before gate opened");
     let pending = pending.as_str().unwrap();
-    if manual {
+    if handoff_enabled {
         assert!(pending.contains("[backgrounded: command_id="), "{pending}");
     } else {
         assert!(pending.contains("\"exitCode\":\"background\""), "{pending}");
+    }
+    if elapsed {
+        assert!(handoff_clock_started.elapsed() >= Duration::from_secs(120));
     }
     let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
     if let Some(handoff) = handoff {
@@ -2987,7 +3019,7 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
     let record_dir = data.join("background_commands").join(command_id);
-    if manual {
+    if handoff_enabled {
         if let Ok(bytes) = fs::read(record_dir.join("record.json")) {
             let record: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(record["pipe_capture"], true);
@@ -3182,7 +3214,7 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, man
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
-    if manual {
+    if handoff_enabled {
         assert!(result.contains("before-handoffcaptured-stdoutcaptured-stderr"), "{result}");
         let resumed = wake_rx.recv_timeout(WATCHDOG).expect("manual handoff woke the origin");
         let messages = resumed["messages"].to_string();

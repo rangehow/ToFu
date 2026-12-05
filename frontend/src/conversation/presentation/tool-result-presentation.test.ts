@@ -39,6 +39,35 @@ function inspect(html: string, check: (document: Document) => void): void {
   try { check(dom.window.document); } finally { dom.window.close(); }
 }
 
+it('renders a review action only for a command proven to have stopped before entry', () => {
+  const workspace = 'tofu://workspace/reports/files/';
+  const envelope = { code: 'workspace_execution_approval_required',
+    review_request: { operation: 'enable_workspace_execution', workspace } };
+  const command = {
+    toolName: 'run_command', status: 'error', roundNum: 1, toolContent: JSON.stringify(envelope),
+    executionEffect: { operationId: 'a'.repeat(32), state: 'not_started', recovery: 'reconcile', scope: 'attempt' },
+  };
+  const selector = '[data-tool-workspace-execution-review]';
+  inspect(presentation.renderGenericResultHtml(command, {}, header), document => {
+    expect(document.querySelector(selector)?.getAttribute('data-tool-workspace-execution-review')).toBe(workspace);
+    expect(document.querySelector(selector)?.textContent).toBe('devicesPage.change.review');
+  });
+  for (const other of [
+    { ...command, status: 'done' },
+    { ...command, executionEffect: undefined },
+    { ...command, executionEffect: { ...command.executionEffect, state: 'returned' } },
+    { ...command, toolName: 'read_file' },
+    { ...command, toolContent: JSON.stringify({ ...envelope, review_request: {
+      operation: 'enable_workspace_execution', workspace: 'https://example.test',
+    } }) },
+    { ...command, toolContent: '', _snapshotToolResult: { preview: command.toolContent, chars: 100 } },
+  ]) {
+    inspect(presentation.renderGenericResultHtml(other, {}, header), document => {
+      expect(document.querySelector(selector)).toBeNull();
+    });
+  }
+});
+
 describe('batch edit failure evidence', () => {
   it.each(['text', 'sparse projection'] as const)('keeps a whole-call %s error with six empty summaries', format => {
     const reason = 'Error: write refused before edit outcomes\n<script>unsafe()</script>';

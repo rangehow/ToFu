@@ -200,7 +200,19 @@ impl ProductionToolPort {
                     };
                     ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
                 }
-                Ok(WorkspaceExecReply::Refused { detail }) => refuse(&detail),
+                Ok(WorkspaceExecReply::Refused { approval: Some(approval), .. })
+                    if self.tool_schemas.contains_key("resource_change") && self.storage_client.is_some() =>
+                {
+                    if cancel.is_cancelled() {
+                        return ToolRun::Cancelled { entered: false };
+                    }
+                    ToolRun::RefusedBeforeEntry { reason: approval.refusal().to_string() }
+                }
+                // A paired node can supply refusal prose. Keep it distinct
+                // from the structured action emitted only by Home.
+                Ok(WorkspaceExecReply::Refused { detail, .. }) => {
+                    refuse(&format!("Workspace command was refused: {detail}"))
+                }
                 Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },
                 Err(_) => ToolRun::LostAfterEntry {
                     detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.",

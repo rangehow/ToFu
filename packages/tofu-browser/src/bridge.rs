@@ -42,6 +42,65 @@ impl PollError {
 pub trait BridgePort: Send + Sync {
     fn poll(&self, owner: u64, body: &Value) -> Result<Value, PollError>;
     fn status(&self, owner: u64) -> Result<Value, PollError>;
+    fn cookie_presence(
+        self: Arc<Self>,
+        _owner: u64,
+        _request: CookiePresenceRequest,
+    ) -> Result<CookiePresence, PollError> {
+        Err(PollError::Unavailable)
+    }
+}
+
+pub struct CookiePresenceRequest {
+    pub domain: String,
+    pub names: Vec<String>,
+    pub client_id: Option<String>,
+}
+
+impl CookiePresenceRequest {
+    pub fn from_wire(params: &serde_json::Map<String, Value>) -> Option<Self> {
+        if params.len() != 3 {
+            return None;
+        }
+        let domain = params.get("domain")?.as_str()?.to_owned();
+        let names = params.get("names")?.as_array()?.iter()
+            .map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        let client_id = match params.get("clientId")? {
+            Value::Null => None,
+            value => Some(wire_text(value, MAX_WIRE_ID)?.to_owned()),
+        };
+        Some(Self { domain, names, client_id })
+    }
+
+    pub fn to_wire(&self) -> Value {
+        json!({"domain":self.domain,"names":self.names,"clientId":self.client_id})
+    }
+}
+
+#[derive(Default)]
+pub struct CookiePresence {
+    pub extension: bool,
+    pub matched: Vec<String>,
+    pub has_cookies: bool,
+}
+
+impl CookiePresence {
+    pub fn from_wire(value: &Value) -> Option<Self> {
+        let row = value.as_object()?;
+        if row.len() != 3 {
+            return None;
+        }
+        Some(Self {
+            extension: row.get("extension")?.as_bool()?,
+            matched: row.get("matched")?.as_array()?.iter()
+                .map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?,
+            has_cookies: row.get("hasCookies")?.as_bool()?,
+        })
+    }
+
+    pub fn to_wire(&self) -> Value {
+        json!({"extension":self.extension,"matched":self.matched,"hasCookies":self.has_cookies})
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -384,6 +443,65 @@ impl BrowserBridge {
 }
 
 impl BridgePort for BrowserBridge {
+    fn cookie_presence(
+        self: Arc<Self>,
+        owner: u64,
+        request: CookiePresenceRequest,
+    ) -> Result<CookiePresence, PollError> {
+        let domain = url::Host::parse(&request.domain)
+            .ok()
+            .filter(|host| host.to_string() == request.domain)
+            .ok_or(PollError::Invalid)?
+            .to_string();
+        let status = self.status(owner)?;
+        let extension = status["clients"].as_array().is_some_and(|clients| {
+            clients.iter().any(|client| request.client_id.as_deref()
+                .is_none_or(|id| client["client_id"].as_str() == Some(id)))
+        });
+        let mut presence = CookiePresence { extension, ..CookiePresence::default() };
+        let Ok(device) = self.select_device(owner, request.client_id.as_deref()) else {
+            return Ok(presence);
+        };
+        let access = CommandAccess {
+            read_urls: vec![format!("https://{domain}/")],
+            ..CommandAccess::default()
+        };
+        let observed = self.enqueue(
+            &device, "cookie_presence", "cookie_presence",
+            json!({"domain":domain,"names":request.names}),
+            access, POLL_WAIT, Arc::new(|| false),
+        ).and_then(Ticket::wait);
+        let Ok(observed) = observed else {
+            return Ok(presence);
+        };
+        let Ok(policy) = self.policy(owner) else {
+            return Ok(presence);
+        };
+        let rows = observed.as_array().ok_or(PollError::Invalid)?;
+        let mut matched = std::collections::BTreeSet::new();
+        for row in rows {
+            let row = row.as_object().filter(|row| row.len() == 2).ok_or(PollError::Invalid)?;
+            let host = row.get("domain").and_then(Value::as_str).ok_or(PollError::Invalid)?;
+            let name = match row.get("name") {
+                Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name),
+                _ => return Err(PollError::Invalid),
+            };
+            if (host == domain || host.strip_suffix(&domain)
+                .is_some_and(|prefix| prefix.ends_with('.')))
+                && url::Host::parse(host).is_ok_and(|parsed| parsed.to_string() == host)
+                && is_read_allowed_against(&policy, &format!("https://{host}/"))
+            {
+                presence.has_cookies = true;
+                if let Some(name) = name.filter(|name| request.names.contains(name)) {
+                    matched.insert(name.to_owned());
+                }
+            }
+        }
+        presence.matched = matched.into_iter().collect();
+        Ok(presence)
+    }
+
     fn poll(&self, owner: u64, body: &Value) -> Result<Value, PollError> {
         let id = wire_text(&body["clientId"], MAX_WIRE_ID)
             .filter(|id| !id.is_empty())

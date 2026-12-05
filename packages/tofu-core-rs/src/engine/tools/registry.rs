@@ -426,7 +426,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "path": {"type": "string"},
                 "engine": {"type": "string"}
             },
-            "required": ["project_id", "mcp_server", "main_file"],
+            "required": [],
             "additionalProperties": false
         }),
     );

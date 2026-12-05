@@ -278,19 +278,18 @@ pub fn build_project_explicit(
     document_id: &str,
     build_id: &str,
     engine: &str,
-) -> Result<ExplicitBuildResult, String> {
-    let cancel: Cancel = &|| false;
-    let fault = |fault: Fault| fault.python_text();
-    let project = sources::canonical(project_root).map_err(|error| error.to_string())?;
-    let main = sources::contained_path(&project, Path::new(main_file)).map_err(fault)?;
-    let temporary = TemporaryDirectory::create(None).map_err(fault)?;
+    cancel: Cancel,
+) -> Outcome<ExplicitBuildResult> {
+    check_cancelled(cancel)?;
+    let project = sources::canonical(project_root)?;
+    let main = sources::contained_path(&project, Path::new(main_file))?;
+    let temporary = TemporaryDirectory::create(None)?;
     let snapshot = sources::snapshot_sources(
         &project,
         &main,
         &temporary.path.join("sources"),
         cancel,
-    )
-    .map_err(fault)?;
+    )?;
     let identity = compiler::Identity {
         owner_user_id,
         document_id: document_id.to_owned(),
@@ -302,8 +301,8 @@ pub fn build_project_explicit(
         &temporary.path.join("build"),
         &identity,
         cancel,
-    )
-    .map_err(fault)?;
+    )?;
+    check_cancelled(cancel)?;
     let mut artifacts = Vec::new();
     for row in build
         .receipt
@@ -312,12 +311,13 @@ pub fn build_project_explicit(
         .into_iter()
         .flatten()
     {
+        check_cancelled(cancel)?;
         let name = row["name"].as_str().unwrap_or("");
         let path = build.directory.join(name);
-        if &compiler::artifact_metadata(&path).map_err(fault)? != row {
-            return Err("artifact_changed: Paper artifact changed before transfer".into());
+        if &compiler::artifact_metadata(&path)? != row {
+            return Err(Fault::build("artifact_changed", "Paper artifact changed before transfer"));
         }
-        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let bytes = std::fs::read(&path)?;
         artifacts.push((name.to_owned(), bytes));
     }
     Ok(ExplicitBuildResult {

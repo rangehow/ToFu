@@ -252,6 +252,22 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 }
 
 pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    create_pair_owned(session, payload, None)
+}
+
+pub(super) fn create_deadline_pair(
+    session: &Session<'_>,
+    payload: &Payload,
+    job: &tofu_contracts::coordinator_deadline::Job,
+) -> OpResult<Value> {
+    create_pair_owned(session, payload, Some(job))
+}
+
+fn create_pair_owned(
+    session: &Session<'_>,
+    payload: &Payload,
+    deadline: Option<&tofu_contracts::coordinator_deadline::Job>,
+) -> OpResult<Value> {
     use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
 
     let (conv_id, user_id) = turn_identity(payload)?;
@@ -302,7 +318,17 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     if !matches!(get(payload, "require_new_conversation"), Value::Null | Value::Bool(_)) {
         return fail("database_protocol_error", "require_new_conversation requires a boolean");
     }
-    if let Some(principal) = dispatch_principal {
+    if let Some(job) = deadline {
+        if !dispatch_worker || automation_agent.is_some() || input_actor != "virtual_user"
+            || lane_id != "main" || get(payload, "conversation_id").as_str() != Some(job.scope.coordinator_id.as_str())
+            || get(payload, "user_id") != job.scope.owner
+            || dispatch_principal != Some(&job.principal(None))
+            || get(payload, "config") != &Value::Object(job.reply_config())
+            || get(payload, "input_projection")["origin"]["initiator"] != "proactive"
+        {
+            return fail("database_protocol_error", "Invalid Coordinator deadline principal");
+        }
+    } else if let Some(principal) = dispatch_principal {
         let identity = &get(payload, "config")["_conversationExecutionIdentity"];
         if automation_agent.is_none() && (!dispatch_worker || input_actor != "human" || principal["kind"] != "user"
             || identity["version"] != 1 || identity["attended"] != true

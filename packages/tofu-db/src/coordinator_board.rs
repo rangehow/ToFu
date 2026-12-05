@@ -15,7 +15,7 @@ fn digest(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
-fn get(
+pub(super) fn get(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     namespace: &str,
@@ -29,7 +29,7 @@ fn get(
     }
 }
 
-fn put(
+pub(super) fn put(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     namespace: &str,
@@ -95,7 +95,7 @@ pub(crate) fn commit(
         false,
         false,
     )?;
-    crate::turn::current_main_attempt_config(
+    let config = crate::turn::current_main_attempt_config(
         database,
         tx,
         &scope.coordinator_id,
@@ -118,6 +118,9 @@ pub(crate) fn commit(
     }
     index(database, tx, scope, &write.head, now)?;
     let receipt = put(database, tx, namespace, key, version, &write.head, now)?;
+    crate::coordinator_deadline::reserve(
+        database, tx, scope, &write.head, config["model"].as_str().unwrap_or_default(), now,
+    )?;
     tx.note_conversation_watch_hint(scope.coordinator_id.clone());
     Ok(receipt)
 }

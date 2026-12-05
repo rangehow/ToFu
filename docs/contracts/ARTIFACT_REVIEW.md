@@ -55,7 +55,9 @@ current evidence. Empty bindings deliberately retain the manual-note workflow.
 Replacing a previously bound decision must explicitly supply bindings, including
 an empty list when the owner chooses to remove them.
 
-Every read rechecks just the selected facts through the shared dependency graph.
+The native artifact and Turn review handlers use the same fact-binding reader.
+Every read rechecks the selected facts and their reachable dependencies through
+the shared working-facts graph.
 A correction, withdrawal, changed transitive source, unavailable source or
 pending source review makes only dependent judgments stale. The original text
 and note remain visible alongside bound/current revisions and source status.

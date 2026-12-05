@@ -10,6 +10,10 @@ use std::process;
 use serde_json::{json, Map, Value};
 use tofu_runtime_ops::rpc::{dispatch_op, RpcState};
 
+#[cfg(target_os = "linux")]
+#[path = "tofu_runtime_ops_cli/rootless.rs"]
+mod rootless;
+
 const USAGE: &str = "\
 tofu-runtime-ops-cli — pure-Rust runtime operations engine for rootless_vm, serverctl_pkg, lib/desktop, and lib/desktop_dist (zero libpython)
 
@@ -17,6 +21,7 @@ USAGE:
   tofu-runtime-ops-cli <OPERATION> [--json <PAYLOAD>]
   tofu-runtime-ops-cli <DOMAIN> <SUBOP> [--json <PAYLOAD>]
   tofu-runtime-ops-cli jsonl
+  tofu-runtime-ops-cli rootless-vm doctor [--checkout PATH] [--qemu PATH] [--qemu-img PATH] [--json]
 
 DOMAINS:
   desktop-dist <subop>   Desktop installer distribution, store, mirror, winbuilder, installer_art ops
@@ -145,7 +150,26 @@ fn main() {
         println!("tofu-runtime-ops-cli {}", tofu_runtime_ops::VERSION);
         return;
     }
-    let res = if args[0] == "jsonl" {
+    let res = if args[0] == "rootless-vm"
+        && args.get(1).is_some_and(|subcommand| {
+            matches!(
+                subcommand.as_str(),
+                "doctor"
+                    | "check-bootstrap-path"
+                    | "prepare-bootstrap-storage"
+                    | "--confinement-probe"
+                    | "--diskless-probe"
+            )
+        }) {
+        #[cfg(target_os = "linux")]
+        {
+            rootless::run(&args[1..])
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("Rootless QEMU runtime checks require Linux".into())
+        }
+    } else if args[0] == "jsonl" {
         run_jsonl()
     } else {
         let (op, mut i) = resolve_cli_op(&args);

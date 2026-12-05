@@ -66,11 +66,12 @@ done
 [[ "$prefix" == /* ]] || fail "--prefix must be absolute"
 [[ "$prefix" != / ]] || fail "refusing filesystem root as --prefix"
 # Validate before mkdir/download, including symlink ancestors and mount policy.
-# Python is already required by the controller; never bootstrap via host /tmp.
-command -v python3 >/dev/null || fail "python3 is required for host-path validation"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo_root" python3 -c \
-  'import sys; from rootless_vm.host_paths import validate_host_path; validate_host_path(sys.argv[1])' \
-  "$prefix" || fail "unsafe bootstrap prefix"
+# The native runtime owner validates the caller's intended storage before any write.
+runtime_ops=$(command -v tofu-runtime-ops-cli) ||
+  fail "install tofu-runtime-ops-cli from packages/tofu-runtime-ops and add it to PATH"
+runtime_ops=$(realpath -e -- "$runtime_ops") || fail "cannot resolve tofu-runtime-ops-cli"
+"$runtime_ops" rootless-vm check-bootstrap-path "$repo_root" "$prefix" >/dev/null ||
+  fail "unsafe bootstrap prefix"
 if [[ -n "$jobs" && ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
   fail "--jobs must be a positive integer"
 fi
@@ -107,9 +108,8 @@ fi
 
 # Build tools must not consult ambient /tmp, HOME or shared dependency caches.
 # Reuse the controller's single private-directory policy before exporting paths.
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo_root" python3 -c \
-  'import sys; from pathlib import Path; from rootless_vm.host_paths import child_storage_environment; child_storage_environment(Path(sys.argv[1]))' \
-  "$prefix" || fail "unsafe build runtime directories"
+"$runtime_ops" rootless-vm prepare-bootstrap-storage "$repo_root" "$prefix" >/dev/null ||
+  fail "unsafe build runtime directories"
 export TMPDIR="$prefix/.runtime/tmp" TMP="$prefix/.runtime/tmp" TEMP="$prefix/.runtime/tmp"
 export ROOTLESS_VM_TMPDIR="$TMPDIR" HOME="$prefix/.runtime/home"
 export XDG_CACHE_HOME="$prefix/.runtime/cache" XDG_CONFIG_HOME="$prefix/.runtime/config"
@@ -129,10 +129,9 @@ mkdir -p "$downloads" "$sources" "$runtime" "$mamba_root"
 chmod 700 "$downloads" "$sources" "$runtime" "$mamba_root"
 
 verify_runtime() {
-  PYTHONPATH="$repo_root" \
-  ROOTLESS_VM_QEMU="$runtime/bin/qemu-system-x86_64" \
-  ROOTLESS_VM_QEMU_IMG="$runtime/bin/qemu-img" \
-    "$build_env/bin/python" -m rootless_vm doctor --json
+  "$runtime_ops" rootless-vm doctor --checkout "$repo_root" \
+    --qemu "$runtime/bin/qemu-system-x86_64" --qemu-img "$runtime/bin/qemu-img" \
+    --require-user-network --json
 }
 
 compile_egress_bridge() {
@@ -153,22 +152,20 @@ compile_egress_bridge() {
 
 show_exports() {
   echo "Rootless QEMU installed and verified."
-  echo "export ROOTLESS_VM_QEMU='$runtime/bin/qemu-system-x86_64'"
-  echo "export ROOTLESS_VM_QEMU_IMG='$runtime/bin/qemu-img'"
-  echo "export ROOTLESS_VM_EGRESS_BRIDGE='$runtime/bin/rootless-egress-bridge'"
+  printf 'export ROOTLESS_VM_QEMU=%q\n' "$runtime/bin/qemu-system-x86_64"
+  printf 'export ROOTLESS_VM_QEMU_IMG=%q\n' "$runtime/bin/qemu-img"
+  printf 'export ROOTLESS_VM_EGRESS_BRIDGE=%q\n' "$runtime/bin/rootless-egress-bridge"
 }
 
 runtime_files_ready() {
   [[ -x "$runtime/bin/qemu-system-x86_64" ]] &&
     [[ -x "$runtime/bin/qemu-img" ]] &&
-    [[ -x "$runtime/bin/rootless-egress-bridge" ]] &&
-    [[ -x "$build_env/bin/python" ]]
+    [[ -x "$runtime/bin/rootless-egress-bridge" ]]
 }
 
 previous_runtime_files_ready() {
   [[ -x "$runtime/bin/qemu-system-x86_64" ]] &&
     [[ -x "$runtime/bin/qemu-img" ]] &&
-    [[ -x "$build_env/bin/python" ]] &&
     [[ -x "$build_env/bin/x86_64-conda-linux-gnu-cc" ]]
 }
 

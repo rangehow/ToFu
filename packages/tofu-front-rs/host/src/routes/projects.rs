@@ -4675,6 +4675,12 @@ fn task_history_scope_prefix(owner: i64, project: &str, coord_id: &str, rev: i64
     format!("{owner}:{d}:")
 }
 
+fn report_links_prefix(owner: i64, project: &str, coordinator: &str) -> String {
+    tofu_contracts::coordinator_report::link_prefix(owner as u64, project, coordinator, |scope| {
+        sha256_hex(scope.as_bytes())
+    })
+}
+
 fn history_page_fingerprint(group: Option<&str>, needle: &str) -> String {
     task_history_digest_parts(&[
         Value::String("history-page".to_owned()),
@@ -5707,9 +5713,7 @@ async fn handle_coordination_report_links(
         Err(err) => return project_error_response(method, path, request_id, err),
     };
 
-    let prefix = coordinator_report::link_prefix(owner as u64, &project, &coord_id, |scope| {
-        sha256_hex(scope.as_bytes())
-    });
+    let prefix = report_links_prefix(owner, &project, &coord_id);
     let mut linked = Vec::new();
     let mut unlinked = Vec::new();
 

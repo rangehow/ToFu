@@ -433,6 +433,26 @@ fn verify_report_task_link(server: &RunningServer, project: &str, task_key: &str
     assert_eq!(rows[0]["value"]["task"]["key"], task_key);
     assert_eq!(rows[0]["value"]["reportTurnId"], "router-report-turn");
     assert_eq!(rows[0]["value"]["projectPath"], project);
+    let path: String = format!("{project}/")
+        .bytes()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect();
+    let deliverables = json_response(
+        &get(
+            server.address,
+            &format!("/api/v4/project/coordination/deliverables?conversationId=project-router-conv-1&path={path}&task={task_key}"),
+        ),
+        200,
+    );
+    let items = deliverables["data"]["items"].as_array().unwrap();
+    let report = items
+        .iter()
+        .find(|item| item["id"] == "report:router-report-turn")
+        .unwrap();
+    assert_eq!(
+        report["tasks"],
+        json!([{"key":task_key,"title":"Review the prototype"}])
+    );
 }
 
 fn verify_report_read_receipt(

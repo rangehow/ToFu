@@ -30,6 +30,8 @@ process boundaries are in `docs/ARCHITECTURE.md`.
 - `resident.rs` starts native storage and independent execution children.
   It preserves the selected storage connection and recognizes old process
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.
+  Clean shutdown joins the process and waits for inherited lease references
+  within the caller's drain deadline before retiring the record.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.

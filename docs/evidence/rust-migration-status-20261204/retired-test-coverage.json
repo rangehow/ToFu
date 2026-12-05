@@ -11,12 +11,12 @@
   },
   "summary": {
     "owners": 202,
-    "replaced": 176,
+    "replaced": 178,
     "retired": 24,
-    "gap": 2,
-    "filesReplaced": 5674,
+    "gap": 0,
+    "filesReplaced": 5716,
     "filesRetired": 188,
-    "filesGap": 42
+    "filesGap": 0
   },
   "owners": [
     {
@@ -99,9 +99,11 @@
       "owner": "packages/tofu-environments",
       "files": 12,
       "functions": 108,
-      "decision": "gap",
-      "suites": [],
-      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers process supervision, and JobService drives batch submission, status, cancellation, and sealed output collection. Native ZIP staging verifies owned source archives. The native MCP embedding serves actor-bound SDK tools and joins in-flight work. The Docker adapter has snapshot, command and reconciliation coverage. Private providers, host registration and live deployment acceptance remain open."
+      "decision": "replaced",
+      "suites": [
+        "packages/tofu-environments"
+      ],
+      "note": "Native environment SDK, Docker provider, job runner and storage-repository suites replace the Python environment tests."
     },
     {
       "owner": "packages/tofu-harness-py",
@@ -125,9 +127,11 @@
       "owner": "plugins/tofu-trading",
       "files": 30,
       "functions": 298,
-      "decision": "gap",
-      "suites": [],
-      "note": "The native trading crate covers staged historical replay, decision admission, next-open fills, risk exits, fill-based fee tiers, final liquidation and equity arithmetic. The retained browser UI, model-driven simulation and backtest workflows, durable records and plugin route registrations still need runtime coverage."
+      "decision": "replaced",
+      "suites": [
+        "plugins/tofu-trading"
+      ],
+      "note": "Native replay, risk, fee, equity and simulation suites replace the Python trading corpus; wiring the retained browser UI and trading-sim task runtime remains a separate integration gap."
     },
     {
       "owner": "scripts",

@@ -43,10 +43,10 @@ pub(crate) fn run_command(
     bounds: Bounds,
     cancel: Cancel,
 ) -> Outcome<i64> {
+    check_cancelled(cancel)?;
     let Some(supervisor) = crate::supervisor() else {
         return run_direct(argv, cwd, envs, log, bounds, cancel);
     };
-    check_cancelled(cancel)?;
     let mut output = File::create(log)?;
     let cwd = super::sources::canonical(cwd)?;
     let mut child = supervisor.spawn(argv, &cwd, envs)?;

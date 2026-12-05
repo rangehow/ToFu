@@ -223,6 +223,13 @@ pub fn message_json(message: &Message) -> Value {
     let mut object = Map::new();
     object.insert("role".into(), Value::from(message.role.as_str()));
     object.insert("content".into(), Value::from(message.content.as_str()));
+    if let Some(carrier) =
+        tofu_compaction::history::make_history_carrier(&message.retained_user_history, true)
+    {
+        if carrier["content"].as_str() == Some(message.content.as_str()) {
+            return carrier;
+        }
+    }
     if !message.images.is_empty() {
         let references = message.images.iter().map(|image| image.reference().checkpoint_entry()).collect();
         object.insert("_ownedImageRefs".into(), Value::Array(references));
@@ -454,6 +461,7 @@ mod tests {
 
     fn assistant_calls(ids: &[&str]) -> Message {
         Message {
+            retained_user_history: Vec::new(),
             images: Vec::new(),
             videos: Vec::new(),
             role: Role::Assistant,

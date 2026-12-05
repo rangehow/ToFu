@@ -481,6 +481,7 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
     );
 
     let req = ProviderRequest {
+        allow_tools: true,
         model: "gemini-2.5-pro".into(),
         messages: vec![
             Message::text(Role::System, "Be concise."),
@@ -662,6 +663,7 @@ fn openai_compat_vendors_openrouter_deepseek_minimax_and_keyless_local_serve() {
         let mut thoughts = String::new();
         let out = provider.stream(
             &ProviderRequest {
+                allow_tools: true,
                 model: model_id.into(),
                 messages: vec![Message::text(Role::User, "hi")],
                 round: 1,
@@ -948,6 +950,7 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         Some(Arc::clone(&breaker)),
     );
     let req = ProviderRequest {
+        allow_tools: true,
         model: "gpt-4.1".into(),
         messages: vec![Message::text(Role::User, "ping")],
         round: 1,

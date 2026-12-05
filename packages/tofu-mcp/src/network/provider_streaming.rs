@@ -405,6 +405,7 @@ mod tests {
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(
                 &ProviderRequest {
+                    allow_tools: true,
                     model: "mock".into(),
                     round: 1,
                     messages: vec![Message::text(Role::User, "fixture")],
@@ -466,6 +467,7 @@ mod tests {
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(
                 &ProviderRequest {
+                    allow_tools: true,
                     model: "mock".into(),
                     round: 1,
                     messages: vec![Message::text(Role::User, "fixture")],

@@ -414,6 +414,7 @@ impl Loop<'_> {
                             );
                         } else {
                             self.trace.messages.push(Message {
+                                retained_user_history: Vec::new(),
                                 images: Vec::new(),
                                 videos: Vec::new(),
                                 role: Role::Assistant,
@@ -445,6 +446,7 @@ impl Loop<'_> {
                     }
                     canonical_text_retry = false;
                     self.trace.messages.push(Message {
+                        retained_user_history: Vec::new(),
                         images: Vec::new(),
                         videos: Vec::new(),
                         role: Role::Assistant,
@@ -530,6 +532,7 @@ impl Loop<'_> {
                 .begin_request(in_refused_tool_loop)
                 .to_string();
             let mut request = ProviderRequest {
+                allow_tools: true,
                 model,
                 messages: self.trace.messages.clone(),
                 round,

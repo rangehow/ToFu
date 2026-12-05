@@ -1,12 +1,13 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { ResourceChangeIntent } from '../../features/devices/model';
+import type { ResourceChangeRequest } from '../../features/devices/model';
 
-export type ToolResourceReviewRequest = Extract<ResourceChangeIntent,
-  { operation: 'enable_workspace_execution' | 'share_public_page' }>;
+export type ToolResourceReviewRequest = Extract<ResourceChangeRequest,
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }>;
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
-  | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired';
+  | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
+  | 'tool.namedServiceShareApprovalRequired';
 type ToolResourceReview = { request: ToolResourceReviewRequest; label: ReviewLabel };
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
@@ -32,6 +33,13 @@ function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
   if (request.operation === 'enable_workspace_execution' && isWorkspaceBindingAddress(request.workspace)) {
     return { operation: request.operation, workspace: request.workspace };
   }
+  if (request.operation === 'share_named_service' && typeof request.service_id === 'string'
+      && /^tofu:\/\/service\/[A-Za-z0-9_.-]{1,128}$/u.exec(request.service_id)?.[0] === request.service_id
+      && !['.', '..'].includes(request.service_id.slice('tofu://service/'.length))
+      && (request.paired_nodes === undefined || request.paired_nodes === true)) {
+    return { operation: request.operation, service_id: request.service_id,
+      ...(request.paired_nodes ? { paired_nodes: true } : {}) };
+  }
   if (request.operation === 'share_public_page' && isPublicPageAddress(request.endpoint)
       && request.follow_delegated_providers === true
       && (request.paired_nodes === undefined || request.paired_nodes === true)) {
@@ -46,11 +54,17 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
   try { return reviewRequest(JSON.parse(encoded)); } catch { return null; }
 }
 
-function publicWebReview(value: unknown): ToolResourceReview | null {
+function networkReview(value: unknown): ToolResourceReview | null {
   if (!value || typeof value !== 'object') return null;
   const network = value as Record<string, unknown>;
   if (network.state !== 'approval_required' || 'provider' in network) return null;
   const request = reviewRequest(network.review_request);
+  if (request?.operation === 'share_named_service') {
+    if (network.reason !== 'share_missing' || network.target !== request.service_id
+        || typeof network.consumer !== 'string' || !network.consumer
+        || (network.consumer !== 'home') !== (request.paired_nodes === true)) return null;
+    return { request, label: 'tool.namedServiceShareApprovalRequired' };
+  }
   if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
   if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };
   if (network.reason === 'paired_audience_missing' && request.paired_nodes === true) {
@@ -83,7 +97,7 @@ export function toolResourceReviewPresentation(
       if (result?.code !== 'public_web_approval_required' || result.state !== 'approval_required'
           || typeof result.output !== 'string' || !Array.isArray(result.service_reviews)) return { reviews: [] };
       for (const item of result.service_reviews) {
-        const review = publicWebReview(item);
+        const review = networkReview(item);
         if (review?.request.operation === 'share_public_page' && !review.request.paired_nodes && item.consumer === 'home') {
           add(review);
         }
@@ -97,11 +111,11 @@ export function toolResourceReviewPresentation(
         add({ request, label: 'tool.workspaceExecutionApprovalRequired' });
       }
     }
-    if (placement) add(publicWebReview(result.network));
+    if (placement) add(networkReview(result.network));
     const reviewRefusal = refused && (execution?.code === 'workspace_execution_approval_required'
       || execution?.code === 'command_service_approval_required');
     if ((placement || reviewRefusal) && execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
-      for (const item of execution.service_reviews) add(publicWebReview(item));
+      for (const item of execution.service_reviews) add(networkReview(item));
     }
     return { reviews: [...reviews.values()] };
   } catch {

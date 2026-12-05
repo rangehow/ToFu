@@ -125,7 +125,7 @@ enum PaperRoute {
     TranslateCache,
     ReportPoll,
     ReportLookup,
-    ReportAbort,
+    ReportAbort(String),
     ReportCache,
     ReportExport,
     QaPoll,
@@ -265,8 +265,7 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     }
     if let Some(raw_id) = path.strip_prefix("/api/v4/paper/report/abort/") {
         if !raw_id.is_empty() && !raw_id.contains('/') {
-            let _ = percent_decode_segment(raw_id)?;
-            return Some(PaperRoute::ReportAbort);
+            return Some(PaperRoute::ReportAbort(percent_decode_segment(raw_id)?));
         }
         return None;
     }
@@ -394,7 +393,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::TranslateAbort
             | PaperRoute::TranslateCache
             | PaperRoute::ReportLookup
-            | PaperRoute::ReportAbort
+            | PaperRoute::ReportAbort(_)
             | PaperRoute::ReportCache
             | PaperRoute::QaAbort
             | PaperRoute::RecommendAbort
@@ -671,18 +670,27 @@ pub(crate) async fn handle(
             }
             handle_report_lookup(routes, method, path, headers, body, principal, request_id).await
         }
-        PaperRoute::ReportAbort => {
+        PaperRoute::ReportAbort(task_id) => {
+            use crate::routes::paper_pipeline::{stop_paper_report, PaperReportStop};
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(
-                routes.has_recent_paper_report_start(),
-                true,
-                method,
-                path,
-                principal,
-                request_id,
-            )
+            let Some(owner_id) = require_owner_id(principal) else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            let tenant = crate::routes::tenant_id_str(principal);
+            Some(match stop_paper_report(owner_id, &tenant, &task_id).await {
+                PaperReportStop::Confirmed => v4_json_response(
+                    method, StatusCode::OK, &json!({"aborted":true,"task_id":task_id}), request_id,
+                ),
+                PaperReportStop::NotFound => v4_not_found(method, "not_found", path, request_id),
+                PaperReportStop::Terminal => crate::routes::v4_status_problem(
+                    method, StatusCode::CONFLICT, "Paper report has already finished", path, request_id,
+                ),
+                PaperReportStop::Unavailable => crate::routes::v4_status_problem(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "Paper report stop could not be confirmed", path, request_id,
+                ),
+            })
         }
         PaperRoute::ReportCache => {
             if *method != Method::POST {
@@ -754,7 +762,11 @@ pub(crate) async fn handle(
             };
             if let Some(tid) = query_param(query, "task_id") {
                 if let Some(task) =
-                    crate::routes::paper_pipeline::get_paper_task(owner_id, tid.trim())
+                    crate::routes::paper_pipeline::get_paper_task(
+                        owner_id,
+                        &crate::routes::tenant_id_str(principal),
+                        tid.trim(),
+                    )
                 {
                     return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
                 }
@@ -5851,7 +5863,11 @@ pub(crate) fn handle_paper_poll_idle(
         return Some(v4_bad_request(method, "task_id required", path, request_id));
     }
     if !tid.is_empty() {
-        if let Some(task) = crate::routes::paper_pipeline::get_paper_task(owner_id, &tid) {
+        if let Some(task) = crate::routes::paper_pipeline::get_paper_task(
+            owner_id,
+            &crate::routes::tenant_id_str(principal),
+            &tid,
+        ) {
             return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
         }
     }
@@ -6041,8 +6057,15 @@ async fn handle_report_lookup(
         }
         phash = paper_text_hash(paper_text);
     }
-    if routes.has_recent_paper_report_start() {
-        return None;
+    let tenant = crate::routes::tenant_id_str(principal);
+    if let Some(task) = crate::routes::paper_pipeline::lookup_paper_report_task(
+        owner_id,
+        &tenant,
+        &phash,
+        &lang,
+        include_cache,
+    ) {
+        return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
     }
     if include_cache {
         let fallback_lang = match lang.as_str() {

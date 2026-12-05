@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "거래일",
   "trading.buy": "매수",
   "trading.sell": "매도",
-  "trading.transactionsEmpty": "거래 내역 없음"
+  "trading.transactionsEmpty": "거래 내역 없음",
+  "trading.addHolding": "보유 자산 추가",
+  "trading.assetName": "자산 이름"
 }

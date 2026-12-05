@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "交易日期",
   "trading.buy": "买入",
   "trading.sell": "卖出",
-  "trading.transactionsEmpty": "暂无交易记录"
+  "trading.transactionsEmpty": "暂无交易记录",
+  "trading.addHolding": "新增持仓",
+  "trading.assetName": "标的名称"
 }

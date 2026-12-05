@@ -422,6 +422,29 @@ chosen scope describes public reads and keeps the destination explicit.
 Selecting a node in chat for every read would also duplicate the existing
 routing authority.
 
+### Local forwarding for named services
+
+**Problem.** A local application could use a stable named TCP address
+through `tofu node forward`, but a named HTTP address required a different
+client or an orchestrated command.
+
+**Decision.** Run `tofu node forward tofu://service/<id>` on a paired POSIX node.
+The selected Home returns the protocol from that node's current service
+grants in one metadata request. It contacts no provider and creates no
+record. The local listener prints an HTTP URL for a named HTTP read, or
+`host:port` for TCP. A named HTTP URL has one unguessable path for the exact
+reviewed endpoint. Each GET checks current authorization and resolves the
+provider again, so a move keeps the local URL and revocation stops new reads.
+The same approved provider can serve its own node's explicit local forward.
+The Home must be reachable at named-forward startup. Legacy Homes and
+addresses with no current protocol approval retain the TCP listener behavior.
+Ambiguous approvals require distinct IDs, as in `run_command.services`.
+
+**Alternatives considered.** Making the caller select HTTP or TCP would
+make the same logical service address behave differently across tools.
+Trying an actual GET or opening a TCP stream to identify the protocol
+would contact a provider before the application makes a request.
+
 ### Named TCP services
 
 **Problem.** Databases, SSH endpoints, and other application protocols need

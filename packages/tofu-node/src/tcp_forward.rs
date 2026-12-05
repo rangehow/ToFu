@@ -12,9 +12,10 @@ use std::{
 use tofu_resource_fabric::{
     native_workspace::STREAM_PREFIX,
     network::{
-        http_service::{address, parse_address, ADDRESS_PREFIX},
-        public_page::{MAX_REPLY_BYTES, PAGE_REQUEST_TIMEOUT},
+        http_service::{address, parse_address, ForwardProtocol, ADDRESS_PREFIX},
+        public_page::{PeerPageRequest, MAX_REPLY_BYTES, PAGE_REQUEST_TIMEOUT},
         tcp_service::{OpenRequest, TcpService, TunnelStreams, OPEN_PATH},
+        web_forward::WebTarget,
     },
     ServiceId,
 };
@@ -26,10 +27,10 @@ pub(crate) use command::bind_command_services;
 mod web;
 
 const USAGE: &str =
-    "usage: tofu node forward <TCP service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]";
+    "usage: tofu node forward <service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]";
 
 enum Target {
-    Tcp(ServiceId),
+    Named(ServiceId),
     Web(tofu_resource_fabric::network::public_page::PublicPage),
 }
 
@@ -42,10 +43,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let result = match target {
-        Target::Tcp(service) => listen(service, port, home),
-        Target::Web(page) => web::listen(page, port, home),
-    };
+    let result = forward(target, port, home);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -71,11 +69,11 @@ fn parse_args(args: &[String]) -> Option<(Target, u16, Option<&str>)> {
             }
             arg if !arg.starts_with('-') && service.is_none() => {
                 service = Some(if arg.starts_with(ADDRESS_PREFIX) {
-                    Target::Tcp(parse_address(arg)?)
+                    Target::Named(parse_address(arg)?)
                 } else if arg.contains("://") {
                     Target::Web(tofu_resource_fabric::network::public_page::PublicPage::parse(arg)?)
                 } else {
-                    Target::Tcp(parse_address(&address(&ServiceId::parse(arg).ok()?))?)
+                    Target::Named(parse_address(&address(&ServiceId::parse(arg).ok()?))?)
                 });
             }
             _ => return None,
@@ -84,8 +82,27 @@ fn parse_args(args: &[String]) -> Option<(Target, u16, Option<&str>)> {
     Some((service?, port.unwrap_or_default(), home))
 }
 
-fn listen(service_id: ServiceId, port: u16, home: Option<&str>) -> Result<(), String> {
+fn forward(target: Target, port: u16, home: Option<&str>) -> Result<(), String> {
     let home = Arc::new(peer_page::paired_home(home)?);
+    match target {
+        Target::Web(page) => web::listen(WebTarget::Public(page), port, home),
+        Target::Named(id) => {
+            let request = PeerPageRequest {
+                node_id: home.node_id.clone(),
+                url: address(&id),
+                shared_export: false,
+            };
+            match http::forward_protocol(&home.base, &home.secret, &request)
+                .map_err(|failure| failure.message())?
+            {
+                Some(ForwardProtocol::Http) => web::listen(WebTarget::Named(id), port, home),
+                Some(ForwardProtocol::Tcp) | None => listen_tcp(id, port, home),
+            }
+        }
+    }
+}
+
+fn listen_tcp(service_id: ServiceId, port: u16, home: Arc<peer_page::PairedHome>) -> Result<(), String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
     println!(

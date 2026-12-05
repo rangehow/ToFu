@@ -87,6 +87,43 @@ would lose independent coverage; running one merged multi-source gateway
 request loses per-source rank evidence; trusting provider excerpts without
 provenance would collapse retrieval and evidence into one unreviewable step.
 
+## Self-hosted zero-cost stack (2026-12-06)
+
+OpenCode does not necessarily pay for its search providers: the operator
+connects a provider account or sets the provider's API key, and Claude Agent's
+search uses the user's Claude plan. The Exa, Tavily, Parallel, Firecrawl and
+TinyFish indexes are proprietary hosted services; their indexes and ranking
+cannot be self-hosted. No adapter can reproduce their coverage from a local
+process.
+
+What can be self-hosted or used without a search bill:
+
+- **SearXNG** — self-hosted metasearch, already a first-class Tofu source. It
+  still depends on upstream engines and their anti-bot behavior.
+- **Mwmbl** — independent community index with a public API; open source, but
+  its coverage is smaller than commercial indexes.
+- **Marginalia** — independent small-web index with a public API; can be run by
+  its operator, but self-hosting is heavy.
+- **YaCy** — self-hosted peer-to-peer index; an adapter candidate, not a
+  drop-in replacement for a large commercial index.
+- **Common Crawl** — free URL/WARC corpus; useful for discovery and archived
+  full text, not a live search API.
+- **Internet Archive/Wayback** — acquisition fallback, already integrated.
+- **Keyless official APIs** — Wikipedia, Wikidata, OpenAlex, Crossref, PubMed
+  and the vertical domains already registered in Tofu.
+
+The zero-cost Tofu deployment should therefore be: local SearXNG + Mwmbl +
+Marginalia + keyless official APIs + the owner evidence archive + browser /
+Wayback acquisition. Native engine health/probe settlement keeps this stack
+from waiting on dead public engines after the first failure. A hosted Excerpt
+API remains an optional BYOK fast lane, never a product requirement.
+
+**Alternatives rejected:** claiming a self-hosted clone of Exa/Tavily/Parallel
+would reproduce their index; scraping commercial result pages as a free
+replacement (fragile and often against terms); making a paid API mandatory.
+The honest zero-cost path is metasearch plus open/official sources, with lower
+coverage than a commercial index.
+
 ## Agent search patterns reviewed on 2026-10-20
 
 These are capability comparisons from upstream documentation, not measured

@@ -59,7 +59,12 @@ fn legacy_installer_refuses_a_rust_checkout_before_writing() {
         .arg(installer)
         .arg("--dir")
         .arg(&checkout)
-        .args(["--no-update", "--no-launch", "--non-interactive", "--result-json"])
+        .args([
+            "--no-update",
+            "--no-launch",
+            "--non-interactive",
+            "--result-json",
+        ])
         .arg(scratch.path().join("result.json"))
         .env("GIT_ALLOW_PROTOCOL", "file")
         .output()

@@ -1,9 +1,10 @@
 //! Stage owned batch output files behind pinned Linux directory handles.
 
-use crate::job_runner::{validate_outputs, OutputReceipt, DIRECTORY_FLAGS};
+use crate::job_files::{create_staged_file, DIRECTORY_FLAGS};
+use crate::job_runner::{validate_outputs, OutputReceipt};
 use crate::repository::error;
 use rustix::fd::{AsRawFd, OwnedFd};
-use rustix::fs::{fsync, mkdirat, open, openat, renameat_with, Mode, OFlags, RenameFlags};
+use rustix::fs::{fsync, open, openat, renameat_with, Mode, RenameFlags};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -58,24 +59,9 @@ impl StagedOutputs {
         let mut remaining = maximum;
         let mut receipts = Vec::with_capacity(names.len());
         for (name, segments) in names {
-            let (file_name, parents) = segments.split_last().ok_or_else(invalid_path)?;
-            let mut directory = self.directory.try_clone().map_err(file_error)?;
-            for parent in parents {
-                match mkdirat(&directory, *parent, Mode::RWXU) {
-                    Ok(()) => fsync(&directory).map_err(file_error)?,
-                    Err(rustix::io::Errno::EXIST) => {}
-                    Err(failure) => return Err(file_error(failure)),
-                }
-                directory = openat(&directory, *parent, DIRECTORY_FLAGS, Mode::empty())
-                    .map_err(file_error)?;
-            }
             let mut input = source(name)?;
-            let flags =
-                OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::CREATE | OFlags::EXCL;
-            let mut file = File::from(
-                openat(&directory, *file_name, flags, Mode::RUSR | Mode::WUSR)
-                    .map_err(file_error)?,
-            );
+            let (directory, mut file) =
+                create_staged_file(&self.directory, &segments, Mode::RUSR | Mode::WUSR)?;
             let (bytes, sha256) = copy_result(&mut input, &mut file, &mut remaining)?;
             fsync(&directory).map_err(file_error)?;
             receipts.push(OutputReceipt {

@@ -23,10 +23,13 @@ uuid = { version = "1", features = ["v4"] }
 tofu-runtime = { path = "../tofu-runtime", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
+tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
 
 [dev-dependencies]
 rmcp = { version = "=3.11.0", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["macros", "io-util", "time"] }
+crc32fast = "1.5"
+flate2 = "1.1"
 tempfile = "3"
 tofu-db = { path = "../tofu-db", default-features = false }
 tofu-sql-authority = { path = "../tofu-sql-authority" }

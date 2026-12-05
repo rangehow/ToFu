@@ -7,6 +7,7 @@
  * Entry point: createFabricPanel. Dependencies: ui kit, i18n, devices store.
  */
 import { t } from '../../i18n';
+import type { OpenResourceObservations } from './resource_observations';
 import { createButton, createDisclosureSummary, createField, toast } from '../../ui';
 import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import { el } from './dom';
@@ -50,6 +51,7 @@ function renderNodeDetail(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement {
   const panel = el('div', 'ui-card ui-stack devices-fabric__detail');
   const head = el('div', 'ui-row ui-row--between ui-row--wrap');
@@ -66,6 +68,15 @@ function renderNodeDetail(
     node.online ? 'ui-badge ui-badge--success' : 'ui-badge',
     node.online ? t('devicesPage.state.online') : t('devicesPage.state.offline'),
   ));
+  if (observe) {
+    const key = 'observe:node:' + node.id;
+    const button = createButton({
+      label: t('devicesPage.observations.open'), variant: 'secondary', size: 'sm',
+      onClick: () => observe({ node: node.id }, key),
+    });
+    button.dataset.focusKey = key;
+    actions.append(button);
+  }
   if (node.access.includes('ssh') && store.client.discoverSshHost) {
     const discoverFn = store.client.discoverSshHost;
     const btn = createButton({
@@ -188,6 +199,7 @@ function renderNodesTab(
   store: DevicesStore,
   state: FabricPanelState,
   rerender: () => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement {
   const split = el('div', 'devices-fabric__split');
   const list = el('ul', 'devices-fabric__node-list');
@@ -221,7 +233,7 @@ function renderNodesTab(
 
   const selected = center.nodes.find(n => n.id === selectedId);
   if (selected) {
-    split.append(renderNodeDetail(selected, store, state, rerender));
+    split.append(renderNodeDetail(selected, store, state, rerender, observe));
   }
   return split;
 }
@@ -500,6 +512,7 @@ export function renderFabricPanel(
   state: FabricPanelState,
   rerender: () => void,
   review?: (id: string) => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement | null {
   if (!fabric.available || !fabric.resource_center) return null;
   const center = fabric.resource_center;
@@ -565,7 +578,7 @@ export function renderFabricPanel(
   }
   section.append(tabBar);
 
-  if (state.tab === 'nodes') section.append(renderNodesTab(center, store, state, rerender));
+  if (state.tab === 'nodes') section.append(renderNodesTab(center, store, state, rerender, observe));
   else if (state.tab === 'models') section.append(renderModelsTab(center));
   else if (state.tab === 'workspaces') section.append(renderWorkspacesTab(center));
   else section.append(renderNetworkAndServicesTab(center));

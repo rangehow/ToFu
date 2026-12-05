@@ -36,6 +36,9 @@ plan, submit, inspect, reconcile and cancel batch jobs. On Linux, `collect`
 streams successful job outputs into the actor's project after sealing them
 through the same repository. The provider owns the external execution and
 supplies its exact typed reference and exit evidence.
+On Linux, use `job_source::stage_job_source` to extract a local archive by its
+pinned SHA-256 into batch staging. Keep its handle alive as long as the runner
+needs the source path.
 
 See the [provider contract](../../docs/ENVIRONMENT_PROVIDERS.md) for deployment
 ownership and approved job limits.
@@ -43,5 +46,5 @@ ownership and approved job limits.
 Run the SDK, storage and runner suites with the existing
 `make test-environment-runner` target. The
 [migration ledger](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json)
-records the status of the retired Docker/private providers, source staging and
+records the status of the retired Docker/private providers and
 MCP launcher.

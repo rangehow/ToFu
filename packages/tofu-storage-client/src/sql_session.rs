@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report;
 use tofu_db::router_report_notice;
+use tofu_db::live_guidance::{SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -97,6 +98,7 @@ impl SessionConnector for SqlConnector {
             project_integration: false,
             assignment_publication: false,
             coordinator_report_publication: false,
+            coordinator_live_guidance: false,
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
@@ -167,6 +169,8 @@ impl SessionConnector for SqlConnector {
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.coordinator_report_publication = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
+        session.coordinator_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
+            && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
         session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
@@ -245,6 +249,7 @@ struct SqlSession {
     project_integration: bool,
     assignment_publication: bool,
     coordinator_report_publication: bool,
+    coordinator_live_guidance: bool,
     router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
@@ -455,6 +460,35 @@ fn ordinary_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool
             "_explicitToolSchemas", "providerRoute", "externalRuntime", "workspace",
             "workingDir", "working_dir",
         ].iter().all(|key| config.get(*key).is_none())
+}
+
+fn coordinator_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool {
+    payload.get("config")
+        .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+        .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
+        .is_some_and(|scope| {
+            scope.owner == owner
+                && scope.binding_revision > 0
+                && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
+        })
+}
+
+fn coordinator_live_guidance(owner: u64, payload: &Map<String, Value>) -> bool {
+    let Some(answer) = payload.get("human_guidance_answer").and_then(Value::as_object) else {
+        return false;
+    };
+    payload.len() == 5
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && ["conversation_id", "turn_id"].into_iter().all(|key| {
+            payload.get(key).and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        })
+        && answer.len() == 5
+        && ["guidanceId", "response", "commandId", "expectedAttemptId"].into_iter().all(|key| {
+            answer.get(key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())
+        })
+        && payload.get("expected_projection_revision").and_then(Value::as_u64).is_some_and(|revision| {
+            answer.get("expectedProjectionRevision").and_then(Value::as_u64) == Some(revision)
+        })
 }
 
 fn background_receipt_kind(
@@ -1665,6 +1699,8 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
+        let live_guidance = operation == "turn.projection.update" && self.coordinator_live_guidance
+            && coordinator_live_guidance(self.owner, payload);
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1723,7 +1759,7 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_patch.is_some() || report_read_update || report_link_create {
+            || account_patch.is_some() || report_read_update || report_link_create || live_guidance {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
@@ -1756,14 +1792,12 @@ impl SessionTransport for SqlSession {
             && match payload.get("operation").and_then(Value::as_str) {
                 Some("regenerate") => true,
                 Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
-                    || payload.get("config")
-                    .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
-                    .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
-                    .is_some_and(|scope| {
-                        scope.owner == self.owner
-                            && scope.binding_revision > 0
-                            && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
-                    }),
+                    || coordinator_checkpoint_attempt(self.owner, payload),
+                Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
+                    && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
+                    && payload.get("config")
+                        .and_then(|config| config.get("_humanGuidanceAnswer"))
+                        .is_some_and(Value::is_object),
                 _ => false,
             }
         {
@@ -1981,6 +2015,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if live_guidance {
+            body.insert(SQLITE_COORDINATOR_SCOPE.into(), Value::Bool(true));
+        }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);
         }

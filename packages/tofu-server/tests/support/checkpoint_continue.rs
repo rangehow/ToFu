@@ -13,7 +13,7 @@ use tofu_core_rs::engine::storage_v2::{
     StorageV2DurableStore, WorkerClaim,
 };
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
-use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+use tofu_storage_client::StorageV2Client;
 
 pub(super) fn wait_for_resident_ready(
     resident: &mut RunningServer,
@@ -587,40 +587,98 @@ fn verify_attended_resume(operation: &str, sqlite: bool) {
 
 #[test]
 fn scoped_live_guidance_answers_the_running_attempt_over_http() {
-    verify_guidance_http(false);
+    verify_guidance_http(false, GuidanceFixture::Ordinary);
 }
 
 #[test]
 fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
-    verify_guidance_http(true);
+    verify_guidance_http(true, GuidanceFixture::Ordinary);
 }
 
-fn verify_guidance_http(late: bool) {
+#[test]
+fn sqlite_coordinator_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: false });
+}
+
+#[test]
+fn sqlite_coordinator_rebound_live_human_guidance() {
+    verify_guidance_http(false, GuidanceFixture::ReboundCoordinator { sqlite: true });
+}
+
+#[test]
+fn sqlite_coordinator_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::Coordinator { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::Coordinator { sqlite: false });
+}
+
+enum GuidanceFixture {
+    Ordinary,
+    Coordinator { sqlite: bool },
+    ReboundCoordinator { sqlite: bool },
+}
+
+#[test]
+fn sqlite_coordinator_rebound_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::ReboundCoordinator { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_rebound_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::ReboundCoordinator { sqlite: false });
+}
+
+fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     use tofu_core_rs::engine::recovery::{
         retire_dead_source_attempt, verify_process_dead, DeadProcessProof, RetireSourceRequest,
     };
     use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
+    use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive};
 
     let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
-    let authority = authority_with_database(Some(Arc::new(Mutex::new(
-        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
-    ))));
-    let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1",
-        authority.port,
-        TOKEN.as_bytes(),
-        1,
-        Some(1),
-    ))
-    .unwrap();
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    let server = start_server_in(root.clone(), authority.port, |_, command| {
-        command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env_remove("TOFU_PROJECT_PATH");
+    let coordinator = !matches!(fixture, GuidanceFixture::Ordinary);
+    let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
+        | GuidanceFixture::ReboundCoordinator { sqlite: true });
+    let rebound = matches!(fixture, GuidanceFixture::ReboundCoordinator { .. });
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let standalone = (coordinator && !sqlite).then(|| start_native_authority(&root, false));
+    let native = (!coordinator).then(|| {
+        authority_with_database(Some(Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+        ))))
     });
-    let conversation = "guide-actual-resident";
-    let create = json!({"user_id":1,"conv_id":conversation,"settings":{"model":"gpt-4.1"}});
+    let (connection, client) = if let Some(standalone) = &standalone {
+        super::swarm_dispatch::connect(&root, standalone)
+    } else {
+        let connection = if let Some(sql) = &sql {
+            json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+                "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+        } else {
+            json!({"host":"127.0.0.1","port":native.as_ref().unwrap().port,"token":TOKEN,
+                "tenantId":1,"ownerId":1})
+        };
+        (connection.clone(), connect_authority(&root, &connection))
+    };
+    let conversation = if coordinator { "coordinator-actual-guidance" } else { "guide-actual-resident" };
+    let model = if coordinator { super::swarm_dispatch::MODEL } else { "gpt-4.1" };
+    let project = root.join("project");
+    let mut config = json!({"model":model});
+    if coordinator {
+        std::fs::create_dir(&project).unwrap();
+        config["projectPath"] = json!(project);
+    }
+    let create = json!({"user_id":1,"conv_id":conversation,"settings":config});
     client
         .command(
             "conversation.create",
@@ -629,17 +687,48 @@ fn verify_guidance_http(late: bool) {
             None,
         )
         .unwrap();
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = mock.local_addr().unwrap();
+    let bind_coordinator = |version, command: &str| {
+        let project = project.to_str().unwrap();
+        let binding = json!({
+            "namespace":"project.coordination.binding.v1",
+            "key":format!("1:{}", tofu_project::dispatch_repo_ext::seg_key(project)),
+            "user_id":1,"expected_version":version,"value":{
+                "user_id":1,"projectPath":project,"conversationId":conversation,
+            },
+        });
+        if let Some(sql) = &sql {
+            sql.seed("record.put", binding, command);
+        } else {
+            client.command("record.put", binding.as_object(), Some(command), None).unwrap();
+        }
+    };
+    if coordinator {
+        bind_coordinator(0, "coordinator-guidance-binding");
+        let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
+        catalog["document"]["models"][0]["context_window"] = json!(32768);
+        catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+        catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+            "input":0,"output":0,"cache_read":0,"cache_write":0,
+            "currency":"USD","unit":"per_million_tokens",
+        });
+        client.command("model_routing.commit", catalog.as_object(), Some("coordinator-guidance-model"), None).unwrap();
+    }
+    let server = launch_server(&root, &connection, true);
     let started = post(
         &server,
         &format!("/api/v4/conversations/{conversation}/turns"),
-        &json!({"commandId":"original","message":"Ask about a target","config":{"model":"gpt-4.1"}}),
+        &json!({"commandId":"original","message":"Ask about a target","config":config}),
         200,
     );
     let turn_id = started["data"]["turn"]["turnId"].as_str().unwrap();
     let attempt_id = started["data"]["attempt"]["attemptId"].as_str().unwrap();
 
-    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = mock.local_addr().unwrap();
+    if coordinator {
+        let stored = read_attempt(&client, 1, attempt_id, true).unwrap();
+        assert_eq!(stored["config"]["_coordinatorReportScope"]["coordinatorId"], conversation);
+    }
     let (sent, received) = mpsc::channel();
     let serving = thread::spawn(move || {
         for reply_to_tool in [false, true] {
@@ -685,18 +774,11 @@ fn verify_guidance_http(late: bool) {
         }
     });
 
-    std::fs::write(
-        root.join("resident-storage.json"),
-        json!({
-            "host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1,"ownerId":1,
-        })
-        .to_string(),
-    )
-    .unwrap();
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident.stderr");
-    let spawn_worker = || RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
+    let spawn_worker = || {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -704,15 +786,20 @@ fn verify_guidance_http(late: bool) {
                 "--nocapture",
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.clone(),
-        stderr: Arc::new(Mutex::new(String::new())),
+            .stderr(std::fs::File::create(&log_path).unwrap());
+        if coordinator {
+            command.env_remove("TOFU_CHECKPOINT_MOCK");
+        } else {
+            command.env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"));
+        }
+        RunningServer {
+            child: command.spawn().unwrap(),
+            address,
+            data_dir: root.clone(),
+            stderr: Arc::new(Mutex::new(String::new())),
+        }
     };
     let mut worker = spawn_worker();
     wait_for_resident_ready(&mut worker, &state, &log_path);
@@ -728,7 +815,10 @@ fn verify_guidance_http(late: bool) {
                     .and_then(|round| round["guidanceId"].as_str())
                     .map(str::to_owned)
             });
-        if let Some(guidance) = guidance {
+        if let Some(guidance) = guidance.filter(|_| {
+            !late || read_checkpoint_archive(&client, 1, conversation, &format!("ckpt-{attempt_id}"))
+                .is_ok_and(|archive| !archive.is_null())
+        }) {
             break (current, guidance);
         }
         assert!(
@@ -749,32 +839,64 @@ fn verify_guidance_http(late: bool) {
         let query = json!({"task_id":task_id,"user_id":1});
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
-        let retired = retire_dead_source_attempt(&client, &RetireSourceRequest {
-            owner_user_id: 1,
-            conversation_id: conversation.into(),
-            turn_id: turn_id.into(),
-            source_attempt_id: attempt_id.into(),
-            proof: DeadProcessProof::WorkerTakeoverClaim(claim.clone()),
-            cause: "server_restart".into(),
-            now_ms: now(),
-            command_id: "retire-late-guidance-source".into(),
-        }).unwrap();
+        if sqlite {
+            let next_sequence = read_all_task_events(&client, &task_id)
+                .unwrap().last().unwrap()["sequence"].as_u64().unwrap() + 1;
+            let identity = StorageIdentity {
+                owner_user_id: 1, conversation_id: conversation.into(), turn_id: turn_id.into(),
+                attempt_id: attempt_id.into(), task_id: task_id.clone(),
+            };
+            retire_attempt_interrupted(&client, &identity, current_turn["projectionRevision"].as_u64().unwrap(),
+                current_turn["projection"].as_object().unwrap().clone(), next_sequence,
+                "server_restart", now(), Some(&claim), "retire-late-guidance-source").unwrap();
+        } else {
+            retire_dead_source_attempt(&client, &RetireSourceRequest {
+                owner_user_id: 1,
+                conversation_id: conversation.into(),
+                turn_id: turn_id.into(),
+                source_attempt_id: attempt_id.into(),
+                proof: DeadProcessProof::WorkerTakeoverClaim(claim.clone()),
+                cause: "server_restart".into(),
+                now_ms: now(),
+                command_id: "retire-late-guidance-source".into(),
+            }).unwrap();
+        }
         complete_worker_job(&client, &task_id, &claim, "cancelled", &task_id,
             json!({"code":"server_restart_retired"}), now(), "close-late-guidance-source").unwrap();
         let held = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         let offer = &held["settlement"]["resumeOptions"][0];
         assert_eq!(offer["operation"], "answer_guidance", "{held}");
         assert_eq!(offer["anchor"]["guidanceId"], guidance_id);
-        let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{"model":"gpt-4.1"},
-            "humanResponse":" Keep my exact answer ","expectedProjectionRevision":retired.projection_revision});
+        let revision = held["projectionRevision"].as_u64().unwrap();
+        let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{"model":model},
+            "humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
         let mut stale = request.clone();
-        stale["expectedProjectionRevision"] = json!(retired.projection_revision - 1);
-        assert_eq!(post(&server, &route, &stale, 409)["code"], "turn_projection_stale");
+        stale["expectedProjectionRevision"] = json!(revision - 1);
+        let stale_response = request_with_body(server.address, "POST", &route, None, &stale.to_string());
         let mut mismatched = request.clone();
         mismatched["resumeAnchor"] = json!({"guidanceId":"different-question"});
-        post(&server, &route, &mismatched, 409);
+        let mismatched_response = request_with_body(server.address, "POST", &route, None, &mismatched.to_string());
         request["resumeAnchor"] = offer["anchor"].clone();
+        if coordinator {
+            let mut forged = request.clone();
+            let source = read_attempt(&client, 1, attempt_id, true).unwrap();
+            forged["config"]["_coordinatorReportScope"] = source["config"]["_coordinatorReportScope"].clone();
+            post(&server, &route, &forged, 403);
+        }
+        if rebound {
+            bind_coordinator(1, "replace-coordinator-guidance-binding");
+            let refusal = post(&server, &route, &request, 409);
+            assert_eq!(refusal["code"], "database_conflict");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
+            assert!(received.try_recv().is_err());
+            return;
+        }
+        if sqlite {
+            request.as_object_mut().unwrap().remove("resumeAnchor");
+        }
         let accepted = post(&server, &route, &request, 200);
+        assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");
+        assert!(mismatched_response.starts_with("HTTP/1.1 409 "), "{mismatched_response}");
         let next = accepted["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
         assert_ne!(next, attempt_id);
         assert_eq!(accepted["data"]["attempt"]["resumeAnchor"]["guidanceId"], guidance_id);
@@ -789,13 +911,14 @@ fn verify_guidance_http(late: bool) {
         next
     } else {
         let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
+        let tenant = if sqlite { Value::Null } else { json!(1) };
         let revision = current_turn["projectionRevision"].as_u64().unwrap();
         for (owner, tenant, conv, target, attempt) in [
-            (2, 1, conversation, turn_id, attempt_id),
-            (1, 2, conversation, turn_id, attempt_id),
-            (1, 1, "different-conversation", turn_id, attempt_id),
-            (1, 1, conversation, "different-turn", attempt_id),
-            (1, 1, conversation, turn_id, "different-attempt"),
+            (2, tenant.clone(), conversation, turn_id, attempt_id),
+            (1, json!(2), conversation, turn_id, attempt_id),
+            (1, tenant.clone(), "different-conversation", turn_id, attempt_id),
+            (1, tenant.clone(), conversation, "different-turn", attempt_id),
+            (1, tenant.clone(), conversation, turn_id, "different-attempt"),
         ] {
             let response = CommandControlClient::call(&endpoint,"guidance_answer",&guidance_id,owner,json!({
                 "response":"forged","liveCommand":{"target":{"tenantId":tenant,"conversationId":conv,
@@ -804,7 +927,7 @@ fn verify_guidance_http(late: bool) {
             assert!(response.is_null());
         }
         let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
-            "response":"stale worker frame","liveCommand":{"target":{"tenantId":1,"conversationId":conversation,
+            "response":"stale worker frame","liveCommand":{"target":{"tenantId":tenant,"conversationId":conversation,
                 "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
         }),None).unwrap_err();
         assert_eq!(stale.code, "turn_projection_stale");
@@ -812,14 +935,28 @@ fn verify_guidance_http(late: bool) {
             "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
         let mut wrong_question = request.clone();
         wrong_question["guidanceId"] = json!("another-question");
-        post(&server, &route, &wrong_question, 404);
+        let wrong_question_response = request_with_body(server.address, "POST", &route, None, &wrong_question.to_string());
         request["expectedProjectionRevision"] = json!(revision - 1);
-        assert_eq!(
-            post(&server, &route, &request, 409)["code"],
-            "turn_projection_stale"
-        );
+        let stale_response = request_with_body(server.address, "POST", &route, None, &request.to_string());
         request["expectedProjectionRevision"] = json!(revision);
+        if coordinator {
+            let source = read_attempt(&client, 1, attempt_id, true).unwrap();
+            let mut forged = request.clone();
+            forged["config"]["_coordinatorReportScope"] = source["config"]["_coordinatorReportScope"].clone();
+            post(&server, &route, &forged, 403);
+        }
+        if rebound {
+            bind_coordinator(1, "replace-live-coordinator-guidance-binding");
+            let refusal = post(&server, &route, &request, 409);
+            assert_eq!(refusal["code"], "database_conflict");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), current_turn);
+            assert!(received.try_recv().is_err());
+            return;
+        }
         let accepted = post(&server, &route, &request, 200);
+        assert!(accepted["data"]["attempt"].get("config").is_none());
+        assert!(wrong_question_response.starts_with("HTTP/1.1 404 "), "{wrong_question_response}");
+        assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");
         assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);
         assert_eq!(accepted["data"]["idempotentReplay"], false);
         let replay = post(&server, &route, &request, 200);

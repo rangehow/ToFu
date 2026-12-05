@@ -29,7 +29,7 @@ pub enum Dimension {
     Network,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +63,14 @@ pub struct ObservationSelection<'a> {
 }
 
 impl ObservationRequest {
+    pub fn for_node(node: String) -> Self {
+        Self { node: Some(node), ..Self::default() }
+    }
+
+    pub fn for_workspace(workspace: String) -> Self {
+        Self { workspace: Some(workspace), ..Self::default() }
+    }
+
     pub fn select(self, inventory: &Inventory) -> Result<ObservationSelection<'_>> {
         if self.node.is_some() && self.workspace.is_some() {
             return Err(FabricError::invalid("Choose a node or a workspace."));

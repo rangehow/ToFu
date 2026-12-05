@@ -1037,6 +1037,40 @@ async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
 }
 
 #[tokio::test]
+async fn managed_local_deployments_reopen_the_owner_ledger() {
+    let dir = unique_scratch_dir("managed-local-ledger");
+    let ledger = dir.join("config/local_serve.json");
+    let persisted = json!({"instances":[
+        {"id":"ls_owned","owner_user_id":1,"status":"planned"},
+        {"id":"ls_legacy","status":"running","pid":2147483647},
+        {"id":"ls_interrupted","owner_user_id":"1","status":"starting"},
+        {"id":"ls_other","owner_user_id":2,"status":"planned"},
+    ]});
+    let raw = persisted.to_string();
+    std::fs::write(&ledger, &raw).unwrap();
+    let srv = spawn_host(Wave6MockStore::new(), AuthMode::Private, default_tokens(), dir).await;
+    let auth = [("Authorization", "Bearer tofu_admin_1")];
+    let path = "/api/v4/local-serve/deployments";
+    let response = send(srv.addr, "GET", path, &auth).await;
+    assert_eq!(response.status, 200, "{}", response.json());
+    let body = response.json();
+    let rows = body["data"]["instances"].as_array().expect("native ledger rows");
+    assert_eq!(rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["ls_owned", "ls_legacy", "ls_interrupted"]);
+    assert_eq!(rows[0]["status"], "planned");
+    assert_eq!(rows[1]["status"], "stopped");
+    assert_eq!(rows[1]["pid_alive"], false);
+    assert_eq!(rows[2]["status"], "failed");
+    assert!(rows[2]["diagnosis"].is_object());
+    assert_eq!(body["data"]["engines"]["llamacpp"], "llama.cpp");
+    assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), raw);
+    std::fs::write(&ledger, "invalid ledger").unwrap();
+    assert_eq!(send(srv.addr, "GET", path, &auth).await.status, 500);
+    assert_eq!(std::fs::read_to_string(ledger).unwrap(), "invalid ledger");
+}
+
+#[tokio::test]
 async fn wave6_new_domains_usage_activity_local_serve_model_intel_dispatch() {
     let store = Wave6MockStore::new();
     let dir = unique_scratch_dir("new_domains");

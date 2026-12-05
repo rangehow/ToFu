@@ -31,11 +31,25 @@ fn research_capabilities_explicitly_reports_unavailable_enabled_mcp_inventory() 
         json_response(&get(server.address, TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
     );
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        assert_eq!(
+            json_response(&get(server.address, path), 503)["code"],
+            "mcp_runtime_unavailable",
+        );
+    }
     std::fs::write(server.data_dir.join("config/mcp_servers/1.json"), "{}").unwrap();
     let empty = json_response(&get(server.address, TOOLS), 200);
     assert_eq!(empty["data"]["tools"], json!([]));
     assert_eq!(empty["data"]["total"], 0);
     assert_eq!(empty["data"]["servers_connected"], 0);
+    assert_eq!(
+        json_response(&get(server.address, "/api/v4/mcp/servers"), 200)["data"]["servers"],
+        json!([]),
+    );
+    assert_eq!(
+        json_response(&get(server.address, "/api/v4/mcp/catalog"), 200)["data"]["mcp_tool_summary"],
+        json!({"servers":[],"total":0}),
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -153,6 +167,36 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&read(), 503)["code"],
         "mcp_runtime_unavailable"
     );
+    assert!(!wire.exists());
+    owner_mcp_config(&root, json!({"offline":disabled}));
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        let foreign = request_with_token(
+            server.address,
+            "GET",
+            path,
+            Some("tofu_live_research_mcp_different-tenant"),
+        );
+        assert_eq!(
+            json_response(&foreign, 503)["code"],
+            "mcp_runtime_unavailable"
+        );
+    }
+    owner_mcp_config(&root, json!({"fixture":settings,"offline":disabled}));
+    let cold_settings = request_with_token(
+        server.address,
+        "GET",
+        "/api/v4/mcp/catalog",
+        Some("tofu_live_research_mcp_owner-scope"),
+    );
+    let cold_settings = json_response(&cold_settings, 200);
+    let cold_fixture = cold_settings["data"]["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "fixture")
+        .unwrap();
+    assert_eq!(cold_fixture["installed"], true);
+    assert_eq!(cold_fixture["connected"], false);
     assert!(!wire.exists());
 
     assert_eq!(
@@ -433,11 +477,9 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&connect("owner-scope", "reenable"), 200)["data"]["execution"]["reused"],
         true
     );
+    let enabled_trace = std::fs::read_to_string(&enabled_wire).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&enabled_wire)
-            .unwrap()
-            .matches("\"method\":\"initialize\"")
-            .count(),
+        enabled_trace.matches("\"method\":\"initialize\"").count(),
         1
     );
     assert_eq!(
@@ -510,6 +552,56 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(after_stale["data"]["tools"], inventory["tools"]);
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
 
+    let settings = json_response(&tools("/api/v4/mcp/catalog"), 200);
+    let cards = settings["data"]["catalog"].as_array().unwrap();
+    let card = |name: &str| cards.iter().find(|row| row["id"] == name).unwrap();
+    assert_eq!(card("fixture")["connected"], true);
+    assert_eq!(card("fixture")["tools_count"], 2);
+    assert_eq!(card("fixture")["disabled_tools"], json!(["disabled"]));
+    assert_eq!(card("fixture")["server_impl_name"], "tofu-replay");
+    assert_eq!(card("reenable")["installed"], true);
+    assert_eq!(card("reenable")["connected"], true);
+    assert_eq!(card("reenable")["tools_count"], 0);
+    for name in ["offline", "reenable_failure", "stale"] {
+        assert_eq!(card(name)["installed"], true);
+        assert_eq!(card(name)["connected"], false);
+    }
+    assert_eq!(
+        settings["data"]["mcp_tool_summary"],
+        json!({"servers":[{"name":"fixture","count":1}],"total":1}),
+    );
+    let installed = json_response(&tools("/api/v4/mcp/servers"), 200);
+    let rows = installed["data"]["servers"].as_array().unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(row("fixture")["tool_names"], json!(["search", "disabled"]));
+    assert_eq!(row("reenable")["enabled"], true);
+    assert_eq!(row("reenable")["connected"], true);
+    assert_eq!(row("offline")["enabled"], false);
+    assert_eq!(row("offline")["connected"], false);
+    for key in ["different-tenant", "noncanonical-tenant"] {
+        let token = format!("tofu_live_research_mcp_{key}");
+        for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+            let foreign = request_with_token(server.address, "GET", path, Some(&token));
+            assert_eq!(
+                json_response(&foreign, 503)["code"],
+                "mcp_runtime_unavailable"
+            );
+        }
+    }
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        let foreign = request_with_token(
+            server.address,
+            "GET",
+            path,
+            Some("tofu_live_research_mcp_different-owner"),
+        );
+        json_response(&foreign, 401);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&enabled_wire).unwrap(),
+        enabled_trace
+    );
+
     let disconnect = |key: &str| {
         let token = format!("tofu_live_research_mcp_{key}");
         request_with_body(
@@ -549,6 +641,18 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    let disconnected_settings = json_response(&tools("/api/v4/mcp/catalog"), 200);
+    let disconnected_cards = disconnected_settings["data"]["catalog"].as_array().unwrap();
+    let disconnected_fixture = disconnected_cards
+        .iter()
+        .find(|row| row["id"] == "fixture")
+        .unwrap();
+    assert_eq!(disconnected_fixture["installed"], true);
+    assert_eq!(disconnected_fixture["connected"], false);
+    assert_eq!(
+        disconnected_settings["data"]["mcp_tool_summary"]["total"],
+        0
+    );
     assert_eq!(
         json_response(&connect("owner-scope", "fixture"), 200)["data"]["execution"]["reused"],
         false,
@@ -573,6 +677,12 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&tools(TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
     );
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        assert_eq!(
+            json_response(&tools(path), 503)["code"],
+            "mcp_runtime_unavailable"
+        );
+    }
     assert_eq!(
         json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 503)["code"],
         "mcp_runtime_unavailable",

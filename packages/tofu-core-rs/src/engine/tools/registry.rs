@@ -541,7 +541,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     map.insert("poll".into(), poll["function"]["parameters"].clone());
     map.insert("check_background_command".into(), json!({
         "type": "object",
-        "properties": {"command_id":{"type":"string"}},
+        "properties": {"command_id":{"type":"string"}, "wait_s":{"type":"number","minimum":0}},
         "required": ["command_id"],
     }));
     let stop = super::command_background::kill_specification();

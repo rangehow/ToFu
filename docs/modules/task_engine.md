@@ -480,14 +480,19 @@ A restart can publish results already staged by the original resident.
 Recovery discards unstaged handoff journals because their pipes belonged
 to the previous resident.
 
-The Linux resident exposes `poll` for immediate local-command snapshots
-in the originating saved conversation. Passing no handle lists active
-commands. Passing handles looks up the live registry or the storage
-authority's committed completion receipts in the same owner and tenant
-scope. Completed snapshots include the recorded output and exit outcome
-after the resident restarts. Conversation-latched callers can use
-`check_background_command`. The native scope covers command snapshots.
-Blocking waits and the other handle families remain separate migration work.
+The Linux resident exposes `poll` for local commands in the originating
+saved conversation. Passing no handle lists active commands. Passing
+handles looks up the live registry or the storage authority's committed
+completion receipts in the same owner and tenant scope. Completed
+snapshots include the recorded output and exit outcome after the resident
+restarts. `wait_s` waits up to 1500 seconds on one or more handles and
+returns when the requested command finishes, an owned steer or another
+completion arrives, or the Turn stops. Multiple handles support `any`
+and `all`. The same reaper and recovery watcher notify waiters after
+publishing their observations. Stop settles the waiting Turn and the
+background command continues under its original ownership. Conversation-
+latched callers can use `check_background_command`. Other handle families
+and cross-process project-mailbox interruption remain migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

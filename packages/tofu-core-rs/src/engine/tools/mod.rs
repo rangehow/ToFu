@@ -23,6 +23,8 @@ pub(super) mod command_background;
 pub(super) mod command_background_records;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_wake;
+#[cfg(target_os = "linux")]
+pub(super) mod command_background_wait;
 pub(super) mod command_services;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;

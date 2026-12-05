@@ -494,7 +494,9 @@ fn background_start_instant(started_at_ms: u64) -> Instant {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) struct RecoveredBackgroundObservation(Arc<BackgroundCommandHandle>);
+pub(super) struct RecoveredBackgroundObservation(
+    Arc<BackgroundCommandHandle>, Arc<super::tools::command_background_wait::BackgroundPollEvents>,
+);
 
 #[cfg(target_os = "linux")]
 impl RecoveredBackgroundObservation {
@@ -508,6 +510,9 @@ impl Drop for RecoveredBackgroundObservation {
     fn drop(&mut self) {
         self.0.running.store(false, Ordering::SeqCst);
         self.0.reaped.store(true, Ordering::SeqCst);
+        if let Some(scope) = self.0.source_scope {
+            self.1.command_settled(self.0.owner_user_id, &self.0.conversation_id, scope, &self.0.command_id);
+        }
     }
 }
 
@@ -577,6 +582,8 @@ impl BackgroundCommandHandle {
             .unzip();
         #[cfg(not(target_os = "linux"))]
         let _ = handoff_scope;
+        #[cfg(target_os = "linux")]
+        let notify_poll = completion.as_ref().map(super::tools::command_background::Completion::poll_notifier);
         let reaper = thread::spawn(move || {
             let wait = |child: &mut Child| {
                 let (status, timed_out) = match completion.as_ref() {
@@ -611,6 +618,10 @@ impl BackgroundCommandHandle {
                 completion.publish(status, timed_out, interrupted, stdout, stderr);
             }
             reaped_flag.store(true, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            if let Some(notify) = notify_poll {
+                notify();
+            }
         });
         Arc::new(Self {
             owner_user_id,
@@ -759,6 +770,8 @@ pub struct ActiveTurnRegistry {
     pub(crate) command_stdin: Arc<super::tools::command_stdin::CommandStdinRegistry>,
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
+    #[cfg(target_os = "linux")]
+    pub(super) background_poll_events: Arc<super::tools::command_background_wait::BackgroundPollEvents>,
 }
 
 pub(crate) struct CommandEventsGuard {
@@ -1109,7 +1122,7 @@ impl ActiveTurnRegistry {
             source_scope: Some(source_scope),
         });
         entry.insert(Arc::clone(&handle));
-        Some(RecoveredBackgroundObservation(handle))
+        Some(RecoveredBackgroundObservation(handle, Arc::clone(&self.background_poll_events)))
     }
 
     #[cfg(target_os = "linux")]
@@ -1388,7 +1401,18 @@ impl ActiveTurnRegistry {
             .filter(|e| e.owner_user_id == owner_user_id)
             .ok_or("active turn not found for authenticated owner")?;
         entry.steers.push_back(steer);
-        Ok(entry.steers.len())
+        let pending = entry.steers.len();
+        drop(guard);
+        #[cfg(target_os = "linux")]
+        self.background_poll_events.steer_queued(owner_user_id, task_id);
+        Ok(pending)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pending_steer(&self, owner: u64, task: &str, conversation: &str) -> bool {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+            .is_some_and(|entry| entry.owner_user_id == owner
+                && entry.conversation_id == conversation && !entry.steers.is_empty())
     }
 
     /// Drain pending steers in FIFO order for consumption at the Turn's next boundary.

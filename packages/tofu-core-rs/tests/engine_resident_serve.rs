@@ -2875,9 +2875,22 @@ fn tofudb_resident_automatically_hands_off_a_running_owned_command() {
     exercise_resident_local_background(false, false, false, BackgroundTrigger::Elapsed);
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_waits_for_background_completion_and_stops_only_the_poll() {
+    exercise_resident_local_background(true, false, false, BackgroundTrigger::Wait);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_waits_for_background_completion_and_stops_only_the_poll() {
+    exercise_resident_local_background(false, false, false, BackgroundTrigger::Wait);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BackgroundTrigger {
     Explicit,
+    Wait,
     #[cfg(target_os = "linux")]
     Manual,
     #[cfg(target_os = "linux")]
@@ -2916,6 +2929,7 @@ fn exercise_resident_local_background(
     let (resumed_tx, resumed_rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel();
     let (poll_tx, poll_rx) = mpsc::channel();
+    let (wait_tx, wait_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let prompt = request["messages"].as_array().unwrap().last()
@@ -2924,6 +2938,7 @@ fn exercise_resident_local_background(
         let command_after = |prefix| prompt.and_then(|content| content.strip_prefix(prefix))
             .and_then(|tail| tail.split_whitespace().next());
         let poll_id = command_after("Poll the detached command ");
+        let wait_id = command_after("Wait the detached command ");
         let dashboard = command_after("List the detached command ").is_some();
         let legacy_id = command_after("Check the detached command ");
         let wake = request["messages"].as_array().unwrap().iter()
@@ -2944,11 +2959,16 @@ fn exercise_resident_local_background(
             let reply = polled["content"].as_str().expect("model received text from poll");
             let _ = poll_tx.send((query.to_owned(), reply.to_owned()));
             sse_text("Command state reviewed.") + &sse_finish("stop")
-        } else if dashboard || poll_id.is_some() {
+        } else if dashboard || poll_id.is_some() || wait_id.is_some() {
             assert!(request["tools"].as_array().is_some_and(|specs| {
                 specs.iter().any(|spec| spec["function"]["name"] == "poll")
             }), "the resident did not advertise poll to its model");
-            let args = poll_id.map_or(json!({}), |id| json!({"ids":[id,id]}));
+            let args = if let Some(id) = wait_id {
+                let _ = wait_tx.send(prompt.unwrap().to_owned());
+                json!({"id":id,"wait_s":90})
+            } else {
+                poll_id.map_or(json!({}), |id| json!({"ids":[id,id]}))
+            };
             sse_tool_call("poll-background", "poll", &args.to_string()) + &sse_finish("tool_calls")
         } else if let Some(id) = legacy_id {
             sse_tool_call("poll-background", "check_background_command", &json!({"command_id":id}).to_string()) + &sse_finish("tool_calls")
@@ -2977,7 +2997,7 @@ fn exercise_resident_local_background(
             };
             let args = json!({
                 "command": command,
-                "background": trigger == BackgroundTrigger::Explicit,
+                "background": matches!(trigger, BackgroundTrigger::Explicit | BackgroundTrigger::Wait),
             });
             sse_tool_call("explicit-background", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
@@ -3020,14 +3040,18 @@ fn exercise_resident_local_background(
         assert!(handoff_clock_started.elapsed() >= Duration::from_secs(120));
     }
     let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
-    let poll_from = |conversation: &str, tool: &str, key: &str| {
+    let start_poll = |conversation: &str, tool: &str, key: &str| {
         let prompt = format!("{tool} the detached command {command_id} ({key})");
-        let (turn, _, _) = enqueue_turn(
+        let (turn, _, task) = enqueue_turn(
             &client, conversation, &prompt,
             json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
         );
         let endpoint = ControlEndpoint::from_file(&control).unwrap();
         CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+        (prompt, turn, task)
+    };
+    let poll_from = |conversation: &str, tool: &str, key: &str| {
+        let (prompt, turn, _) = start_poll(conversation, tool, key);
         let reply = wait_until("background poll result delivered to the model", || {
             poll_rx.try_iter().find(|(query, _)| query == &prompt).map(|(_, reply)| reply)
         });
@@ -3242,7 +3266,46 @@ fn exercise_resident_local_background(
     } else {
         None
     };
+    let waiting = if trigger == BackgroundTrigger::Wait {
+        let start_wait = |key| {
+            let (prompt, turn, task) = start_poll(conversation, "Wait", key);
+            wait_until("model submitted a blocking poll", || {
+                wait_rx.try_iter().any(|query| query == prompt).then_some(())
+            });
+            let reply = poll_rx.recv_timeout(Duration::from_secs(2));
+            assert!(reply.is_err(), "positive wait_s returned before the child exited: {reply:?}");
+            (prompt, turn, task)
+        };
+        let (_, stopped_turn, stopped_task) = start_wait("stopped-background-poll");
+        let abort = CommandControlClient::call(
+            &endpoint, "abort", &stopped_task, OWNER_ID, json!({"reason":"user_abort"}), None,
+        ).unwrap();
+        assert_eq!(abort["aborting"], true);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        wait_until("Stop settled the blocking poll", || {
+            assert!(Instant::now() < deadline, "poll ignored Stop while its command still ran");
+            let state = read_turn_record(&client, OWNER_ID, conversation, &stopped_turn).ok()?;
+            (state["settlement"]["cause"] == "user_abort").then_some(())
+        });
+        assert!(!data.join("background-exit-reached").exists());
+        assert_eq!(activity(OWNER_ID)["backgroundCommands"][0]["command_id"], command_id);
+        Some(start_wait("complete-background-poll"))
+    } else {
+        None
+    };
     fs::write(&gate.0, []).unwrap();
+    if let Some((prompt, turn, _)) = waiting {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let reply = wait_until("event-driven foreground poll result", || {
+            assert!(Instant::now() < deadline, "poll ignored actual completion until its wait cap");
+            poll_rx.try_iter().find(|(query, _)| query == &prompt).map(|(_, reply)| reply)
+        });
+        assert!(reply.contains("captured-stdoutcaptured-stderr") && reply.contains("[exit code: 7]"), "{reply}");
+        wait_until("poll Turn settled after receiving command results", || {
+            let state = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+            (state["status"] == "completed").then_some(())
+        });
+    }
     wait_until("real child reached exit after gate opened", || {
         data.join("background-exit-reached").is_file().then_some(())
     });

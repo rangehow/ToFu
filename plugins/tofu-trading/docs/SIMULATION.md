@@ -12,13 +12,19 @@ decision and execution dates separately and calculates redemption fee tiers
 from the actual dates of the fills.
 
 A caller may drop a staged day without changing cash, holdings, pending orders
-or the replay date. Callers with durable settlement must persist the day before
-committing it to the in-memory replay or publishing its events. Final
-liquidation is explicit and uses the last available mark. `make test-trading`
-proves these boundaries with fixed local bars, including an overnight gap that
-reverses the stop or target outcome, an abandoned day and a failed fee
-calculation. The following sections document the retired runtime and the
-behavioral references for the remaining composition work.
+or the replay date. `session::ReplaySession` atomically stores the accepted day
+receipt and next checkpoint under the authenticated owner. A retry for an
+accepted date and request returns the original receipt. Cancellation fences
+subsequent settlement through the run record's version. A restarted caller must
+supply the same market and configuration fingerprint before it can resume the
+pending opens. The checkpoint's numeric state retains its exact encoding across
+the storage transport.
+
+Final liquidation uses the last available mark. `make test-trading` proves
+these boundaries with fixed local bars and with both storage authorities,
+including an overnight gap that reverses the stop or target outcome, a restored
+pending fill, a racing cancellation and a failed atomic batch. The following
+sections document the retired runtime and its remaining composition contracts.
 
 `tofu_trading/trading/llm_simulator.py::run_simulation` coordinates one run with
 an explicit owner identity and its owner-bound `TradingConnection`. Model output

@@ -1259,7 +1259,19 @@ impl StorageV2Client {
             .health_session
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if let Some(session) = slot.as_mut() {
+            if !session.probe_liveness() {
+                session.close();
+                *slot = None;
+            }
+        }
         if slot.is_none() {
+            // Check reuse before dispatch. Opening a fresh socket still
+            // spends the same probe deadline and sends one health RPC.
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(lane_elapsed());
+            }
             match self.open_session(remaining, None) {
                 Ok(session) => *slot = Some(session),
                 Err(error) => return Err(classify_health_transport(error, operation)),

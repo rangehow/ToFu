@@ -126,7 +126,7 @@ pub(crate) async fn handle(
     }
 }
 
-fn empty_model_routing_document(revision: i64) -> Value {
+pub(super) fn empty_model_routing_document(revision: i64) -> Value {
     let mut doc = Map::new();
     doc.insert(
         "contract_version".to_owned(),

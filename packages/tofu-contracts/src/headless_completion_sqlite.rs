@@ -3,18 +3,34 @@
 use serde_json::{Map, Value};
 
 pub const CAPABILITY: &str = "ownerScopedBlockingChatCompletion";
+pub const EVENTS_CAPABILITY: &str = "ownerScopedBlockingChatEvents";
+pub const EVENTS_SCOPE: &str = "_nativeBlockingChatEvents";
 pub const CHECKPOINT_SCOPE: &str = "_nativeBlockingChatCheckpoint";
 pub const REPLAY_SCOPE: &str = "_nativeBlockingChatReplay";
 pub const RECORD_SCOPE: &str = "_nativeBlockingChatCompletion";
 
+fn is_task_id(id: &str) -> bool {
+    id.strip_prefix("task_").is_some_and(|nonce| {
+        nonce.len() == 24
+            && nonce
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 fn task_id(payload: &Map<String, Value>) -> Option<&str> {
-    let id = payload.get("key")?.as_str()?;
-    let nonce = id.strip_prefix("task_")?;
-    (nonce.len() == 24
-        && nonce
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(id)
+    payload.get("key")?.as_str().filter(|id| is_task_id(id))
+}
+
+pub fn event_read(payload: &Map<String, Value>, page: bool) -> bool {
+    payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .is_some_and(is_task_id)
+        && payload.keys().all(|key| {
+            matches!(key.as_str(), "task_id" | "user_id" | EVENTS_SCOPE)
+                || (page && matches!(key.as_str(), "after_sequence" | "limit"))
+        })
 }
 
 pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {

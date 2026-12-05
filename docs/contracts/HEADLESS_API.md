@@ -178,8 +178,8 @@ deployment headers and provider wire model before dispatch. SQLite supports
 standalone blocking requests with no conversation label when its sidecar
 advertises the checkpoint capability. Admission and terminal settlement each
 commit the owned task row and its event together. A completed task's Proof
-remains available to its owner after an API restart. SQLite streaming and
-conversation-bound compatibility requests require separate storage support.
+and event replay remain available to its owner after an API restart. SQLite
+streaming and conversation-bound requests require separate storage support.
 
 **Body**
 
@@ -815,6 +815,11 @@ Authorization: Bearer tofu_live_…
   "timeout_s":  600
 }
 ```
+
+In the native server, headless routing and credential redaction resolve key
+material through the same configured `data_dir/config` directory as the HTTP
+model-routing owner. Static asset placement and the execution workspace do
+not select the key directory.
 
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are

@@ -66,6 +66,32 @@ impl<'a> McpSettingsFile<'a> {
         Ok(self)
     }
 
+    pub fn server(&self, name: &str) -> Option<&Value> {
+        self.rows.get(name)
+    }
+
+    pub fn remove(self, name: &str, expected: Option<&Value>) -> Result<(), McpSettingsError> {
+        if self.server(name) != expected {
+            return Err(McpSettingsError::Changed);
+        }
+        self.remove_row(name)
+    }
+
+    pub fn remove_offline(path: &'a Path, name: &str) -> Result<(), McpSettingsError> {
+        match Self::open(path) {
+            Ok(file) => file.remove_row(name),
+            Err(McpSettingsError::Missing) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_row(mut self, name: &str) -> Result<(), McpSettingsError> {
+        if self.rows.remove(name).is_some() {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
     pub fn enable(
         mut self,
         name: &str,

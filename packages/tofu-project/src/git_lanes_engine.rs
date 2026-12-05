@@ -221,6 +221,44 @@ fn lanes_git(
     Ok(res)
 }
 
+/// Pin the exact commit before admitting write-capable project work.
+pub fn lanes_head_commit(checkout: &Path) -> ProjectResult<String> {
+    let result = lanes_git(
+        checkout, &["rev-parse", "--verify", "HEAD"], &HashMap::new(), &[], "", None, true,
+    )?;
+    Ok(result.stdout_str().trim().to_owned())
+}
+
+/// Capture the isolated worker checkout and refuse publication outside its
+/// frozen path scope. Git's NUL-delimited output preserves spaces and newlines.
+pub fn lanes_scoped_checkpoint(
+    checkout: &str,
+    base: &str,
+    scopes: &[&str],
+) -> ProjectResult<String> {
+    if !matches!(base.len(), 40 | 64) || !base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(lane_err("Invalid worker worktree base"));
+    }
+    let env = HashMap::new();
+    let checkpoint = lanes_commit_checkpoint(checkout, None, "Checkpoint project DAG worker", &env)?;
+    let checkpoint = checkpoint.as_str().ok_or_else(|| lane_err("Worker checkpoint unavailable"))?;
+    let changed = lanes_git(
+        Path::new(checkout),
+        &["diff", "--name-only", "--no-renames", "-z", base, checkpoint, "--"],
+        &env, &[], "", None, true,
+    )?;
+    for raw in changed.stdout.split(|byte| *byte == 0).filter(|bytes| !bytes.is_empty()) {
+        let path = std::str::from_utf8(raw).map_err(|_| lane_err("Non-UTF-8 worker publication path"))?;
+        if !scopes.iter().any(|scope| {
+            scope.is_empty() || path == *scope
+                || path.strip_prefix(scope).is_some_and(|tail| tail.starts_with('/'))
+        }) {
+            return Err(lane_err(format!("Worker changed a path outside its write scope: {path}")));
+        }
+    }
+    Ok(checkpoint.to_owned())
+}
+
 fn canonical_path_str(p: &Path) -> String {
     fs::canonicalize(p)
         .unwrap_or_else(|_| p.to_path_buf())

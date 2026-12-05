@@ -64,6 +64,7 @@ pub struct NativeEnginePortsFactory {
     router_project: std::sync::OnceLock<Arc<RouterProjectFactory>>,
     search: Option<SearchHosts>,
     public_page_data_dir: Option<PathBuf>,
+    model_routing_config_dir: Option<PathBuf>,
 }
 
 struct SearchHosts {
@@ -82,6 +83,7 @@ impl NativeEnginePortsFactory {
             router_project: std::sync::OnceLock::new(),
             search: None,
             public_page_data_dir: None,
+            model_routing_config_dir: None,
         }
     }
 
@@ -97,6 +99,17 @@ impl NativeEnginePortsFactory {
     pub fn with_public_page_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.public_page_data_dir = Some(data_dir);
         self
+    }
+
+    pub fn with_model_routing_config_dir(mut self, config_dir: PathBuf) -> Self {
+        self.model_routing_config_dir = Some(config_dir);
+        self
+    }
+
+    fn model_routing_config_dir(&self) -> PathBuf {
+        self.model_routing_config_dir
+            .clone()
+            .unwrap_or_else(|| config_dir(&self.config.data_root))
     }
 
     pub fn with_web_search_host(mut self, binary: PathBuf, config_dir: PathBuf) -> Self {
@@ -472,7 +485,7 @@ impl NativeEnginePortsFactory {
     fn redactor(&self) -> Arc<dyn SettlementRedactor> {
         match &self.config.storage_client {
             Some(client) => {
-                let config_dir = config_dir(&self.config.data_root);
+                let config_dir = self.model_routing_config_dir();
                 Arc::new(StorageCredentialRedactor(
                     StorageProviderResolver::install_storage_redactor(client, &config_dir),
                 ))

@@ -1282,8 +1282,10 @@ and cannot be reused with different inputs. The owner-scoped receipt retains the
 before settlement so replay can return it without rerunning the provider.
 Missing usage leaves the original hold unresolved. This avoids unmetered
 fallback and rebilling an ambiguous call. Tests use a local metered Chat
-fixture on SQLite and TofuDB. The legacy implicit model and directional-source
-lookup are still pending.
+fixture on SQLite and TofuDB. In that fixture one observed proposal receipt
+is 1,244 JSON bytes and the incomplete receipt is 673 bytes, excluding existing
+wallet ledger entries. Replaying the attempt reuses the same receipt. The
+legacy implicit model and directional-source lookup are still pending.
 
 Research creation accepts optional model-only `execution_limits`: validate before claiming a task, then confirm its immutable policy after source persistence and before spawn. Deduplication requires an identical existing policy; it cannot retrofit or replace a running account. Problem: external policy binding raced dispatch. Decision: bind inside creation; rejected: post-spawn attachment. Policy failure finishes the unstarted carrier. This adds no resident worker/cache. Terminal snapshots and their compact index retain server-derived `execution_limit_reason` (1–80 characters) so archive reads preserve why authorization stopped after registry loss. Problem: the typed reason was memory-only; rejected: inferring it by parsing error text. Verify record-ACK, worker-budget and binding tests.
 

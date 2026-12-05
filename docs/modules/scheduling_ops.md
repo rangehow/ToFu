@@ -868,14 +868,16 @@ Problem: the 30-second tick ran command, python, prompt, optimizer and proactive
 **Problem:** terminal bookkeeping hydrated every owner schedule, calculated cron presentation and then updated rows selected by an earlier execution witness. **Decision:** `scheduler.task.settle_execution` atomically matches owner, agent type and exact execution task ID. Rust maintains an owner-scoped execution index with exact document verification; legacy owners backfill once in the same transaction. SQL uses an owner/execution partial index and conditional UPDATE. Receipts replay the original result, and stale execution callbacks change zero rows. One index entry per eligible definition plus one native owner marker is retained until membership changes or deletion; no worker, cache or admission quota is added. A 256-definition fixture retained 257 index entries totaling 14,387 encoded key/value bytes; page, blob and receipt overhead are excluded. Settlement first uses the read-only `scheduler.task.execution_lookup` port. A proven absence skips command/receipt creation; matching or uninitialized legacy state enters atomic settlement with its ordinary receipt/outbox lifecycle. An empty native owner is checked against count and created-index witnesses; a nonempty legacy owner never treats a missing execution index as absence. End-to-end performance remains pending. **Alternatives rejected:** hydrating schedules does work unrelated to settlement; an application reverse map loses restart authority; read-then-update permits a later execution to be overwritten. Verify scheduler execution-settlement port, storage receipt/owner tests and native scheduler execution tests, including legacy backfill, OCC conflict and reopen.
 
 The owner-scoped task history HTTP route returns the latest requested window of
-completed scheduler results in commit order. The storage authority appends each
-result in the same transaction as the task counters and its command receipt.
+completed scheduler results and agent attempts in commit order. The storage
+authority appends each result with the task counters and its command receipt.
+It appends an agent attempt when its owned Worker settles the exact active
+execution, in the transaction that commits its terminal status. An ongoing
+attempt is read from the task row and occupies the last entry of the window.
 The first result after upgrade also retains the previous result when the task
 row can substantiate it. Deleting a task retires its history with the task.
 One result adds one history row. The dual-store fixture projects 125–136
 encoded JSON bytes per result, excluding keys, storage indexes and WAL.
 
 Older records that existed only in the retired scheduler process cannot be
-recovered. Agent attempts that have no completed result history still project
-the latest attempt's ID and status from their task row. Unexecuted, missing and
-foreign tasks have empty history.
+recovered. Task rows that precede durable attempt history can substantiate their
+latest attempt. Unexecuted, missing and foreign tasks have empty history.

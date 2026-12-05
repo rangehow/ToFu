@@ -53,6 +53,8 @@ mod desktop_device_wait_tests;
 
 #[path = "support/timer_creation.rs"]
 mod timer_creation_tests;
+#[path = "support/scheduled_agent_history.rs"]
+mod scheduled_agent_history;
 
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;

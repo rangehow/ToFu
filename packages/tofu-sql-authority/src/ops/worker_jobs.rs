@@ -1052,9 +1052,11 @@ pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult
     if task_id.starts_with("conversation-attempt:") {
         let row = row.as_ref().expect("validated live worker");
         let scheduler_status = if terminal_status == "succeeded" { "ok" } else { "error" };
-        session.execute(
-            "UPDATE storage_scheduled_tasks SET last_execution_status=? WHERE user_id=? AND task_type='agent' AND last_execution_task_id=? AND last_execution_status='running'",
-            &params![scheduler_status, col_int(row, "user_id")?, &task_id],
+        crate::ops::scheduler::settle_worker_execution(
+            session,
+            col_int(row, "user_id")?,
+            &task_id,
+            scheduler_status,
         )?;
     }
     Ok(

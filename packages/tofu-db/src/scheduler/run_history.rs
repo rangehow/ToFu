@@ -1,7 +1,7 @@
 //! Ordered owner-scoped scheduler completions recorded with the task result.
 
 use serde_json::{Map, Value};
-use tofu_contracts::scheduler_run_history::{last_recorded_run, recorded_run};
+use tofu_contracts::scheduler_run_history::{last_agent_attempt, last_recorded_run, recorded_run};
 
 use super::{invalid_data, owner_key, task_history_prefix, task_history_range};
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -41,7 +41,6 @@ pub(super) fn record_result(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     task: &Map<String, Value>,
-    run_number: i64,
     time: &str,
     success: bool,
     result: &str,
@@ -53,24 +52,65 @@ pub(super) fn record_result(
     ) else {
         return Err(invalid_data("scheduled run has no task witness"));
     };
-    if run_number <= 0 {
-        return Err(invalid_data("scheduled run number is invalid"));
-    }
-    if let Some(legacy) = last_recorded_run(task) {
-        let previous = key(transaction, task_id, run_number - 1)?;
-        if database.entity_get(transaction, &previous)?.is_none() {
-            database.entity_put(transaction, previous, encode(&legacy)?)?;
-        }
-    }
-    let key = key(transaction, task_id, run_number)?;
-    if database.entity_get(transaction, &key)?.is_some() {
-        return Err(invalid_data("scheduled run history already has this run"));
-    }
     let entry = recorded_run(task_id, owner, name, time, success, result);
-    database.entity_put(transaction, key, encode(&entry)?)?;
+    append(database, transaction, task, task_id, &entry)
+}
+
+pub(super) fn record_completed_attempt(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    task: &Map<String, Value>,
+) -> std::io::Result<()> {
+    if let Some(entry) = last_agent_attempt(task) {
+        append(database, transaction, task, task_id, &entry)?;
+    }
     Ok(())
 }
 
-fn encode(entry: &Value) -> std::io::Result<Vec<u8>> {
-    serde_json::to_vec(entry).map_err(|_| invalid_data("scheduled run history cannot be encoded"))
+fn append(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task: &Map<String, Value>,
+    task_id: &str,
+    entry: &Value,
+) -> std::io::Result<()> {
+    let (start, end) = task_history_range(transaction, NAMESPACE, task_id)?;
+    let existing = database.entity_scan(transaction, &start, &end, 1)?;
+    let mut last_number = 0;
+    if let Some((newest, _)) = existing.first() {
+        let prefix = task_history_prefix(task_id)?;
+        let encoded = newest
+            .key_bytes()
+            .strip_prefix(prefix.as_slice())
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(i64::from_be_bytes)
+            .filter(|number| (0..i64::MAX).contains(number))
+            .ok_or_else(|| invalid_data("scheduled run history key is malformed"))?;
+        last_number = i64::MAX - encoded;
+    } else if let Some(legacy) = last_recorded_run(task) {
+        write_entry(database, transaction, task_id, 1, &legacy)?;
+        last_number = 1;
+    }
+    let next = last_number
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("scheduled run history number overflows"))?;
+    write_entry(database, transaction, task_id, next, entry)
+}
+
+fn write_entry(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    number: i64,
+    entry: &Value,
+) -> std::io::Result<()> {
+    let key = key(transaction, task_id, number)?;
+    if database.entity_get(transaction, &key)?.is_some() {
+        return Err(invalid_data("scheduled run history already has this run"));
+    }
+    let encoded = serde_json::to_vec(entry)
+        .map_err(|_| invalid_data("scheduled run history cannot be encoded"))?;
+    database.entity_put(transaction, key, encoded)?;
+    Ok(())
 }

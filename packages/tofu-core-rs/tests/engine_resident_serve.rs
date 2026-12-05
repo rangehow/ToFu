@@ -6305,6 +6305,10 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
     release.send(()).unwrap();
     assert_effect(&client, &stopped, &settle(&app, &stopped, "aborted"));
+    if sqlite && branched {
+        // Let the Sidecar retire the app's idle capability-probe socket.
+        thread::sleep(tofu_sql_authority::server::FRAME_TIMEOUT);
+    }
     let interrupted = start(&app, "restart");
     child.sigkill_and_reap();
     release.send(()).unwrap();

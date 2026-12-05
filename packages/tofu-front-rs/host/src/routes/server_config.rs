@@ -19,7 +19,8 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
-use tofu_core_utils::cost_experiments::CostExperimentReport;
+use tofu_core_utils::cost_experiments::{self, CostExperimentReport};
+use tofu_core_utils::error::CoreUtilsError;
 use tofu_core_utils::server_config::{self, static_document as server_config_static_doc};
 
 const EXPERIMENTS_STATIC_JSON: &str = include_str!("experiments_static.json");
@@ -356,6 +357,15 @@ async fn handle_get_server_config(
     };
     let saved = read_saved_server_config(routes);
 
+    let cost_experiment = match cost_experiments::normalize_config(
+        saved.get("cost_experiment").unwrap_or(&Value::Null),
+        false,
+    ) {
+        Ok(config) => config,
+        Err(_) => return Some(v4_internal_error(
+            method, "Could not read the cost experiment configuration", path, request_id,
+        )),
+    };
     let sdoc = server_config_static_doc();
     let mut models = sdoc
         .get("default_models")
@@ -404,15 +414,6 @@ async fn handle_get_server_config(
 
     let feishu_info = feishu_config_view(&saved);
     let proxy_pool = proxy_pool_view(&saved);
-    let cost_experiment = saved
-        .get("cost_experiment")
-        .filter(|value| value.is_object())
-        .cloned()
-        .unwrap_or_else(|| {
-            sdoc.get("default_cost_experiment")
-                .cloned()
-                .unwrap_or_else(|| json!({}))
-        });
 
     let pricing_data = load_pricing_data(routes).await;
     let usd_to_cny = pricing_data
@@ -688,6 +689,20 @@ async fn handle_post_server_config(
             let before = serde_json::to_string(&existing).unwrap_or_default();
             let mut changes: Vec<String> = Vec::new();
 
+            if let Some(raw_cost) = data_clone.get("cost_experiment") {
+                if let Some(updated) = cost_experiments::update_config(
+                    existing.get("cost_experiment"), raw_cost, now_millis(),
+                )? {
+                    changes.push(format!(
+                        "cost_experiment (lifecycle={} traffic={}% optimized={}%)",
+                        updated["lifecycle"].as_str().unwrap_or("draft"),
+                        updated["traffic_percent"],
+                        updated["treatment_percent"],
+                    ));
+                    existing.insert("cost_experiment".to_owned(), updated);
+                }
+            }
+
             if let Some(Value::Object(presets)) = data_clone.get("presets") {
                 existing.insert("presets".to_owned(), Value::Object(presets.clone()));
                 changes.push("presets".to_owned());
@@ -836,7 +851,7 @@ async fn handle_post_server_config(
 
             let after = serde_json::to_string(&existing).unwrap_or_default();
             if after == before {
-                Ok::<_, ()>((None, Vec::new()))
+                Ok::<_, CoreUtilsError>((None, Vec::new()))
             } else {
                 Ok((Some(Value::Object(existing)), changes))
             }
@@ -854,8 +869,12 @@ async fn handle_post_server_config(
             }),
             request_id,
         )),
-        Ok(Err(JsonFileError::Io(_) | JsonFileError::Corrupt(_) | JsonFileError::Mutator(())))
-        | Err(_) => Some(v4_internal_error(
+        Ok(Err(JsonFileError::Mutator(error)))
+            if matches!(error.error_type, "CostExperimentBadRequest" | "CostExperimentTransitionError") =>
+        {
+            Some(v4_bad_request(method, &format!("cost_experiment: {}", error.message), path, request_id))
+        }
+        Ok(Err(_)) | Err(_) => Some(v4_internal_error(
             method,
             "Failed to write config file",
             path,

@@ -1087,22 +1087,46 @@ async fn handle_agent_run(
     let preferred_provider = obj.get("routing").and_then(|routing| routing["preferred_provider_id"].as_str())
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
-    let task_id = format!(
-        "agent_{}",
-        random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
-    );
+    let sqlite_client_tools = client_tools.is_some() && routes.route_store().bound_sqlite_owner().is_some();
+    let prefix = if sqlite_client_tools {
+        tofu_contracts::headless_client_sqlite::TASK_PREFIX
+    } else {
+        "agent_"
+    };
+    let task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
     if let Some(tools) = client_tools {
-        let target = match obj.get("model").and_then(Value::as_object) {
-            Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
-                Ok(target) => target,
-                Err(message) => return v4_bad_request(method, message, path, request_id),
-            },
-            None => match resolve_owner_provider_target(
-                routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
-            ).await {
-                Ok(target) => client_task::Provider::Direct(target),
-                Err(message) => return v4_service_unavailable(method, &message, path, request_id),
-            },
+        let target = if sqlite_client_tools {
+            let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
+                obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
+            });
+            if !tenant.is_empty() || conversation_bound {
+                return super::v4_problem_with_code(
+                    method, StatusCode::UNPROCESSABLE_ENTITY, "database_unsupported",
+                    "SQLite client tools require a standalone owner request.", path, request_id,
+                );
+            }
+            let selection = match structured_chat_selection(&obj) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => return v4_bad_request(method, "SQLite client tools require a structured model selection.", path, request_id),
+                Err(detail) => return v4_bad_request(method, detail, path, request_id),
+            };
+            match super::http_client::resolve_owner_free_local_chat_selection(routes, owner_id, &tenant, &selection).await {
+                Ok(target) => client_task::Provider::SqliteFreeClientTools(target),
+                Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
+            }
+        } else {
+            match obj.get("model").and_then(Value::as_object) {
+                Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
+                    Ok(target) => target,
+                    Err(message) => return v4_bad_request(method, message, path, request_id),
+                },
+                None => match resolve_owner_provider_target(
+                    routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
+                ).await {
+                    Ok(target) => client_task::Provider::Direct(target),
+                    Err(message) => return v4_service_unavailable(method, &message, path, request_id),
+                },
+            }
         };
         return client_task::start(
             routes, ctx, owner_id, &task_id, conv_id.as_deref(), messages, system_prompt, tools,

@@ -20,6 +20,7 @@ pub mod generated_api_v1;
 pub mod generated_events_v1;
 pub mod legacy_json;
 pub mod live_guidance;
+pub mod headless_client_sqlite;
 pub mod headless_completion_sqlite;
 pub mod integration_execution;
 pub mod assignment_publication;

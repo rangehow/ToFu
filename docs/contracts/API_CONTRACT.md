@@ -1172,7 +1172,9 @@ visible after the successor settles.
 With `operation: "answer_guidance"` and `guidanceId`, the Turn Attempt route
 answers the currently waiting `ask_human` question in its original Attempt.
 The resident matches the authenticated tenant and owner with the exact
-conversation, Turn, Attempt and question it registered. Storage checks the
+conversation, Turn, Attempt and question it registered. An owner-only SQLite
+session uses the saved binding for a Coordinator or the server-managed
+workspace for an ordinary conversation. Storage checks the
 submitted projection revision and commits the answer before the tool wakes.
 An identical command replays the durable acceptance. A stale revision, a
 changed answer or a mismatched question cannot wake the tool. The scoped
@@ -1183,6 +1185,8 @@ free-text question by omitting `guidanceId` and supplying `humanResponse`.
 The retired Attempt must have a scoped checkpoint, exact pending question
 and confirmed usage for its only model round. The answer updates that
 original tool call and queues the successor in one storage transaction.
+For an ordinary owner-only SQLite conversation, that transaction verifies
+that the successor retains the source Attempt's managed workspace.
 The resident rechecks the evidence before replaying the original call and
 owner answer into the model context. It carries the source usage forward
 and preserves later Turns. Requests without that recovery evidence conflict.

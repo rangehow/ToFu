@@ -283,7 +283,7 @@ pub fn docker_validate(payload: &Value) -> RpcResult<Value> {
         .unwrap_or("");
     if instructions
         .lines()
-        .any(|line| line.trim_start().to_ascii_uppercase().starts_with("FROM "))
+        .any(|line| line.split_ascii_whitespace().next().is_some_and(|token| token.eq_ignore_ascii_case("FROM")))
     {
         return Err(env_err(
             "invalid_recipe",
@@ -870,12 +870,14 @@ pub fn docker_parse_workspace_status(payload: &Value) -> RpcResult<Value> {
     }))
 }
 
+pub const DOCKER_READINESS_BODY_BYTES: usize = 65_536;
+
 pub fn docker_validate_probe_payload(payload: &Value) -> RpcResult<Value> {
     let raw_b64 = payload.get("raw_b64").and_then(Value::as_str).unwrap_or("");
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64) else {
         return Ok(Value::Bool(false));
     };
-    if bytes.len() > 65_536 {
+    if bytes.len() > DOCKER_READINESS_BODY_BYTES {
         return Ok(Value::Bool(false));
     }
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {

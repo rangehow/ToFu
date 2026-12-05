@@ -863,30 +863,17 @@ async fn handle_chat_stream_direct(
         Ok(selection) => selection,
         Err(message) => return v4_bad_request(method, message, path, request_id),
     };
-    let resolved = if let Some(selection) = structured.as_ref() {
-        let free = super::http_client::resolve_owner_free_local_chat_selection(
-            routes, owner_id, &tenant, selection,
-        )
-        .await;
-        if free.is_err() && direct_chat_billing::enabled(routes, ctx) {
-            super::http_client::resolve_owner_paid_local_chat_selection(
-                routes, owner_id, &tenant, selection,
-            ).await
-        } else {
-            free
-        }
-    } else {
-        resolve_owner_provider_target(
-            routes,
-            owner_id,
-            &tenant,
-            requested_model,
-            preferred_provider,
-            "chat",
-        )
-        .await
-    };
-    let target = match resolved {
+    let target = match super::http_client::resolve_owner_direct_chat_target(
+        routes,
+        owner_id,
+        &tenant,
+        requested_model,
+        preferred_provider,
+        structured.as_ref(),
+        direct_chat_billing::has_wallet(ctx),
+    )
+    .await
+    {
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };

@@ -306,8 +306,10 @@ The native v4 direct relay requires a completed upstream transport, a successful
 HTTP status and a provider terminal event. A refusal or truncated stream emits a JSON error event before
 the final `[DONE]` delimiter.
 
-A structured `model` selection on `/api/v4/chat/stream-direct` uses the
-owner's canonical routing catalog and sends the deployment's wire model ID.
+With a canonical routing catalog, `/api/v4/chat/stream-direct` resolves a
+structured selection, a model name or a catalog default and sends the
+deployment's wire model ID. Existing flat catalogs still accept names and
+defaults.
 Free requests require an eligible loopback provider with local identity and
 explicit zero USD input, output, cache-read and cache-write rates.
 When billing is enabled, a wallet-backed caller can also use a priced

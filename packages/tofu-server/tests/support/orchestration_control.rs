@@ -763,7 +763,7 @@ fn verify_parallel_control(sqlite: bool, sequential: bool) {
         vec![("fork", 2)]
     };
     let copies = forks.iter().map(|(_, arms)| *arms + 1).product::<usize>();
-    let post = |path, graph: &Value, input| {
+    let post = |path: &str, graph: &Value, input: &str| {
         request_with_body(
             server.address,
             "POST",

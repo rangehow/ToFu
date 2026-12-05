@@ -596,6 +596,12 @@ Compaction archive inspection is owner-scoped; metadata stays cheap and the draw
 | Schedule a working-view compaction (protected conversation, or any conversation whose task is running) | `POST /api/v4/conversations/{id}/compact` | `{ok, scheduled:true, alreadyScheduled, requestId, requestedAt, protection, appliesAt}`; `protection` is `coordinator`, `project` or null (busy ordinary conversation); `appliesAt` is `next_model_call` (a running reply was woken) or `next_reply` |
 | Cancel a scheduled working-view compaction | `DELETE /api/v4/conversations/{id}/compact/scheduled/{requestId}` | `{ok, cancelled, applying}`; `cancelled` is false when that request is no longer pending |
 
+The native download uses the same owner-scoped archive read as inspection. The
+pre-compaction download includes saved messages even with
+`includeMessages=false`. The post-compaction download reads the saved
+post-compaction view and adds a `-post` filename suffix. Both views return an
+unwrapped UTF-8 JSON attachment. `HEAD` returns its filename and byte length.
+
 Manual compaction never rewrites a protected conversation: Coordinator contexts
 and other conversations in a project with a coordinator binding history keep
 their canonical source/report Turns, Attempts, binding and budget references.

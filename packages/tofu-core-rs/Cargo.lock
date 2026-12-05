@@ -2479,6 +2479,7 @@ dependencies = [
  "tofu-model-routing",
  "tofu-oauth",
  "tofu-orchestration",
+ "tofu-paper",
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",

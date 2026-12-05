@@ -1,4 +1,4 @@
-//! Atomic ordinary owner draft edits through the Research workspace authority.
+//! Atomic owner draft edits and manuscript source scaffolding.
 
 use super::NativeRoutes;
 use crate::routes::{
@@ -7,9 +7,11 @@ use crate::routes::{
     RouteStorageError,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_research::research::{
-    program::{empty_history, readiness},
+    discovery_lit::scaffold_source_files,
+    program::{empty_history, normalize_source_path, readiness},
     records_action::{empty_workspace, normalize_workspace, validate_workspace_save_runs},
 };
 
@@ -20,12 +22,17 @@ const PROTECTED_FIELDS: &[&str] = &[
     "runs",
     "claims",
     "history",
-    "source_files",
     "figures",
     "tables",
     "compilation",
     "publication",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveKind {
+    Draft,
+    ManuscriptScaffold,
+}
 
 pub(super) enum Error {
     BadDraft(String),
@@ -42,6 +49,7 @@ pub(super) async fn save(
     lang: &str,
     expected_revision: i64,
     submitted: &Map<String, Value>,
+    kind: SaveKind,
 ) -> Result<Value, Error> {
     let next_revision = expected_revision
         .checked_add(1)
@@ -58,16 +66,18 @@ pub(super) async fn save(
         return Err(Error::Stale);
     }
 
-    // Preparation of source artifacts and a changed observation basis belongs
-    // to the Research workflow that owns those durable references.
+    // Existing evidence, selection and published artifacts require the
+    // Research workflow that owns their durable references.
     let empty = empty_workspace(direction, lang);
+    if !stored.exact_source_records {
+        return Err(Error::ProtectedWorkspace);
+    }
     if [
         "runs",
         "selected_idea_id",
         "selected_idea_source_task_id",
         "capability_bindings",
         "claims",
-        "source_files",
         "figures",
         "tables",
         "compilation",
@@ -106,6 +116,35 @@ pub(super) async fn save(
     validate_workspace_save_runs(&draft["runs"], &prior["runs"], None, None, false)
         .map_err(|error| Error::BadDraft(error.to_string()))?;
     let mut raw = Value::Object(draft);
+    let updated_at: i64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Integrity)?
+        .as_secs()
+        .try_into()
+        .map_err(|_| Error::Integrity)?;
+    let existing_sources = prior["source_files"].as_array().ok_or(Error::Integrity)?;
+    if kind == SaveKind::ManuscriptScaffold {
+        if submitted
+            .get("source_files")
+            .is_some_and(|value| value != &prior["source_files"])
+        {
+            return Err(Error::BadDraft(
+                "Research workspace field source_files is protected".into(),
+            ));
+        }
+        let sources = scaffold_source_files(&raw, updated_at)
+            .map_err(|error| Error::BadDraft(error.to_string()))?;
+        if !sources.starts_with(existing_sources) {
+            return Err(Error::Integrity);
+        }
+        tofu_paper::tex_diagnostics::validate_source_records(&sources, "main.tex")
+            .map_err(|error| Error::BadDraft(error.to_string()))?;
+        raw["source_files"] = Value::Array(sources);
+        raw["stage"] = json!("writing");
+    } else if let Some(sources) = submitted.get("source_files") {
+        raw["source_files"] =
+            Value::Array(prepare_source_edits(sources, existing_sources, updated_at)?);
+    }
     raw["history"] = empty_history(&raw).map_err(|error| Error::BadDraft(error.to_string()))?;
     let mut next = normalize_workspace(
         prior["direction"].as_str().ok_or(Error::Integrity)?,
@@ -114,10 +153,6 @@ pub(super) async fn save(
         next_revision,
     )
     .map_err(|error| Error::BadDraft(error.to_string()))?;
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Integrity)?
-        .as_secs();
     next["updated_at"] = json!(updated_at);
     let ready = readiness(&next).map_err(|_| Error::Integrity)?;
     let hash = stored.paper_hash;
@@ -156,4 +191,44 @@ pub(super) async fn save(
         Err(error) => return Err(Error::Storage(error)),
     }
     Ok(json!({"workspace":next,"readiness":ready}))
+}
+
+fn prepare_source_edits(
+    submitted: &Value,
+    existing: &[Value],
+    updated_at: i64,
+) -> Result<Vec<Value>, Error> {
+    let invalid = || {
+        Error::BadDraft(
+            "Research source files require exact text and portable relative paths".into(),
+        )
+    };
+    let submitted = submitted.as_array().ok_or_else(invalid)?;
+    let existing_by_path: HashMap<_, _> = existing
+        .iter()
+        .filter_map(|record| Some((record["path"].as_str()?, record)))
+        .collect();
+    let sources = submitted
+        .iter()
+        .map(|record| {
+            let path = record["path"].as_str().ok_or_else(invalid)?;
+            let content = record["content"].as_str().ok_or_else(invalid)?;
+            if path.is_empty() || normalize_source_path(&record["path"]) != path {
+                return Err(invalid());
+            }
+            if let Some(prior) = existing_by_path
+                .get(path)
+                .filter(|prior| prior["content"].as_str() == Some(content))
+            {
+                return Ok((*prior).clone());
+            }
+            Ok(json!({"path":path,"content":content,"updated_at":updated_at}))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(first) = sources.first() {
+        let main_file = first["path"].as_str().ok_or(Error::Integrity)?;
+        tofu_paper::tex_diagnostics::validate_source_records(&sources, main_file)
+            .map_err(|error| Error::BadDraft(error.to_string()))?;
+    }
+    Ok(sources)
 }

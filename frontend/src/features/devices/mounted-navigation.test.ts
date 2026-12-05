@@ -4,7 +4,7 @@ import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import { installWorkspaceNavigation, showWorkspace } from '../../application-shell/page-host';
 import { jumpToSetting } from '../settings/setting-jump';
-import { projectFleet, type FleetSources } from './model';
+import { projectFleet, type FabricSnapshot, type FleetSources, type ResourceChange } from './model';
 import type { DevicesSnapshot, DevicesStore } from './live';
 
 const fixture = vi.hoisted(() => ({ store: null as DevicesStore | null }));
@@ -34,7 +34,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mountedFixture() {
+function mountedFixture(catalog?: {
+  fabric: FabricSnapshot; create: NonNullable<DevicesStore['client']['createResourceChange']>;
+}) {
   const sources: FleetSources = {
     nodes: { state: 'ok', value: [] }, permissions: { state: 'absent' }, defaults: { state: 'absent' },
     waits: { state: 'ok', value: [] }, home: { state: 'ok', value: { host: 'synthetic-home' } },
@@ -43,12 +45,15 @@ function mountedFixture() {
       { client_id: 'owner-personal', name: 'Chrome', profile: 'Personal', capabilities: ['read', 'click'], last_poll: 99 },
     ] },
   };
+  if (catalog) sources.fabric = { state: 'ok', value: catalog.fabric };
   const snapshot = { sources, fleet: projectFleet(sources), loading: false, disconnected: false,
     syncedAt: 1, restartedAt: null, staleSources: [], ceilingReviews: new Map() };
   const mutation = vi.fn(() => { throw new Error('No mutations or commands'); });
   fixture.store = { snapshot: () => snapshot, subscribe: (listener: (value: DevicesSnapshot) => void) => { listener(snapshot); return () => {}; },
     refresh: mutation, setCeilingTier: mutation, setCeiling: mutation, confirmCeilingReview: mutation,
-    discardCeilingReview: mutation, client: new Proxy({}, { get: () => mutation }) } as unknown as DevicesStore;
+    discardCeilingReview: mutation, client: new Proxy({ createResourceChange: catalog?.create }, {
+      get: (target, key) => Reflect.get(target, key) ?? mutation,
+    }) } as unknown as DevicesStore;
   document.body.innerHTML = '<div id="devicesPageContainer"></div><div id="settingsModal" class="open"><input value="unsaved"><details><summary>Access</summary><div id="browserAccessList">Work grant · Personal grant</div></details></div>';
   history.replaceState(null, '', '/proxy/fixture/?scope=owner#/devices');
   const openSettings = vi.fn();
@@ -72,6 +77,59 @@ function mountedFixture() {
     window.dispatchEvent(new HashChangeEvent('hashchange'));
   } };
 }
+
+it('creates one catalog draft, opens it without reading it again, and retires late drafts', async () => {
+  const review: ResourceChange = { id: 'rch-' + 'a'.repeat(32), state: 'awaiting_confirmation',
+    base_revision: 1, revision: null, can_confirm: true,
+    preview: { address: 'tofu://workspace/logs/files/', intent: {
+      operation: 'register_workspace', name: 'Logs', workspace_root: '/var/log/reviewed',
+    } } };
+  let deliver!: (draft: ResourceChange) => void;
+  const create = vi.fn(() => new Promise<ResourceChange>(accept => { deliver = accept; }));
+  const mounted = mountedFixture({ create, fabric: {
+    available: true, can_manage: true, change_drafts: true, rev: 1, graph: null,
+    config: { home_roots: [], ssh_hosts: [], service_nodes: [], grants: [], workspaces: [], services: [],
+      network_exports: [], task_network_grants: [], ssh_manifests: [] },
+    resource_center: {
+      counts: { nodes: 0, nodes_online: 0, resources: 0, model_services: 0, workspaces: 0, services: 0 },
+      nodes: [], workspaces: [], services: [],
+      discovered: { workspaces: [{ node_id: 'host', directory_id: 'logs', name: 'Logs' }] },
+    },
+  } });
+  const button = () => document.querySelector<HTMLButtonElement>(
+    '[data-focus-key="review-resource:offered-workspace/host/logs"]',
+  )!;
+  try {
+    const details = button().closest('details')!;
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+    button().focus();
+    button().click();
+    expect(button().getAttribute('aria-busy')).toBe('true');
+    button().click();
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      operation: 'register_workspace', paired_workspace: { node: 'host', directory_id: 'logs' },
+    });
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    deliver(review);
+    await vi.waitFor(() => expect(location.hash).toBe('#/devices/changes/' + review.id));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    expect(dialog.textContent).toContain('/var/log/reviewed');
+    expect(mounted.mutation).not.toHaveBeenCalled();
+    dialog.querySelector<HTMLButtonElement>('.ui-dialog__footer button')!.click();
+    await vi.waitFor(() => expect(mounted.back).toHaveBeenCalledOnce());
+    mounted.deliverBack();
+    expect(document.activeElement).toBe(button());
+    button().click();
+    showWorkspace('chat');
+    deliver(review);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(location.hash).toBe('#/chat');
+  } finally { mounted.restore(); }
+});
 
 it.each([1360, 390])('keeps warm Settings focus after delayed mounted drawer history traversal (%i synthetic width)', async width => {
   vi.stubGlobal('innerWidth', width);

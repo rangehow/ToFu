@@ -4,7 +4,17 @@ import { createAlert, createButton, createDialog, createSpinner } from '../../ui
 import { el } from './dom';
 import { colabSpecLabel } from './colab';
 import type { DevicesStore } from './live';
-import type { ResourceChange } from './model';
+import type { ResourceChange, ResourceChangeRequest } from './model';
+
+export async function prepareResourceChange(
+  store: DevicesStore, request: ResourceChangeRequest,
+): Promise<ResourceChange> {
+  const create = store.client.createResourceChange;
+  if (!create) throw new Error(t('devicesPage.resources.unavailable'));
+  const review = await create(request);
+  if (!/^rch-[a-f0-9]{32}$/.test(review.id)) throw new Error(t('devicesPage.resources.unavailable'));
+  return review;
+}
 
 const settlementLabel = {
   awaiting_confirmation: 'devicesPage.change.awaiting',

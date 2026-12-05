@@ -157,6 +157,29 @@ fn verify(root: PathBuf, connection: Value) {
     let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
     assert_eq!(me["data"]["user"]["id"], ACCOUNT);
 
+    let directory = "/api/v4/users?status=active&limit=1";
+    json_response(&get(directory, None), 401);
+    json_response(&get(directory, Some(USER_TOKEN)), 403);
+    let first = json_response(&get(directory, Some(ADMIN_TOKEN)), 200);
+    let second = json_response(
+        &get("/api/v4/users?status=active&limit=1&offset=1", Some(ADMIN_TOKEN)),
+        200,
+    );
+    assert_eq!(first["data"]["users"].as_array().unwrap().len(), 1);
+    assert_eq!(second["data"]["users"].as_array().unwrap().len(), 1);
+    let records = [&first["data"]["users"][0], &second["data"]["users"][0]];
+    for (record, (account, owner)) in records.into_iter().zip([(NEIGHBOR, OWNER + 1), (ACCOUNT, OWNER)]) {
+        assert_eq!(record["id"], account);
+        assert_eq!(record["owner_id"], owner);
+        assert!(record.get("password_hash").is_none());
+    }
+    assert_eq!(second["data"]["offset"], 1);
+    let empty = json_response(
+        &get("/api/v4/users?status=suspended", Some(ADMIN_TOKEN)),
+        200,
+    );
+    assert_eq!(empty["data"]["users"], json!([]));
+
     let patch = |token, body| {
         request_with_body(server.address, "PATCH", &neighbor, Some(token), body)
     };

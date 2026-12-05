@@ -267,3 +267,41 @@ impl WorkerLeaseClock {
         self.snapshot().0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn scoped_swarm_result_watch_accepts_only_the_exact_owner_conversation_and_run() {
+        let control = WorkerControl::default();
+        let run = format!("swarm-run:{}", "a".repeat(64));
+        let other_run = format!("swarm-run:{}", "b".repeat(64));
+        let scope = swarm_result_watch::Scope::new(11, "conversation", &run).unwrap();
+        let first = control.swarms.watch(&json!({"cursor":null}), Instant::now()).unwrap();
+        std::thread::scope(|threads| {
+            let waiting = threads.spawn(|| control.swarms.watch_filtered(
+                &json!({"cursor":first["cursor"]}), Instant::now() + Duration::from_secs(5),
+                Some(Hint::Swarm(scope.clone())),
+            ).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while control.swarms.state.lock().unwrap().waiters.is_empty() {
+                assert!(Instant::now() < deadline, "Swarm watch did not enrol");
+                std::thread::yield_now();
+            }
+            for hint in [
+                swarm_result_watch::Scope::new(12, "conversation", &run).unwrap(),
+                swarm_result_watch::Scope::new(11, "other-conversation", &run).unwrap(),
+                swarm_result_watch::Scope::new(11, "conversation", &other_run).unwrap(),
+            ] {
+                control.publish_swarm_results(BTreeSet::from([hint]));
+                let state = control.swarms.state.lock().unwrap();
+                assert!(state.waiters.values().next().unwrap().observed.is_empty());
+            }
+            control.publish_swarm_results(BTreeSet::from([scope.clone()]));
+            assert_eq!(waiting.join().unwrap()["results"], json!([scope]));
+        });
+    }
+}

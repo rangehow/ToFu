@@ -426,6 +426,41 @@ mod tests {
     /// published by a commit whose frame is still queued would let a watcher
     /// act on state a crash can erase.
     #[test]
+    fn scoped_swarm_result_watch_accepts_only_the_exact_tenant_owner_conversation_and_run() {
+        let control = WorkerControl::new();
+        let run = format!("swarm-run:{}", "a".repeat(64));
+        let other_run = format!("swarm-run:{}", "b".repeat(64));
+        let scope = swarm_result_watch::Scope::new(11, "conversation", &run).unwrap();
+        let first = control.swarms.watch(WatchRequest { cursor: None }, Duration::ZERO).unwrap();
+        let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        let cursor = serde_json::from_value(first["cursor"].clone()).unwrap();
+        std::thread::scope(|threads| {
+            let waiting = threads.spawn(|| control.swarms.watch_filtered(
+                WatchRequest { cursor }, Duration::from_secs(5), None,
+                Some(SwarmHint { tenant_id: 7, scope: scope.clone() }),
+            ).unwrap());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while control.swarms.state.lock().unwrap().waiters.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "Swarm watch did not enrol");
+                std::thread::yield_now();
+            }
+            for (tenant, hint) in [
+                (8, scope.clone()),
+                (7, swarm_result_watch::Scope::new(12, "conversation", &run).unwrap()),
+                (7, swarm_result_watch::Scope::new(11, "other-conversation", &run).unwrap()),
+                (7, swarm_result_watch::Scope::new(11, "conversation", &other_run).unwrap()),
+            ] {
+                control.publish_swarm_results(tenant, BTreeSet::from([hint]));
+                let state = control.swarms.state.lock().unwrap();
+                assert!(state.waiters.values().next().unwrap().observed.is_empty());
+            }
+            control.publish_swarm_results(7, BTreeSet::from([scope.clone()]));
+            let response: serde_json::Value = serde_json::from_slice(&waiting.join().unwrap()).unwrap();
+            assert_eq!(response["results"], json!([scope]));
+        });
+    }
+
+    #[test]
     fn a_watch_answers_only_after_the_wal_acknowledges_the_change_it_reports() {
         use crate::vfs::{DeterministicVfs, Vfs};
         use std::path::Path;

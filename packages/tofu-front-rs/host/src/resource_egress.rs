@@ -12,7 +12,9 @@ use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
     WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME, COMMAND_NETWORK_FRAME,
     WorkspaceDispatch, PUBLIC_STREAM_REVIEW_STATUS,
+    RESOURCE_OBSERVATION_FRAME,
 };
+use tofu_resource_fabric::observations::ObservationRequest;
 use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
@@ -73,6 +75,7 @@ enum Request {
     Upload(WorkspaceUploadRequest),
     Execute(WorkspaceExecRequest),
     Placement(AdviceRequest),
+    Observations(ObservationRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -118,6 +121,9 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     if bytes.first() == Some(&PLACEMENT_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Placement).map_err(io::Error::other);
+    }
+    if bytes.first() == Some(&RESOURCE_OBSERVATION_FRAME) {
+        return serde_json::from_slice(&bytes[1..]).map(Request::Observations).map_err(io::Error::other);
     }
     if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Execute).map_err(io::Error::other);
@@ -219,17 +225,12 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             let _ = mutation_reply(&mut outgoing, result).await;
         }
         Request::Placement(request) => {
-            let reply = tokio::select! {
-                result = tokio::time::timeout(ttl, Box::pin(routes.advise_resource_placement(owner, request))) => {
-                    result.unwrap_or_else(|_| Err(tofu_resource_fabric::error::FabricError::new(
-                        tofu_resource_fabric::error::codes::NO_CANDIDATE, "Home placement advice timed out.",
-                    )))
-                }
-                _ = stream.read_u8() => return,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&reply) {
-                let _ = stream.write_all(&bytes).await;
-            }
+            send_resource_read(stream, ttl, "Home placement advice timed out.",
+                routes.advise_resource_placement(owner, request)).await;
+        }
+        Request::Observations(request) => {
+            send_resource_read(stream, ttl, "Home resource observation timed out.",
+                routes.observe_resources(owner, request)).await;
         }
         Request::Execute(request) => {
             let (stop, signal) = tokio::sync::watch::channel(false);
@@ -248,7 +249,12 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             };
             let reply = match result {
                 Ok(WorkspaceDispatch::Local(command)) => {
-                    let _ = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                    let sent = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                    if sent.is_ok() {
+                        if let Some(address) = command.workspace_address() {
+                            let _ = stream.write_all(address.as_bytes()).await;
+                        }
+                    }
                     return;
                 }
                 Ok(WorkspaceDispatch::Remote(reply)) => reply,
@@ -264,6 +270,25 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 let _ = stream.write_all(&bytes).await;
             }
         }
+    }
+}
+
+async fn send_resource_read(
+    mut stream: tokio::net::UnixStream,
+    ttl: Duration,
+    timeout_message: &str,
+    request: impl std::future::Future<Output = tofu_resource_fabric::error::Result<serde_json::Value>>,
+) {
+    let reply = tokio::select! {
+        result = tokio::time::timeout(ttl, Box::pin(request)) => result.unwrap_or_else(|_| {
+            Err(tofu_resource_fabric::error::FabricError::new(
+                tofu_resource_fabric::error::codes::NO_CANDIDATE, timeout_message,
+            ))
+        }),
+        _ = stream.read_u8() => return,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&reply) {
+        let _ = stream.write_all(&bytes).await;
     }
 }
 

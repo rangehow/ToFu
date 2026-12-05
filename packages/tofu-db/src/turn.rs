@@ -4994,6 +4994,15 @@ pub(crate) fn append_settled_with_receipt_proof(
     transaction: &mut AuthorityTransaction,
     request: &AppendSettledRequest,
 ) -> io::Result<SettledAppendResponse> {
+    append_settled_with_config(database, transaction, request, None)
+}
+
+pub(crate) fn append_settled_with_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &AppendSettledRequest,
+    execution_config: Option<Value>,
+) -> io::Result<SettledAppendResponse> {
     let _semantic_timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_SEMANTIC);
     let _ta_claims = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TA_CLAIMS);
     let turn_claim_key =
@@ -5229,6 +5238,9 @@ pub(crate) fn append_settled_with_receipt_proof(
                     "supersededAt".to_owned(),
                     Value::from(request.created_at_ms),
                 );
+        }
+        if let Some(config) = execution_config {
+            document["_config"] = config;
         }
         document
     });

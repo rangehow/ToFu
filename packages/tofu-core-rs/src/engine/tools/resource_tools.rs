@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -52,6 +52,7 @@ fn query_schema() -> Value {
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
             "placement": placement_advice::schema(),
+            "observations": tofu_resource_fabric::observations::schema(),
             "discoveries": {"type":"boolean","description":"Find directories and named services advertised by paired nodes. Returns registration identities and protocols without requiring an endpoint or granting access."},
             "service_offers": {"type":"boolean","description":"List exact HTTP and TCP endpoints offered by paired nodes, for review before sharing."},
             "http_offers": {"type":"boolean","description":"List only HTTP endpoints offered by paired nodes."},
@@ -77,6 +78,7 @@ impl ProductionToolPort {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
                 command_services::CommandServices, network::relay_socket::{self, WorkspaceDispatch},
+                placement_advice::WorkspaceCandidates,
                 workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
                 workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest},
             };
@@ -97,7 +99,21 @@ impl ProductionToolPort {
                 Ok(services) => services,
                 Err(error) => return refuse(&error.to_string()),
             };
-            let (uri, selection) = if let Some(workspace) = args.get("workspace") {
+            let candidates = args.get("workspace_candidates").map(|raw| {
+                serde_json::from_value::<WorkspaceCandidates>(raw.clone())
+            }).transpose();
+            let candidates = match candidates {
+                Ok(candidates) => candidates,
+                Err(_) => return refuse("Use workspace_candidates with a list of registered workspaces or the value registered."),
+            };
+            let expose_reviews = self.exposes_resource_reviews()
+                && candidates.as_ref().is_none_or(WorkspaceCandidates::allows_review);
+            let (uri, selection) = if candidates.is_some() {
+                if args.get("workspace").is_some() || args.get("cwd").is_some() {
+                    return refuse("Use workspace_candidates in place of workspace and cwd.");
+                }
+                (String::new(), None)
+            } else if let Some(workspace) = args.get("workspace") {
                 let Some(workspace) = workspace.as_str() else {
                     return refuse("Provide the registered workspace name, ID, or address as a string.");
                 };
@@ -114,14 +130,21 @@ impl ProductionToolPort {
             } else {
                 return refuse("Toolchain requirements apply to registered workspace commands.");
             };
-            let runtimes = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
+            let runtimes: std::collections::BTreeSet<String> = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
                 Ok(value) => value.unwrap_or_default(),
                 Err(_) => return refuse("Provide runtimes as a list of toolchain names."),
+            };
+            let home_runtime_path = if candidates.is_some() && !runtimes.is_empty() {
+                args["env"]["PATH"].as_str().map(str::to_owned).or_else(|| std::env::var("PATH").ok())
+            } else {
+                None
             };
             let request = WorkspaceExecRequest {
                 services,
                 uri,
                 selection,
+                workspace_candidates: candidates,
+                home_runtime_path,
                 runtimes,
                 command: command.into(),
                 home_only,
@@ -166,12 +189,19 @@ impl ProductionToolPort {
                         Ok(scratch) => scratch,
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
-                    return super::command::tool_run_command_with_background(
+                    let workspace = directory.workspace_address().map(str::to_owned);
+                    let run = super::command::tool_run_command_with_background(
                         super::command::CommandDirectory::Approved { directory, runtimes: &request.runtimes },
                         self.owner_user_id, &self.task_id, tool_call_id, self.registry.clone(),
                         self.default_command_timeout, scratch, Some(endpoint), self.web_config.timeout,
-                        args, cancel, background, self.exposes_resource_reviews(),
+                        args, cancel, background, expose_reviews,
                     );
+                    return match (workspace, run) {
+                        (Some(address), ToolRun::Finished { output, is_error }) => ToolRun::Finished {
+                            output: format!("Node: home\nWorkspace: {address}\n{output}"), is_error,
+                        },
+                        (_, run) => run,
+                    };
                 }
                 Ok(WorkspaceDispatch::Remote(reply)) => Ok(reply),
                 Err(error) => Err(error),
@@ -181,7 +211,7 @@ impl ProductionToolPort {
                     ToolRun::Cancelled { entered: true }
                 }
                 Ok(WorkspaceExecReply::Stopped { entered }) => ToolRun::Cancelled { entered },
-                Ok(WorkspaceExecReply::Finished { node, output }) => {
+                Ok(WorkspaceExecReply::Finished { node, output, workspace }) => {
                     let mut stderr = output.stderr;
                     if output.truncated {
                         stderr.push_str("\n[Node output truncated]\n");
@@ -198,14 +228,17 @@ impl ProductionToolPort {
                         backgrounded: false,
                         background_command_id: None,
                         error_kind: output.error.as_ref().map(|_| "node_command_failed".into()),
-                        stdout: format!("Node: {node}\n{}", output.stdout),
+                        stdout: match workspace {
+                            Some(address) => format!("Node: {node}\nWorkspace: {address}\n{}", output.stdout),
+                            None => format!("Node: {node}\n{}", output.stdout),
+                        },
                         stderr,
                         pid: None,
                     };
                     ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
                 }
                 Ok(WorkspaceExecReply::Refused { approval, service_reviews, .. })
-                    if (approval.is_some() || !service_reviews.is_empty()) && self.exposes_resource_reviews() =>
+                    if (approval.is_some() || !service_reviews.is_empty()) && expose_reviews =>
                 {
                     if cancel.is_cancelled() {
                         return ToolRun::Cancelled { entered: false };
@@ -219,6 +252,9 @@ impl ProductionToolPort {
                     refuse(&format!("Workspace command was refused: {detail}"))
                 }
                 Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },
+                Err(_) if request.workspace_candidates.is_some() => ToolRun::LostAfterEntry {
+                    detail: "The command has no confirmed result from Home. Inspect the candidate workspaces before repeating it.".into(),
+                },
                 Err(_) => ToolRun::LostAfterEntry {
                     detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.",
                         request.selection.as_ref().map_or(request.uri.as_str(), |selection| selection.workspace.as_str())),
@@ -483,39 +519,73 @@ fn live_placement(
 ) -> ToolRun {
     #[cfg(target_os = "linux")]
     {
-        use std::net::Shutdown;
         use tofu_resource_fabric::network::relay_socket;
         let request = match placement_advice::AdviceRequest::parse(input) {
             Ok(request) => request,
             Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
         };
-        let Some(endpoint) = web.home_resources.as_ref().filter(|endpoint| endpoint.owner == owner) else {
-            return draft_error("Live placement is unavailable for this Home.");
-        };
-        if cancel.is_cancelled() {
-            return ToolRun::Cancelled { entered: false };
-        }
-        let Ok(stream) = relay_socket::connect(&endpoint.data_dir, web.timeout) else {
-            return draft_error("The Home resource connection is unavailable.");
-        };
-        let Ok(stop) = stream.try_clone() else {
-            return draft_error("The Home resource connection could not be opened.");
-        };
-        let _guard = cancel.on_cancel(move || { let _ = stop.shutdown(Shutdown::Both); });
-        let reply = relay_socket::request_placement(stream, owner, &request);
-        if cancel.is_cancelled() {
-            return ToolRun::Cancelled { entered: true };
-        }
-        match reply {
-            Ok(Ok(advice)) => ToolRun::Finished { output: advice.to_string(), is_error: false },
-            Ok(Err(error)) => ToolRun::Finished { output: json!(error).to_string(), is_error: true },
-            Err(_) => draft_error("The Home did not return live placement advice."),
-        }
+        read_home_resources(owner, web, cancel, "Live placement is unavailable for this Home.",
+            "The Home did not return live placement advice.",
+            |stream| relay_socket::request_placement(stream, owner, &request))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (owner, input, web, cancel);
         draft_error("Live placement is unavailable for this Home.")
+    }
+}
+
+fn live_observations(
+    owner: u64, input: &Value, web: &super::web::WebToolConfig,
+    cancel: &super::super::cancel::CancelToken,
+) -> ToolRun {
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::{network::relay_socket, observations::ObservationRequest};
+        let Ok(request) = serde_json::from_value::<ObservationRequest>(input.clone()) else {
+            return draft_error("Invalid resource observation request. Choose a node or workspace and the dimensions to inspect.");
+        };
+        read_home_resources(owner, web, cancel, "Live resource observations are unavailable for this Home.",
+            "The Home did not return resource observations.",
+            |stream| relay_socket::request_resource_observations(stream, owner, &request))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (owner, input, web, cancel);
+        draft_error("Live resource observations are unavailable for this Home.")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_home_resources(
+    owner: u64, web: &super::web::WebToolConfig, cancel: &super::super::cancel::CancelToken,
+    unavailable: &str, no_reply: &str,
+    read: impl FnOnce(std::os::unix::net::UnixStream) -> std::io::Result<tofu_resource_fabric::error::Result<Value>>,
+) -> ToolRun {
+    use std::net::Shutdown;
+    use tofu_resource_fabric::network::relay_socket;
+
+    let Some(endpoint) = web.home_resources.as_ref().filter(|endpoint| endpoint.owner == owner) else {
+        return draft_error(unavailable);
+    };
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    let Ok(stream) = relay_socket::connect(&endpoint.data_dir, web.timeout) else {
+        return draft_error("The Home resource connection is unavailable.");
+    };
+    let Ok(stop) = stream.try_clone() else {
+        return draft_error("The Home resource connection could not be opened.");
+    };
+    let _guard = cancel.on_cancel(move || { let _ = stop.shutdown(Shutdown::Both); });
+    let reply = read(stream);
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    match reply {
+        Ok(Ok(evidence)) => ToolRun::Finished { output: evidence.to_string(), is_error: false },
+        Ok(Err(error)) => ToolRun::Finished { output: json!(error).to_string(), is_error: true },
+        Err(_) => draft_error(no_reply),
     }
 }
 
@@ -527,6 +597,14 @@ pub(super) fn query(
 ) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
+    }
+    if let Some(input) = args.get("observations") {
+        if args.get("placement").is_some() || args["shared_roots_on"].as_str().is_some()
+            || args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true
+        {
+            return draft_error("Choose observations or another resource query mode.");
+        }
+        return live_observations(ctx.owner_user_id, input, web, cancel);
     }
     if let Some(input) = args.get("placement").filter(|_| {
         args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true && args["discoveries"] != true

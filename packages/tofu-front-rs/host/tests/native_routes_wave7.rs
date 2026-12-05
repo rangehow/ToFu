@@ -1842,6 +1842,27 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
             pid == std::process::id()
         }).unwrap();
+        let observation_data = data.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::network::relay_socket;
+            let request = serde_json::from_value(json!({
+                "workspace":"Project", "dimensions":["compute","storage","runtime"],
+            })).unwrap();
+            let stream = relay_socket::connect(&observation_data, std::time::Duration::from_secs(5)).unwrap();
+            relay_socket::request_resource_observations(stream, 1, &request).unwrap().unwrap()
+        }).await.unwrap();
+        assert_eq!(profile["workspace"], preview["address"]);
+        let home = &profile["nodes"][0];
+        assert_eq!(home["node_id"], "home");
+        assert_eq!(home["report"]["source"], "local");
+        assert_eq!(home["report"]["stale"], false);
+        assert_eq!(home["storage"]["scope"], "home_data_volume");
+        assert!(home["storage"]["disk_total_gib"].as_f64().unwrap() > 0.0);
+        assert_eq!(home["runtimes"]["git"]["available"], true);
+        assert!(home["compute"].is_object());
+        assert!(home.get("network").is_none());
+        eprintln!("Home accelerator observations: {}", home["compute"]["accelerators"]);
+        assert!(!profile.to_string().contains(root.to_str().unwrap()));
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
@@ -1912,6 +1933,39 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         assert_eq!(plan["execution"]["node"], "home");
         assert_eq!(plan["execution"]["run_command"]["cwd"], preview["address"]);
         assert_eq!(plan["execution"]["run_command"]["runtimes"], json!(["git"]));
+        let custom_bin = root.join("fixture-bin");
+        std::fs::create_dir(&custom_bin).unwrap();
+        let git = custom_bin.join("git");
+        std::fs::File::create(&git).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let local_data = data.clone();
+        let approved_address = preview["address"].as_str().unwrap().to_owned();
+        let bad_address = format!("{approved_address}link");
+        let chosen = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::{network::relay_socket, placement_advice::WorkspaceCandidates,
+                workspace_execution::WorkspaceExecRequest};
+            let request = WorkspaceExecRequest {
+                uri: String::new(),
+                selection: None,
+                workspace_candidates: Some(WorkspaceCandidates::Explicit(vec![bad_address, "Project".into()])),
+                home_runtime_path: Some("./fixture-bin".into()),
+                runtimes: ["git".into()].into(),
+                command: "pwd".into(),
+                timeout_seconds: Some(15.0),
+                home_only: true,
+                services: Default::default(),
+            };
+            let mut socket = relay_socket::connect(&local_data, std::time::Duration::from_secs(10)).unwrap();
+            relay_socket::send_workspace_exec(&mut socket, 1, &request).unwrap();
+            relay_socket::receive_workspace_dispatch(socket).unwrap()
+        }).await.unwrap();
+        let WorkspaceDispatch::Local(chosen) = chosen else {
+            panic!("The Home did not return the selected directory");
+        };
+        assert_eq!(chosen.workspace_address(), Some(approved_address.as_str()));
+        assert_eq!(chosen.directory_path().canonicalize().unwrap(), root);
+        drop(chosen);
         let unavailable = tcp_forward::workspace_placement(&data, json!({
             "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
         })).await.unwrap_err();
@@ -1943,6 +1997,8 @@ async fn request_home_workspace_fixture(
     let request = WorkspaceExecRequest {
         uri: String::new(),
         selection: Some(WorkspaceSelector { workspace: workspace.into(), path: cwd.map(str::to_owned) }),
+        workspace_candidates: None,
+        home_runtime_path: None,
         runtimes: Default::default(),
         command: "pwd".into(),
         timeout_seconds: Some(15.0),

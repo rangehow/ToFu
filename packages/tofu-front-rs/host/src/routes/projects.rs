@@ -7456,6 +7456,8 @@ mod tests {
 
     #[test]
     fn report_task_resolution_matches_exact_and_case_insensitive_titles() {
+        use tofu_turn_lifecycle::task_history::resolve_report_tasks_pure;
+
         let known = vec![
             json!({"key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title": "Build UI", "onBoard": true, "changedAt": 200}),
             json!({"key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "title": "Fix Tests", "formerTitles": ["Old Test Name"], "onBoard": false, "changedAt": 100}),

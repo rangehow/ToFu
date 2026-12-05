@@ -403,6 +403,13 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         .map_err(|_| ())
 }
 
+#[derive(Clone, Copy)]
+enum ResponseFileAccess {
+    Hidden,
+    Text,
+    Published,
+}
+
 async fn owned_inline_artifact(
     routes: &NativeRoutes,
     method: &Method,
@@ -410,7 +417,7 @@ async fn owned_inline_artifact(
     artifact_id: &str,
     expected_origin: Option<&str>,
     include_content: bool,
-    allow_published_text: bool,
+    published_files: ResponseFileAccess,
 ) -> Result<Map<String, Value>, Response<BoxBody>> {
     let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     if artifact_id.is_empty() {
@@ -434,7 +441,8 @@ async fn owned_inline_artifact(
     };
     let recognized = match row["source"].as_str() {
         Some("response_file") => {
-            allow_published_text && published_text_info(&row, owner_id).is_some()
+            !matches!(published_files, ResponseFileAccess::Hidden)
+                && published_response_file_info(&row, owner_id, published_files).is_some()
         }
         Some("response_asset") => false,
         _ => matches!(row["format"].as_str(), Some("markdown" | "html" | "svg")),
@@ -503,28 +511,32 @@ async fn handle_inline_artifact(
         artifact_id,
         None,
         true,
-        matches!(action, "download" | "raw"),
+        match action {
+            "download" => ResponseFileAccess::Published,
+            "raw" => ResponseFileAccess::Text,
+            _ => ResponseFileAccess::Hidden,
+        },
     )
     .await
     {
         Ok(row) => row,
         Err(response) => return response,
     };
+    let interactive = query_param(query, "interactive").as_deref() == Some("1");
     if row["source"] == "response_file" {
-        return published_text_artifact(method, owner_id, row, action == "download");
+        let delivery = if action == "download" {
+            PublishedFileDelivery::Download { interactive }
+        } else {
+            PublishedFileDelivery::Raw
+        };
+        return published_response_file(method, owner_id, row, delivery);
     }
     let format = row["format"].clone();
     let Some(Value::String(mut content)) = row.remove("content") else {
         return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     };
     if action == "download" {
-        return inline_artifact_download(
-            method,
-            artifact_id,
-            &row,
-            content,
-            query_param(query, "interactive").as_deref() == Some("1"),
-        );
+        return inline_artifact_download(method, artifact_id, &row, content, interactive);
     }
     let preview = action == "view";
     let mime = if preview || pdf_export {
@@ -628,14 +640,28 @@ async fn inline_artifact_pdf(
     response
 }
 
-fn published_text_info(row: &Map<String, Value>, owner_id: i64) -> Option<Value> {
+fn published_response_file_info(
+    row: &Map<String, Value>,
+    owner_id: i64,
+    access: ResponseFileAccess,
+) -> Option<Value> {
     let info = &row.get("meta")?["responseFile"];
-    if info["ownerUserId"] != owner_id
-        || row.get("format")?.as_str() != Some("markdown")
-        || info["kind"] != "document"
-        || !matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown"))
-    {
+    if info["ownerUserId"] != owner_id {
         return None;
+    }
+    let format = row.get("format")?.as_str()?;
+    match info["kind"].as_str()? {
+        "document" if format == "markdown"
+            && matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown")) => {}
+        "document"
+            if matches!(access, ResponseFileAccess::Published)
+                && matches!(
+                    (format, info["mime"].as_str()),
+                    ("html", Some("text/html")) | ("svg", Some("image/svg+xml"))
+                ) => {}
+        "attachment" if matches!(access, ResponseFileAccess::Published)
+            && matches!(format, "markdown" | "file") => {}
+        _ => return None,
     }
     tofu_core_utils::artifacts::dispatch(
         &mut tofu_core_utils::rpc::RpcState,
@@ -645,41 +671,41 @@ fn published_text_info(row: &Map<String, Value>, owner_id: i64) -> Option<Value>
     .ok()
 }
 
-fn published_text_artifact(
+enum PublishedFileDelivery {
+    Raw,
+    Download { interactive: bool },
+}
+
+fn published_response_file(
     method: &Method,
     owner_id: i64,
     mut row: Map<String, Value>,
-    download: bool,
+    delivery: PublishedFileDelivery,
 ) -> Response<BoxBody> {
     let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     row.insert("expected_user_id".into(), json!(owner_id));
-    let mut snapshot = Value::Object(row);
-    let Ok(decoded) = tofu_core_utils::artifacts::dispatch(
-        &mut tofu_core_utils::rpc::RpcState,
-        "art_decode_file_row",
-        &snapshot,
-    ) else {
+    let Ok(decoded) = tofu_core_utils::artifacts::decode_response_file_row(&Value::Object(row)) else {
         return missing();
     };
-    let Value::String(content) = snapshot["content"].take() else {
-        return missing();
-    };
-    if download {
+    if let PublishedFileDelivery::Download { interactive } = delivery {
         let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
             &mut tofu_core_utils::rpc::RpcState,
             "art_download_metadata",
-            &json!({"source":"response_file","info":decoded["info"]}),
+            &json!({"source":"response_file","info":decoded.info,"interactive":interactive}),
         ) else {
             return missing();
         };
-        return artifact_download_response(method, &metadata, content);
+        return artifact_download_response(method, &metadata, decoded.bytes);
+    }
+    if decoded.info["kind"] != "document" || decoded.info["scriptRisk"] != false {
+        return missing();
     }
     let mut response = text_body_response(
         method,
         StatusCode::OK,
         "text/plain; charset=utf-8",
         "private, no-store",
-        content.into_bytes(),
+        decoded.bytes,
     );
     response
         .headers_mut()
@@ -710,12 +736,12 @@ fn inline_artifact_download(
             "Artifact download failed",
         );
     };
-    artifact_download_response(method, &metadata, content)
+    artifact_download_response(method, &metadata, content.into_bytes())
 }
 fn artifact_download_response(
     method: &Method,
     metadata: &Value,
-    content: String,
+    bytes: Vec<u8>,
 ) -> Response<BoxBody> {
     let metadata_unavailable = || {
         plain_json_error(
@@ -738,7 +764,7 @@ fn artifact_download_response(
         StatusCode::OK,
         "application/octet-stream",
         "private, no-store",
-        content.into_bytes(),
+        bytes,
     );
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, mime);
@@ -789,27 +815,27 @@ async fn handle_response_artifact(
         artifact_id,
         Some(&origin),
         download,
-        true,
+        ResponseFileAccess::Published,
     )
     .await
     {
         Ok(row) => row,
         Err(response) => return response,
     };
-    if download && row["source"] == "response_file" {
-        return published_text_artifact(method, owner_id, row, true);
-    }
     if download {
+        let interactive = query_param(query, "interactive").as_deref() == Some("1");
+        if row["source"] == "response_file" {
+            return published_response_file(
+                method,
+                owner_id,
+                row,
+                PublishedFileDelivery::Download { interactive },
+            );
+        }
         let Some(Value::String(content)) = row.remove("content") else {
             return missing();
         };
-        return inline_artifact_download(
-            method,
-            artifact_id,
-            &row,
-            content,
-            query_param(query, "interactive").as_deref() == Some("1"),
-        );
+        return inline_artifact_download(method, artifact_id, &row, content, interactive);
     }
     let Some(id) = row["id"].as_str() else {
         return missing();

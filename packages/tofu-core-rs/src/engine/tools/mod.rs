@@ -356,7 +356,7 @@ impl ProductionToolPort {
     pub(super) fn with_coordinator_report(mut self, binding: coordinator_report::Binding) -> Self {
         self.tool_schemas.insert(
             coordinator_report::NAME.into(),
-            coordinator_report::specification()["function"]["parameters"].clone(),
+            coordinator_report::specification(binding.accepts_files)["function"]["parameters"].clone(),
         );
         self.coordinator_report = Some(binding);
         self
@@ -903,7 +903,7 @@ impl ProductionToolPort {
                     let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
                     ToolRun::Finished { output, is_error }
                 }
-                "run_command" if args.get("workspace").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
+                "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => {
                     self.run_registered_workspace_command(&call.id, &args, cancel)
@@ -1045,7 +1045,9 @@ impl ProductionToolPort {
                             reason: "report_to_user requires the current bound Coordinator Attempt".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| coordinator_report::execute(ctx, binding, &args, cancel))
+                    self.run_storage_tool(call, |ctx| {
+                        coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), &args, cancel)
+                    })
                 }
                 device_wait::NAME => {
                     let Some(binding) = &self.device_wait else {
@@ -1861,6 +1863,58 @@ mod tests {
         assert!(!held.join("expected-stop").exists());
         peer.join().unwrap();
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_uses_the_selected_workspace_directory_and_reports_its_address() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::{socket_address, HomeWorkspaceCommand, WORKSPACE_EXEC_FRAME},
+            workspace_execution::WorkspaceExecRequest,
+        };
+
+        let root = temp_workspace("candidate-command");
+        let selected = root.join("selected");
+        fs::create_dir(&selected).unwrap();
+        let directory = fs::File::open(&selected).unwrap();
+        let lease = fs::File::create(root.join("migration.lock")).unwrap();
+        lease.try_lock_shared().unwrap();
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let address = "tofu://workspace/chosen/files/";
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            assert_eq!(payload[0], WORKSPACE_EXEC_FRAME);
+            let request: WorkspaceExecRequest = serde_json::from_slice(&payload[1..]).unwrap();
+            assert!(request.uri.is_empty() && request.selection.is_none());
+            assert_eq!(serde_json::to_value(&request.workspace_candidates).unwrap(), json!("registered"));
+            assert_eq!(request.home_runtime_path.as_deref(), Some("/usr/bin:/bin"));
+            HomeWorkspaceCommand::new(directory.into(), lease.into())
+                .with_workspace_address(address.into()).send(&stream).unwrap();
+            stream.write_all(address.as_bytes()).unwrap();
+        });
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let call = ToolCall {
+            id: "choose".into(), name: "run_command".into(),
+            arguments: json!({
+                "workspace_candidates":"registered", "runtimes":["git"], "env":{"PATH":"/usr/bin:/bin"},
+                "command":"printf selected > output",
+            }).to_string(),
+        };
+        let result = port.run(&call, &CancelToken::new());
+        assert!(matches!(result, ToolRun::Finished { output, is_error: false }
+            if output.starts_with(&format!("Node: home\nWorkspace: {address}\n"))));
+        assert_eq!(fs::read_to_string(selected.join("output")).unwrap(), "selected");
+        assert!(!root.join("output").exists());
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

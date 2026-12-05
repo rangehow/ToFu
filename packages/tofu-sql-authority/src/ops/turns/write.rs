@@ -252,6 +252,8 @@ pub fn turn_create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Va
 }
 
 pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
+
     let (conv_id, user_id) = turn_identity(payload)?;
     let dispatch_mode = attempt_dispatch_mode(payload)?;
     let command_id = required_text(payload, "command_id", 256)?;
@@ -282,14 +284,29 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
     let dispatch_principal = payload.get("dispatch_principal");
+    let invalid_agent = |_| crate::error::StorageError::new(
+        "database_protocol_error", "Invalid automation Agent Turn birth",
+    );
+    let automation_agent: Option<QueueClaim> = payload.get(QUEUE_FIELD)
+        .map(|value| serde_json::from_value(value.clone()).map_err(invalid_agent))
+        .transpose()?;
+    let agent_binding: Option<AttemptBinding> = get(payload, "config").get(ATTEMPT_FIELD)
+        .map(|value| serde_json::from_value(value.clone()).map_err(invalid_agent))
+        .transpose()?;
+    if automation_agent.is_some() != agent_binding.is_some()
+        || (automation_agent.is_some()
+            && (!dispatch_worker || input_actor != "virtual_user" || dispatch_principal.is_none()))
+    {
+        return fail("database_protocol_error", "Invalid automation Agent Turn birth");
+    }
     if !matches!(get(payload, "require_new_conversation"), Value::Null | Value::Bool(_)) {
         return fail("database_protocol_error", "require_new_conversation requires a boolean");
     }
     if let Some(principal) = dispatch_principal {
         let identity = &get(payload, "config")["_conversationExecutionIdentity"];
-        if !dispatch_worker || input_actor != "human" || principal["kind"] != "user"
+        if automation_agent.is_none() && (!dispatch_worker || input_actor != "human" || principal["kind"] != "user"
             || identity["version"] != 1 || identity["attended"] != true
-            || identity["principal"] != *principal
+            || identity["principal"] != *principal)
         {
             return fail("database_protocol_error", "Worker admission principal does not match the attended Turn");
         }
@@ -442,6 +459,14 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         _ => json!({"content": ""}),
     };
     let mut input_projection = normalize_projection_document(&input_projection)?;
+    if agent_binding.as_ref().is_some_and(|binding| {
+        use sha2::{Digest, Sha256};
+        !binding.matches_objective(&input_projection["content"], |bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+        })
+    }) {
+        return fail("database_conflict", "Automation Agent objective changed");
+    }
     if dispatch_principal.is_some() {
         use tofu_contracts::turn_attachments::TurnAttachmentKind;
         for (field, kind) in [
@@ -466,9 +491,13 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         &params![conv_id.clone(), user_id, lane_id.clone()],
     )?;
     let base_ordinal = ordinal_row.map(|row| row.int("ordinal")).transpose()?.unwrap_or(-1);
-    let input_turn_id = uuid4();
-    let output_turn_id = uuid4();
-    let attempt_id = uuid4();
+    let ids = agent_binding.map(|binding| {
+        use sha2::{Digest, Sha256};
+        binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes)))
+    });
+    let (input_turn_id, output_turn_id, attempt_id) = ids
+        .map(|ids| (ids.input_turn, ids.output_turn, ids.attempt))
+        .unwrap_or_else(|| (uuid4(), uuid4(), uuid4()));
     let input_attempt_id = if input_actor != "human" { Some(uuid4()) } else { None };
     let input_presentation = text_or(get(payload, "input_presentation_id"), &format!("{command_id}:input"));
     let output_presentation = text_or(get(payload, "output_presentation_id"), &format!("{command_id}:output"));
@@ -670,7 +699,7 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         &params![revision, now, conv_id.clone(), user_id],
     )?;
     let (revision, dispatch_events) = if dispatch_worker {
-        let dispatch = json!({
+        let mut dispatch = json!({
             "attempt_id": attempt_id,
             "user_id": user_id,
             "now_ms": now,
@@ -679,6 +708,10 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
                 "owner_user_id": user_id, "tenant_id": null, "scopes": [],
             })),
         });
+        if let Some(claim) = automation_agent {
+            dispatch[QUEUE_FIELD] = json!(claim);
+            dispatch.as_object_mut().expect("queue dispatch fields").remove("now_ms");
+        }
         let dispatched = super::dispatch::turn_attempt_dispatch_worker(session, &as_obj(&dispatch))?;
         if !dispatched["attempt"].is_object() {
             return internal("Created attempt was not dispatched");

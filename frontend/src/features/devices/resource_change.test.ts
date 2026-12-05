@@ -127,7 +127,7 @@ it('shows command execution before confirming a writable paired workspace grant'
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 5, revision: null, can_confirm: true,
-    preview: { intent: {
+    preview: { node_name: 'Build server', address: 'tofu://workspace/project/files/', intent: {
       operation: 'register_workspace', name: 'Project', workspace_root: '/srv/project',
       workspace_write: true, workspace_exec: true,
       native: { node_id: 'build-node', root_id: 'build-project', filesystem_id: 'build-volume' },
@@ -139,7 +139,8 @@ it('shows command execution before confirming a writable paired workspace grant'
   try {
     await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.tierLong.exec')));
     expect(document.body.textContent).toContain('/srv/project');
-    expect(document.body.textContent).toContain('build-node');
+    expect(document.body.textContent).toContain('Build server');
+    expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
   } finally {
     close();

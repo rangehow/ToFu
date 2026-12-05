@@ -26,6 +26,8 @@ mod project_integration_status;
 mod assignment_publication;
 #[path = "support/project_file_worker.rs"]
 mod project_file_worker;
+#[path = "support/automation_agent.rs"]
+mod automation_agent;
 #[path = "support/project_checker.rs"]
 mod project_checker;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -50,6 +52,9 @@ use tofu_storage_client::{
     ClientConfig, KnownCredentialRedactor, ModelRoutingKnownSecrets, OwnerCredentialSource,
     StorageV2Client,
 };
+
+#[path = "support/paired_workspace_selection.rs"]
+mod paired_workspace_selection_tests;
 
 #[path = "support/workspace_move_selection.rs"]
 mod workspace_move_selection_tests;

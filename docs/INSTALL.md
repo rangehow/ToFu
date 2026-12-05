@@ -46,6 +46,19 @@ verified service. The build and runtime log lives under `logs/install-native.*`.
 The source installer can run from a terminal, from a shell pipe or unattended.
 See [AGENT_INSTALL.md](AGENT_INSTALL.md) for detached execution and reporting.
 
+Use `tofu ctl stop` and `tofu ctl restart` for a checkout managed by Tofu.
+The existing `stop.sh` and `restart_15000.sh` entry points forward to the same
+Rust controller, which checks the checkout, manages worker readiness and
+requires human approval for a live worker. The scripts need a built `tofu`
+binary in the checkout or on `PATH`.
+
+`tofu ctl install-recovery` installs boot and session recovery for that manager.
+Existing cron entries that call `deploy/tofu_guard.sh` now invoke the Rust
+controller to ensure the manager is running. To retire just the legacy watchdog
+entries, use `tofu ctl install-recovery --remove-legacy` or the existing
+`deploy/tofu_guard.sh --uninstall` entry point. Both preserve native recovery
+entries and unrelated cron jobs.
+
 ## Listener and TLS guardrails
 Decision: verified prebuilt artifacts precede bounded source fallback.
 Alternatives: first-launch compilation delays boot; automatic rustup installation

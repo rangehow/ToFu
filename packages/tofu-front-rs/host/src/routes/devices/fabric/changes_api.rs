@@ -8,7 +8,8 @@ mod service_endpoint;
 mod workspace_migration;
 
 use super::{
-    build_inventory, integrity_err, load_config, owner, write_config_command, NativeRoutes,
+    build_inventory, integrity_err, list_node_records, load_config, owner, read_observation,
+    write_config_command, NativeRoutes,
     RouteStorageError,
 };
 use crate::auth::AuthContext;
@@ -19,9 +20,9 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_resource_fabric::{
-    changes::{change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE},
-    migration::selection::WorkspaceMoveSelection,
+use tofu_resource_fabric::changes::{
+    change_key, ChangeIntent, ChangeRecord, DraftRequest, PairedWorkspaceRequest,
+    PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 
 struct ReviewRequest<'a> {
@@ -99,6 +100,30 @@ fn may_view(principal: Option<&AuthContext>) -> Option<i64> {
     require_owner_id(principal.filter(|context| context.has_scope("capabilities")))
 }
 
+async fn paired_workspace_intent(
+    routes: &NativeRoutes,
+    owner: i64,
+    request: &PairedWorkspaceRequest,
+) -> Result<tofu_resource_fabric::error::Result<(ChangeIntent, PairedWorkspaceReview)>, RouteStorageError> {
+    let nodes = list_node_records(routes, owner).await?;
+    let active = nodes.iter().filter(|node| node["state"] == "active");
+    let candidates = active.clone().filter_map(|node| {
+        let id = node["nodeId"].as_str()?;
+        let name = node["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+        Some((id, name))
+    });
+    let (id, name) = match request.select_node(candidates) {
+        Ok(selected) => selected,
+        Err(error) => return Ok(Err(error)),
+    };
+    let credential = active.filter(|node| node["nodeId"] == id)
+        .find_map(|node| node["credentialId"].as_str())
+        .unwrap_or_default();
+    let observation = read_observation(routes, owner, id).await?;
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    Ok(request.resolve(id, name, credential, observation.as_ref().map(|(observed, _)| observed), now))
+}
+
 pub(in crate::routes::devices) async fn create(
     routes: &NativeRoutes,
     method: &Method,
@@ -115,45 +140,43 @@ pub(in crate::routes::devices) async fn create(
         Ok(map) => Value::Object(map),
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let (intent, base_revision, workspace_move_review) =
-        match WorkspaceMoveSelection::from_change_request(&value) {
-            Ok(Some(selection)) => {
-                let (config, revision) = match load_config(routes, user).await {
-                    Ok(pair) => pair,
-                    Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-                };
-                let inventory = match build_inventory(routes, user, &config).await {
-                    Ok(Ok(inventory)) => inventory,
-                    Ok(Err(detail)) => return v4_bad_request(method, &detail, path, request_id),
-                    Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-                };
-                let now = crate::routes::now_millis() as f64 / 1000.0;
-                match selection.resolve(&inventory, now) {
-                    Ok((intent, review)) => (intent, revision, Some(review)),
-                    Err(error) => return v4_bad_request(method, &error.to_string(), path, request_id),
-                }
+    let request = match DraftRequest::parse(&value, "Invalid resource change request.") {
+        Ok(request) => request,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    if let DraftRequest::Exact(intent) = &request {
+        if let Err(message) = intent.preview() {
+            return v4_bad_request(method, &message, path, request_id);
+        }
+    }
+    let (config, base_revision) = if request.needs_config() {
+        match load_config(routes, user).await {
+            Ok(pair) => pair,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    } else {
+        (serde_json::Map::new(), 0)
+    };
+    let (intent, workspace_move_review, paired_workspace_review) = match request {
+        DraftRequest::Exact(intent) => (intent, None, None),
+        DraftRequest::RegisterPairedWorkspace(request) => match paired_workspace_intent(routes, user, &request).await {
+            Ok(Ok((intent, review))) => (intent, None, Some(review)),
+            Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        },
+        DraftRequest::MoveWorkspace(selection) => {
+            let inventory = match build_inventory(routes, user, &config).await {
+                Ok(Ok(inventory)) => inventory,
+                Ok(Err(detail)) => return v4_bad_request(method, &detail, path, request_id),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            let now = crate::routes::now_millis() as f64 / 1000.0;
+            match selection.resolve(&inventory, now) {
+                Ok((intent, review)) => (intent, Some(review), None),
+                Err(error) => return v4_bad_request(method, &error.to_string(), path, request_id),
             }
-            Ok(None) => {
-                let Ok(intent) = serde_json::from_value::<ChangeIntent>(value) else {
-                    return v4_bad_request(method, "Invalid resource change request.", path, request_id);
-                };
-                if let Err(message) = intent.preview() {
-                    return v4_bad_request(method, &message, path, request_id);
-                }
-                let revision = if matches!(&intent, ChangeIntent::PrepareColab { .. })
-                    || intent.uses_model_routing()
-                {
-                    0
-                } else {
-                    match load_config(routes, user).await {
-                        Ok((_, revision)) => revision,
-                        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-                    }
-                };
-                (intent, revision, None)
-            }
-            Err(message) => return v4_bad_request(method, &message, path, request_id),
-        };
+        }
+    };
     let suffix = match random_hex(16) {
         Ok(suffix) => suffix,
         Err(message) => {
@@ -167,6 +190,7 @@ pub(in crate::routes::devices) async fn create(
         conversation_id: None,
         intent,
         workspace_move_review,
+        paired_workspace_review,
         settlement: Settlement::AwaitingConfirmation,
     };
     match write_change(routes, &record, 0).await {

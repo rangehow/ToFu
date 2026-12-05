@@ -39693,6 +39693,38 @@ paths:
                       accelerator: {type: string}
                       shape: {type: string}
               - type: object
+                required: [operation, name, workspace_root]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  name: {type: string}
+                  workspace_root: {type: string}
+                  workspace_write: {type: boolean, default: false}
+                  workspace_exec: {type: boolean, default: false}
+                  native:
+                    type: object
+                    required: [node_id, root_id, filesystem_id]
+                    additionalProperties: false
+                    properties:
+                      node_id: {type: string}
+                      root_id: {type: string}
+                      filesystem_id: {type: string}
+              - type: object
+                required: [operation, paired_workspace]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  paired_workspace:
+                    type: object
+                    required: [node]
+                    additionalProperties: false
+                    properties:
+                      node: {type: string, description: Active paired node name or ID.}
+                      directory: {type: string, description: Advertised directory name or exact absolute path.}
+                      name: {type: string, description: Optional workspace display name.}
+                      workspace_write: {type: boolean, default: false}
+                      workspace_exec: {type: boolean, default: false}
+              - type: object
                 required: [operation, workspace_id, target_resource_id]
                 additionalProperties: false
                 properties:

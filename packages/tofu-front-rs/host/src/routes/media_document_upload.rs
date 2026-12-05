@@ -4,6 +4,7 @@ use std::path::Path;
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_knowledge_studio::knowledge::assets::{detect_image_mime_bytes, IMAGE_EXTENSIONS};
 use tofu_knowledge_studio::knowledge::indexed_document::{self, ParseError};
 use tofu_knowledge_studio::knowledge::store_domain::op_merged_document_scope;
 
@@ -50,6 +51,15 @@ struct PreparedDocument {
     source: SourceCandidate,
 }
 
+fn draft_image_mime(target: UploadTarget, bytes: &[u8]) -> Option<&'static str> {
+    match (target, detect_image_mime_bytes(bytes)) {
+        (UploadTarget::Draft, mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif")) => {
+            Some(mime)
+        }
+        _ => None,
+    }
+}
+
 fn prepare_document(
     data_dir: &Path,
     owner: i64,
@@ -59,26 +69,50 @@ fn prepare_document(
     id: &str,
     target: UploadTarget,
 ) -> Result<PreparedDocument, UploadError> {
-    let parsed = indexed_document::parse(name, bytes).map_err(|error| match error {
-        ParseError::Unsupported => UploadError::Unsupported,
-        ParseError::Invalid => UploadError::Invalid,
-    })?;
+    let image_mime = draft_image_mime(target, bytes);
     let stored_name = format!("{id}.source");
-    let source = write_candidate(data_dir, owner, stored_name.clone(), bytes)?;
-
+    let mut document = Map::from_iter([
+        ("id".into(), json!(id)),
+        ("sha256".into(), json!(digest)),
+        ("name".into(), json!(name)),
+        ("stored_name".into(), json!(stored_name)),
+        ("size_bytes".into(), json!(bytes.len())),
+        ("scope".into(), json!(target.scope())),
+        ("assets".into(), json!([])),
+    ]);
+    let media_metadata = if let Some(mime) = image_mime {
+        document.extend([
+            ("kind".into(), json!("image")),
+            ("method".into(), json!("image-original")),
+            ("warnings_json".into(), json!("[]")),
+            ("text_chars".into(), json!(0)),
+            ("chunk_count".into(), json!(0)),
+            ("pages".into(), json!(0)),
+            ("chunks".into(), json!([])),
+        ]);
+        json!({"media_kind":"image","status":"ready","mime_type":mime})
+    } else {
+        let parsed = indexed_document::parse(name, bytes).map_err(|error| match error {
+            ParseError::Unsupported => UploadError::Unsupported,
+            ParseError::Invalid => UploadError::Invalid,
+        })?;
+        document.extend([
+            ("kind".into(), json!(parsed.kind)),
+            ("method".into(), json!(parsed.method)),
+            ("warnings_json".into(), json!(parsed.warnings.to_string())),
+            ("text_chars".into(), json!(parsed.text_chars)),
+            ("chunk_count".into(), json!(parsed.chunks.len())),
+            ("pages".into(), json!(parsed.pages)),
+            ("chunks".into(), json!(parsed.chunks)),
+        ]);
+        json!({"media_kind":"document","status":"ready","mime_type":parsed.mime_type})
+    };
+    document.insert("media_metadata_json".into(), json!(media_metadata.to_string()));
+    let source = write_candidate(data_dir, owner, stored_name, bytes)?;
     let now = now_seconds();
-    let metadata = json!({"media_kind":"document","status":"ready","mime_type":parsed.mime_type});
-    Ok(PreparedDocument {
-        source,
-        document: json!({
-            "id":id,"sha256":digest,"name":name,"stored_name":stored_name,
-            "kind":parsed.kind,"size_bytes":bytes.len(),"method":parsed.method,
-            "warnings_json":parsed.warnings.to_string(),"text_chars":parsed.text_chars,
-            "chunk_count":parsed.chunks.len(),"pages":parsed.pages,
-            "scope":target.scope(),"created_at":now,"updated_at":now,
-            "media_metadata_json":metadata.to_string(),"chunks":parsed.chunks,"assets":[],
-        }),
-    })
+    document.insert("created_at".into(), json!(now));
+    document.insert("updated_at".into(), json!(now));
+    Ok(PreparedDocument { source, document: Value::Object(document) })
 }
 
 pub(super) fn valid_document_name(name: &str) -> bool {
@@ -95,6 +129,12 @@ pub(super) async fn store_document(
 ) -> Result<(Map<String, Value>, bool), UploadError> {
     if !valid_document_name(&name) || bytes.is_empty() {
         return Err(UploadError::Invalid);
+    }
+    if matches!(target, UploadTarget::Draft) && draft_image_mime(target, &bytes).is_none() {
+        let lower_name = name.to_ascii_lowercase();
+        if IMAGE_EXTENSIONS.iter().any(|extension| lower_name.ends_with(extension)) {
+            return Err(UploadError::Unsupported);
+        }
     }
     let digest = sha256_hex(&bytes);
     let lookup = Map::from_iter([
@@ -231,7 +271,7 @@ pub(super) async fn upload(
     let invalid_upload = || {
         v4_bad_request(
             method,
-            "Exactly one non-empty document file is required",
+            "Exactly one non-empty attachment file is required",
             path,
             request_id,
         )
@@ -271,7 +311,7 @@ pub(super) async fn upload(
             method,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "attachment_format_unsupported",
-            "This document format has no native attachment parser",
+            "This format has no native attachment handler",
             path,
             request_id,
         ),

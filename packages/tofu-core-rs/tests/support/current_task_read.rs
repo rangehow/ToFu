@@ -301,7 +301,81 @@ fn exercise(
         let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
         (turn["status"] == "completed").then_some(())
     });
+    wait_until("settled running-task worker", || {
+        let job = read_worker_job(client, task_id);
+        (job["status"] == "succeeded").then_some(())
+    });
     child.terminate_and_expect_clean_exit();
+    drop(app);
+
+    let reopened = ComposedHttp::start(root, storage);
+    let replay = reopened.request(
+        "GET",
+        &format!("{events_path}?view=durable&cursor={caught_up}"),
+        TOKEN,
+        None,
+        200,
+    )["data"]
+        .clone();
+    assert_eq!(replay["done"], true);
+    assert_eq!(replay["caught_up"], true);
+    assert_eq!(replay["status"], "done");
+    assert_eq!(replay["content"], content);
+    assert!(replay["finishedAt"].as_u64().unwrap() > 0);
+    assert!(replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| { event["type"] == "done" && event["seq"].as_u64().unwrap() >= caught_up }));
+    assert!(replay["next_cursor"].as_u64().unwrap() > caught_up);
+    let completed = reopened.request("GET", &format!("{path}?view=durable"), TOKEN, None, 200);
+    assert_eq!(completed["data"]["content"], content);
+    assert_eq!(completed["data"]["status"], "done");
+
+    let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).unwrap();
+    let regenerated = reopened.request(
+        "POST",
+        &format!("/api/v4/conversations/{CONVERSATION}/turns/{turn_id}/attempts"),
+        TOKEN,
+        Some(json!({
+            "commandId":"regenerate-after-durable-read",
+            "operation":"regenerate",
+            "expectedProjectionRevision":turn["projectionRevision"],
+            "config":{"model":"gpt-4.1"},
+        })),
+        200,
+    );
+    let successor_id = regenerated["data"]["attempt"]["attemptId"]
+        .as_str()
+        .unwrap();
+    assert_ne!(successor_id, accepted["data"]["attempt"]["attemptId"]);
+    let successor = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).unwrap();
+    assert_eq!(successor["currentAttemptId"], successor_id);
+    assert_ne!(successor["projection"]["content"], content);
+
+    // A legacy snapshot may still be present for the predecessor. If served,
+    // its content must stay bound to the predecessor after regeneration.
+    let previous = reopened.request_one_of(
+        "GET",
+        &format!("{path}?view=durable"),
+        TOKEN,
+        None,
+        &[200, 404, 500],
+    );
+    if let Some(data) = previous.get("data") {
+        assert_eq!(data["content"], content);
+    }
+    let previous = reopened.request_one_of(
+        "GET",
+        &format!("{events_path}?view=durable&cursor={caught_up}"),
+        TOKEN,
+        None,
+        &[200, 404, 500],
+    );
+    if let Some(data) = previous.get("data") {
+        assert_eq!(data["taskId"], task_id);
+        assert_eq!(data["content"], content);
+    }
 }
 
 #[test]

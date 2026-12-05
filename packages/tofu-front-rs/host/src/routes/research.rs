@@ -676,6 +676,9 @@ pub(crate) async fn handle(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
+            if lang.chars().count() > 32 || lang.contains(':') {
+                return Some(v4_bad_request(method, "Invalid Research language", path, request_id));
+            }
 
             let mut out = Map::new();
             out.insert("found".to_owned(), Value::Bool(false));
@@ -704,8 +707,9 @@ pub(crate) async fn handle(
                         rows = list;
                         break;
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Ok(Value::Array(_)) => {}
+                    Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
+                    Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
                 }
             }
 
@@ -867,7 +871,8 @@ pub(crate) async fn handle(
             payload.insert("limit".to_owned(), Value::from(limit));
             let items = match routes.query("research.directions.list", payload).await {
                 Ok(Value::Array(list)) => list,
-                _ => Vec::new(),
+                Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
+                Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
             };
             let total = items.len();
             Some(v4_conditional_read_response(

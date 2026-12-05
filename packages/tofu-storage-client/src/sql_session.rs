@@ -294,6 +294,8 @@ fn supported_kind(
         | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
+        | "research.artifacts.get"
+        | "research.directions.list"
         | "research.workspace.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
@@ -728,6 +730,21 @@ impl SessionTransport for SqlSession {
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Scheduled task request escaped the configured owner"));
+        }
+        if matches!(operation, "research.artifacts.get" | "research.directions.list") {
+            let scope_matches = payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                && payload.get("tenant_id").is_none_or(|tenant| tenant == "");
+            let request_matches = if operation == "research.artifacts.get" {
+                exact_lower_hex(payload.get("paper_hash").and_then(Value::as_str), 32)
+                    && payload.get("lang").and_then(Value::as_str).is_some_and(|lang| {
+                        !lang.trim().is_empty() && lang.chars().count() <= 32 && !lang.contains(':')
+                    })
+            } else {
+                payload.get("limit").is_none_or(|limit| limit.as_u64().is_some_and(|value| (1..=1000).contains(&value)))
+            };
+            if !scope_matches || !request_matches {
+                return Ok(refusal("database_forbidden", "Research direction read escaped the configured scope"));
+            }
         }
         if matches!(operation, "research.workspace.get" | "research.workspace.put")
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)

@@ -39788,6 +39788,16 @@ paths:
                     type: boolean
                     description: Review current and future providers that delegate public web access to this Home.
               - type: object
+                required: [operation, endpoint, scope, paired_nodes]
+                additionalProperties: false
+                properties:
+                  operation: {const: set_public_web_audience}
+                  endpoint: {type: string, format: uri}
+                  scope: {enum: [page, site]}
+                  paired_nodes:
+                    type: boolean
+                    description: Include paired nodes alongside Home. Retains the existing provider and delegation scope of this exact share.
+              - type: object
                 required: [operation, service_id, endpoint]
                 additionalProperties: false
                 properties:

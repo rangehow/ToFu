@@ -547,6 +547,7 @@ type SingleResourceChangeIntent =
   | { operation: 'revoke_public_page'; endpoint: string }
   | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: boolean }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }
   | { operation: 'share_tcp_service'; service_id: string; endpoint: string; audience?: 'paired_nodes' | 'home_commands' | 'home_and_paired_nodes' }

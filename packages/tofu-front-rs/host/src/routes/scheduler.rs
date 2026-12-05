@@ -181,7 +181,7 @@ pub(crate) async fn handle(
         }
         SchedulerRoute::TaskHistory(task_id) => Some(
             handle_task_history(
-                routes, method, path, &task_id, headers, principal, request_id,
+                routes, method, path, &task_id, query, headers, principal, request_id,
             )
             .await,
         ),
@@ -863,47 +863,47 @@ fn latest_persisted_history(task: &Map<String, Value>) -> Option<Value> {
         }
     }
 
-    if task.get("run_count").and_then(Value::as_i64).unwrap_or(0) <= 0 {
-        return None;
-    }
-    entry["time"] = json!(text("last_run")?);
-    entry["success"] = match text("last_status")? {
-        "ok" => json!(true),
-        "failed" => json!(false),
-        _ => return None,
-    };
-    let result = task
-        .get("last_result")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    entry["result"] = json!(result.chars().take(2000).collect::<String>());
-    Some(entry)
+    tofu_contracts::scheduler_run_history::last_recorded_run(task)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_task_history(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     task_id: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    use tofu_contracts::scheduler_run_history::{
+        DEFAULT_HISTORY_LIMIT, HISTORY_LIMIT, MAX_HISTORY_LIMIT,
+    };
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    let limit = query_int_or_default(query, "limit", DEFAULT_HISTORY_LIMIT)
+        .clamp(1, MAX_HISTORY_LIMIT);
     let payload = Map::from_iter([
         ("task_id".to_owned(), Value::from(task_id)),
         ("user_id".to_owned(), Value::from(owner_id)),
+        (HISTORY_LIMIT.to_owned(), Value::from(limit)),
     ]);
     match routes.query("scheduler.task.get", payload).await {
-        Ok(task) => {
-            let history: Vec<_> = task
-                .as_object()
-                .and_then(latest_persisted_history)
-                .into_iter()
-                .collect();
-            v4_conditional_read_response(method, headers, &json!({"history":history}), request_id)
+        Ok(projection) => {
+            let history = match projection.get("history").and_then(Value::as_array) {
+                Some(rows) if !rows.is_empty() => json!({"history": rows}),
+                _ => {
+                    let latest = projection
+                        .get("task")
+                        .and_then(Value::as_object)
+                        .and_then(latest_persisted_history);
+                    let history: Vec<_> = latest.into_iter().collect();
+                    json!({"history": history})
+                }
+            };
+            v4_conditional_read_response(method, headers, &history, request_id)
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }

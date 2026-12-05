@@ -70,14 +70,15 @@ fn exercise(
             .unwrap_or_else(|| value.clone())
     };
 
-    let history = |id| {
+    let history_with_limit = |id, query| {
         let response = request(
             server.address,
             "GET",
-            &format!("/api/v4/scheduler/tasks/{id}/history"),
+            &format!("/api/v4/scheduler/tasks/{id}/history{query}"),
         );
         json_response(&response, 200)["data"]["history"].clone()
     };
+    let history = |id| history_with_limit(id, "");
     assert_eq!(history("ordinary"), json!([]));
     if foreign {
         seed(
@@ -90,21 +91,60 @@ fn exercise(
         );
     }
     assert_eq!(history("foreign"), json!([]));
+    let legacy = "2026-12-04T23:59:59Z";
     seed(
-        "scheduler.task.record_result",
+        "scheduler.task.update",
         json!({
-            "task_id":"project","user_id":1,"now":now,
-            "result":"Review failed","success":false,
+            "task_id":"project","user_id":1,"updated_at":legacy,"run_count":7,
+            "last_run":legacy,"last_status":"ok","last_result":"Saved before the upgrade",
         }),
-        "project-run-result",
+        "legacy-scheduler-result",
     );
-    assert_eq!(
-        history("project"),
-        json!([{
-            "task_id":"project","user_id":1,"task_name":"project","time":now,
-            "success":false,"result":"Review failed",
-        }]),
-    );
+    let legacy_entry = json!({
+        "task_id":"project","user_id":1,"task_name":"project","time":legacy,
+        "success":true,"result":"Saved before the upgrade",
+    });
+    assert_eq!(history("project"), json!([legacy_entry.clone()]));
+    let earlier_run = json!({
+        "task_id":"project","user_id":1,"now":now,
+        "result":"Review failed","success":false,
+    });
+    if let Some(sidecar) = sqlite {
+        sidecar.execute_fixture_sql(
+            "CREATE TRIGGER abort_fixture_scheduler_result BEFORE UPDATE OF run_count ON storage_scheduled_tasks
+             WHEN NEW.id='project' AND NEW.run_count > OLD.run_count
+             BEGIN SELECT RAISE(ABORT, 'scheduled result fixture fault'); END",
+        );
+        assert!(sidecar
+            .try_seed(
+                "scheduler.task.record_result",
+                earlier_run.clone(),
+                "earlier-project-run",
+            )
+            .is_err());
+        assert_eq!(history("project"), json!([legacy_entry.clone()]));
+        assert_eq!(task("project", 1)["run_count"], 7);
+        sidecar.execute_fixture_sql("DROP TRIGGER abort_fixture_scheduler_result");
+    }
+    let later = "2026-12-05T00:00:01Z";
+    let later_run = json!({
+        "task_id":"project","user_id":1,"now":later,
+        "result":"Review passed","success":true,
+    });
+    seed("scheduler.task.record_result", earlier_run, "earlier-project-run");
+    seed("scheduler.task.record_result", later_run.clone(), "later-project-run");
+    seed("scheduler.task.record_result", later_run, "later-project-run");
+
+    let latest = json!({
+        "task_id":"project","user_id":1,"task_name":"project","time":later,
+        "success":true,"result":"Review passed",
+    });
+    let earlier = json!({
+        "task_id":"project","user_id":1,"task_name":"project","time":now,
+        "success":false,"result":"Review failed",
+    });
+    assert_eq!(history("project"), json!([legacy_entry, earlier, latest.clone()]));
+    assert_eq!(history_with_limit("project", "?limit=1"), json!([latest]));
 
     if !foreign {
         let started = request_with_body(
@@ -233,6 +273,18 @@ fn exercise(
     if foreign {
         assert_eq!(task("foreign", 2)["enabled"], 1);
     }
+
+    json_response(&delete("project"), 200);
+    seed(
+        "scheduler.task.create",
+        json!({
+            "task_id":"project","user_id":1,"name":"new task","schedule":"0 9 * * *",
+            "task_type":"prompt","command":"Review a different plan",
+            "created_at":later,"updated_at":later,
+        }),
+        "reuse-deleted-task-identity",
+    );
+    assert_eq!(history("project"), json!([]));
 }
 
 #[test]

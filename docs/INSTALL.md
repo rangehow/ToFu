@@ -2,7 +2,9 @@
 
 The source installer builds the locked Rust application on the current machine.
 It uses the existing Tofu manager for storage, worker and server lifecycle.
-Install Git, make, a C compiler, Rust, Node 22.12+/24+/26+ and npm before starting.
+Install Git, make, a C compiler, Rust, a stable Node 22.12+/24+/26+ release
+and npm before starting. The installer rejects prerelease Node versions in its
+prerequisite check before checking out or building the source.
 The frontend build uses a local Chromium or the supported Playwright cache.
 
 ```bash
@@ -43,6 +45,12 @@ verified service. The build and runtime log lives under `logs/install-native.*`.
 
 The source installer can run from a terminal, from a shell pipe or unattended.
 See [AGENT_INSTALL.md](AGENT_INSTALL.md) for detached execution and reporting.
+
+Use `tofu ctl stop` and `tofu ctl restart` for a checkout managed by Tofu.
+The existing `stop.sh` and `restart_15000.sh` entry points forward to the same
+Rust controller, which checks the checkout, manages worker readiness and
+requires human approval for a live worker. The scripts need a built `tofu`
+binary in the checkout or on `PATH`.
 
 ## Listener and TLS guardrails
 Decision: verified prebuilt artifacts precede bounded source fallback.

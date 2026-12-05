@@ -45,6 +45,78 @@ fn tofu_bin() -> &'static str {
 }
 
 #[test]
+fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
+    let temp = TempDir::new("native lifecycle");
+    let project = temp.path().canonicalize().unwrap();
+    fs::create_dir(project.join("scripts")).unwrap();
+    fs::create_dir(project.join("bin")).unwrap();
+    fs::create_dir(project.join("data")).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "scripts/native-lifecycle-cli.sh",
+        "restart_15000.sh",
+        "stop.sh",
+    ] {
+        fs::copy(source.join(file), project.join(file)).unwrap();
+    }
+
+    let lock = project.join("data/.server.lock");
+    fs::write(&lock, "").unwrap();
+    let bash = fs::canonicalize("/bin/bash").unwrap();
+    let run = |file: &str, args: &[&str]| {
+        Command::new(&bash)
+            .arg(project.join(file))
+            .args(args)
+            .current_dir(project.parent().unwrap())
+            .env_clear()
+            .env("PATH", project.join("bin"))
+            .output()
+            .unwrap()
+    };
+    for utility in ["dirname", "readlink", "cat"] {
+        let binary = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(utility))
+            .find(|path| path.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(binary, project.join("bin").join(utility)).unwrap();
+    }
+
+    for file in ["restart_15000.sh", "stop.sh"] {
+        assert!(run(file, &["--help"]).status.success());
+        assert_eq!(run(file, &["--unrecognized"]).status.code(), Some(2));
+        let missing = run(file, &[]);
+        assert_eq!(missing.status.code(), Some(127), "{missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("make build-native"));
+    }
+    assert_eq!(fs::read(&lock).unwrap(), b"");
+
+    let native = project.join("target/release/tofu");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(&native, "#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 19\n").unwrap();
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, action, args, tail) in [
+        (
+            "restart_15000.sh",
+            "restart",
+            &[][..],
+            "legacy-restart_15000.sh\n--wait\n40\n",
+        ),
+        ("stop.sh", "stop", &["-y"][..], "legacy-stop.sh\n-y\n"),
+    ] {
+        let result = run(file, args);
+        assert_eq!(result.status.code(), Some(19), "{result:?}");
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            format!(
+                "ctl\n{action}\n--project\n{}\n--ensure\n--require-approval\n--check-inherited-env\n--source\n{tail}",
+                project.display()
+            )
+        );
+    }
+}
+
+#[test]
 fn source_install_preserves_an_initialized_empty_native_authority() {
     let temp = TempDir::new("source-install");
     let project = temp.path();
@@ -201,7 +273,10 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
     fs::create_dir(&bin).unwrap();
     fs::create_dir_all(tofu.parent().unwrap()).unwrap();
     for (path, script) in [
-        (bin.join("node"), "#!/bin/sh\nexit 0\n"),
+        (
+            bin.join("node"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' \"$TOFU_TEST_NODE_VERSION\"; fi\nexit 0\n",
+        ),
         (bin.join("npm"), "#!/bin/sh\nexit 1\n"),
         (bin.join("make"), "#!/bin/sh\n[ \"$1\" = build-native ]\n"),
         (
@@ -217,15 +292,25 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
             .unwrap();
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
-    let output = Command::new("bash")
-        .arg(installer)
-        .arg("--dir")
-        .arg(&selected)
-        .arg("--no-launch")
-        .env("PATH", path)
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .output()
-        .unwrap();
+    let run = |version: &str| {
+        Command::new("bash")
+            .arg(&installer)
+            .arg("--dir")
+            .arg(&selected)
+            .arg("--no-launch")
+            .env("PATH", &path)
+            .env("TOFU_TEST_NODE_VERSION", version)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap()
+    };
+    let prerelease = run("v22.12.0-rc.1");
+    let stderr = String::from_utf8_lossy(&prerelease.stderr);
+    assert_eq!(prerelease.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("found v22.12.0-rc.1"), "{stderr}");
+    assert!(!selected.join("logs").exists());
+
+    let output = run("v22.12.0");
     assert!(
         output.status.success(),
         "{}",

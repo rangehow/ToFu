@@ -27,7 +27,7 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     );
     use tofu_db::account_patch::{
         ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
-        ADMIN_USER_PATCH_PROOF_FIELD,
+        ADMIN_USER_PATCH_PROOF_FIELD, OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
     };
     {
         let dispatched = sidecar.authority.seen.lock().unwrap();
@@ -38,13 +38,26 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert!(commands.count() >= 3);
         assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
             .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
-        let issued = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_KEY_MINT)
+        let issued = dispatched.iter().filter(|(operation, payload)| {
+            operation == ADMIN_USER_KEY_MINT && payload.get(ADMIN_USER_KEY_MINT_PROOF_FIELD).is_some()
+        })
             .map(|(_, payload)| payload).collect::<Vec<_>>();
         assert_eq!(issued.len(), 1);
         assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
         assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
         assert_eq!(issued[0]["user_id"], OWNER);
         assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
+        let operator_keys: Vec<_> = dispatched.iter()
+            .filter(|(_, payload)| payload.get(OPERATOR_KEY_FIELD).is_some())
+            .collect();
+        assert_eq!(operator_keys.iter().filter(|(op, _)| op == "credential.create").count(), 2);
+        // Three route updates and two explicitly rejected authority updates.
+        assert_eq!(operator_keys.iter().filter(|(op, _)| op == "credential.update").count(), 5);
+        assert!(operator_keys.iter().all(|(_, payload)| {
+            payload[OPERATOR_KEY_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)
+                && payload["actor"]["owner_user_id"] == OWNER
+                && payload[OPERATOR_KEY_FIELD]["owner_user_id"] == OWNER
+        }));
         let account_creations: Vec<_> = dispatched.iter()
             .filter(|(operation, _)| operation == ADMIN_USER_CREATE)
             .map(|(_, payload)| payload).collect();
@@ -132,6 +145,29 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     create["actor"]["owner_user_id"] = json!(OWNER + 1);
     assert_eq!(create_account(&create, "admin-create:other-owner").unwrap_err().code, "database_forbidden");
     assert!(sidecar.query_fixture("tenant.user.get", json!({"user_id":"fixture-forbidden-account"})).is_null());
+}
+
+#[test]
+fn sqlite_admin_user_detail_keeps_open_bridge_policy() {
+    let root = scratch("sqlite-open-bridge-key");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let server = start_server_at_connection(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1}),
+        |_, _| {},
+    );
+    let create = |scopes, metadata| {
+        request_with_body(
+            server.address, "POST", "/api/v4/keys", None,
+            &json!({"name":"Open mode key fixture","scopes":scopes,"metadata":metadata}).to_string(),
+        )
+    };
+    json_response(&create(["conversations"], json!({})), 403);
+    json_response(&create(["agents:bridge"], json!({"other":"metadata"})), 403);
+    let bridge = json_response(&create(["agents:bridge"], json!({})), 201);
+    assert_eq!(bridge["data"]["key"]["owner_user_id"], 1);
+    assert_eq!(bridge["data"]["key"]["scopes"], json!(["agents:bridge"]));
 }
 
 #[cfg(target_os = "linux")]

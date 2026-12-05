@@ -166,6 +166,8 @@ SQLite routes ordinary API-key creation and updates through the signed,
 owner-scoped administrator credential. The credential transaction checks that
 the administrator remains active, binds a new key to the administrator's
 account, and preserves an existing key's administrator tier during scope edits.
+Personal open mode continues to use SQLite's existing bridge-only issuance
+allowlist.
 
 ### Credential transport and request resolution
 

@@ -447,15 +447,24 @@ fn operator_key_payload(
     principal: Option<&AuthContext>,
     payload: Map<String, Value>,
 ) -> Result<Map<String, Value>, RouteStorageError> {
-    let Some(owner) = routes.store.bound_sqlite_owner() else { return Ok(payload) };
-    let actor = principal.filter(|actor| {
-        !actor.via_open_mode && actor.tenant_id.is_none()
-            && actor.owner_user_id.and_then(|id| u64::try_from(id).ok()) == Some(owner)
-            && actor.has_scope(ADMIN_SCOPE) && !actor.key_id.is_empty()
-    }).ok_or_else(|| RouteStorageError::new(
-        "database_forbidden", "Key management requires an active SQLite administrator credential",
-        false, None, None,
-    ))?;
+    let Some(owner) = routes.store.bound_sqlite_owner() else {
+        return Ok(payload);
+    };
+    // Keep the pre-existing transport allowlist for SQLite's personal open mode.
+    if principal.is_some_and(|actor| actor.via_open_mode) {
+        return Ok(payload);
+    }
+    let actor = principal
+        .filter(|actor| {
+            actor.tenant_id.is_none()
+                && actor.owner_user_id.and_then(|id| u64::try_from(id).ok()) == Some(owner)
+                && actor.has_scope(ADMIN_SCOPE)
+                && !actor.key_id.is_empty()
+        })
+        .ok_or_else(|| RouteStorageError::new(
+            "database_forbidden", "Key management requires an active SQLite administrator credential",
+            false, None, None,
+        ))?;
     Ok(Map::from_iter([
         ("user_id".into(), json!(owner)),
         ("actor".into(), json!(AccountPatchActor::Credential {

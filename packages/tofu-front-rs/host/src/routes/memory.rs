@@ -40,14 +40,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use working_fact_sources::QuotedSources;
 
-use tofu_contracts::working_facts_records;
+use tofu_contracts::working_facts_records::{self, RecordError, ScopedRecord};
 use tofu_memory::working_facts::commands::{ProposalError, RecordProposal};
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
     "prepared_and_provider_confirmed_dependencies_not_task_acceptance";
 const WORKING_FACTS_MAX_REQUEST_BYTES: usize = 131_072;
-const WORKING_FACTS_MAX_RECORD_BYTES: usize = 8_388_608;
 const WORKING_FACT_CONSUMER_DEFAULT_PAGE: usize = 50;
 const WORKING_FACT_CONSUMER_MAX_PAGE: usize = 200;
 const MEMORY_FRONTMATTER_READ_MAX_CHARS: usize = 65_536;
@@ -301,46 +300,17 @@ async fn handle_read_working_facts(
     }
 
     let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
-    let key = working_facts_key(owner_id, tenant, conv_id);
-    let mut rec_payload = Map::new();
-    rec_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    rec_payload.insert("key".to_owned(), Value::String(key));
-    rec_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    rec_payload.insert("user_id".to_owned(), Value::from(owner_id));
-
-    let row = match routes.query("record.get", rec_payload).await {
+    let scope = ScopedRecord::new(owner_id as u64, tenant, conv_id, sha256_hex);
+    let row = match routes.query("record.get", scope.request()).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    if row.is_null() {
-        let data = json!({
-            "conversationId": conv_id,
-            "facts": [],
-            "revision": 0,
-            "schemaVersion": 1,
-            "semantics": WORKING_FACTS_SEMANTICS,
-        });
-        return Some(v4_conditional_read_response(
-            method, headers, &data, request_id,
-        ));
-    }
-
-    let row_obj = row.as_object()?;
-    let value_obj = row_obj.get("value").and_then(Value::as_object)?;
-    let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
-    let stored_tenant = match value_obj.get("tenant") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        _ => return Some(v4_not_found(method, "not_found", path, request_id)),
+    let view = match scope.view(&row) {
+        Ok(view) => view,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
-    let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
-    if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id) {
-        return Some(v4_not_found(method, "not_found", path, request_id));
-    }
-    let revision = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let empty_document = Map::new();
+    let (value_obj, revision) = view.map_or((&empty_document, 0), |view| (view.document, view.revision));
     let empty = Map::new();
     let facts_map = value_obj
         .get("facts")
@@ -361,6 +331,20 @@ async fn handle_read_working_facts(
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))
+}
+
+fn working_fact_record_problem(
+    method: &Method,
+    error: RecordError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    match error {
+        RecordError::ScopeMismatch => v4_not_found(method, "not_found", path, request_id),
+        RecordError::InvalidRecord => v4_internal_error(method, "Working facts record is invalid", path, request_id),
+        RecordError::Full => v4_bad_request(method, "Working facts record is full; existing evidence was preserved", path, request_id),
+        RecordError::RevisionExhausted => v4_bad_request(method, "Working facts revision is exhausted", path, request_id),
+    }
 }
 
 fn canonical_digest(value: &Value) -> String {
@@ -533,40 +517,16 @@ async fn handle_update_working_facts(
     }
 
     let tenant = principal.and_then(|ctx| ctx.tenant_id.as_deref());
-    let key = working_facts_key(owner_id, tenant, conv_id);
-    let mut get_payload = Map::new();
-    get_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    get_payload.insert("key".to_owned(), Value::String(key.clone()));
-    get_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let scope = ScopedRecord::new(owner_id as u64, tenant, conv_id, sha256_hex);
+    let get_payload = scope.request();
     let row = match routes.query("record.get", get_payload.clone()).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
 
-    let (mut document, current_revision) = if row.is_null() {
-        let mut doc = Map::new();
-        doc.insert("facts".to_owned(), Value::Object(Map::new()));
-        (doc, 0i64)
-    } else {
-        let row_obj = row.as_object()?;
-        let value_obj = row_obj.get("value").and_then(Value::as_object)?;
-        let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
-        let stored_tenant = match value_obj.get("tenant") {
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(Value::Null) | None => None,
-            _ => return Some(v4_not_found(method, "not_found", path, request_id)),
-        };
-        let stored_conv = value_obj.get("conversationId").and_then(Value::as_str);
-        if stored_owner != Some(owner_id) || stored_tenant != tenant || stored_conv != Some(conv_id)
-        {
-            return Some(v4_not_found(method, "not_found", path, request_id));
-        }
-        let rev = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
-        (value_obj.clone(), rev)
+    let (mut document, current_revision) = match scope.into_document(row) {
+        Ok(current) => current,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
 
     let existing_facts = document
@@ -683,57 +643,13 @@ async fn handle_update_working_facts(
     document.insert("facts".to_owned(), Value::Object(facts_map.clone()));
     tofu_memory::working_facts::prune_seals(&mut document, "file", "_fileSources");
     tofu_memory::working_facts::prune_seals(&mut document, "tool_result", "_toolSources");
-    document.insert("owner".to_owned(), Value::from(owner_id));
-    document.insert(
-        "tenant".to_owned(),
-        tenant
-            .map(|s| Value::String(s.to_owned()))
-            .unwrap_or(Value::Null),
-    );
-    document.insert(
-        "conversationId".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
-    document.remove("_commitDigest");
-
-    let doc_value = Value::Object(document.clone());
-    if serde_json::to_string(&doc_value)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
-        > WORKING_FACTS_MAX_RECORD_BYTES
-    {
-        return Some(v4_bad_request(
-            method,
-            "Working facts record is full; existing evidence was preserved",
-            path,
-            request_id,
-        ));
-    }
-    let commit = canonical_digest(&Value::Array(vec![
-        Value::String(key.clone()),
-        Value::from(expected_revision),
-        doc_value,
-    ]));
-    document.insert("_commitDigest".to_owned(), Value::String(commit.clone()));
-
-    let mut put_payload = Map::new();
-    put_payload.insert(
-        "namespace".to_owned(),
-        Value::String(working_facts_records::FACTS.to_owned()),
-    );
-    put_payload.insert("key".to_owned(), Value::String(key));
-    put_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
-    put_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    put_payload.insert("value".to_owned(), Value::Object(document));
-    put_payload.insert(
-        "expected_version".to_owned(),
-        Value::from(expected_revision),
-    );
-    match routes
-        .command("record.put", put_payload, Some(format!("working-facts:{commit}")))
-        .await
-    {
-        Ok(receipt) if receipt["version"] == committed_revision => {}
+    let mut write = match scope.prepare_write(document, expected_revision, sha256_hex) {
+        Ok(write) => write,
+        Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
+    };
+    let put_payload = std::mem::take(&mut write.request);
+    match routes.command("record.put", put_payload, Some(write.command_id.clone())).await {
+        Ok(receipt) if write.matches_receipt(&receipt) => {}
         Ok(_) => {
             return Some(v4_internal_error(method, "Working facts write was not acknowledged", path, request_id));
         }
@@ -751,8 +667,7 @@ async fn handle_update_working_facts(
                 "database_timeout" | "database_busy" | "database_unavailable"
             ) {
                 matches!(routes.query("record.get", get_payload).await,
-                    Ok(record) if record["version"] == committed_revision
-                        && record["value"]["_commitDigest"] == commit)
+                    Ok(record) if write.matches_readback(&record))
             } else {
                 false
             };
@@ -788,27 +703,15 @@ pub(crate) async fn project_review_facts(
     if ids.is_empty() {
         return Ok(Map::new());
     }
-    let request = json!({
-        "user_id":owner,"namespace":working_facts_records::FACTS,
-        "key":working_facts_key(owner,tenant,conversation),
-        (working_facts_records::CONVERSATION):conversation,
-    });
-    let mut row = routes.query("record.get", request.as_object().expect("working facts lookup").clone()).await?;
-    let Some(document) = row.get_mut("value").and_then(Value::as_object_mut) else {
-        if row.is_null() {
-            return Ok(Map::new());
-        }
-        return Err(crate::routes::RouteStorageError::new(
+    let scope = ScopedRecord::new(owner as u64, tenant, conversation, sha256_hex);
+    let row = routes.query("record.get", scope.request()).await?;
+    let mut document = match scope.into_document(row) {
+        Ok((document, _)) => document,
+        Err(RecordError::ScopeMismatch) => return Ok(Map::new()),
+        Err(_) => return Err(crate::routes::RouteStorageError::new(
             "database_internal", "Working facts record is invalid", false, None, None,
-        ));
+        )),
     };
-    if document.get("owner").and_then(Value::as_i64) != Some(owner)
-        || document.get("tenant").and_then(Value::as_str) != tenant
-        || document.get("tenant").is_some_and(|value| !value.is_null() && !value.is_string())
-        || document.get("conversationId").and_then(Value::as_str) != Some(conversation)
-    {
-        return Ok(Map::new());
-    }
     let mut available = document.remove("facts")
         .and_then(|value| match value { Value::Object(map) => Some(map), _ => None })
         .unwrap_or_default();
@@ -828,7 +731,7 @@ pub(crate) async fn project_review_facts(
         selected.insert(id, fact);
     }
     document.insert("facts".into(), Value::Object(selected));
-    let quoted = QuotedSources::load(routes, owner, tenant, conversation, document, &[]).await?;
+    let quoted = QuotedSources::load(routes, owner, tenant, conversation, &document, &[]).await?;
     let facts = document["facts"].as_object().expect("selected fact graph");
     let view = project_fact_graph(facts, &quoted).ok_or_else(|| {
         crate::routes::RouteStorageError::new(

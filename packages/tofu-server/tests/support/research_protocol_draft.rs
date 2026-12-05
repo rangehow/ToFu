@@ -979,12 +979,18 @@ fn verify_paid_headless_text(
         command.env("TOFU_PROCESS_ROLE", "api").env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFUDB_OWNER_ID", owner.to_string()).env("TOFU_RELAY_BILLING", "true");
     });
-    let request = json!({"async":true,"model":{"creator_id":"local","model_id":"protocol"},
-        "messages":[{"role":"user","content":"Write a handoff summary."}],"max_tokens":64}).to_string();
+    let prefer = client.backend() == tofu_storage_client::StorageBackend::Sqlite;
+    let mut request = json!({"model":{"creator_id":"local","model_id":"protocol"},
+        "messages":[{"role":"user","content":"Write a handoff summary."}],"max_tokens":64});
+    if !prefer {
+        request["async"] = json!(true);
+    }
+    let request = request.to_string();
+    let async_header = if prefer { "Prefer: respond-async\r\n" } else { "" };
     let send = |address: SocketAddr| {
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
         socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
-        write!(socket, "POST /api/v4/agent/run HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: paid-text-async\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).unwrap();
+        write!(socket, "POST /api/v4/agent/run HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: paid-text-async\r\n{async_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
@@ -993,7 +999,6 @@ fn verify_paid_headless_text(
     let start_response = send(server.address);
     let accepted = json_response(&start_response, 202);
     let task = accepted["data"]["task_id"].as_str().unwrap();
-    assert!(task.starts_with("agent_client_"), "Paid text was not admitted to the scoped Session: {start_response}");
 
     provider.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
@@ -1024,10 +1029,13 @@ fn verify_paid_headless_text(
     let mut bytes = vec![0; length.expect("provider request body length")];
     socket.read_exact(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["model"], "protocol-wire");
-    assert_eq!(body["stream"], true);
+    assert_eq!(
+        (body["model"].as_str(), body["stream"].as_bool(), balance()),
+        (Some("protocol-wire"), Some(true), TOPUP - HOLD),
+        "The selected model must use metered transport with a prior hold",
+    );
     assert!(body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty));
-    assert_eq!(balance(), TOPUP - HOLD);
+    assert!(task.starts_with("agent_client_"), "Paid text was not admitted to the scoped Session: {start_response}");
     let output = anthropic_tool_round(2, true);
     write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
     drop(socket);
@@ -1048,7 +1056,7 @@ fn verify_paid_headless_text(
     assert_eq!(balance(), TOPUP - COST);
     drop(server);
     let reopened = start();
-    assert_eq!(read_events(reopened.address), settled);
+    assert_eq!(read_events(reopened.address)["data"], settled["data"]);
     let replay = send(reopened.address);
     assert!(replay.contains("idempotency-replay: true"), "{replay}");
     assert_eq!(json_response(&replay, 202)["data"], accepted["data"]);

@@ -19,6 +19,7 @@ pub struct PassiveLoop<'a> {
     pub stop_id: &'a str,
     pub iterations: i64,
     pub branch: Option<PassiveBranch<'a>>,
+    pub entry_fork: Option<PassiveFork<'a>>,
     pub exit_fork: Option<PassiveFork<'a>>,
     start: &'a Value,
     node_count: usize,
@@ -47,8 +48,9 @@ impl PassiveLoop<'_> {
     ) -> bool {
         let context = start_context(input, self.start);
         let matches_final = self
-            .exit_fork
+            .entry_fork
             .as_ref()
+            .or(self.exit_fork.as_ref())
             .map_or(final_text == context, |fork| {
                 fork.matches_context(context, final_text)
             });
@@ -64,6 +66,17 @@ impl PassiveLoop<'_> {
         {
             return false;
         }
+        let middle = if let Some(fork) = &self.entry_fork {
+            let Some((event, rest)) = middle.split_first() else {
+                return false;
+            };
+            if event != &fork.event() {
+                return false;
+            }
+            rest
+        } else {
+            middle
+        };
         let Some((start, iterations)) = middle.split_first() else {
             return false;
         };
@@ -160,8 +173,9 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         }
         Some((id, path))
     };
-    walk(start, &[cycle], false)?;
-    let exit_end = fork.unwrap_or(stop);
+    let (entry_end, _) = walk(start, &[cycle, fork.unwrap_or(cycle)], false)?;
+    let at_entry = entry_end != cycle;
+    let exit_end = if at_entry { stop } else { fork.unwrap_or(stop) };
     let (first_end, first_path) = walk(first, &[cycle, exit_end], true)?;
     let (second_end, second_path) = walk(second, &[cycle, exit_end], true)?;
     let (body_id, exit_id, body_path) = match (first_end == cycle, second_end == cycle) {
@@ -190,14 +204,19 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     } else {
         None
     };
-    let exit_fork = if let Some(fork) = fork {
-        let (proof, tail) = fork_region(&by_id, &forward, fork, stop)?;
-        if tail.iter().any(|id| !visit.insert(*id)) {
+    let (entry_fork, exit_fork) = if let Some(fork) = fork {
+        let end = if at_entry { cycle } else { stop };
+        let (proof, region) = fork_region(&by_id, &forward, fork, end)?;
+        if region.iter().any(|id| !visit.insert(*id)) {
             return None;
         }
-        Some(proof)
+        if at_entry {
+            (Some(proof), None)
+        } else {
+            (None, Some(proof))
+        }
     } else {
-        None
+        (None, None)
     };
     visit.insert(cycle);
     visit.insert(stop);
@@ -212,6 +231,7 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         stop_id: stop,
         iterations,
         branch,
+        entry_fork,
         exit_fork,
         start: by_id[start],
         node_count: nodes.len(),

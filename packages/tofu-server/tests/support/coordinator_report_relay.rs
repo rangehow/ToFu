@@ -325,7 +325,7 @@ fn verify(sqlite: bool, probe: Probe) {
             let mut long = report.clone();
             long.request.idempotency_key = "long-report-during-router-round".into();
             long.request.message = format!("{} Only on the long passive notice.",
-                "字".repeat(tofu_contracts::turn_steer::PREVIEW_CHARS));
+                "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS));
             let long_published = publish(&long);
             let long_task = reservation(&long_published["turnId"]).task_id(digest);
             wait_for_notice(&read_job, &long_task, resident, &log);
@@ -565,6 +565,11 @@ fn verify_live_consumption(
     };
     let delivered = read_steer(&receipt);
     assert_eq!(delivered["deliveryState"], "pending", "{delivered}");
+    assert!(delivered.get("author").is_none(), "{delivered}");
+    if receipt["blockId"].as_str().is_some_and(|id| id.starts_with("injection:user-steer:router-relay:")) {
+        eprintln!("Live Router report steer stored {} JSON bytes",
+            serde_json::to_vec(&delivered).unwrap().len());
+    }
     let late = commit(
         "fixture-peer-after-send",
         "This notice missed the provider request.",

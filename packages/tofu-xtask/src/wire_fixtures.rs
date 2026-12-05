@@ -180,11 +180,7 @@ pub fn sample_openapi(schemas: &Object, schema: &Value, stack: &[String]) -> Res
     if let Some(properties) = obj.get("properties").and_then(Value::as_object) {
         let mut out = Map::with_capacity(properties.len());
         for (name, child) in properties {
-            if child
-                .get("x-tofu-fixture-skip")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
+            if child.get("x-tofu-fixture-skip").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             out.insert(name.clone(), sample_openapi(schemas, child, stack)?);
@@ -356,18 +352,6 @@ pub fn render_outputs(events_json: &str, sync_yaml: &str) -> Result<Vec<Output>,
         .into_iter()
         .map(|(rel, text)| Output::owned(format!("{FIXTURES_DIR}/{rel}"), text))
         .collect())
-}
-
-pub fn render_sample_schema(sync_yaml: &str, schema_name: &str) -> Result<String, String> {
-    let sync_doc = load_yaml_unique(sync_yaml, SYNC_CONTRACT)?;
-    let sync_root = object(&sync_doc, SYNC_CONTRACT)?;
-    let components = object(field(sync_root, "components", SYNC_CONTRACT)?, "components")?;
-    let schemas = object(field(components, "schemas", SYNC_CONTRACT)?, "schemas")?;
-    let schema = schemas
-        .get(schema_name)
-        .ok_or_else(|| format!("{SYNC_CONTRACT}: missing schema {schema_name:?}"))?;
-    let value = sample_openapi(schemas, schema, &[schema_name.to_string()])?;
-    serde_json::to_string(&value).map_err(|error| format!("encode sample JSON: {error}"))
 }
 
 /// Find committed JSON files under `contracts/fixtures` that are not in `expected_paths`.

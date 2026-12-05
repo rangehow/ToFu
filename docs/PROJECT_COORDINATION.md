@@ -4514,7 +4514,11 @@ The deliverables projection gives each report its `tasks`; a page filters by
 latest title, count, newest time) and `otherCount`. Only a task of the lead's
 own project counts as a task: reports the Global Router relays from projects
 keep their `tasks` for display but read under `other`. `progressState.taskKeys`
-gives the browser each board task's key.
+gives the browser each board task's key. The Rust resident resolves these
+titles against the committed board and history for its bound Coordinator
+revision using the same matching rules as the manual report-link route. The
+source Turn's tool receipt retains the stable task keys and any unmatched
+titles. Deliverables reads those receipts for task filtering after restart.
 
 #### Automatic work reports and report links (owner request 2026-11-17)
 

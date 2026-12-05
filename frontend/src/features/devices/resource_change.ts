@@ -27,10 +27,15 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
+interface ConversationReviewActions {
+  replaceReview: (id: string) => Promise<ResourceChange>;
+  draftFollowup?: (review: ResourceChange) => () => void;
+}
+
 export function openResourceChange(
   store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
   initial?: ResourceChange,
-  replaceReview?: (id: string) => Promise<ResourceChange>,
+  actions?: ConversationReviewActions,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
@@ -352,7 +357,25 @@ export function openResourceChange(
     const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
-    if (change.state === 'revision_changed' && replaceReview) {
+    if (change.state === 'applied' && actions?.draftFollowup) {
+      const draft = actions.draftFollowup;
+      body.append(createButton({
+        label: t('devicesPage.change.draftFollowup'), variant: 'primary', disabled: busy,
+        onClick: () => {
+          if (disposed || busy || current !== change) return;
+          try {
+            const focus = draft(change);
+            dialog.close();
+            focus();
+          } catch (failure) {
+            error = failure instanceof Error ? failure.message : String(failure);
+            render();
+          }
+        },
+      }));
+      return;
+    }
+    if (change.state === 'revision_changed' && actions) {
       body.append(createButton({
         label: t('devicesPage.retry'), variant: 'primary', disabled: busy,
         onClick: () => void refreshReview(change.id),
@@ -429,12 +452,12 @@ export function openResourceChange(
   }
 
   async function refreshReview(previousId: string): Promise<void> {
-    if (busy || !replaceReview || current?.id !== previousId) return;
+    if (busy || !actions || current?.id !== previousId) return;
     busy = true;
     error = '';
     render();
     try {
-      const replacement = await replaceReview(previousId);
+      const replacement = await actions.replaceReview(previousId);
       if (!disposed) current = replacement;
     } catch (failure) {
       if (!disposed) error = failure instanceof Error ? failure.message : String(failure);

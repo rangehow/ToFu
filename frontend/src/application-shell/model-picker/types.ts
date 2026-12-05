@@ -9,6 +9,7 @@ export interface ExternalRuntimeCatalogEntry {
   label?: string;
   brand?: string;
   connected?: boolean;
+  availability?: ChatAvailability;
   refreshing?: boolean;
   models?: ReadonlyArray<{ id: string; name?: string }>;
 }

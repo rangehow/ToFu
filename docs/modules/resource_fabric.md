@@ -1216,6 +1216,21 @@ late confirmation to a preview the owner had never seen. The regression
 fixture uses one record for concurrent opens and one further record for
 an explicit replacement. No index row or field is added to the record.
 
+**Problem.** A task that needed approval could leave the owner to copy
+the approval reference back into the conversation and restate the task.
+
+**Decision.** An applied tool-round approval offers an editable follow-up
+in the ordinary composer of the originating conversation. It appends the
+saved review ID and tool-round reference to any text already in the composer.
+The owner sends the draft through ordinary chat. `resource_query` with only
+`review_id` reads the owner-scoped saved preview and settlement. The lookup
+makes no durable writes. The model checks current placement and grants before
+using the resource.
+
+**Alternatives considered.** Sending on approval would couple a resource
+grant to a new Turn. Depending on copied approval text would require the
+model to infer settlement without reading its storage authority.
+
 External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.

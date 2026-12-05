@@ -5958,6 +5958,7 @@
   "tool.noContent": "Aucun contenu renvoyé.",
   "tool.notStarted": "Non démarré",
   "tool.resourcesRequireApproval": "Des ressources nécessitent une approbation.",
+  "tool.namedServiceShareApprovalRequired": "Le partage de ce service nécessite une approbation.",
   "tool.publicWebShareApprovalRequired": "Le partage de cette page publique nécessite une approbation.",
   "tool.publicWebAudienceApprovalRequired": "Le réseau associé doit être autorisé à utiliser cette page publique.",
   "tool.workspaceExecutionApprovalRequired": "L’exécution de commandes dans cet espace de travail nécessite une approbation.",

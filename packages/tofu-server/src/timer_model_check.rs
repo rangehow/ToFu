@@ -196,6 +196,7 @@ pub(crate) fn check(
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest {
+            allow_tools: true,
             model,
             messages,
             round: 1,

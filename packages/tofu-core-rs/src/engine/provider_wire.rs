@@ -80,7 +80,7 @@ mod owned_image_wire_tests {
         })).unwrap();
         let mut message = Message::text(Role::User, "Look at this image");
         message.images.push(MessageImage::verified(reference, "image/png", STANDARD.decode(PNG).unwrap()));
-        ProviderRequest { model: "fixture-model".into(), messages: vec![message], round: 1 }
+        ProviderRequest { allow_tools: true, model: "fixture-model".into(), messages: vec![message], round: 1 }
     }
 
     #[test]
@@ -170,7 +170,7 @@ mod owned_video_wire_tests {
         let restored = crate::engine::recovery::parse_checkpoint_messages(&json!([archive])).unwrap();
         assert_eq!(restored[0].videos, vec![MessageVideo::Reference(reference)]);
 
-        let mut request = ProviderRequest { model: "fixture-model".into(), messages: vec![message], round: 1 };
+        let mut request = ProviderRequest { allow_tools: true, model: "fixture-model".into(), messages: vec![message], round: 1 };
         let mut options = RequestOptions {
             protocol: Protocol::Gemini, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
             max_tokens: 64, temperature: None, tools: None, reasoning: None,
@@ -254,7 +254,7 @@ pub fn prepare(
         model: &request.model,
         max_tokens: options.max_tokens,
         temperature: options.temperature,
-        tools: options.tools,
+        tools: if request.allow_tools { options.tools } else { None },
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
@@ -2076,6 +2076,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         output_cap: Option<u64>,
     ) -> Result<PreparedRequest, String> {
         let wire_request = ProviderRequest {
+            allow_tools: request.allow_tools,
             model: target.wire_model_id.clone(),
             messages: request.messages.clone(),
             round: request.round,

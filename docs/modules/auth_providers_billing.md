@@ -20,6 +20,13 @@ a dedicated read capability. It accepts the same status, limit, and offset as
 TofuDB and carries the authenticated requester's owner scope to the Sidecar.
 The public route projects profile fields and omits credential material.
 
+Administrator-issued SQLite user keys carry an authenticated actor and the
+target account into a signed Sidecar command. The credential transaction
+rechecks the active administrator and target account before storing the hash.
+The HTTP response returns the plaintext token once. A SQLite server accepts
+the key when it is configured for the target owner. Generic owner-scoped key
+creation on the Sidecar uses the existing bridge token contract.
+
 ## Ownership
 
 | Concern | Owner |

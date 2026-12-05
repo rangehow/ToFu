@@ -5958,6 +5958,7 @@
   "tool.noContent": "返された内容はありません。",
   "tool.notStarted": "未開始",
   "tool.resourcesRequireApproval": "承認が必要なリソースがあります。",
+  "tool.namedServiceShareApprovalRequired": "このサービスを共有するには承認が必要です。",
   "tool.publicWebShareApprovalRequired": "この公開ページを共有するには承認が必要です。",
   "tool.publicWebAudienceApprovalRequired": "ペアリング済みのネットワークでこの公開ページを使うには承認が必要です。",
   "tool.workspaceExecutionApprovalRequired": "このワークスペースでコマンドを実行するには承認が必要です。",

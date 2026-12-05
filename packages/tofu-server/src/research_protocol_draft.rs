@@ -365,6 +365,7 @@ pub(crate) fn execute(
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest {
+            allow_tools: true,
             model: model.clone(),
             messages: prompt,
             round: 1,

@@ -135,7 +135,7 @@ fn enabled_only(payload: &Payload) -> OpResult<bool> {
     }
 }
 
-fn scheduler_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use tofu_contracts::scheduler_run_history::{HISTORY_LIMIT, MAX_HISTORY_LIMIT};
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
@@ -233,7 +233,7 @@ fn create(session: &Session<'_>, payload: &Payload, system_key: &str) -> OpResul
     Ok(json!({"applied": true, "task": scheduler_document(&row)?}))
 }
 
-fn scheduler_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     create(session, payload, "")
 }
 
@@ -349,7 +349,7 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     }))
 }
 
-fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if payload.contains_key("manual_delivery") {
         return manual_delivery::deliver(session, payload);
     }

@@ -522,21 +522,21 @@ async fn handle_inline_artifact(
         Ok(row) => row,
         Err(response) => return response,
     };
+    let interactive = query_param(query, "interactive").as_deref() == Some("1");
     if row["source"] == "response_file" {
-        return published_response_file(method, owner_id, row, action == "download");
+        let delivery = if action == "download" {
+            PublishedFileDelivery::Download { interactive }
+        } else {
+            PublishedFileDelivery::Raw
+        };
+        return published_response_file(method, owner_id, row, delivery);
     }
     let format = row["format"].clone();
     let Some(Value::String(mut content)) = row.remove("content") else {
         return plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     };
     if action == "download" {
-        return inline_artifact_download(
-            method,
-            artifact_id,
-            &row,
-            content,
-            query_param(query, "interactive").as_deref() == Some("1"),
-        );
+        return inline_artifact_download(method, artifact_id, &row, content, interactive);
     }
     let preview = action == "view";
     let mime = if preview || pdf_export {
@@ -653,6 +653,12 @@ fn published_response_file_info(
     match info["kind"].as_str()? {
         "document" if format == "markdown"
             && matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown")) => {}
+        "document"
+            if matches!(access, ResponseFileAccess::Published)
+                && matches!(
+                    (format, info["mime"].as_str()),
+                    ("html", Some("text/html")) | ("svg", Some("image/svg+xml"))
+                ) => {}
         "attachment" if matches!(access, ResponseFileAccess::Published)
             && matches!(format, "markdown" | "file") => {}
         _ => return None,
@@ -665,28 +671,33 @@ fn published_response_file_info(
     .ok()
 }
 
+enum PublishedFileDelivery {
+    Raw,
+    Download { interactive: bool },
+}
+
 fn published_response_file(
     method: &Method,
     owner_id: i64,
     mut row: Map<String, Value>,
-    download: bool,
+    delivery: PublishedFileDelivery,
 ) -> Response<BoxBody> {
     let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     row.insert("expected_user_id".into(), json!(owner_id));
     let Ok(decoded) = tofu_core_utils::artifacts::decode_response_file_row(&Value::Object(row)) else {
         return missing();
     };
-    if download {
+    if let PublishedFileDelivery::Download { interactive } = delivery {
         let Ok(metadata) = tofu_core_utils::artifacts::dispatch(
             &mut tofu_core_utils::rpc::RpcState,
             "art_download_metadata",
-            &json!({"source":"response_file","info":decoded.info}),
+            &json!({"source":"response_file","info":decoded.info,"interactive":interactive}),
         ) else {
             return missing();
         };
         return artifact_download_response(method, &metadata, decoded.bytes);
     }
-    if decoded.info["kind"] != "document" {
+    if decoded.info["kind"] != "document" || decoded.info["scriptRisk"] != false {
         return missing();
     }
     let mut response = text_body_response(
@@ -811,20 +822,20 @@ async fn handle_response_artifact(
         Ok(row) => row,
         Err(response) => return response,
     };
-    if download && row["source"] == "response_file" {
-        return published_response_file(method, owner_id, row, true);
-    }
     if download {
+        let interactive = query_param(query, "interactive").as_deref() == Some("1");
+        if row["source"] == "response_file" {
+            return published_response_file(
+                method,
+                owner_id,
+                row,
+                PublishedFileDelivery::Download { interactive },
+            );
+        }
         let Some(Value::String(content)) = row.remove("content") else {
             return missing();
         };
-        return inline_artifact_download(
-            method,
-            artifact_id,
-            &row,
-            content,
-            query_param(query, "interactive").as_deref() == Some("1"),
-        );
+        return inline_artifact_download(method, artifact_id, &row, content, interactive);
     }
     let Some(id) = row["id"].as_str() else {
         return missing();

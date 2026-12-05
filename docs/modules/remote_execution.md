@@ -1052,7 +1052,11 @@ would add the wait. The liveness window comes from
 registration scans the pending index. If a poll was accepted before the wait
 was created, the next heartbeat checks for waits newer than its preceding
 observation. Expired or revoked observations confer
-no positive liveness evidence. The resident agent tool still needs wiring.
+no positive liveness evidence. The resident advertises `await_device` for the
+current main-lane owner Turn with desktop access saved for the conversation
+and negotiated observation support. It resolves active registered device IDs
+and names, supplies the exact Attempt and worker claim to registration, and
+reports the stored wait (or the already-online outcome) to the model.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

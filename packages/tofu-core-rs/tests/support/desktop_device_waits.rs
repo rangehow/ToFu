@@ -1121,3 +1121,251 @@ fn public_v3_desktop_wait_sqlite_delayed_observation_is_caught_up() {
 fn public_v3_desktop_wait_tofudb_delayed_observation_is_caught_up() {
     tofudb_public_v3_wait(WaitObservationOrder::DelayedPublication);
 }
+
+fn exercise_public_resident_await_device(
+    root: &std::path::Path,
+    storage: &std::path::Path,
+    client: &super::StorageV2Client,
+    setup: impl Fn(&str, &str, Value) -> Value,
+    seed_model: impl Fn(&std::path::Path, &str),
+) {
+    use super::{
+        read_http_post_json, read_turn_record, sse_chunk, sse_finish, sse_text, sse_tool_call,
+        wait_until, MockHttpServer, ResidentChild,
+    };
+    use std::io::Write;
+
+    const CHAT_TOKEN: &str = "tofu_live_await_device_resident_owner";
+    const ONLINE_TOKEN: &str = "tofu_live_await_device_online_bridge";
+    const PARKED_TOKEN: &str = "tofu_live_await_device_parked_bridge";
+    for (id, key, scopes) in [
+        (
+            "wait-resident-owner",
+            CHAT_TOKEN,
+            json!(["chat", "conversations"]),
+        ),
+        ("online-bridge", ONLINE_TOKEN, json!(["agents:bridge"])),
+        ("parked-bridge", PARKED_TOKEN, json!(["agents:bridge"])),
+    ] {
+        setup(
+            "credential.create",
+            id,
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,"prefix":"tofu_live_",
+                "secret_hash":format!("{:x}", Sha256::digest(key)),"scopes":scopes,
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+            }),
+        );
+    }
+    for (id, node, name) in [
+        ("online-bridge", "online-node", "Online Workstation"),
+        ("parked-bridge", "parked-node", "Parked Workstation"),
+    ] {
+        setup(
+            "record.put",
+            &format!("fixture-node-{node}"),
+            json!({
+                "namespace":"desktop.node.v1","key":format!("{OWNER_ID}:{node}"),"expected_version":0,
+                "value":{"version":1,"owner":OWNER_ID,"nodeId":node,"state":"active",
+                    "credentialId":id,"name":name,"platform":"linux","kind":"server","origin":"pairing"},
+            }),
+        );
+        setup(
+            "record.put",
+            &format!("fixture-binding-{id}"),
+            json!({
+                "namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{id}"),"expected_version":0,
+                "value":{"version":1,"owner":OWNER_ID,"nodeId":node,"credentialId":id},
+            }),
+        );
+    }
+    for (conversation, enabled) in [
+        ("await-online", true),
+        ("await-parked", true),
+        ("await-denied", false),
+    ] {
+        setup(
+            "conversation.create",
+            &format!("create-{conversation}"),
+            json!({
+                "conv_id":conversation,"user_id":OWNER_ID,"settings":{"desktopEnabled":enabled},
+            }),
+        );
+    }
+
+    enum Probe {
+        Menu(String, usize),
+        Result(String),
+        Reconnected,
+    }
+    let (observed, probes) = std::sync::mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        let content = last["content"].to_string();
+        let events = if last["role"] == "tool" {
+            observed.send(Probe::Result(content)).unwrap();
+            sse_text("I have finished this turn.") + &sse_finish("stop")
+        } else if content.contains("Device online: nonhuman notice") {
+            observed.send(Probe::Reconnected).unwrap();
+            sse_text("I received the desktop connection notice.") + &sse_finish("stop")
+        } else {
+            let (case, selector) = if content.contains("fixture-case-online") {
+                ("online", "ONLINE WORKSTATION")
+            } else if content.contains("fixture-case-parked") {
+                ("parked", "parked-node")
+            } else {
+                assert!(content.contains("fixture-case-denied"), "{content}");
+                ("denied", "parked-node")
+            };
+            let advertised = request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|tool| tool["function"]["name"] == "await_device")
+                .count();
+            observed
+                .send(Probe::Menu(case.to_owned(), advertised))
+                .unwrap();
+            let args = json!({"device":selector,"reason":"Continue the controlled fixture work."});
+            sse_tool_call(&format!("wait-{case}"), "await_device", &args.to_string())
+                + &sse_finish("tool_calls")
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(events + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+        socket.flush().unwrap();
+    });
+
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_model(&data, &provider.base_url());
+    let state = root.join("state.json");
+    let child = ResidentChild::spawn_with_state(
+        storage,
+        &data,
+        &root.join("control.json"),
+        "",
+        "fixture-await-device",
+        root.join("engine.stderr"),
+        Some(&state),
+    );
+    let app = ComposedHttp::start_with_resident(root, storage, Some(&state));
+    let poll =
+        |node, key| {
+            app.request_with_auth(
+        "POST","/api/desktop/poll",&format!("X-Bridge-Secret: {key}"),
+        Some(json!({"agent":{
+            "agent_id":node,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
+            "protocol_features":{"resource_manifest":1},
+        }})), &[200],
+    )
+        };
+    poll("online-node", ONLINE_TOKEN);
+    for (case, advertised, expected) in [
+        ("online", 1, "is online now, so no wait was registered"),
+        ("parked", 1, "Registered wait"),
+        ("denied", 0, "await_device"),
+    ] {
+        let conversation = format!("await-{case}");
+        let accepted = app.request(
+            "POST",
+            &format!("/api/v4/conversations/{conversation}/turns"),
+            CHAT_TOKEN,
+            Some(json!({
+                "commandId":format!("await-fixture-{case}"),
+                "message":{"text":format!("fixture-case-{case}")},
+                "config":{"model":"gpt-4.1","desktopEnabled":true},
+            })),
+            200,
+        );
+        let turn = accepted["data"]["turn"]["turnId"].as_str().unwrap();
+        match probes.recv_timeout(WATCHDOG).unwrap() {
+            Probe::Menu(requested, count) => {
+                assert_eq!((requested.as_str(), count), (case, advertised))
+            }
+            _ => panic!("Missing tool advertisement for {case}"),
+        }
+        match probes.recv_timeout(WATCHDOG).unwrap() {
+            Probe::Result(result) => assert!(result.contains(expected), "{case}: {result}"),
+            _ => panic!("Missing tool result for {case}"),
+        }
+        wait_until("await_device source Turn completion", || {
+            let row = read_turn_record(client, OWNER_ID, &conversation, turn).ok()?;
+            (row["status"] == "completed").then_some(row)
+        });
+    }
+    let history = || {
+        app.request(
+            "GET",
+            &format!("{LIST}?includeClosed=true"),
+            CHAT_TOKEN,
+            None,
+            200,
+        )["data"]["waits"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let parked = history();
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0]["conversationId"], "await-parked");
+    assert_eq!(parked[0]["state"], "pending");
+    poll("parked-node", PARKED_TOKEN);
+    assert!(matches!(
+        probes.recv_timeout(WATCHDOG).unwrap(),
+        Probe::Reconnected
+    ));
+    let delivered = history();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0]["waitId"], parked[0]["waitId"]);
+    assert_eq!(delivered[0]["state"], "delivered");
+    assert_eq!(delivered[0]["delivery"]["agentId"], "parked-node");
+    poll("parked-node", PARKED_TOKEN);
+    assert_eq!(history(), delivered);
+    child.terminate_and_expect_clean_exit();
+    drop(app);
+    drop(provider);
+}
+
+#[test]
+fn public_resident_await_device_tofudb_round_trip() {
+    let root = unique_test_dir("resident-await-device-tofudb");
+    let storage = root.join("storage.json");
+    let backend = super::IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    exercise_public_resident_await_device(
+        &root,
+        &storage,
+        &client,
+        |op, command, body| {
+            client
+                .command(op, body.as_object(), Some(command), None)
+                .unwrap()
+        },
+        |data, provider| super::seed_orchestration_role_model_route(&client, data, provider),
+    );
+    drop(client);
+    drop(backend);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_resident_await_device_sqlite_round_trip() {
+    let root = unique_test_dir("resident-await-device-sqlite");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let client = sidecar.client(&storage);
+    exercise_public_resident_await_device(
+        &root,
+        &storage,
+        &client,
+        |op, command, body| fixture_command(&sidecar, op, command, body),
+        |data, provider| super::seed_sql_fixture_model_route(&sidecar.backend, data, provider),
+    );
+    drop(client);
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}

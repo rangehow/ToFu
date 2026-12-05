@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 pub const RECORDS: &str = "desktop.pairing.v1";
 pub const INDEX: &str = "desktop.pairing.index.v1";
 pub const NODES: &str = "desktop.node.v1";
+pub const DESKTOP_RECORD_LIST_LIMIT: i64 = 1000;
 pub const NODE_CREDENTIALS: &str = "desktop.node.credential.v1";
 pub const REDEEM: &str = "native_pairing_redemption";
 

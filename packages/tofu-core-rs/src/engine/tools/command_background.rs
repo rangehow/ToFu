@@ -208,10 +208,12 @@ fn poll_owned(
     let mut sections = Vec::new();
     let mut unavailable = Vec::new();
     let mut swarm_still_running = false;
+    let requested_run = args["swarm_run_id"].as_str().map(str::trim).filter(|run| !run.is_empty());
     for (id, info) in ids.iter().zip(&snapshots) {
         let Some(info) = info else {
             if let Some(member) = swarm.as_ref().ok().and_then(Option::as_ref)
                 .and_then(|swarm| swarm.member(id))
+                .filter(|member| requested_run.is_none_or(|run| member["swarm_run_id"] == run))
             {
                 swarm_still_running |= matches!(member["agent_status"].as_str(),
                     Some("queued" | "pending" | "running" | "retrying"));

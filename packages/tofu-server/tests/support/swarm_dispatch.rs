@@ -387,7 +387,7 @@ fn run_roster_with_poll(
     let provider_thread = thread::spawn(move || {
         let mut handlers = Vec::new();
         let mut poll_allowed = Some(poll_allowed);
-        for _ in 0..offered.len() + 2 + if probe_poll { 5 } else { 0 } {
+        for _ in 0..offered.len() + 2 + if probe_poll { 7 } else { 0 } {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -415,6 +415,7 @@ fn run_roster_with_poll(
                 .and_then(|text| match text {
                     "Poll the finished fixture member." => Some("swarm-poll-completed"),
                     "Poll the foreign fixture member." => Some("swarm-poll-foreign"),
+                "Poll the fixture member from an unrelated run." => Some("swarm-poll-wrong-run"),
                     _ => None,
                 });
             if let Some(child) = child {
@@ -443,12 +444,17 @@ fn run_roster_with_poll(
                     "swarm-poll-live" => "poll-live",
                     "swarm-poll-completed" => "poll-completed",
                     "swarm-poll-foreign" => "poll-foreign",
+                    "swarm-poll-wrong-run" => "poll-wrong-run",
                     id => panic!("unexpected poll response {id}"),
                 };
                 publish.send((label, result["content"].clone())).unwrap();
                 send(&mut wire, json!({"content":"Swarm observation checked.\n[END_TURN: done]"}), "stop");
             } else if let Some(id) = followup {
-                let arguments = json!({"agent_id":offered[0].id}).to_string();
+                let mut arguments = json!({"agent_id":offered[0].id});
+                if id == "swarm-poll-wrong-run" {
+                    arguments["swarm_run_id"] = json!("swarm-run-unrelated");
+                }
+                let arguments = arguments.to_string();
                 send(&mut wire, json!({"tool_calls":[{"index":0,"id":id,"type":"function",
                     "function":{"name":"poll","arguments":arguments}}]}), "tool_calls");
             } else if let Some(receipt) = receipt {
@@ -569,6 +575,7 @@ fn run_roster_with_poll(
         wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
         for (conversation, prompt, expected) in [
             (CONVERSATION, "Poll the finished fixture member.", "poll-completed"),
+            (CONVERSATION, "Poll the fixture member from an unrelated run.", "poll-wrong-run"),
             ("other-swarm-poll-conversation", "Poll the foreign fixture member.", "poll-foreign"),
         ] {
             let submitted = json_response(&request_with_body(

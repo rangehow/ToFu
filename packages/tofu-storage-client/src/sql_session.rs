@@ -701,7 +701,7 @@ impl SessionTransport for SqlSession {
             "timer.poll.commit" if self.worker_owner_scope
                 && payload.get("evaluation").is_some_and(Value::is_object) => Some("command"),
             "timer.update" if self.worker_owner_scope
-                && ["evaluation", "literal_check", "model_transport", "paid_check"].iter()
+                && ["evaluation", "literal_check", "model_transport", "paid_check", "paid_recover"].iter()
                     .any(|key| payload.get(*key).is_some_and(Value::is_object)) => Some("command"),
             "timer.update" if payload.get("delivery").is_some_and(Value::is_object) => Some("command"),
             "timer.update" => {

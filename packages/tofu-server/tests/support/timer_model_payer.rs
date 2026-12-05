@@ -18,32 +18,49 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 
 #[test]
 fn sqlite_timer_model_check_pins_the_same_active_payer() {
-    exercise(true, false);
+    exercise(true, false, false);
 }
 
 #[test]
 fn tofudb_timer_model_check_pins_the_same_active_payer() {
-    exercise(false, false);
+    exercise(false, false, false);
 }
 
 #[test]
 fn sqlite_paid_timer_check_publishes_verified_provider_result_over_http() {
-    exercise(true, true);
+    exercise(true, true, false);
 }
 
 #[test]
 fn tofudb_paid_timer_check_publishes_verified_provider_result_over_http() {
-    exercise(false, true);
+    exercise(false, true, false);
 }
 
-fn exercise(sqlite: bool, public_check: bool) {
+#[test]
+fn sqlite_paid_timer_recovers_expired_observation_over_http() {
+    exercise(true, true, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn native_daemon_paid_timer_recovers_expired_observation_over_http() {
+    exercise(false, true, true);
+}
+
+fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
     let root = scratch("native-timer-model-payer");
     let owner = 2;
     let token = "tofu_live_timer_model_payer_fixture";
     let wallet = "timer-poll-wallet";
     let foreign = "foreign-poll-wallet";
     let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
-    let native = (!sqlite).then(|| {
+    #[cfg(target_os = "linux")]
+    let native_daemon =
+        (!sqlite && recover_expired).then(|| start_native_authority_for_owner(&root, owner, false));
+    #[cfg(not(target_os = "linux"))]
+    let native_daemon: Option<RunningServer> = None;
+    let native = (!sqlite && native_daemon.is_none()).then(|| {
         authority_with_owner(
             Some(Arc::new(Mutex::new(
                 AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
@@ -54,26 +71,23 @@ fn exercise(sqlite: bool, public_check: bool) {
     let authority = sidecar
         .as_ref()
         .map(|sidecar| &sidecar.authority)
-        .or(native.as_ref())
+        .or(native.as_ref());
+    let port = authority
+        .map(|authority| authority.port)
+        .or_else(|| native_daemon.as_ref().map(|daemon| daemon.address.port()))
         .unwrap();
     let connection = if sqlite {
         json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
-               "port":authority.port,"token":TOKEN,"ownerId":owner})
+               "port":port,"token":TOKEN,"ownerId":owner})
     } else {
-        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
+        json!({"host":"127.0.0.1","port":port,"token":TOKEN,"tenantId":1})
     };
     let client = if sqlite {
         let file = root.join("payer-connection.json");
         std::fs::write(&file, connection.to_string()).unwrap();
         tofu_front_host::storage_auth::open_storage_client(&file, owner).unwrap()
     } else {
-        let config = ClientConfig::new(
-            "127.0.0.1",
-            authority.port,
-            TOKEN.as_bytes(),
-            owner,
-            Some(1),
-        );
+        let config = ClientConfig::new("127.0.0.1", port, TOKEN.as_bytes(), owner, Some(1));
         let client = Arc::new(StorageV2Client::new(config).unwrap());
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
         client
@@ -175,6 +189,263 @@ fn exercise(sqlite: bool, public_check: bool) {
         })
     };
     let mut server = start_api();
+    if recover_expired {
+        std::fs::write(root.join("data/config/server_config.json"), "{}").unwrap();
+        seed(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"topup","amount_micro":100_000,"ref_type":"test",
+                "ref_id":"replay-paid-timer-credit","ledger_id":"replay-paid-timer-credit",
+            }),
+            "replay-paid-timer-credit",
+        );
+        let prepare = |timer: &str| {
+            let task = format!("timer-poll:{owner}:0:{timer}");
+            let request = format!("timer-model-check:{owner}:0:{timer}");
+            let worker = format!("timer-check:recovery-fixture:{timer}");
+            let payer = json!({
+                "wallet":wallet,"request_id":request,"price":{
+                    "revision":1,"offering":"local","deployment":"local","model":"timer-poll",
+                    "provider":"ollama","tenant_label":"","output_tokens":128,"margin":0.2,
+                },
+            });
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            command("worker_job.enqueue", json!({
+            "task_id":task,"task_kind":"timer-poll","user_id":owner,"idempotency_key":task,"now_ms":now,
+            "payload":{"timerId":timer,"pollCount":0,"payer":payer},
+        }), &format!("replay-enqueue:{timer}")).unwrap();
+            let claim = command("worker_job.claim_next", json!({
+            "worker_id":worker,"user_id":owner,"task_kinds":["timer-poll"],"now_ms":now,"lease_ms":10_000,
+        }), &format!("replay-claim:{timer}")).unwrap();
+            assert_eq!(claim["taskId"], task);
+            let fence = claim["fencingToken"].as_u64().unwrap();
+            let evaluation = json!({"poll_count":0,"payer":payer,"worker_claim":{"worker_id":worker,"fencing_token":fence}});
+            let reserved = command(
+                "timer.update",
+                json!({
+                    "timer_id":timer,"user_id":owner,"evaluation":evaluation,
+                }),
+                &format!("replay-hold:{timer}"),
+            )
+            .unwrap();
+            assert_eq!(reserved["outcome"], "admitted");
+            let step = |action: &str, observation: Option<Value>| {
+                let mut body = json!({"action":action,"evaluation":evaluation});
+                if let Some(observation) = observation {
+                    body["observation"] = observation;
+                }
+                command(
+                    "timer.update",
+                    json!({"timer_id":timer,"user_id":owner,"model_transport":body}),
+                    &format!("{action}:{timer}"),
+                )
+                .unwrap()
+            };
+            assert_eq!(step("begin", None)["outcome"], "entered");
+            let route = StorageProviderResolver::for_storage_client(
+                client.clone(),
+                root.join("data/config"),
+            )
+            .resolve(&RouteLookup::for_model(owner, "local/timer-poll"))
+            .unwrap();
+            let observed = read_provider_response(
+                provider_listener.try_clone().unwrap(),
+                route,
+                128,
+                json!({"prompt_tokens":10,"completion_tokens":2}),
+                json!({"ready":true,"reason":"Original metered result"}),
+            );
+            assert_eq!(step("observe", Some(observed))["outcome"], "observed");
+            (task, request, worker, fence, now)
+        };
+        let (task, request, worker, fence, now) = prepare("model-only");
+        let (cancel_task, cancel_request, cancel_worker, cancel_fence, cancel_now) =
+            prepare("model-cancelled");
+        let (replaced_task, replaced_request, replaced_worker, replaced_fence, replaced_now) =
+            prepare("model-unknown-usage");
+        let mut new_catalog = catalog.clone();
+        new_catalog["revision"] = json!(2);
+        new_catalog["offerings"][0]["actual_pricing"]["input"] = json!(100);
+        seed(
+            "model_routing.commit",
+            json!({
+                "owner_user_id":owner,"tenant_id":"","expected_revision":1,"document":new_catalog,"updated_at":12.0,
+            }),
+            "replay-reprice",
+        );
+        drop(server);
+        let expiry = Instant::now() + Duration::from_secs(15);
+        for (task, worker, fence, now) in [
+            (&task, &worker, fence, now),
+            (&cancel_task, &cancel_worker, cancel_fence, cancel_now),
+            (
+                &replaced_task,
+                &replaced_worker,
+                replaced_fence,
+                replaced_now,
+            ),
+        ] {
+            loop {
+                let state = query(
+                    "worker_job.claim_state",
+                    json!({
+                        "task_id":task,"user_id":owner,"worker_id":worker,"fencing_token":fence,"now_ms":now,
+                    }),
+                );
+                if state["ok"] != true {
+                    break;
+                }
+                assert!(
+                    Instant::now() < expiry,
+                    "the stored Worker lease did not expire"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        server = start_api();
+        let check = || {
+            request_with_body(
+                server.address,
+                "POST",
+                "/api/v4/timer/model-only/check",
+                Some(token),
+                "{}",
+            )
+        };
+        let replies = thread::scope(|scope| {
+            let a = scope.spawn(check);
+            let b = scope.spawn(check);
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let response = replies
+            .iter()
+            .find(|reply| reply.starts_with("HTTP/1.1 200"))
+            .unwrap_or_else(|| panic!("No recovery response: {replies:?}"));
+        let outcome = json_response(response, 200)["data"].clone();
+        assert_eq!(outcome["reason"], "Original metered result");
+        let execution = outcome["execution_task_id"].as_str().unwrap();
+        assert!(execution.starts_with("conversation-attempt:"));
+        for reply in &replies {
+            if reply.starts_with("HTTP/1.1 200") {
+                assert_eq!(
+                    json_response(reply, 200)["data"]["execution_task_id"],
+                    execution
+                );
+            } else {
+                assert_eq!(json_response(reply, 409)["code"], "timer_inactive");
+            }
+        }
+        assert_eq!(json_response(&check(), 409)["code"], "timer_inactive");
+        let timer = query(
+            "timer.get",
+            json!({"timer_id":"model-only","user_id":owner}),
+        );
+        assert_eq!(timer["poll_count"], 1);
+        assert_eq!(timer["execution_task_id"], execution);
+        let entry = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"debit","ref_type":"task","ref_id":request,
+            }),
+        );
+        assert_eq!(entry["amount_micro"], -12);
+        let job = query("worker_job.get", json!({"task_id":task,"user_id":owner}));
+        assert_eq!(job["status"], "succeeded");
+        assert_eq!(job["fencingToken"], fence);
+        let cancelled = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/timer/model-cancelled/cancel",
+            Some(token),
+            "{}",
+        );
+        json_response(&cancelled, 200);
+        for _ in 0..2 {
+            let after_cancel = request_with_body(
+                server.address,
+                "POST",
+                "/api/v4/timer/model-cancelled/check",
+                Some(token),
+                "{}",
+            );
+            assert_eq!(json_response(&after_cancel, 409)["code"], "timer_inactive");
+        }
+        let timer = query(
+            "timer.get",
+            json!({"timer_id":"model-cancelled","user_id":owner}),
+        );
+        assert_eq!(timer["status"], "cancelled");
+        assert_eq!(timer["poll_count"], 0);
+        assert!(timer["execution_task_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
+        let cancelled_job = query(
+            "worker_job.get",
+            json!({"task_id":cancel_task,"user_id":owner}),
+        );
+        assert_eq!(cancelled_job["status"], "cancelled");
+        assert_eq!(cancelled_job["fencingToken"], cancel_fence);
+        let cancelled_debit = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"debit","ref_type":"task","ref_id":cancel_request,
+            }),
+        );
+        assert_eq!(cancelled_debit["amount_micro"], -12);
+        let replacement = command(
+            "worker_job.claim_next",
+            json!({
+                "worker_id":"timer-check:replacement-worker","user_id":owner,"task_kinds":["timer-poll"],"now_ms":replaced_now,
+            }),
+            "reclaim-observed-timer-worker",
+        ).unwrap();
+        assert_eq!(replacement["taskId"], replaced_task);
+        assert!(replacement["fencingToken"].as_u64().unwrap() > replaced_fence);
+        let reply = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/timer/model-unknown-usage/check",
+            Some(token),
+            "{}",
+        );
+        assert_eq!(json_response(&reply, 503)["code"], "timer_usage_pending");
+        let replaced_timer = query(
+            "timer.get",
+            json!({"timer_id":"model-unknown-usage","user_id":owner}),
+        );
+        assert_eq!(replaced_timer["poll_count"], 0);
+        assert!(replaced_timer["execution_task_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty());
+        let replaced_debit = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"debit","ref_type":"task","ref_id":replaced_request,
+            }),
+        );
+        assert!(replaced_debit.is_null());
+        let retained = query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":"reserve","ref_type":"reserve","ref_id":replaced_request,
+            }),
+        )["amount_micro"]
+            .as_i64()
+            .unwrap();
+        assert!(retained < 0);
+        let balance = query("billing.wallet.get", json!({"user_id":wallet}));
+        assert_eq!(balance["balance_micro"], 100_000 - 24 + retained);
+        assert_eq!(
+            provider_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        return;
+    }
     if public_check {
         let check_at = |timer: &str| {
             request_with_body(
@@ -248,6 +519,7 @@ fn exercise(sqlite: bool, public_check: bool) {
         );
         if !reply.starts_with("HTTP/1.1 200") {
             let phases = authority
+                .unwrap()
                 .seen
                 .lock()
                 .unwrap()
@@ -798,6 +1070,7 @@ fn exercise(sqlite: bool, public_check: bool) {
                 route,
                 payer["price"]["output_tokens"].as_u64().unwrap(),
                 usage.clone(),
+                json!({"ready":true}),
             ))
         } else {
             None
@@ -975,10 +1248,11 @@ fn read_provider_response(
     route: ResolvedProviderRoute,
     max_tokens: u64,
     usage: Value,
+    readiness: Value,
 ) -> Value {
     let address = listener.local_addr().unwrap();
     let endpoint = thread::spawn(move || {
-        serve_model_response(listener, usage, json!({"ready":true}), None);
+        serve_model_response(listener, usage, readiness, None);
     });
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, max_tokens);

@@ -2217,6 +2217,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "tofu-storage-client",
  "url",
 ]
@@ -2285,6 +2286,7 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-browser",
  "tofu-business-domains",
+ "tofu-channels-router",
  "tofu-compaction",
  "tofu-contracts",
  "tofu-conversation-sync",

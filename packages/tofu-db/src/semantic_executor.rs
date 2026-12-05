@@ -4051,9 +4051,9 @@ fn research_resume_index(
     let expected_protocol = if budgeted && payload.contains_key("publication_pair") {
         tofu_contracts::research_discovery::publication_protocol()
     } else if payload.contains_key("publication_pair") {
-        "research-published-resume/v2"
+        tofu_contracts::research_discovery::legacy_publication_protocol()
     } else {
-        "research-published-resume/v1"
+        tofu_contracts::research_discovery::acknowledged_publication_protocol()
     };
     let created_at = record
         .get("created_at")
@@ -4667,7 +4667,7 @@ fn compile_record(
     }
     let command_effects = if admitted.operation.name == "record.put"
         && payload.get("expected_version").and_then(Value::as_str)
-            == Some("research-published-resume/v2")
+            == Some(tofu_contracts::research_discovery::legacy_publication_protocol())
     {
         let mut replay = payload.clone();
         let artifacts = canonical_json(
@@ -8242,6 +8242,31 @@ fn compile_coordinator_report(
     })
 }
 
+fn compile_router_report_notice(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    let payload = payload_object(&admitted.request.payload)?;
+    let delivery: tofu_contracts::router_report_notice::Delivery =
+        serde_json::from_value(Value::Object(payload.clone()))
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    if !delivery.valid() {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
+    if delivery.user_id != admitted.request.owner_id {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
+    Ok(TransactionIr {
+        tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+        owner_user_id: delivery.user_id,
+        operation: admitted.operation.name.to_owned(),
+        operation_kind: admitted.operation.kind,
+        steps: vec![TransactionIrStep::RouterReportNotice { delivery, updated_at_ms: now_unix_ms.max(1), slot: 0 }],
+        result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+        command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+    })
+}
+
 fn compile_project_brain(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -10597,6 +10622,8 @@ fn compile_worker_job(
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
                 || task_kind == tofu_contracts::assignment_publication::JOB_KIND
                 || task_kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
+                || task_kind == tofu_contracts::router_report_notice::JOB_KIND
+                || task_id.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX)
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -12614,6 +12641,8 @@ fn compile_admitted_transaction(
         compile_provider(admitted, now_unix_ms)?
     } else if admitted.operation.name == tofu_contracts::coordinator_report::PUBLISH_OPERATION {
         compile_coordinator_report(admitted, now_unix_ms)?
+    } else if admitted.operation.name == tofu_contracts::router_report_notice::DELIVER_OPERATION {
+        compile_router_report_notice(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("project.dispatch.") {
         project_dispatch::compile(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("record.") {

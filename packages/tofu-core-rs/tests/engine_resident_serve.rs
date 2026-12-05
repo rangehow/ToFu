@@ -2764,8 +2764,10 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
         });
         let row = client.query("timer.get", timer.as_object(), None, None).unwrap();
         assert_eq!(row["status"], expected);
+        let counts = std::mem::take(&mut *advertised.lock().unwrap());
+        assert!(!counts.is_empty(), "No provider calls for {suffix}");
+        assert!(counts.iter().all(|count| *count == usize::from(enabled)), "{suffix}: {counts:?}");
     }
-    assert_eq!(*advertised.lock().unwrap(), [0, 1]);
     child.terminate_and_expect_clean_exit();
     drop(provider);
     let _ = db.shutdown();

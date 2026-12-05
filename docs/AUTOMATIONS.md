@@ -215,6 +215,18 @@ and its digest through an owned read. Deterministic graphs spend no model tokens
 Graphs requiring model execution, tools or a human gate need resident graph
 admission under the automation grant.
 
+## Artifact result verification
+
+The resident resolves a `result.verify` reference against a successful Agent
+step of the same frozen run. It reads the producing conversation's completed
+Turn, checks its current Attempt, and recomputes the result revision before
+reading the selected authority's artifact. The artifact must belong to that
+conversation and task, and its stored content digest must match its full bytes.
+An artifact from an earlier task cannot verify a later result in the same
+conversation. A failed artifact check receives a reference to the negative
+observation in the durable run and fails the step. Project checkers and MCP
+contract checks require their own producing-execution evidence readers.
+
 ## Actual task-start events
 
 The physical worker captures its owned tenant, controlled initiation origin and

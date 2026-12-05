@@ -342,6 +342,7 @@ fn supported_kind(
         | "research.artifacts.get"
         | "research.directions.list"
         | "research.workspace.get"
+        | "integration.status"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"

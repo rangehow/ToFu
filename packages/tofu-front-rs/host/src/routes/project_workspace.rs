@@ -31,6 +31,7 @@
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
 mod consultation;
+mod integration;
 pub(super) use consultation::{read_assignment_history, read_batch_receipt};
 
 pub(super) async fn resume_responsibility_publication(
@@ -421,7 +422,7 @@ pub(crate) async fn handle(
             handle_project_upload_archive(method, path, headers, body, principal, request_id).await
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/integration/status") => {
-            handle_integration_status(method, path, query, principal, request_id)
+            Some(integration::status(routes, method, path, query, principal, request_id).await)
         }
         (
             &Method::POST,
@@ -1704,28 +1705,6 @@ async fn handle_project_upload_archive(
             request_id,
         )),
     }
-}
-
-fn handle_integration_status(
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let explicit = query_param(query, "path").unwrap_or_default();
-    if active_project_path_opt(&explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No project path is active",
-            path,
-            request_id,
-        ));
-    }
-    None
 }
 
 fn handle_integration_post(

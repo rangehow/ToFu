@@ -144,7 +144,11 @@ fn verify(sqlite: bool) {
         command.env("TOFU_PROCESS_ROLE", "api");
         let config = root.join("data/config");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("server_config.json"), "{}").unwrap();
+        std::fs::write(
+            config.join("server_config.json"),
+            r#"{"model_defaults":{"default_model":"local/protocol"}}"#,
+        )
+        .unwrap();
         std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         command
             .env("TOFU_AUTH_MODE", "multi-user")
@@ -154,9 +158,12 @@ fn verify(sqlite: bool) {
     let mut server = start_server_at_connection(directory.clone(), connection.clone(), configure);
     let draft = |address, task, direction, idempotency| {
         let path = "/api/v4/research/workspace/draft-protocol";
-        let body = json!({"source_task_id":task,"direction":direction,"idea_id":"same",
-            "lang":"en","model":"local/protocol"})
-        .to_string();
+        let mut body =
+            json!({"source_task_id":task,"direction":direction,"idea_id":"same","lang":"en"});
+        if idempotency != "success" {
+            body["model"] = json!("local/protocol");
+        }
+        let body = body.to_string();
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
         socket
             .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))

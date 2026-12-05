@@ -115,14 +115,7 @@ pub(super) async fn draft(
     let model = match parsed.get("model") {
         Some(Value::String(model)) if !model.trim().is_empty() => model.trim().to_owned(),
         Some(Value::String(_)) | None => {
-            return v4_problem_with_code(
-                method,
-                StatusCode::NOT_IMPLEMENTED,
-                "research_draft_model_required",
-                "Select an explicit model for native protocol drafting",
-                path,
-                request_id,
-            )
+            super::super::server_config::default_conversation_model(routes)
         }
         Some(_) => return v4_bad_request(method, "model must be a string", path, request_id),
     };

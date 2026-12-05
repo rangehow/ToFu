@@ -957,6 +957,26 @@ fn exercise_public_canonical_chat_completion(
     assert!(!bundle.to_string().contains(PROMPT));
     assert!(!bundle.to_string().contains(DELIVERABLE));
     assert!(!bundle.to_string().contains(key));
+    let events_path = format!("/api/v4/tasks/{task_id}/events");
+    let events = reopened.request("GET", &events_path, TOKEN, None, 200);
+    let data = &events["data"];
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(events[1]["type"], "done");
+    assert_eq!(events[1]["content"], DELIVERABLE);
+    let done_sequence = events[1]["seq"].as_u64().unwrap();
+    let tail = reopened.request(
+        "GET", &format!("{events_path}?cursor={done_sequence}"), TOKEN, None, 200,
+    );
+    assert_eq!(tail["data"]["events"], json!([events[1]]));
+    assert_eq!(tail["data"]["next_cursor"], data["next_cursor"]);
+    let frames = completed_stream_events(
+        &reopened, &format!("/api/v4/tasks/{task_id}/stream?cursor={done_sequence}"),
+    );
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "done");
+    assert_eq!(frames[0]["content"], DELIVERABLE);
     task_id.to_owned()
 }
 
@@ -1027,7 +1047,114 @@ fn public_canonical_chat_completion_sqlite() {
         None,
         404,
     );
+    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/events"), FOREIGN_TOKEN, None, 404);
+    let foreign_storage = root.join("foreign-storage.json");
+    let foreign_client = sidecar.client(&foreign_storage);
+    let event_query = json!({"task_id":task_id, "after_sequence":0, "limit":10});
+    assert_eq!(foreign_client.query("event.list", event_query.as_object(), None, None).unwrap(), json!([]));
+    let bounds_query = json!({"task_id":task_id});
+    let bounds = foreign_client.query("event.bounds", bounds_query.as_object(), None, None).unwrap();
+    assert_eq!(bounds["retained_count"], 0);
+    drop(foreign_client);
     drop(foreign);
     drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn public_headless_chat_stream_requires_provider_terminal_evidence() {
+    const PARTIAL: &str = "A partial response";
+    let root = unique_test_dir("headless-chat-terminal");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    client
+        .command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"headless-chat-terminal",
+                "name":"Chat terminal owner","prefix":"tofu_live_","scopes":["chat","tasks"],
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)),
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+            })
+            .as_object(),
+            Some("headless-chat-terminal"),
+            None,
+        )
+        .unwrap();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert_eq!(request["stream"], true);
+        let scenario = request["messages"][0]["content"].as_str().unwrap();
+        let (status, finish) = match scenario {
+            "complete" => ("200 OK", true),
+            "cut" => ("200 OK", false),
+            "http error" => ("503 Service Unavailable", true),
+            _ => panic!("unexpected provider scenario"),
+        };
+        write!(socket,"HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text(PARTIAL)).unwrap();
+        if finish {
+            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        }
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let config = root.join("data/config");
+    fs::create_dir_all(&config).unwrap();
+    seed_orchestration_role_model_route(&client, &config, &provider.base_url());
+    let app = ComposedHttp::start(&root, &storage);
+    for (scenario, expected_status) in [
+        ("cut", "error"),
+        ("http error", "error"),
+        ("complete", "done"),
+    ] {
+        let request = json!({
+            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+            "messages":[{"role":"user","content":scenario}],
+            "stream":true,
+        })
+        .to_string();
+        let mut socket = TcpStream::connect(app.address).unwrap();
+        socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+        write!(socket,
+            "POST /api/v4/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
+            app.address, request.len(),
+        ).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with("HTTP/1.1 200 "),
+            "{scenario}: {headers}"
+        );
+        let task_id = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-tofu-task-id"))
+            .unwrap()
+            .1
+            .trim();
+        let snapshot = client.query(
+            "task_results.replay_get",
+            json!({"key":task_id,"user_id":OWNER_ID,"include_terminal_payload":true,"include_metadata":true}).as_object(),
+            None,None,
+        ).unwrap();
+        assert_eq!(snapshot["status"], expected_status, "{scenario}: {body}");
+        assert_eq!(
+            body.contains(r#""finish_reason":"stop""#),
+            expected_status == "done",
+            "{scenario}: {body}"
+        );
+        assert_eq!(
+            body.contains(r#""error":{"message":"#),
+            expected_status == "error",
+            "{scenario}: {body}"
+        );
+        assert!(body.contains("data: [DONE]"), "{scenario}: {body}");
+    }
+    drop(app);
+    drop(client);
+    db.shutdown();
     fs::remove_dir_all(root).unwrap();
 }

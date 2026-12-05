@@ -422,6 +422,16 @@ fn may_read_attempt_events(
     scope: &str,
     page_fields: &[&str],
 ) -> OpResult<bool> {
+    use tofu_contracts::headless_completion_sqlite as blocking_chat;
+    if let Some(marker) = payload.get(blocking_chat::EVENTS_SCOPE) {
+        if marker != true || !blocking_chat::event_read(payload, !page_fields.is_empty()) {
+            return protocol("Invalid blocking completion event read");
+        }
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        let lookup = json!({"key":task_id, "user_id":owner, (blocking_chat::REPLAY_SCOPE):true});
+        let record = super::records::task_results_replay_get(session, lookup.as_object().expect("blocking task lookup"))?;
+        return Ok(!record.is_null());
+    }
     let Some(marker) = payload.get(scope) else {
         return may_read_task_stream(session, payload, task_id);
     };

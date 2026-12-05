@@ -178,8 +178,8 @@ deployment headers and provider wire model before dispatch. SQLite supports
 standalone blocking requests with no conversation label when its sidecar
 advertises the checkpoint capability. Admission and terminal settlement each
 commit the owned task row and its event together. A completed task's Proof
-remains available to its owner after an API restart. SQLite streaming and
-conversation-bound compatibility requests require separate storage support.
+and event replay remain available to its owner after an API restart. SQLite
+streaming and conversation-bound requests require separate storage support.
 
 **Body**
 
@@ -404,6 +404,11 @@ sync mode returns an HTTP error and stream mode emits an `error` object followed
 by `[DONE]`; neither mode fabricates `finish_reason: "stop"`. OpenAI- and
 Anthropic-compatible endpoints follow the same verdict, using their respective
 error channels instead of `stop` / `end_turn`.
+
+The native OpenAI-compatible provider relay requires an upstream `finish_reason`
+before marking its task complete. It commits the terminal checkpoint before
+forwarding the finish chunk. An HTTP success followed by EOF without that
+evidence settles as a task error.
 
 Problem: terminal compatibility projection drifted between the normal event path
 and a connection made after completion; late streams omitted finish metadata,

@@ -266,20 +266,15 @@ fn verify_attended_resume(operation: &str, sqlite: bool) {
                 .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
                 .unwrap()])
             .unwrap();
+        let mut assistant = ModelMessage::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: "retained".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        });
         let messages = [
             ModelMessage::text(Role::User, "Use the saved result"),
-            ModelMessage {
-                images: Vec::new(),
-                videos: Vec::new(),
-                role: Role::Assistant,
-                content: String::new(),
-                tool_calls: vec![ToolCall {
-                    id: "retained".into(),
-                    name: "read_file".into(),
-                    arguments: "{}".into(),
-                }],
-                tool_call_id: None,
-            },
+            assistant,
             ModelMessage::tool_result("retained", results),
         ];
         let checkpoint = build_checkpoint(

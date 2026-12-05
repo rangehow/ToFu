@@ -467,7 +467,16 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
                     .collect::<Result<Vec<_>, _>>()?
             }
         };
+        let retained_user_history = if role == Role::User {
+            let entries = tofu_compaction::history::history_entries(row);
+            let matches_rendering = tofu_compaction::history::make_history_carrier(&entries, true)
+                .is_some_and(|carrier| carrier["content"].as_str() == Some(&content));
+            if matches_rendering { entries } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         messages.push(Message {
+            retained_user_history,
             images,
             videos,
             role,
@@ -1650,6 +1659,7 @@ pub fn verify_and_adopt_checkpoint(
         }).to_string();
         let result = Message::tool_result(&witness.tool_call_id, tool_result);
         let assistant = Message {
+            retained_user_history: Vec::new(),
             images: Vec::new(),
             videos: Vec::new(),
             role: Role::Assistant,

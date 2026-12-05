@@ -265,12 +265,33 @@ pub fn plan_compaction_candidate(
         }
     }
 
-    Some(CompactionCandidate {
+    Some(retain_folded_human_history(CompactionCandidate {
         source: messages.to_vec(),
         l1_projection: l1,
         summarized: (summary_start, summary_end),
         source_units: (summary_start, summary_end),
-    })
+    }))
+}
+
+fn retain_folded_human_history(mut candidate: CompactionCandidate) -> CompactionCandidate {
+    let folded = serialize_messages(&candidate.source[..candidate.source_units.1]);
+    let Some(folded) = folded.as_array() else { return candidate; };
+    let entries = collect_history_entries(
+        folded,
+        objective_anchor_index(folded),
+        USER_VERBATIM_BUDGET_TOKENS as i64,
+        USER_VERBATIM_MAX_MESSAGES as i64,
+    );
+    if let Some(carrier) = make_history_carrier(&entries, true) {
+        if let Some(content) = carrier["content"].as_str() {
+            let mut message = Message::text(Role::User, content);
+            message.retained_user_history = entries;
+            candidate.l1_projection.insert(candidate.summarized.0, message);
+            candidate.summarized.0 += 1;
+            candidate.summarized.1 += 1;
+        }
+    }
+    candidate
 }
 
 /// Build the summarization prompt reading original source evidence (never L1 previews).
@@ -334,25 +355,12 @@ fn scheduled_text_candidate(messages: &[Message], budget: &AdmissionBudget) -> O
     if boundary <= opening {
         return None;
     }
-    let folded = serialize_messages(&messages[..boundary]);
-    let folded = folded.as_array()?;
-    let entries = collect_history_entries(
-        folded,
-        objective_anchor_index(folded),
-        USER_VERBATIM_BUDGET_TOKENS as i64,
-        USER_VERBATIM_MAX_MESSAGES as i64,
-    );
-    let carrier = make_history_carrier(&entries, true)?;
-    let mut retained = messages[..opening].to_vec();
-    retained.push(Message::text(Role::User, carrier["content"].as_str()?));
-    let summary_start = retained.len();
-    retained.extend_from_slice(&messages[opening..]);
-    Some(CompactionCandidate {
+    Some(retain_folded_human_history(CompactionCandidate {
         source: messages.to_vec(),
-        l1_projection: retained,
-        summarized: (summary_start, summary_start + boundary - opening),
+        l1_projection: messages.to_vec(),
+        summarized: (opening, boundary),
         source_units: (opening, boundary),
-    })
+    }))
 }
 
 /// Result of enforcing prompt admission and automatic L2 compaction before a round.
@@ -430,6 +438,7 @@ pub fn enforce_context_before_round(
     };
     let trigger = if scheduled.is_some() { "manual" } else { "window" };
     let summary_req = ProviderRequest {
+        allow_tools: false,
         model: model.to_owned(),
         messages: prompt,
         round: round_num,
@@ -604,35 +613,7 @@ pub(super) fn can_schedule_summary(cfg: &ContextBudgetConfig, messages: &[Messag
 }
 
 fn serialize_messages(messages: &[Message]) -> Value {
-    Value::Array(
-        messages
-            .iter()
-            .map(|m| {
-                let mut row = json!({
-                    "role": m.role.as_str(),
-                    "content": m.content,
-                });
-                if !m.tool_calls.is_empty() {
-                    row["tool_calls"] = Value::Array(
-                        m.tool_calls
-                            .iter()
-                            .map(|c| {
-                                json!({
-                                    "id": c.id,
-                                    "type": "function",
-                                    "function": {"name": c.name, "arguments": c.arguments},
-                                })
-                            })
-                            .collect(),
-                    );
-                }
-                if let Some(ref id) = m.tool_call_id {
-                    row["tool_call_id"] = json!(id);
-                }
-                row
-            })
-            .collect(),
-    )
+    Value::Array(messages.iter().map(super::checkpoint::message_json).collect())
 }
 
 fn compaction_archive_id(conv_id: &str, round_num: u32, tokens_before: u64) -> String {
@@ -652,6 +633,7 @@ mod tests {
             Message::text(Role::System, "system instructions"),
             Message::text(Role::User, "first question"),
             Message {
+                retained_user_history: Vec::new(),
                 images: Vec::new(),
                 videos: Vec::new(),
                 role: Role::Assistant,
@@ -669,10 +651,14 @@ mod tests {
         ];
         let cand = plan_compaction_candidate(&messages, 50).unwrap();
         // System message at index 0 is never summarized.
-        assert_eq!(cand.summarized.0, 1);
-        // Assistant + Tool result stay together as an atomic unit.
-        assert!(cand.summarized.1 >= 4);
-        assert!(cand.l1_projection[3].content.contains("L1 preview"));
+        assert_eq!(cand.source_units.0, 1);
+        assert!(cand.l1_projection[1].content.contains("first question"));
+        // Assistant and Tool result stay together as an atomic unit.
+        assert!(cand.source_units.1 >= 4);
+        assert!(cand.l1_projection[4].content.contains("L1 preview"));
+        let row = super::super::checkpoint::message_json(&cand.l1_projection[1]);
+        let retained = super::super::recovery::parse_checkpoint_messages(&json!([row])).unwrap();
+        assert_eq!(&retained[0], &cand.l1_projection[1]);
         // Source preserves original un-truncated tool result for summary!
         assert_eq!(cand.source[3].content.len(), 2000);
     }

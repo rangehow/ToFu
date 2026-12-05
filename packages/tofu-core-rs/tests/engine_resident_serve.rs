@@ -583,8 +583,8 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
     // for those schemas while the long message still requires compaction.
     let cases = [
         ("summary-schema-floor", "SCHEMA-FLOOR", 1800, "failed", 0, 0),
-        ("summary-accepted", "COMPLETE-SOURCE", 8000, "completed", 330, 2),
-        ("summary-declined", "INCOMPLETE-SOURCE", 8000, "failed", 241, 1),
+        ("summary-accepted", "COMPLETE-SOURCE", 16_000, "completed", 330, 2),
+        ("summary-declined", "INCOMPLETE-SOURCE", 16_000, "failed", 241, 1),
     ];
     for (conversation, input_marker, window, expected_status, expected_tokens, expected_requests) in
         cases
@@ -599,8 +599,8 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
                 "maxTokens": 200,
                 "messages": [
                     {"role": "system", "content": "Task system prompt."},
-                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(3000))},
-                    {"role": "assistant", "content": "Previous answer."},
+                    {"role": "user", "content": "Opening owner question."},
+                    {"role": "assistant", "content": format!("{input_marker}: {}", "archived assistant context ".repeat(3000))},
                     {"role": "user", "content": "Latest question."}
                 ]
             }),
@@ -644,7 +644,11 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         requests.iter().map(|(summary, _)| *summary).collect::<Vec<_>>(),
         [true, false, true]
     );
+    assert!(requests[0].1.get("tools").is_none());
+    assert!(requests[2].1.get("tools").is_none());
+    assert!(requests[1].1["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
     assert!(requests[1].1.to_string().contains("Stored fixture summary."));
+    assert!(requests[1].1.to_string().contains("Opening owner question."));
     drop(requests);
     child.terminate_and_expect_clean_exit();
     drop(provider);

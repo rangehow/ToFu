@@ -10,7 +10,7 @@ const CONVERSATION: &str = "owned-compaction-working-view";
 const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 16_000;
 
 enum ModelQuote {
-    TrustedAutomatic,
+    AutomaticRestart,
     Free,
     FreeDuringActiveRetry,
     KnownRetryBoundary { repriced: bool },
@@ -25,12 +25,12 @@ enum ModelQuote {
 
 #[test]
 fn native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(false, ModelQuote::TrustedAutomatic, false);
+    exercise_compaction_view(false, ModelQuote::AutomaticRestart, false);
 }
 
 #[test]
 fn sqlite_native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(true, ModelQuote::TrustedAutomatic, false);
+    exercise_compaction_view(true, ModelQuote::AutomaticRestart, false);
 }
 
 #[test]
@@ -169,17 +169,17 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let root = scratch("compaction-working-view");
     let owner = 2;
     let ordinary_reply = "Reply after the compaction opportunity";
-    let scheduled_price = match model_quote {
-        ModelQuote::TrustedAutomatic => None,
-        ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
-        ModelQuote::Free
+    let price = match model_quote {
+        ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => 1,
+        ModelQuote::AutomaticRestart
+        | ModelQuote::Free
         | ModelQuote::FreeDuringActiveRetry
         | ModelQuote::KnownRetryBoundary { .. }
         | ModelQuote::FreeDuringEmptyStop
         | ModelQuote::RepeatedEmptyStop
         | ModelQuote::RepeatedIncompleteReply
         | ModelQuote::RepricedDuringActiveRetry
-        | ModelQuote::ToolSchemasFillWindow { .. } => Some(0),
+        | ModelQuote::ToolSchemasFillWindow { .. } => 0,
     };
     let reprice_during_wire = matches!(model_quote, ModelQuote::RepricedDuringActiveRetry);
     let empty_stop = matches!(model_quote, ModelQuote::FreeDuringEmptyStop);
@@ -196,23 +196,20 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let tool_schema_floor = matches!(model_quote, ModelQuote::ToolSchemasFillWindow { .. });
     let marker_requested = !matches!(
         model_quote,
-        ModelQuote::ToolSchemasFillWindow { scheduled: false }
+        ModelQuote::AutomaticRestart
+            | ModelQuote::ToolSchemasFillWindow { scheduled: false }
             | ModelQuote::PaidBeyondWindow { scheduled: false }
             | ModelQuote::RepeatedEmptyStop
             | ModelQuote::RepeatedIncompleteReply
     );
     let registered_capacity = if tool_schema_floor {
         8000
-    } else if ordinary_automatic {
+    } else if ordinary_automatic || matches!(model_quote, ModelQuote::AutomaticRestart) {
         AUTOMATIC_FIXTURE_CONTEXT_WINDOW
     } else {
         24000
     };
-    let model = if scheduled_price.is_some() {
-        "registered-reply"
-    } else {
-        "gpt-4.1"
-    };
+    let model = "registered-reply";
     let sqlite_authority = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native_authority = (!sqlite).then(|| {
         authority_with_owner(
@@ -268,7 +265,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let registered_route = if let Some(price) = scheduled_price {
+    let registered_route = {
         let catalog = json!({
             "contract_version":"tofu.model-routing/v2","revision":1,
             "creators":[{"creator_id":"local","name":"Local"}],
@@ -297,9 +294,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             }),
             "working-view-registered-route",
         );
-        Some(catalog)
-    } else {
-        None
+        catalog
     };
     seed(
         "conversation.create",
@@ -318,9 +313,9 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         } else {
             "Prior settled history"
         };
-        let content = if index == 0 && scheduled_price.is_none() {
-            format!("{source} {index}: {}", "settled evidence ".repeat(4000))
-        } else if index == 1 && scheduled_price.is_some() {
+        // Keep the human sentinel small enough to survive verbatim. The
+        // assistant history supplies the window pressure that compaction can reduce.
+        let content = if index == 1 {
             format!("Old assistant detail: {}", "settled evidence ".repeat(1800))
         } else {
             format!("{source} {index}")
@@ -352,40 +347,11 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             200,
         )
     };
-    // The resident accepts a context budget from trusted dispatch. A
-    // public Turn cannot set its own model context capacity.
-    let pair = if scheduled_price.is_some() {
-        post(
-            &format!("/api/v4/conversations/{CONVERSATION}/turns"),
-            json!({"commandId":"public-working-view-birth","parentTurnId":"prior-3",
-                "message":"Please write the next reply.","config":{"model":model,"maxTokens":200}}),
-        )["data"]
-            .clone()
-    } else {
-        let pair = seed(
-            "turn.create_pair",
-            json!({
-                "conversation_id":CONVERSATION,"user_id":owner,"command_id":"trusted-working-view-turn",
-                "parent_turn_id":"prior-3","input_projection":{"content":"Please write the next reply."},
-                "config":{"model":model,"contextWindow":AUTOMATIC_FIXTURE_CONTEXT_WINDOW,"maxTokens":200},
-            }),
-            "trusted-working-view-turn",
-        );
-        let attempt = pair["attempt"]["attemptId"].as_str().unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        tofu_core_rs::engine::storage_v2::dispatch_attempt_worker(
-            &client,
-            owner,
-            attempt,
-            now,
-            "trusted-working-view-dispatch",
-        )
-        .unwrap();
-        pair
-    };
+    let pair = post(
+        &format!("/api/v4/conversations/{CONVERSATION}/turns"),
+        json!({"commandId":"public-working-view-birth","parentTurnId":"prior-3",
+            "message":"Please write the next reply.","config":{"model":model,"maxTokens":200}}),
+    )["data"].clone();
     let attempt = pair["attempt"]["attemptId"].as_str().unwrap();
     let marker_selector = json!({"namespace":"conversation.working_view_compaction.v1",
         "key":format!("{owner}:{:x}", Sha256::digest(CONVERSATION)),
@@ -408,7 +374,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         id
     };
     let scheduled_request =
-        (scheduled_price.is_some() && marker_requested && !schedule_during_wire)
+        (marker_requested && !schedule_during_wire)
             .then(|| schedule("next_reply"));
     let (notify_first_wire, first_wire) = mpsc::channel();
     let (release_first_wire, wait_for_first_wire_release) = mpsc::channel();
@@ -519,13 +485,9 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log_path).unwrap());
-        if scheduled_price.is_none() {
-            command.env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"));
-        } else {
-            command.env_remove("TOFU_CHECKPOINT_MOCK");
-        }
         RunningServer {
             child: command.spawn().unwrap(),
             address,
@@ -548,7 +510,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let mut worker = spawn();
     wait_for_resident_ready(&mut worker, &state, &log_path);
     let reprice = || {
-        let mut catalog = registered_route.clone().unwrap();
+        let mut catalog = registered_route.clone();
         catalog["revision"] = json!(2);
         catalog["offerings"][0]["actual_pricing"]["cache_write"] = json!(1);
         let result = seed(
@@ -939,23 +901,16 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     assert!(request_contains(&observed[2], "Condensed owner history"));
     assert!(request_contains(&observed[2], ordinary_reply));
     assert!(request_contains(&observed[2], "Follow up after restart."));
-    if scheduled_price.is_some() {
-        assert!(observed
-            .iter()
-            .all(|request| request["model"] == "exact-registered-wire"));
-        assert!(observed[0]["tools"].as_array().is_none_or(Vec::is_empty));
-        assert!(request_contains(&observed[2], "<retained_user_messages>"));
-        assert!(request_contains(
-            &observed[2],
-            "Prior owner history sentinel"
-        ));
-        assert!(!request_contains(&observed[2], "Old assistant detail"));
-    } else {
-        assert!(!request_contains(
-            &observed[2],
-            "Prior owner history sentinel"
-        ));
-    }
+    assert!(observed
+        .iter()
+        .all(|request| request["model"] == "exact-registered-wire"));
+    assert!(observed[0]["tools"].as_array().is_none_or(Vec::is_empty));
+    assert!(request_contains(&observed[2], "<retained_user_messages>"));
+    assert!(request_contains(
+        &observed[2],
+        "Prior owner history sentinel"
+    ));
+    assert!(!request_contains(&observed[2], "Old assistant detail"));
 }
 
 fn request_contains(payload: &Value, text: &str) -> bool {

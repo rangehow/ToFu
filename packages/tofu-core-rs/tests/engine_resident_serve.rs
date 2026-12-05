@@ -6684,6 +6684,156 @@ fn project_responsibility_reads_preserve_owner_and_tenant() {
 }
 
 #[test]
+fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
+    use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE;
+
+    for sqlite in [false, true] {
+        let root = unique_test_dir("responsibility-publication");
+        let storage = root.join("storage.json");
+        let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+        let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+        let client = if let Some(db) = &db {
+            db.write_storage_config(&storage);
+            db.client()
+        } else {
+            sidecar.as_ref().unwrap().client(&storage)
+        };
+        let setup = |operation: &str, command: &str, payload: Value| {
+            if let Some(sidecar) = &sidecar {
+                sqlite_fixture_command(&sidecar.backend, operation, command, payload);
+            } else {
+                client.command(operation, payload.as_object(), Some(command), None).unwrap();
+            }
+        };
+        let now = now_unix_ms() as f64 / 1000.0;
+        let project = "/responsibility-publication";
+        let token = "tofu_live_responsibility_publication";
+        setup("credential.create", "publisher", json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"publisher","name":"publisher",
+            "scopes":["chat","automations:read","automations:manage","automations:execute"],
+            "prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
+            "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+        }));
+        for id in ["lead", "worker"] {
+            client.command("conversation.create",json!({
+                "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project},
+            }).as_object(),Some(id),None).unwrap();
+        }
+        let source = client.command("turn.append_settled",json!({
+            "conversation_id":"lead","user_id":OWNER_ID,"command_id":"human-source",
+            "actor":"human","kind":"input","projection":{"content":"Check the project every time I ask"},
+            "turn_id":"human-source",
+        }).as_object(),Some("human-source"),None).unwrap();
+        setup("record.put", "binding", json!({
+            "namespace":COORDINATION_BINDING_NAMESPACE,
+            "key":format!("{OWNER_ID}:{:x}",sha2::Sha256::digest(project)),"expected_version":0,
+            "value":{"user_id":OWNER_ID,"projectPath":project,"conversationId":"lead"},
+        }));
+        let deadline = now + 300.0;
+        let request = json!({
+            "projectPath":project,"name":"Check the project","trigger":{"kind":"manual"},
+            "allowance":{"maxRuns":3,"maxTotalTokens":300,"deadline":deadline},"perRunSeconds":60,
+            "assignment":{"projectPath":project,"coordinatorId":"lead","recipientId":"worker",
+                "authorizationSource":{"conversationId":"lead","turnId":"human-source",
+                    "projectionRevision":source["turn"]["projectionRevision"]},
+                "brief":"Check the project","model":"gpt-4.1",
+                "profile":{"mode":"consult","tools":[],"readPaths":[],"writePaths":[]},
+                "budget":{"deadline":deadline,"maxTokens":100,"maxModelRequests":1}},
+        });
+        let http = ComposedHttp::start(&root, &storage);
+        let base = "/api/v4/project/coordination/responsibilities";
+        let publication = |command: &str, request: Value, status| {
+            http.request_with_auth("POST", base,
+                &format!("Authorization: Bearer {token}\r\nIdempotency-Key: {command}"),
+                Some(request), &[status])
+        };
+        let mut stale = request.clone();
+        stale["assignment"]["authorizationSource"]["turnId"] = json!("missing-source");
+        publication("stale-source", stale, 409);
+        let listed = || http.request("GET", &format!("{base}?path=%2Fresponsibility-publication"), token, None, 200);
+        assert_eq!(listed()["data"]["responsibilities"], json!([]));
+        let published = publication("owned-grant", request.clone(), 200);
+        let view = &published["data"];
+        assert_eq!(view["state"], "active");
+        assert_eq!(view["runsReserved"], 0);
+        let id = view["automationId"].as_str().unwrap();
+        let automation = http.request("GET", &format!("/api/v4/automations/definitions/{id}"), token, None, 200);
+        assert_eq!(automation["data"]["definition"]["steps"][0]["action"], "project.responsibility.run");
+        assert_eq!(publication("owned-grant", request.clone(), 200)["data"], *view);
+        let mut changed = request;
+        changed["assignment"]["brief"] = json!("Change the frozen grant");
+        publication("owned-grant", changed, 409);
+        assert_eq!(listed()["data"]["responsibilities"], json!([view]));
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&provider_calls);
+        let provider = MockHttpServer::start(move |mut socket| {
+            let request = read_http_post_json(&mut socket);
+            assert_eq!(request["messages"], json!([{"role":"user","content":"Check the project"}]));
+            assert!(request["tools"].is_null() || request["tools"] == json!([]));
+            observed.fetch_add(1, Ordering::SeqCst);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            sse_chunk(&mut socket, &sse_text("The project is ready")).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+            socket.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let provider_url = provider.base_url();
+        let override_url = if let Some(sidecar) = &sidecar {
+            seed_sql_fixture_model_route(&sidecar.backend, &root.join("data"), &provider_url);
+            ""
+        } else {
+            &provider_url
+        };
+        let start = format!("/api/v4/automations/definitions/{id}/runs");
+        let trigger = json!({"requestId":"responsibility-manual-run","expectedRevision":automation["data"]["revision"]});
+        let accepted = http.request("POST", &start, token, Some(trigger.clone()), 200);
+        let engine_log = root.join("engine.stderr");
+        let child = ResidentChild::spawn(&storage, &root.join("data"), &root.join("control.json"), override_url,
+            "responsibility-resident", engine_log.clone());
+        let run = wait_until("responsibility settles through the resident", || {
+            let runs = http.request("GET", &start, token, None, 200);
+            let run = runs["data"]["items"].as_array()?.first()?;
+            if run["status"] == "failed" {
+                panic!("responsibility execution failed: {runs}\n{}\n{}", listed(), fs::read_to_string(&engine_log).unwrap_or_default());
+            }
+            (run["status"] == "succeeded").then(|| run.clone())
+        });
+        assert_eq!(run["id"], accepted["data"]["id"]);
+        assert_eq!(http.request("POST", &start, token, Some(trigger), 200)["data"]["id"], run["id"]);
+        let view = &listed()["data"]["responsibilities"][0];
+        assert_eq!(view["runsReserved"], 1);
+        assert_eq!(view["tokensReserved"], 100);
+        assert!(view["occurrences"][0]["assignmentId"].is_string());
+        assert_eq!(view["occurrences"][0]["status"], "completed");
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        let change = |action: &str, command: &str, revision: &Value, status| {
+            http.request_with_auth("POST", &format!("{base}/{action}"),
+                &format!("Authorization: Bearer {token}\r\nIdempotency-Key: {command}"),
+                Some(json!({"projectPath":project,"responsibilityId":id,"expectedRevision":revision})), &[status])
+        };
+        let paused = change("pause", "pause-owned", &view["revision"], 200);
+        assert_eq!(paused["data"]["state"], "paused");
+        assert_eq!(change("pause", "pause-owned", &view["revision"], 200)["data"], paused["data"]);
+        let auto = http.request("GET", &format!("/api/v4/automations/definitions/{id}"), token, None, 200);
+        assert_eq!(auto["data"]["definition"]["enabled"], false);
+        http.request("POST", &start, token, Some(json!({
+            "requestId":"after-pause","expectedRevision":auto["data"]["revision"],
+        })), 409);
+        let cancelled = change("cancel", "cancel-owned", &paused["data"]["revision"], 200);
+        assert_eq!(cancelled["data"]["state"], "cancelled");
+        assert_eq!(cancelled["data"]["tokensReserved"], 100);
+        assert_eq!(cancelled["data"]["occurrences"], view["occurrences"]);
+        child.terminate_and_expect_clean_exit();
+        drop(http);
+        drop(client);
+        drop(sidecar);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn automation_clock_on_tofudb() {
     exercise_automation_clock(false);
 }

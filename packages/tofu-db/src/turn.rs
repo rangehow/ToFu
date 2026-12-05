@@ -546,6 +546,7 @@ fn apply_attended_input_edit(
 pub struct AttemptDispatchWorkerRequest {
     pub attempt_id: String,
     pub project_assignment: Option<String>,
+    pub cancel_staged_project_assignment: bool,
     pub project_scope_change_id: Option<String>,
     pub user_id: u64,
     pub principal: Value,
@@ -6011,6 +6012,7 @@ pub(crate) fn create_pair(
                 user_id: owner,
                 project_assignment: None,
                 project_scope_change_id: None,
+                cancel_staged_project_assignment: false,
                 principal,
                 tenant_label,
                 priority: 100,
@@ -12223,6 +12225,7 @@ pub(crate) fn attempt_dispatch_worker(
         project_birth::check_queue_association(
             database, transaction, &loaded.document, &loaded.conversation_id,
             assignment_id, &request.principal["tenant_id"],
+            request.cancel_staged_project_assignment,
         )?;
     }
     if let Some(change_id) = &request.project_scope_change_id {
@@ -12266,7 +12269,8 @@ pub(crate) fn attempt_dispatch_worker(
         .get("taskId")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_data("attempt task identity is malformed"))?;
-    if request.project_scope_change_id.is_some() && !existing_task_id.is_empty() {
+    let cancel_only = request.project_scope_change_id.is_some() || request.cancel_staged_project_assignment;
+    if cancel_only && !existing_task_id.is_empty() {
         return Err(conflict("Use the existing worker job for scope cancellation"));
     }
     let replay = if existing_task_id.is_empty() {
@@ -12332,9 +12336,10 @@ pub(crate) fn attempt_dispatch_worker(
         }
         bound
     };
-    if request.project_scope_change_id.is_some() {
+    if cancel_only {
+        let reason = if request.cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
         let receipt = crate::worker_job::request_cancel(
-            database, transaction, &task_id, request.user_id, request.now_ms, "project_scope_change",
+            database, transaction, &task_id, request.user_id, request.now_ms, reason,
         )?.ok_or_else(|| conflict("Scope cancellation lost its worker job"))?;
         let receipt: Value = serde_json::from_slice(&receipt)
             .map_err(|_| invalid_data("Invalid scope cancellation receipt"))?;
@@ -14827,6 +14832,7 @@ pub(crate) fn attempt_create(
                 user_id: owner,
                 project_assignment: None,
                 project_scope_change_id: None,
+                cancel_staged_project_assignment: false,
                 principal: dispatch.principal.clone(),
                 tenant_label: dispatch.tenant_label.clone(),
                 priority: 100,

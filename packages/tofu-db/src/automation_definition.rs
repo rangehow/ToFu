@@ -10,6 +10,10 @@ use crate::generated_tofudb_ir::*;
 use crate::{versioned_document as records, worker_job};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tofu_contracts::{
+    project_dispatch::{COORDINATION_BINDING_NAMESPACE, RESPONSIBILITIES_NAMESPACE},
+    project_responsibility::{definition as responsibility_definition, Control, Publication},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -36,6 +40,10 @@ pub struct Request {
     actions_json: Option<String>,
     first_due_ms: Option<u64>,
     now_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    responsibility: Option<Publication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    responsibility_control: Option<Control>,
 }
 
 fn fields(value: &Value, required: &[&str]) -> io::Result<()> {
@@ -139,6 +147,8 @@ impl Request {
         }
         if matches!(self.mode.as_str(), "pause" | "retire") {
             if self.expected_version == 0
+                || self.responsibility.is_some()
+                || self.responsibility_control.as_ref().is_some_and(|control| self.mode != "pause" || !control.valid())
                 || !self.record.is_null()
                 || self.definition_json.is_none()
                 || !self
@@ -153,6 +163,9 @@ impl Request {
                 return Err(invalid("invalid retirement fields"));
             }
             return Ok(());
+        }
+        if self.responsibility_control.is_some() {
+            return Err(invalid("Responsibility control requires an inactive automation update"));
         }
         if self.mode != "publish" {
             return Err(invalid("unsupported publication mode"));
@@ -207,6 +220,11 @@ impl Request {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= MAX_AUTOMATION_STEPS)
             .ok_or_else(|| invalid("invalid prepared step count"))?;
+        if steps.iter().any(|step| step["action"] == "project.responsibility.run")
+            != self.responsibility.is_some()
+        {
+            return Err(invalid("responsibility action requires a project publication"));
+        }
         let order = self.record["compiled"]["stepOrder"]
             .as_array()
             .ok_or_else(|| invalid("invalid dependency order"))?;
@@ -291,6 +309,12 @@ impl Request {
             basis["stepOrder"] = self.record["compiled"]["stepOrder"].clone();
             basis["grant"] = self.record["grant"].clone();
         }
+        if let Some(publication) = &self.responsibility {
+            basis["responsibility"] = json!(publication);
+        }
+        if let Some(control) = &self.responsibility_control {
+            basis["responsibility_control"] = json!(control);
+        }
         Ok(digest(&encode(&basis)?))
     }
 }
@@ -358,6 +382,24 @@ pub(crate) fn execute(
             &req.tenant_id,
             req.record["definition"]["projectId"].as_str(),
         )?;
+    }
+    if let Some(publication) = &req.responsibility {
+        publish_responsibility(db, tx, req, publication)?;
+    }
+    if req.mode != "publish" {
+        let rule = &current.as_ref().expect("inactive definition was checked")["value"]["definition"];
+        let protected = rule["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
+        if protected != req.responsibility_control.is_some() {
+            return Err(conflict("Manage the responsibility through its project"));
+        }
+        if let Some(control) = &req.responsibility_control {
+            let key = format!("{}:{}", req.user_id, digest(control.project_path.as_bytes()));
+            let record = read(db, tx, RESPONSIBILITIES_NAMESPACE, &key)?
+                .ok_or_else(|| conflict("Responsibility grant is missing"))?;
+            if let Some(next) = control.apply(&record, rule, req.user_id, &req.tenant_id).map_err(conflict)? {
+                put(db, tx, RESPONSIBILITIES_NAMESPACE, &key, &next, control.expected_version, req.now_ms)?;
+            }
+        }
     }
     let mut last_clock_failure = current
         .as_ref()
@@ -553,4 +595,48 @@ pub(crate) fn execute(
         req.expected_version,
         req.now_ms,
     )?)
+}
+
+fn publish_responsibility(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    req: &Request,
+    publication: &Publication,
+) -> io::Result<()> {
+    let now = db.worker_lease_now_ms()?;
+    let row = publication
+        .row(req.user_id, &req.tenant_id, &req.actor_subject_id, now, digest)
+        .ok_or_else(|| invalid("invalid finite responsibility publication"))?;
+    let project = &publication.project_path;
+    if responsibility_definition(&row["view"], project) != req.record["definition"] {
+        return Err(invalid("responsibility definition differs from the project grant"));
+    }
+    let key = format!("{}:{}", req.user_id, digest(project.as_bytes()));
+    let current = read(db, tx, RESPONSIBILITIES_NAMESPACE, &key)?;
+    let binding = read(db, tx, COORDINATION_BINDING_NAMESPACE, &key)?
+        .ok_or_else(|| conflict("responsibility coordination binding disappeared"))?;
+    if !publication.binding_matches(&binding, req.user_id) {
+        return Err(conflict("responsibility coordination binding changed"));
+    }
+    let assignment = &publication.request["assignment"];
+    let coordinator = text(assignment, "coordinatorId", 256)?;
+    let recipient = text(assignment, "recipientId", 256)?;
+    let source = &assignment["authorizationSource"];
+    let created = publication.created_at(current.as_ref(), &row)
+        .ok_or_else(|| integrity("invalid responsibility publication time"))?;
+    crate::turn::project_birth::check_participants(db, tx, [coordinator, recipient], project, created)?;
+    let actual = crate::turn::get_with_projection(
+        db, tx, coordinator, text(source, "turnId", 256)?, false, None,
+    )?
+    .ok_or_else(|| conflict("responsibility human source Turn disappeared"))?;
+    let actual: Value = serde_json::from_slice(&actual)
+        .map_err(|_| integrity("invalid responsibility source Turn"))?;
+    if actual["actor"] != "human" || actual["projectionRevision"] != source["projectionRevision"] {
+        return Err(conflict("responsibility human source Turn changed"));
+    }
+    let changed = publication.append(current.as_ref(), row, req.user_id)
+        .map_err(conflict)?
+        .ok_or_else(|| conflict("responsibility already published"))?;
+    put(db, tx, RESPONSIBILITIES_NAMESPACE, &key, &changed, publication.expected_version, now)?;
+    Ok(())
 }

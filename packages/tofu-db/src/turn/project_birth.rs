@@ -136,7 +136,7 @@ fn record(
     .transpose()
 }
 
-fn assignment_document(
+pub(crate) fn assignment_document(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     project_key: &str,
@@ -176,7 +176,7 @@ fn assigned_path(
             .any(|row| row["archived"] == true || row["readOnly"] == true))
 }
 
-fn participant_evidence(
+pub(crate) fn participant_evidence(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     participants: [&str; 2],
@@ -203,7 +203,7 @@ fn participant_evidence(
     Ok((valid, stopped))
 }
 
-fn check_participants(
+pub(crate) fn check_participants(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     participants: [&str; 2],
@@ -384,16 +384,14 @@ pub(super) fn create_pair(
             "Project grant does not admit a new tool-free consultation",
         ));
     }
-    let (binding, _) = record(database, transaction, BINDINGS, &project_key)?
+    let (binding, version) = record(database, transaction, BINDINGS, &project_key)?
         .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
-    if binding["projectPath"] != birth.project
-        || binding["conversationId"] != coordinator
-        || binding["availability"] != "available"
-        || binding["revision"] != grant["bindingRevision"]
-        || binding["revision"].as_u64().is_none_or(|rev| rev == 0)
-    {
+    if !tofu_contracts::project_dispatch::coordination_binding_matches(
+        &binding, version, owner, &birth.project, coordinator, &grant["bindingRevision"],
+    ) {
         return Err(conflict("Project coordination binding changed"));
     }
+    require_responsibility(database, transaction, &project_key, row, request.committed_at_ms)?;
     check_participants(database, transaction, [coordinator, &request.conversation_id], &birth.project, created)?;
     check_dependencies(database, transaction, row, &project_key, false)?;
     let source_id = source["turnId"]
@@ -567,15 +565,14 @@ pub(super) fn reserve_model(
     let coordinator = request["coordinatorId"]
         .as_str()
         .ok_or_else(|| conflict("Missing project Coordinator identity"))?;
-    let (binding, _) = record(database, transaction, BINDINGS, &project_key)?
+    let (binding, version) = record(database, transaction, BINDINGS, &project_key)?
         .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
-    if binding["projectPath"] != project
-        || binding["conversationId"] != coordinator
-        || binding["availability"] != "available"
-        || binding["revision"] != grant["bindingRevision"]
-    {
+    if !tofu_contracts::project_dispatch::coordination_binding_matches(
+        &binding, version, owner, project, coordinator, &grant["bindingRevision"],
+    ) {
         return Err(conflict("Project coordination binding changed"));
     }
+    require_responsibility(database, transaction, &project_key, row, now_ms)?;
     check_participants(database, transaction, [coordinator, conversation_id], project, created)?;
     check_dependencies(database, transaction, row, &project_key,
         dependency_evidence_consumed(request, config))?;
@@ -613,6 +610,25 @@ fn request_brief(row: &Value) -> io::Result<&str> {
         .as_str()
         .filter(|brief| !brief.trim().is_empty())
         .ok_or_else(|| conflict("Missing project consultation brief"))
+}
+
+fn require_responsibility(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &str,
+    assignment: &Value,
+    now: u64,
+) -> io::Result<()> {
+    if assignment["grant"].get("responsibility").is_none() {
+        return Ok(());
+    }
+    let namespace = tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
+    let envelope = crate::automation_run::read(database, transaction, namespace, key)?
+        .ok_or_else(|| conflict("Standing responsibility disappeared"))?;
+    if !tofu_contracts::project_responsibility::child_admitted(&envelope["value"], assignment, now as f64 / 1000.0) {
+        return Err(conflict("Standing responsibility no longer admits this child"));
+    }
+    Ok(())
 }
 
 /// Fence a public queue operation to the immutable owner-bound birth receipt.
@@ -655,6 +671,7 @@ pub(super) fn check_queue_association(
     conversation_id: &str,
     expected_assignment: &str,
     tenant: &Value,
+    cancel_only: bool,
 ) -> io::Result<()> {
     let refusal = || conflict("Project consultation is no longer the staged association");
     let config = attempt.get("_config").ok_or_else(refusal)?;
@@ -682,14 +699,16 @@ pub(super) fn check_queue_association(
         || row["id"] != expected_assignment
         || row["grant"]["owner"] != owner
         || row["grant"]["tenant"] != *tenant
-        || row["grant"]["revision"] != admission["revision"]
-        || row["grant"]["revoked"] != false
+        || !tofu_contracts::project_dispatch::queue_grant_matches(&row["grant"], admission, cancel_only)
         || row["request"]["projectPath"] != project
         || row["request"]["recipientId"] != conversation_id
         || config[CONSULTATION] != request_fingerprint(&row["request"])
     {
         return Err(refusal());
     }
-    check_dependencies(database, transaction, row, &key,
-        dependency_evidence_consumed(&row["request"], config))
+    if !cancel_only {
+        check_dependencies(database, transaction, row, &key,
+            dependency_evidence_consumed(&row["request"], config))?;
+    }
+    Ok(())
 }

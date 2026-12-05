@@ -6,7 +6,7 @@ use tofu_project::dispatch_repo_core::{
     repo_batch_assignment_id, repo_batch_identity, repo_batch_requests_derive,
     repo_command_identity,
 };
-use tofu_project::dispatch_repo_ext::{seg_build_changes, seg_validate_head};
+use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
 
 // limits.casAttempts in contracts/project_dispatch_v1.schema.json.
 pub(super) const CAS_ATTEMPTS: usize = 8;
@@ -312,6 +312,7 @@ impl Dispatch<'_> {
             let mut payload = json!({
                 "user_id":self.principal.owner,"project_path":self.project,"expected_revision":version,
                 "head":head,"turn_witnesses":[source_witness],"changes":changes,
+                "coordination_binding_version":binding["revision"],
             });
             if verify_linked_rework {
                 payload["verify_linked_rework"] = Value::Bool(true);
@@ -342,16 +343,8 @@ impl Dispatch<'_> {
 }
 
 pub(super) fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Value>, Error> {
-    let increment = |number: &Value| {
-        number
-            .as_i64()
-            .and_then(|number| number.checked_add(1))
-            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))
-    };
-    let sequence = increment(&head["nextSequence"])?;
-    head["nextSequence"] = json!(sequence);
-    head["counts"][field] = json!(increment(&head["counts"][field])?);
-    Ok(seg_build_changes(field, &row, sequence, 0, true, &json!({})))
+    tofu_contracts::project_dispatch_cutover::append_document(head, field, &row, seg_key)
+        .ok_or(Error::Refused(RetryRefusal::InvalidRecord))
 }
 
 pub(super) fn request_command(headers: &HeaderMap) -> Result<&str, Error> {

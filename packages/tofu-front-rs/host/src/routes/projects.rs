@@ -794,8 +794,8 @@ pub(crate) async fn handle(
             .await
         }
         (&Method::POST, ProjectsRoute::CoordinationResponsibilitiesReconcile) => {
-            handle_coordination_responsibilities_reconcile(
-                routes, method, path, headers, body, principal, request_id,
+            handle_coordination_responsibilities_control(
+                routes, "reconcile", method, path, headers, body, principal, request_id,
             )
             .await
         }
@@ -6217,7 +6217,6 @@ async fn handle_coordination_batches(
 
 // ── Wave 6: Responsibilities pause/cancel/reconcile & Shared-Files read/refresh/register ──
 
-const AUTOMATION_DEF_NS: &str = "automation.definition.v1";
 const SHARED_FILES_MAX_CONTENT_BYTES: usize = 262_144;
 const SHARED_FILES_MAX_ENTRIES: usize = 128;
 const SHARED_FILES_MAX_RECORD_BYTES: usize = 524_288;
@@ -6370,43 +6369,10 @@ fn parse_resp_command_body(
     ))
 }
 
-async fn automation_def_is_enabled(
-    routes: &NativeRoutes,
-    owner: i64,
-    tenant_opt: Option<&str>,
-    automation_id: &str,
-) -> Option<bool> {
-    let prefix = match tenant_opt {
-        Some(t) if !t.is_empty() => format!("user:{owner}:tenant:{t}:"),
-        _ => format!("user:{owner}:"),
-    };
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(AUTOMATION_DEF_NS.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(format!("{prefix}{automation_id}")),
-    );
-    gp.insert("user_id".to_owned(), Value::from(owner));
-    match routes.query("record.get", gp).await {
-        Ok(Value::Null) => Some(false),
-        Ok(Value::Object(row)) => Some(
-            row.get("value")
-                .and_then(|v| v.get("definition"))
-                .and_then(|d| d.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ),
-        _ => None,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_coordination_responsibilities_control(
     routes: &NativeRoutes,
-    target_state: &'static str,
+    target: &'static str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -6414,301 +6380,64 @@ async fn handle_coordination_responsibilities_control(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    use tofu_contracts::project_responsibility::Control;
+
     let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
         Ok(id) => id,
-        Err(resp) => return Some(*resp),
+        Err(response) => return Some(*response),
     };
-    let (proj_raw, resp_id, expected_rev, _cmd_id) = match parse_resp_command_body(body, headers) {
-        Ok(t) => t,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    let auth = principal.expect("authenticated chat principal");
+    let (project, identity, expected, command) = match parse_resp_command_body(body, headers) {
+        Ok(input) => input,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    let project = normalize_project_path(&proj_raw);
-    if project.is_empty() || proj_raw != project {
-        return Some(v4_bad_request(
-            method,
-            "Responsibility command project mismatch",
-            path,
-            request_id,
-        ));
+    if !project.starts_with('/') || normalize_project_path(&project) != project {
+        return Some(v4_bad_request(method, "Responsibility command project mismatch", path, request_id));
     }
-    let tenant_val = principal
-        .and_then(|c| c.tenant_id.clone())
-        .map(Value::String)
-        .unwrap_or(Value::Null);
-    let tenant_opt = principal.and_then(|c| c.tenant_id.as_deref());
-    let key = dispatch_project_key(owner, &project);
-
-    for _ in 0..8 {
-        let raw = match responsibility_record(routes, owner, &project).await {
-            Ok(v) => v,
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-        };
-        let Some(row_obj) = raw.as_object() else {
-            return Some(v4_bad_request(
-                method,
-                "Responsibility not found in owned project",
-                path,
-                request_id,
-            ));
-        };
-        let Some(version) = row_obj
-            .get("version")
-            .and_then(is_strict_int)
-            .filter(|&v| v >= 1)
-        else {
-            return Some(v4_bad_request(
-                method,
-                "Invalid responsibility CAS version",
-                path,
-                request_id,
-            ));
-        };
-        let Some(mut doc) = row_obj.get("value").and_then(Value::as_object).cloned() else {
-            return Some(v4_bad_request(
-                method,
-                "Responsibility record binding/capacity mismatch",
-                path,
-                request_id,
-            ));
-        };
-        let Some(list) = doc
-            .get_mut("responsibilities")
-            .and_then(Value::as_array_mut)
-        else {
-            return Some(v4_bad_request(
-                method,
-                "Responsibility record binding/capacity mismatch",
-                path,
-                request_id,
-            ));
-        };
-        let Some(idx) = list.iter().position(|item| {
-            item.get("view")
-                .and_then(|v| v.get("responsibilityId"))
-                .and_then(Value::as_str)
-                == Some(resp_id.as_str())
-        }) else {
-            return Some(v4_bad_request(
-                method,
-                "Responsibility not found in owned project",
-                path,
-                request_id,
-            ));
-        };
-        let view_snapshot = list[idx].get("view").and_then(Value::as_object)?.clone();
-        let row_tenant = view_snapshot.get("tenant").cloned().unwrap_or(Value::Null);
-        if row_tenant != tenant_val {
-            return Some(v4_forbidden(method, "forbidden", path, request_id));
-        }
-        let current_state = view_snapshot
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let current_rev = view_snapshot
-            .get("revision")
-            .and_then(is_strict_int)
-            .unwrap_or(0);
-        if current_state != target_state {
-            if current_rev != expected_rev {
-                return Some(v4_bad_request(
-                    method,
-                    "Responsibility revision changed",
-                    path,
-                    request_id,
-                ));
-            }
-            if target_state == "paused"
-                && matches!(current_state, "cancelled" | "expired" | "exhausted")
-            {
-                return Some(v4_bad_request(
-                    method,
-                    "Terminal responsibility cannot resume",
-                    path,
-                    request_id,
-                ));
-            }
-        }
-        // Cancel with live occurrences requires child-revocation orchestration in Python.
-        if target_state == "cancelled"
-            && view_snapshot
-                .get("occurrences")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-        {
-            return None;
-        }
-        // Check if published automation definition is still enabled; if so, delegate pause to Python.
-        let auto_id = view_snapshot
-            .get("automationId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !auto_id.is_empty()
-            && automation_def_is_enabled(routes, owner, tenant_opt, auto_id).await != Some(false)
-        {
-            return None;
-        }
-        if current_state == target_state {
-            return Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &Value::Object(view_snapshot),
-                request_id,
-            ));
-        }
-        let view_mut = list[idx].get_mut("view").and_then(Value::as_object_mut)?;
-        view_mut.insert("state".to_owned(), Value::String(target_state.to_owned()));
-        view_mut.insert("revision".to_owned(), Value::from(current_rev + 1));
-        let updated_view = Value::Object(view_mut.clone());
-        let mut put_payload = Map::new();
-        put_payload.insert(
-            "namespace".to_owned(),
-            Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
-        );
-        put_payload.insert("key".to_owned(), Value::String(key.clone()));
-        put_payload.insert("value".to_owned(), Value::Object(doc));
-        put_payload.insert("expected_version".to_owned(), Value::from(version));
-        let cid = random_hex(16)
-            .ok()
-            .map(|h| format!("project-responsibility:{h}"));
-        match routes.command("record.put", put_payload, cid).await {
-            Ok(_) => {
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &updated_view,
-                    request_id,
-                ));
-            }
-            Err(err) if err.code == "database_conflict" || err.retryable => continue,
-            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-        }
-    }
-    Some(v4_bad_request(
-        method,
-        "Responsibility CAS uncertain; read before retrying",
-        path,
-        request_id,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_coordination_responsibilities_reconcile(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let owner = match require_scope_owner(method, path, principal, "chat", request_id) {
-        Ok(id) => id,
-        Err(resp) => return Some(*resp),
+    let load = || responsibility_record(routes, owner, &project);
+    let raw = match load().await {
+        Ok(raw) => raw,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let (proj_raw, resp_id, expected_rev, _cmd_id) = match parse_resp_command_body(body, headers) {
-        Ok(t) => t,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
+    let owned_row = |record: Value| {
+        record["value"]["responsibilities"].as_array()?.iter().find(|row| {
+            row["view"]["responsibilityId"] == identity && row["view"]["tenant"] == json!(auth.tenant_id)
+        }).cloned()
     };
-    let project = normalize_project_path(&proj_raw);
-    if project.is_empty() {
-        return Some(v4_bad_request(
-            method,
-            "Responsibility reconcile revision/project changed",
-            path,
-            request_id,
-        ));
-    }
-    let tenant_val = principal
-        .and_then(|c| c.tenant_id.clone())
-        .map(Value::String)
-        .unwrap_or(Value::Null);
-    let tenant_opt = principal.and_then(|c| c.tenant_id.as_deref());
-    let raw = match responsibility_record(routes, owner, &project).await {
-        Ok(v) => v,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    let Some(row) = owned_row(raw.clone()) else {
+        return Some(v4_problem_with_code(method, StatusCode::NOT_FOUND, "not_found", "Responsibility not found in owned project", path, request_id));
     };
-    let found = raw
-        .as_object()
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.get("responsibilities"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("view"))
-                .find(|view| {
-                    view.get("responsibilityId").and_then(Value::as_str) == Some(resp_id.as_str())
-                })
-                .cloned()
-        });
-    let Some(Value::Object(view)) = found else {
-        return Some(v4_bad_request(
-            method,
-            "Responsibility not found in owned project",
-            path,
-            request_id,
-        ));
-    };
-    let row_tenant = view.get("tenant").cloned().unwrap_or(Value::Null);
-    if row_tenant != tenant_val {
-        return Some(v4_forbidden(method, "forbidden", path, request_id));
-    }
-    if proj_raw != project || view.get("revision").and_then(is_strict_int) != Some(expected_rev) {
-        return Some(v4_bad_request(
-            method,
-            "Responsibility reconcile revision/project changed",
-            path,
-            request_id,
-        ));
-    }
-    let state = view.get("state").and_then(Value::as_str).unwrap_or("");
-    if state == "publishing" {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "responsibility_busy",
-            "The responsibility is still publishing",
-            path,
-            request_id,
-        ));
-    }
-    if view
-        .get("occurrences")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "responsibility_has_occurrences",
-            "The responsibility has live occurrences",
-            path,
-            request_id,
-        ));
-    }
-    if state != "active" {
-        let auto_id = view
-            .get("automationId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !auto_id.is_empty()
-            && automation_def_is_enabled(routes, owner, tenant_opt, auto_id).await != Some(false)
-        {
-            return Some(v4_problem_with_code(
-                method,
-                StatusCode::CONFLICT,
-                "responsibility_automation_active",
-                "The responsibility automation is still active",
-                path,
-                request_id,
-            ));
+    let view = &row["view"];
+    if view["revision"].as_i64() != Some(expected) {
+        if target != "reconcile" && view["state"] == target {
+            return Some(v4_json_response(method, StatusCode::OK, view, request_id));
         }
+        return Some(v4_problem_with_code(method, StatusCode::CONFLICT, "responsibility_revision_changed", "Responsibility revision changed", path, request_id));
     }
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &Value::Object(view),
-        request_id,
-    ))
+    let state = view["state"].as_str()?;
+    if target == "reconcile" && state == "publishing" {
+        return Some(super::project_workspace::resume_responsibility_publication(routes, method, path, auth, &row, request_id).await);
+    }
+    if target == "reconcile" && state == "active" {
+        return Some(v4_json_response(method, StatusCode::OK, view, request_id));
+    }
+    let control = Control {
+        project_path: project.clone(),
+        expected_version: raw["version"].as_u64()?,
+        expected_revision: expected as u64,
+        target: if target == "reconcile" { "disabled" } else { target }.to_owned(),
+    };
+    let automation = view["automationId"].as_str()?;
+    let response = super::automations::disable_responsibility_definition(
+        routes, automation, method, path, auth, &command, &control, request_id,
+    ).await;
+    if !response.status().is_success() {
+        return Some(response);
+    }
+    match load().await {
+        Ok(record) => owned_row(record).map(|row| v4_json_response(method, StatusCode::OK, &row["view"], request_id)),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
 }
 
 fn validate_shared_reference(val: Option<&Value>) -> Result<(String, i64, String), &'static str> {

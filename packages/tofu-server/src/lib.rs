@@ -52,6 +52,7 @@ mod browser_bridge;
 mod motion_subtitles;
 mod presentation_preview;
 mod slide_templates;
+mod slide_page_inventory;
 mod resource_network;
 mod research_protocol_draft;
 mod oci_runtime;

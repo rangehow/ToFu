@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Set discoveries to find advertised directories and named services before approval. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -72,6 +72,7 @@ impl ProductionToolPort {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
                 command_services::CommandServices, network::relay_socket,
+                workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
                 workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
             };
 
@@ -79,6 +80,9 @@ impl ProductionToolPort {
             let Some(endpoint) = self.web_config.home_resources.as_ref() else {
                 return refuse("This conversation cannot run commands in registered workspaces.");
             };
+            if endpoint.owner != self.owner_user_id {
+                return refuse("The Home workspace connection belongs to a different owner.");
+            }
             let Some(command) = super::command::requested_command(args) else {
                 return refuse("run_command requires command.");
             };
@@ -89,9 +93,32 @@ impl ProductionToolPort {
                 Ok(services) => services,
                 Err(error) => return refuse(&error.to_string()),
             };
+            let (uri, selection) = if let Some(workspace) = args.get("workspace") {
+                let Some(workspace) = workspace.as_str() else {
+                    return refuse("Provide the registered workspace name, ID, or address as a string.");
+                };
+                let path = match args.get("cwd") {
+                    Some(path) => match path.as_str() {
+                        Some(path) if !path.starts_with(WORKSPACE_URI_PREFIX) => Some(path.into()),
+                        _ => return refuse("With workspace, cwd must be a relative directory in that workspace."),
+                    },
+                    None => None,
+                };
+                (String::new(), Some(WorkspaceSelector { workspace: workspace.into(), path }))
+            } else if let Some(uri) = args["cwd"].as_str().filter(|cwd| cwd.starts_with(WORKSPACE_URI_PREFIX)) {
+                (uri.into(), None)
+            } else {
+                return refuse("Toolchain requirements apply to registered workspace commands.");
+            };
+            let runtimes = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
+                Ok(value) => value.unwrap_or_default(),
+                Err(_) => return refuse("Provide runtimes as a list of toolchain names."),
+            };
             let request = WorkspaceExecRequest {
                 services,
-                uri: args["cwd"].as_str().unwrap_or_default().into(),
+                uri,
+                selection,
+                runtimes,
                 command: command.into(),
                 timeout_seconds: super::command::requested_timeout(args, self.default_command_timeout)
                     .map(|timeout| timeout.as_secs_f64()),
@@ -147,7 +174,8 @@ impl ProductionToolPort {
                 Ok(WorkspaceExecReply::Refused { detail }) => refuse(&detail),
                 Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },
                 Err(_) => ToolRun::LostAfterEntry {
-                    detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.", request.uri),
+                    detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.",
+                        request.selection.as_ref().map_or(request.uri.as_str(), |selection| selection.workspace.as_str())),
                 },
             }
         }

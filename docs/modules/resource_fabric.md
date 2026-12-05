@@ -556,9 +556,14 @@ while pending, and the SSH checkpoints held 74–85 JSON bytes each.
 **Problem.** The model can find the node that holds the project, but an
 ordinary shell call with a local path runs on the conversation's Home.
 
-**Decision.** Supply the binding address or a directory within it as
-`run_command.cwd`. Home resolves the live binding and dispatches to a
-paired Linux node advertising `workspace_exec`. To include execution in a
+**Decision.** Supply the registered workspace's name or ID as
+`run_command.workspace`. Its optional `cwd` names a directory in the
+logical workspace. Without a directory, Home selects the registered
+primary binding or the sole binding. An explicit alias selects its
+binding, and workspace names with multiple matches require an ID or URI.
+The `cwd`-only form still accepts a `tofu://workspace/…` directory address.
+Both forms resolve the live binding and dispatch to its paired Linux node
+advertising `workspace_exec`. To include execution in a
 workspace review, set `workspace_exec` with `workspace_write` in
 `register_workspace`. For an existing writable registration, the same
 review extends its write grants to execution at their current scope. The
@@ -566,6 +571,17 @@ current directory must have both
 `workspace.exec` and `workspace.write` grants, a writable share, and
 execution approved by the node and its Home device ceiling. Each target
 resource supplies its own grants after a migration.
+
+A command can declare toolchains in `runtimes`, such as `["git", "cargo"]`.
+Home verifies the current selected node's reported toolchains while holding
+the workspace lease and before reserving a command on the node. A command
+sent by workspace name can also require named TCP services in the same
+call. Home checks for eligible authorized routes for the selected node
+before execution. An execution requirement can return a refusal before the
+command enters. The existing relay rechecks credentials and grants when
+opening each connection. This removes the separate placement call for
+ordinary task execution. Read-only planning remains available and its
+returned command arguments retain the required toolchain names.
 
 The node opens the registered directory without following symlinks and runs
 the command under its existing project command guard and process supervisor.

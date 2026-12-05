@@ -78,6 +78,8 @@ mod research_discovery_birth;
 mod knowledge_batch_upload;
 #[path = "support/slides_template_import.rs"]
 mod slides_template_import;
+#[path = "support/slides_page_elements.rs"]
+mod slides_page_elements;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]

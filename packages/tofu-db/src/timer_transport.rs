@@ -74,7 +74,11 @@ pub(super) fn execute(
         .ok_or_else(|| invalid_input("Invalid timer model transport request"))?;
     let (observation_key, observation) = read_observation(database, tx, request, payer)?;
     let claim = &evaluation.worker_claim;
-    if request.action == ModelTransportAction::SettleObservation {
+    if matches!(
+        request.action,
+        ModelTransportAction::SettleObservation | ModelTransportAction::PublishObservation
+    ) {
+        let publish = request.action == ModelTransportAction::PublishObservation;
         let result = match observation {
             None => json!({"outcome":"pending_usage"}),
             Some(receipt) => {
@@ -84,7 +88,18 @@ pub(super) fn execute(
                     .and_then(|quote| payer.invoice(owner, hold.held_micro, Some(quote)))
                     .ok_or_else(|| conflict("Timer observation has no exact admitted price"))?;
                 crate::billing::settle_model_check(database, tx, payer, &invoice, at_ms / 1000)?;
-                json!({"outcome":"settled","cost_micro":invoice["cost_micro"]})
+                if publish {
+                    publish_observation(
+                        database,
+                        tx,
+                        timer_id,
+                        evaluation,
+                        &receipt["observation"],
+                        at_ms,
+                    )?
+                } else {
+                    json!({"outcome":"settled","cost_micro":invoice["cost_micro"]})
+                }
             }
         };
         return Ok(Some(serde_json::to_vec(&result)?));
@@ -183,4 +198,42 @@ pub(super) fn execute(
         "entered"
     };
     Ok(Some(serde_json::to_vec(&json!({"outcome":outcome}))?))
+}
+
+fn publish_observation(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    evaluation: &tofu_contracts::timer_management::EvaluationAdmission,
+    observation: &Value,
+    at_ms: u64,
+) -> io::Result<Value> {
+    let timer = read_document(database, tx, timer_id)?
+        .map(Value::Object)
+        .ok_or_else(|| conflict("Timer model publication target is missing"))?;
+    if timer["status"] != "active" {
+        return Ok(json!({"outcome":"inactive"}));
+    }
+    let now = tofu_contracts::utc::format_timestamp_millis(at_ms);
+    let Some(fields) =
+        tofu_contracts::timer_management::paid_model_poll(observation, timer_id, evaluation, now)
+    else {
+        return Ok(json!({"outcome":"invalid_reply"}));
+    };
+    let poll = crate::semantic_executor::timer_poll_document(fields.as_object().unwrap())
+        .map_err(|_| invalid_input("Invalid paid timer poll"))?;
+    super::execute(
+        database,
+        tx,
+        &super::Request::PollCommit {
+            timer_id: timer_id.to_owned(),
+            poll,
+            evaluation: Some(evaluation.clone()),
+            settled_model: true,
+            updated_at_ms: at_ms,
+        },
+    )?;
+    Ok(
+        json!({"outcome":fields["decision"],"reason":fields["reason"],"poll_count":evaluation.poll_count + 1}),
+    )
 }

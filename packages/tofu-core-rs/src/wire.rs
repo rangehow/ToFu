@@ -1049,11 +1049,12 @@ fn prepare_scoped(
                 ("Authorization".to_owned(), format!("Bearer {api_key}")),
             ];
             headers.extend(extra);
-            (
-                to_chat(&body, route)?,
-                format!("{base}/chat/completions"),
-                headers,
-            )
+            let url = if base.ends_with("/chat/completions") {
+                base.to_owned()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            (to_chat(&body, route)?, url, headers)
         }
         Protocol::Anthropic => {
             let url = if base.ends_with("/messages") {

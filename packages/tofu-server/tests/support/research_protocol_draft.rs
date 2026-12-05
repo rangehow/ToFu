@@ -351,7 +351,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             let mut reader = BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /v1/chat/completions "));
+            assert!(line.starts_with("POST /v1/chat/completions "), "actual provider request line: {line:?}");
             let mut length = 0;
             loop {
                 line.clear();

@@ -51,6 +51,14 @@ fn decoded(body: String) -> ProviderReport {
 }
 
 #[test]
+fn openai_round_preserves_the_resolved_chat_endpoint() {
+    let mut options = options(Protocol::OpenAi);
+    options.route = RouteSpec::plain("http://127.0.0.1:1/v1/chat/completions", "scratch-key");
+    let prepared = prepare(&request(), &options).unwrap();
+    assert_eq!(prepared.sealed.url, "http://127.0.0.1:1/v1/chat/completions");
+}
+
+#[test]
 fn seals_canonical_history_and_selected_protocol() {
     let mut req = request();
     req.messages.push(Message::text(Role::User, "world"));

@@ -5,6 +5,7 @@ use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_re
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const CONVERSATION: &str = "native-swarm-dispatch-proof";
@@ -12,6 +13,71 @@ const SWARM: &str = "swarm:1:native-swarm-dispatch-proof";
 const OBJECTIVE: &str = "Return the exact marker ORIOLE_37 from this child.";
 const CHILD_RESULT: &str = "Child verified ORIOLE_37.";
 const MODEL: &str = "fixture-voice";
+
+#[test]
+fn sqlite_swarm_isolates_sibling_failure_and_preserves_both_archives() {
+    verify_independent_swarm_roster(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_isolates_sibling_failure_and_preserves_both_archives() {
+    verify_independent_swarm_roster(false);
+}
+
+fn verify_independent_swarm_roster(sqlite: bool) {
+    let root = scratch("multi-swarm-dispatch");
+    let start_sql = || super::manual_compaction_sql::Sidecar::start(&root);
+    let sqlite_config = |port| json!({
+        "host":"127.0.0.1","port":port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let sql = sqlite.then(start_sql);
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let connection = sqlite_config(sql.authority.port);
+        let client = connect_authority(&root, &connection);
+        (connection, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let run = run_roster(&root, &connection, &client, 1, &[
+        MemberFixture {
+            id:"member-failed", role:"analyst", objective:"Return exact DOVE_45.", answer:None,
+        },
+        MemberFixture {
+            id:"member-succeeded", role:"researcher", objective:OBJECTIVE, answer:Some(CHILD_RESULT),
+        },
+    ]);
+    let replacement = run_round(&root, &connection, &client, 2, "Return exact LARK_20.", "Verified LARK_20.");
+    assert_ne!(run, replacement);
+    drop(client);
+    drop(sql);
+    drop(native);
+
+    let sql = sqlite.then(start_sql);
+    let native = (!sqlite).then(|| serve_native_authority_for_owner(&root, 1, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let connection = sqlite_config(sql.authority.port);
+        let client = connect_authority(&root, &connection);
+        (connection, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let api = launch_server(&root, &connection, false);
+    let old = json_response(&get(api.address,
+        &format!("/api/v4/swarm/status/{SWARM}?run={run}&agent=member-failed&agent=member-succeeded")),200);
+    assert_eq!(old["data"]["source"], "run_record", "{old}");
+    assert_eq!(old["data"]["swarm_run_id"], run);
+    assert_eq!(member_status(&old["data"], "member-failed"), Some("failed"));
+    assert_eq!(member_status(&old["data"], "member-succeeded"), Some("completed"));
+    let (_, failed) = read_member_archive(&client, &run, "member-failed");
+    let (_, succeeded) = read_member_archive(&client, &run, "member-succeeded");
+    assert_eq!(failed["value"]["sealedByTeardown"], true);
+    assert!(failed["value"]["result"]["error_message"].as_str().is_some_and(|message| !message.is_empty()));
+    assert_eq!(succeeded["value"]["sealedByTeardown"], true);
+    assert_eq!(succeeded["value"]["result"]["final_answer"], CHILD_RESULT);
+}
 
 #[test]
 fn sqlite_native_swarm_dispatch_runs_the_advertised_worker() {
@@ -128,9 +194,32 @@ fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer 
     })
 }
 
+#[derive(Clone)]
+struct MemberFixture {
+    id: &'static str,
+    role: &'static str,
+    objective: &'static str,
+    answer: Option<&'static str>,
+}
+
+impl MemberFixture {
+    fn status(&self) -> &'static str {
+        if self.answer.is_some() { "completed" } else { "failed" }
+    }
+}
+
 fn run_round(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, objective: &'static str, answer: &'static str,
+) -> String {
+    run_roster(root, connection, client, revision, &[MemberFixture {
+        id:"native-agent",role:"researcher",objective,answer:Some(answer),
+    }])
+}
+
+fn run_roster(
+    root: &Path, connection: &Value, client: &StorageV2Client,
+    revision: u64, members: &[MemberFixture],
 ) -> String {
     let call_id = format!("spawn-{revision}");
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -187,23 +276,25 @@ fn run_round(
     wait_for_resident_ready(&mut resident, &state, &log_path);
     let api = launch_server(root, connection, true);
     let (publish, received) = mpsc::channel();
-    let (resume, blocked) = mpsc::channel();
-
+    let mut requests = BTreeMap::new();
+    let mut resumes = BTreeMap::new();
+    for member in members {
+        let (resume, request) = mpsc::channel();
+        requests.insert(member.id, request);
+        resumes.insert(member.id, resume);
+    }
+    let offered = members.to_vec();
     let provider_thread = thread::spawn(move || {
         let mut handlers = Vec::new();
-        let mut release = Some(blocked);
-        for _ in 0..3 {
+        for _ in 0..offered.len() + 2 {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
                 .unwrap();
             let mut wire = BufReader::new(socket);
             let request = read_request(&mut wire);
-            let child = request["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["role"] == "user" && m["content"] == objective);
+            let child = offered.iter().find(|member| request["messages"]
+                .as_array().unwrap().iter().any(|m| m["role"] == "user" && m["content"] == member.objective));
             let receipt = request["messages"]
                 .as_array()
                 .unwrap()
@@ -214,13 +305,18 @@ fn run_round(
                     serde_json::from_str::<Value>(text)
                         .unwrap_or_else(|error| panic!("Invalid Swarm tool reply {text:?}: {error}"))
                 });
-            if child {
+            if let Some(child) = child {
                 assert!(request["tools"].is_null() || request["tools"] == json!([]));
-                publish.send(("child", request)).unwrap();
-                let resume = release.take().expect("the child model may be called once");
+                publish.send(("child", json!(child.id))).unwrap();
+                let resume = requests.remove(child.id).expect("each child model may be called once");
+                let answer = child.answer;
                 handlers.push(thread::spawn(move || {
-                    resume.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
-                    send(&mut wire, json!({"content":answer}), "stop");
+                    resume.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    if let Some(answer) = answer {
+                        send(&mut wire, json!({"content":answer}), "stop");
+                    } else {
+                        send(&mut wire, json!({"content":"An intentionally incomplete child reply."}), "length");
+                    }
                 }));
             } else if let Some(receipt) = receipt {
                 publish.send(("receipt", receipt)).unwrap();
@@ -234,7 +330,10 @@ fn run_round(
                     .any(|t| t["function"]["name"] == "spawn_agents")),
                     "Ordinary parent request did not advertise its native Swarm tool");
                 publish.send(("parent", request)).unwrap();
-                let arguments = json!({"agents":[{"agent_id":"native-agent","role":"researcher","objective":objective}]}).to_string();
+                let roster: Vec<Value> = offered.iter().map(|member| json!({
+                    "agent_id":member.id,"role":member.role,"objective":member.objective,
+                })).collect();
+                let arguments = json!({"agents":roster}).to_string();
                 send(
                     &mut wire,
                     json!({"tool_calls":[{"index":0,"id":call_id,"type":"function",
@@ -248,8 +347,8 @@ fn run_round(
         }
     });
     let mut receipt = None;
-    let mut saw_child = false;
-    for _ in 0..3 {
+    let mut children = BTreeSet::new();
+    for _ in 0..members.len() + 2 {
         let (event, value) = received
             .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| {
@@ -260,39 +359,42 @@ fn run_round(
             });
         match event {
             "receipt" => receipt = Some(value),
-            "child" => saw_child = true,
+            "child" => assert!(children.insert(value.as_str().unwrap().to_owned())),
             "parent" => {}
             _ => unreachable!(),
         }
     }
     let receipt = receipt.expect("parent tool acknowledgement");
     assert_eq!(receipt["ok"], true, "{receipt}");
-    assert!(saw_child);
+    assert_eq!(children.len(), members.len());
     let run = receipt["swarm_run_id"].as_str().unwrap();
-    let task = receipt["task_id"].as_str().unwrap();
     assert_eq!(receipt["swarm_key"], SWARM);
     let status = format!("/api/v4/swarm/status/{SWARM}?run={run}");
     let live = json_response(&get(api.address, &status), 200);
     assert_eq!(live["data"]["source"], "live");
-    assert_eq!(live["data"]["agents"][0]["id"], "native-agent");
-    assert_eq!(live["data"]["agents"][0]["status"], "running");
-    resume.send(()).unwrap();
+    assert_eq!(live["data"]["agent_count"], members.len());
+    for member in members {
+        assert_eq!(member_status(&live["data"], member.id), Some("running"), "{live}");
+    }
     let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
-    loop {
-        let result = json_response(&get(api.address, &status), 200);
-        if result["data"]["terminated"] == true {
-            assert_eq!(
-                result["data"]["agents"][0]["status"], "completed",
-                "{result}"
+    for (index, member) in members.iter().enumerate() {
+        resumes.remove(member.id).unwrap().send(()).unwrap();
+        loop {
+            let result = json_response(&get(api.address, &status), 200);
+            if member_status(&result["data"], member.id) == Some(member.status()) {
+                let terminal = index + 1 == members.len();
+                assert_eq!(result["data"]["terminated"], terminal, "{result}");
+                for remaining in &members[index + 1..] {
+                    assert_eq!(member_status(&result["data"], remaining.id), Some("running"), "{result}");
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+                "Swarm member failed to finish: {result}\n{}", std::fs::read_to_string(&log_path).unwrap()
             );
-            break;
+            thread::sleep(Duration::from_millis(25));
         }
-        assert!(
-            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
-            "Swarm failed to finish: {result}\n{}",
-            std::fs::read_to_string(&log_path).unwrap()
-        );
-        thread::sleep(Duration::from_millis(25));
     }
     provider_thread.join().unwrap();
     wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
@@ -301,37 +403,44 @@ fn run_round(
     let cold = launch_server(root, connection, false);
     let persisted = json_response(&get(cold.address, &status), 200);
     assert_eq!(persisted["data"]["source"], "persisted");
-    assert_eq!(persisted["data"]["agents"][0]["status"], "completed");
-    let snapshot = client
-        .query(
-            "swarm.session.get",
-            json!({"swarm_key":SWARM,"include_agents":true}).as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        snapshot["agents"][0]["result"]["final_answer"],
-        answer
-    );
-    let job = client
-        .query(
-            "worker_job.get",
-            json!({"task_id":task,"user_id":1}).as_object(),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(job["status"], "succeeded");
-    assert_eq!(job["resultRef"], run);
+    let snapshot = client.query(
+        "swarm.session.get", json!({"swarm_key":SWARM,"include_agents":true}).as_object(), None, None,
+    ).unwrap();
+    for member in members {
+        assert_eq!(member_status(&persisted["data"], member.id), Some(member.status()));
+        let member_record = snapshot["agents"].as_array().unwrap().iter()
+            .find(|entry| entry["agent_id"] == member.id).unwrap();
+        if let Some(answer) = member.answer {
+            assert_eq!(member_record["result"]["final_answer"], answer);
+        } else {
+            assert!(member_record["result"]["error_message"].as_str().is_some_and(|error| !error.is_empty()));
+        }
+        let accepted = receipt["spawned"].as_array().unwrap().iter()
+            .find(|entry| entry["agent_id"] == member.id).unwrap();
+        let task = accepted["task_id"].as_str().or_else(|| receipt["task_id"].as_str()).unwrap();
+        let job = client.query(
+            "worker_job.get", json!({"task_id":task,"user_id":1}).as_object(), None, None,
+        ).unwrap();
+        let terminal = if member.answer.is_some() { "succeeded" } else { "failed" };
+        assert_eq!(job["status"], terminal);
+        assert_eq!(job["resultRef"], run);
+    }
     run.to_owned()
 }
 
+fn member_status<'a>(status: &'a Value, id: &str) -> Option<&'a str> {
+    status["agents"].as_array()?.iter().find(|entry| entry["id"] == id)?["status"].as_str()
+}
+
 fn read_archive(client: &StorageV2Client, run: &str) -> (String, Value) {
+    read_member_archive(client, run, "native-agent")
+}
+
+fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (String, Value) {
     let digest = |bytes: &[u8]| -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     };
-    let archive_key = format!("1:{}:{}", digest(run.as_bytes()), digest(b"native-agent"));
+    let archive_key = format!("1:{}:{}", digest(run.as_bytes()), digest(agent_id.as_bytes()));
     let archive = client
         .query(
             "record.get",

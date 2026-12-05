@@ -123,6 +123,31 @@ it('opens a page review only for an exact shared-route authorization requirement
   }
 });
 
+it('offers an audience change for an existing exact page without accepting a wider scope', () => {
+  const endpoint = 'https://example.com/assets/install';
+  const request = { operation: 'set_public_web_audience', endpoint, scope: 'page', paired_nodes: true };
+  const network = { state: 'approval_required', reason: 'paired_audience_missing', target: endpoint,
+    consumer: 'gpu-01', review_request: request };
+  const render = (network: unknown) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    expect(parseToolResourceReviewRequest(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || undefined))
+      .toEqual(request);
+  });
+  for (const invalid of [
+    { ...network, review_request: { ...request, scope: 'site' } },
+    { ...network, review_request: { ...request, paired_nodes: false } },
+    { ...network, reason: 'share_missing' },
+    { ...network, consumer: 'home' },
+    { ...network, target: 'https://example.com/other' },
+  ]) {
+    inspect(render(invalid), document => expect(document.querySelector(selector)).toBeNull());
+  }
+});
+
 it('only opens a service-access review for its inspected recipient', () => {
   const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',
     consumer: 'gpu-01', grant: 'a'.repeat(64) };
@@ -149,7 +174,9 @@ it('groups distinct workspace and service reviews into one approval from a prefl
   const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,
     review_request: { operation: 'share_public_page', endpoint: target, follow_delegated_providers: true } });
   const first = pageReview('https://example.com/first');
-  const second = pageReview('https://example.com/second');
+  const existing = 'https://example.com/existing';
+  const second = { state: 'approval_required', reason: 'paired_audience_missing', target: existing,
+    consumer: 'gpu-01', review_request: { operation: 'set_public_web_audience', endpoint: existing, scope: 'page', paired_nodes: true } };
   const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports', paired_nodes: true };
   const named = { state: 'approval_required', reason: 'share_missing', consumer: 'gpu-01',
     target: serviceRequest.service_id, review_request: serviceRequest };
@@ -174,6 +201,7 @@ it('groups distinct workspace and service reviews into one approval from a prefl
     }))).toBeNull();
     const listed = document.querySelector('.ptool-artifact-request')?.textContent;
     expect(listed).toContain(first.target);
+    expect(listed).toContain(existing);
     expect(listed).toContain(serviceRequest.service_id);
     expect(buttons[0].closest('summary')).not.toBeNull();
   });

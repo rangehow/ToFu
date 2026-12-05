@@ -2,7 +2,7 @@
 //! same canonical scopes as standalone changes and share a configuration revision.
 
 use super::{ChangeIntent, WorkspaceExecutionReview};
-use crate::network::{http_service, public_page::PublicPage};
+use crate::network::{http_service, public_page::{PublicPage, PublicWebScope}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -24,7 +24,8 @@ impl CommandAccessItem {
         }
         match &self.intent {
             ChangeIntent::EnableWorkspaceExecution { .. } => Ok(("workspace", String::new())),
-            ChangeIntent::SharePublicPage { endpoint, .. } => PublicPage::parse(endpoint)
+            ChangeIntent::SharePublicPage { endpoint, .. }
+            | ChangeIntent::SetPublicWebAudience { endpoint, scope: PublicWebScope::Page, paired_nodes: true } => PublicPage::parse(endpoint)
                 .map(|page| ("page", page.target().to_owned()))
                 .ok_or_else(|| "Choose an exact public webpage.".into()),
             ChangeIntent::ShareHttpService { service_id, .. }
@@ -131,9 +132,25 @@ mod tests {
             first, {"operation":"register_service","name":"Others","endpoint":"https://example.test"},
         ]}), "invalid").is_err());
         assert!(CommandAccessReview::new(vec![
-            item(first),
+            item(first.clone()),
             item(page("https://EXAMPLE.test:443/first")),
         ])
         .is_err());
+        let edit = ChangeIntent::SetPublicWebAudience {
+            endpoint: "https://EXAMPLE.test:443/first".into(),
+            scope: PublicWebScope::Page,
+            paired_nodes: true,
+        };
+        assert!(CommandAccessReview::new(vec![item(first), item(edit.clone())]).is_err());
+        let group = json!({"operation":"approve_command_access", "changes":[
+            edit, page("https://example.test/second"),
+        ]});
+        assert!(matches!(DraftRequest::parse(&group, "invalid"), Ok(DraftRequest::ApproveCommandAccess(_))));
+        let mut widened = group.clone();
+        widened["changes"][0]["scope"] = json!("site");
+        assert!(DraftRequest::parse(&widened, "invalid").is_err());
+        let mut narrowed = group;
+        narrowed["changes"][0]["paired_nodes"] = json!(false);
+        assert!(DraftRequest::parse(&narrowed, "invalid").is_err());
     }
 }

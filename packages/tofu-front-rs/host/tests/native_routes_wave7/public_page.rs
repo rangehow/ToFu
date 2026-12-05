@@ -1174,8 +1174,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "network":home_only, "workspace":"Resource downloads", "execute":true,
         })).await.unwrap();
         assert_eq!(preview["network"]["reason"], "paired_audience_missing");
-        assert_eq!(preview["network"]["review_request"], json!({"operation":"share_public_page",
-            "endpoint":home_only, "paired_nodes":true, "follow_delegated_providers":true}));
+        let audience_request = json!({"operation":"set_public_web_audience",
+            "endpoint":home_only, "scope":"page", "paired_nodes":true});
+        assert_eq!(preview["network"]["review_request"], audience_request);
         assert!(preview["execution"].get("run_command").is_none());
         let other_page = "https://home-only.example/assets";
         let another_shared_page = format!("{site}another.bin");
@@ -1196,6 +1197,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(routes[0]["reason"], "share_missing");
         assert_eq!(routes[1]["target"], home_only);
         assert_eq!(routes[1]["reason"], "paired_audience_missing");
+        assert_eq!(routes[1]["review_request"], audience_request);
         assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
         let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
         let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused else {
@@ -1204,7 +1206,22 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
         assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         assert!(!provider_root.join("unexpected-execution").exists());
+        let combined = json!({"operation":"approve_command_access",
+            "review_origin":{"conversation_id":"downloads","turn_id":"requirements","round":0},
+            "changes":[routes[0]["review_request"], routes[1]["review_request"]]});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, combined.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["changes"][1]["preview"]["intent"], audience_request);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, br#"{"follow_delegated_providers":true}"#).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        assert_eq!(receipt["data"]["revision"].as_i64(), draft["data"]["base_revision"].as_i64().map(|rev| rev + 1));
+        let plan = workspace_placement(&directory.0, dependencies).await.unwrap();
+        assert!(plan["execution"]["run_command"].is_object());
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":other_page})).await;
         let mut plan_input = inputs.clone();
         plan_input["services"]["ANOTHER_URL"] = json!(another_shared_page);
         plan_input["execute"] = true.into();

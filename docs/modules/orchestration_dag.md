@@ -65,8 +65,8 @@ window. The existing orchestration push channel carries completion events.
 Both starts also follow the first authored edge at a control branch
 without a classifier, or its sole edge when only one is declared. A replay records
 each actual `branch_pick` between flow start and completion. An effect on
-the unselected path is left untouched. Effects, loops and multi-exit
-classifiers on the selected path still require dedicated execution.
+the unselected path is left untouched. Effects and multi-exit classifiers
+on the selected path still require dedicated execution.
 Durable completion expands the saved inline definition and verifies its
 first-edge path before committing the journal. Branches inside an inline
 child keep the authored exit order, including edges that splice through the
@@ -79,6 +79,16 @@ returns the starting context, and the existing merge appends those outputs
 in graph order. Both authorities verify the fork event and the merged bytes
 before committing a durable completion. Parallel graphs with effects,
 nested forks, subflows or implicit joins require their dedicated executor.
+
+Both starts can also run one bounded, top-level loop explicitly authored
+with no verifier. The body is a passive barrier chain that returns to the
+loop, and the exit leads through passive barriers to the graph stop. The
+existing loop policy emits `loop_start` and each `loop_iteration`. When
+the iteration limit is reached, the task preserves its context and reports
+the incomplete outcome `max_iterations`. Both storage authorities verify
+the loop topology, ordered events, final context, and outcome before they
+commit the terminal task. Loops with a role, verifier, nested control, or
+another effect require the resident graph executor.
 
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an

@@ -37,6 +37,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+mod paper_build;
 pub mod tool_role_policy;
 mod resource_tools;
 pub(crate) mod resource_download;
@@ -655,6 +656,7 @@ impl ProductionToolPort {
 
         match route {
             ToolRoute::Native => match call.name.as_str() {
+                "paper_build" => self.run_paper_build(call, &args, cancel),
                 "read_file" | "read_files" => {
                     let (output, is_error) =
                         fs_ops::tool_read_file_with(&self.workspace, &args, |uri, max_bytes| {

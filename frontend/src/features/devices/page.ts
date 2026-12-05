@@ -17,10 +17,12 @@ import {
 import type { DevicesSnapshot, DevicesStore } from './live';
 import {
   KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow,
-  type DiscoveredResourceReview, type FleetSources,
+  type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
-import { renderResourceCatalog, type ResourceCatalogSelection, type ResourceCatalogState } from './resource_catalog';
+import {
+  renderResourceCatalog, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
+} from './resource_catalog';
 import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
@@ -30,7 +32,7 @@ export interface DevicesPagePorts {
   openDevice(key: string): void;
   openColab?(): void;
   openResourceChange?(id: string): void;
-  prepareResourceReview?(request: DiscoveredResourceReview, focusKey: string): Promise<void>;
+  prepareResourceReview?(request: ResourceCatalogReview, focusKey: string): Promise<void>;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
   askResources?(resource?: ResourceCatalogSelection): void;
@@ -153,7 +155,9 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
 
   const focus = (key: string) => {
     const target = page.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
-    (target ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
+    const search = key.startsWith('review-resource:')
+      ? page.querySelector<HTMLElement>('[data-focus-key="resource-search"]') : null;
+    (target ?? search ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
   };
 
   let closeObservations: (() => void) | undefined;
@@ -168,7 +172,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     closeObservations = close;
   });
 
-  const prepareReview = async (request: DiscoveredResourceReview, focusKey: string) => {
+  const prepareReview = async (request: ResourceCatalogReview, focusKey: string) => {
     const prepare = ports.prepareResourceReview;
     if (disposed || catalogState.reviewing || !prepare) return;
     catalogState.reviewing = focusKey;
@@ -215,7 +219,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
         ? [active.selectionStart, active.selectionEnd] as const : null;
       const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
       const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview
-        ? (request: DiscoveredResourceReview, key: string) => void prepareReview(request, key)
+        ? (request: ResourceCatalogReview, key: string) => void prepareReview(request, key)
         : undefined;
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
         renderResourceCatalog(center, catalogState, ask, review, observe), connections, advanced);

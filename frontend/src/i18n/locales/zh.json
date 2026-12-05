@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "此变更需要管理员确认。",
   "devicesPage.resources.inventory": "资源清单",
   "devicesPage.resources.search": "搜索资源",
+  "devicesPage.resources.searchOrPaste": "名称、节点或公开网址",
   "devicesPage.resources.workspace": "存储",
   "devicesPage.resources.model": "模型",
   "devicesPage.resources.compute": "算力",

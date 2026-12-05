@@ -33,14 +33,22 @@ fn verify_host_account(sqlite: bool) {
     let require_login = tools.join(".require-login");
     let advertise_logout = tools.join(".advertise-logout");
     let acknowledged_logout = tools.join(".acknowledged-logout");
+    let advertise_login = tools.join(".advertise-login");
+    let acknowledge_and_sign_in = tools.join(".sign-in");
+    let attempted_login = tools.join(".attempted-login");
+    let pause_login = tools.join(".pause-login");
     let cache = root.join("data/runtime-catalog-cache/antigravity_u1.json");
     std::fs::write(
         &cli,
         r#"#!/bin/sh
+id=0
 while IFS= read -r request; do
+  id=$((id + 1))
   case "$request" in
     *'"method":"initialize"'*)
-      if [ -e "${0%/*}/.advertise-logout" ]; then
+      if [ -e "${0%/*}/.advertise-login" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth-personal","type":"agent"}]}}'
+      elif [ -e "${0%/*}/.advertise-logout" ]; then
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"logout":{}}}}}'
       else
         printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
@@ -48,10 +56,22 @@ while IFS= read -r request; do
       ;;
     *'"method":"session/new"'*)
       if [ -e "${0%/*}/.require-login" ]; then
-        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
       else
-        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session","models":{"availableModels":[{"modelId":"bound-acp-model","name":"Bound ACP Model"}]}}}'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","models":{"availableModels":[{"modelId":"bound-acp-model","name":"Bound ACP Model"}]}}}\n' "$id"
       fi
+      ;;
+    *'"method":"authenticate"'*'"methodId":"oauth-personal"'*)
+      [ "$DISPLAY" = "tofu-test-display" ] || exit 71
+      [ -z "$TOFU_TEST_UNRELATED_SECRET" ] || exit 72
+      printf '%s\n' "$$" > "${0%/*}/.attempted-login"
+      if [ -e "${0%/*}/.pause-login" ]; then
+        exec sleep 45
+      fi
+      if [ -e "${0%/*}/.sign-in" ]; then
+        rm "${0%/*}/.require-login"
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"logout"'*)
       : > "${0%/*}/.acknowledged-logout"
@@ -68,7 +88,10 @@ done
         std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&system_path)))
             .unwrap();
     let server = start_server_at_connection(root, connection, |_, command| {
-        command.env("PATH", executable_path);
+        command
+            .env("PATH", executable_path)
+            .env("DISPLAY", "tofu-test-display")
+            .env("TOFU_TEST_UNRELATED_SECRET", "synthetic-credential");
     });
 
     let request = |action: &str, origin: &str, data: &str, status| {
@@ -104,7 +127,64 @@ done
     let options = json_response(&get(server.address, "/api/v4/server-config"), 200);
     assert_eq!(options["data"]["external_runtimes"], json!([]));
     assert!(!cache.exists());
-    std::fs::remove_file(require_login).unwrap();
+    request("login", "http://foreign.invalid", "", 401);
+    request("login", "", "", 403);
+    let login = request("login", &origin, "", 200);
+    assert_eq!(login["data"]["state"], "login_required");
+    assert_ne!(login["data"]["browser_login_available"], true);
+    assert!(!attempted_login.exists());
+    std::fs::write(&advertise_login, "").unwrap();
+    let status = json_response(&get(server.address, "/api/v4/oauth/antigravity"), 200);
+    assert_eq!(status["data"]["browser_login_available"], true);
+    assert!(!attempted_login.exists());
+    let login = request("login", &origin, "", 200);
+    assert_eq!(login["data"]["state"], "login_required");
+    assert_eq!(login["data"]["browser_login_available"], true);
+    assert!(attempted_login.is_file());
+    std::fs::remove_file(&attempted_login).unwrap();
+
+    std::fs::write(&pause_login, "").unwrap();
+    let mut socket = TcpStream::connect(server.address).unwrap();
+    write!(
+        socket,
+        "POST /api/v4/oauth/antigravity/login HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        server.address
+    )
+    .unwrap();
+    let wait_until = |condition: &dyn Fn() -> bool, message: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "{message}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_until(
+        &|| std::fs::read_to_string(&attempted_login).is_ok_and(|pid| !pid.trim().is_empty()),
+        "CLI did not start authentication",
+    );
+    let cli_process =
+        PathBuf::from("/proc").join(std::fs::read_to_string(&attempted_login).unwrap().trim());
+    assert!(cli_process.exists());
+    drop(socket);
+    wait_until(
+        &|| !cli_process.exists(),
+        "closing the Settings request did not reap the CLI",
+    );
+    std::fs::remove_file(&attempted_login).unwrap();
+    std::fs::remove_file(pause_login).unwrap();
+
+    std::fs::write(acknowledge_and_sign_in, "").unwrap();
+    let login = request("login", &origin, "", 200);
+    assert_eq!(login["data"]["state"], "ready");
+    assert_eq!(login["data"]["models"][0]["id"], "bound-acp-model");
+    assert!(attempted_login.is_file());
+    assert!(!cache.exists());
+    let options = json_response(&get(server.address, "/api/v4/server-config"), 200);
+    assert_eq!(options["data"]["external_runtimes"], json!([]));
+    std::fs::remove_file(&attempted_login).unwrap();
+    assert_eq!(request("login", &origin, "", 200)["data"]["state"], "ready");
+    assert!(!attempted_login.exists());
+    std::fs::remove_file(advertise_login).unwrap();
     assert_eq!(
         request("verify", &origin, "", 200)["data"]["state"],
         "ready"

@@ -279,6 +279,10 @@ pub struct PaperBuildExecutionRequest {
 }
 
 pub trait TaskExecutionPort: Send + Sync {
+    fn antigravity_turn_ready(&self) -> bool {
+        false
+    }
+
     fn admit_direct_chat(
         &self,
         _request: DirectChatAdmission,

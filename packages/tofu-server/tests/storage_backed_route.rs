@@ -176,6 +176,8 @@ mod password_session;
 #[cfg(unix)]
 #[path = "support/antigravity_status.rs"]
 mod antigravity_status;
+#[path = "support/antigravity_conversation.rs"]
+mod antigravity_conversation;
 #[cfg(unix)]
 #[path = "support/antigravity_verify.rs"]
 mod antigravity_verify;

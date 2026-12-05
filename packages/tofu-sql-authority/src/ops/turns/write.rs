@@ -1928,6 +1928,11 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let source_config = current.as_ref()
         .map(|attempt| load(attempt.get("config_json"))).transpose()?;
+    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
+        || !raw_config["externalRuntime"].is_null()
+    {
+        return fail("database_conflict", "External-runtime Turns need a new interactive dispatch");
+    }
     if managed_late_guidance {
         let managed = |config: &Value| {
             config.as_object().is_some_and(|config| {

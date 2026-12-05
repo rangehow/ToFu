@@ -116,8 +116,11 @@ fn verify_bound_catalog(sqlite: bool) {
     let marker = root.join("cli-started");
     std::fs::write(&cli, "#!/bin/sh\n: > \"$TOFU_FIXTURE_AGY_MARKER\"\nexit 70\n").unwrap();
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let system_path = std::env::var_os("PATH").unwrap_or_default();
+    let executable_path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&system_path))).unwrap();
     let server = start_server_at_connection(root.clone(), connection, |_, command| {
-        command.env("PATH", &tools).env("TOFU_FIXTURE_AGY_MARKER", &marker);
+        command.env("PATH", executable_path).env("TOFU_FIXTURE_AGY_MARKER", &marker);
     });
     let config = || {
         json_response(&get(server.address, "/api/v4/server-config"), 200)["data"]["external_runtimes"].clone()
@@ -142,6 +145,8 @@ fn verify_bound_catalog(sqlite: bool) {
     let cache = root.join("data/runtime-catalog-cache/antigravity_u1.json");
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     let models = json!([{"id":"fixture-acp-model","name":"Fixture ACP Model"}]);
+    std::fs::write(&cache, json!({"subscription":"unrelated","models":models}).to_string()).unwrap();
+    assert_eq!(config()[0]["refreshing"], true);
     std::fs::write(&cache, json!({
         "runtime":"acp","subscription":"antigravity","updated_at":1_700_000_000,"models":models,
     }).to_string()).unwrap();

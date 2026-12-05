@@ -101,10 +101,12 @@ mod orchestration_text_role;
 mod research_review;
 mod research_harvest;
 mod research_survey_map;
+pub(super) mod swarm_native;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 #[path = "serve/project_file_worker.rs"]
 mod project_file_worker;
+mod working_view;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -1196,6 +1198,7 @@ struct ResidentDurableStore {
     registry: Arc<ActiveTurnRegistry>,
     task_id: String,
     live_steers: Mutex<Vec<Value>>,
+    working_view: Option<working_view::WorkingView>,
 }
 
 impl ResidentDurableStore {
@@ -1209,6 +1212,7 @@ impl ResidentDurableStore {
             registry,
             task_id,
             live_steers: Mutex::new(Vec::new()),
+            working_view: None,
         }
     }
 }
@@ -1232,6 +1236,21 @@ impl DurableStore for ResidentDurableStore {
 
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
         self.inner.record_events(events)
+    }
+
+    fn stage_completed_model_view(
+        &self,
+        turn_id: &str,
+        model: &str,
+        content: &str,
+        messages: &[Message],
+        compacted: bool,
+    ) {
+        if let Some(candidate) = self.working_view.as_ref()
+            .and_then(|view| view.candidate(messages, model, compacted, turn_id, content))
+        {
+            self.inner.stage_model_continuation(candidate);
+        }
     }
 
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
@@ -1418,6 +1437,7 @@ struct ServeContext {
     device_wait_selector_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
+    swarms: Arc<super::resident::SwarmSessionRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
     transport: Arc<HttpStreamingTransport>,
     circuit_breaker: Arc<ProviderCircuitBreaker>,
@@ -2277,6 +2297,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
+        swarm_native::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == automation::CLOCK_KIND {
         automation::execute_clock(ctx, &job, task_id, &claim);
         return;
@@ -2716,6 +2740,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
+        builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
@@ -2734,6 +2759,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     json!({"code": "client_tools_invalid", "detail": detail}));
                 return;
             }
+        }
+    }
+
+    let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
+        && super::tools::command_background::permits_stop(&attempt_config);
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != "kill"
+            && spec["function"]["name"] != "kill_background_command");
+    }
+    if background_stop_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::command_background::kill_specification());
         }
     }
 
@@ -2880,6 +2918,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(worker) = &file_worker {
         attempt_config.insert("tools".into(), json!(worker.specs()));
     }
+    let swarm = if !restricted_project && conversation_input_allowed && !attended_checkpoint {
+        swarm_native::prepare(ctx, &attempt_config, &model, conversation_id, turn_id, attempt_id, &claim)
+    } else {
+        None
+    };
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != swarm_native::TOOL);
+        if swarm.is_some() {
+            specs.push(swarm_native::specification());
+        }
+    } else if swarm.is_some() {
+        attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
+    }
+
     let mut provider = match build_provider_from_config(
         ctx,
         &attempt_config,
@@ -2998,6 +3050,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
     }
+    if swarm.is_some() {
+        tools.tool_schemas.insert(
+            swarm_native::TOOL.into(), swarm_native::specification()["function"]["parameters"].clone(),
+        );
+    }
+    tools.native_swarm = swarm;
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }
@@ -3223,12 +3281,21 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let messages = if let Some(admission) = &consultation {
-                    Ok(vec![Message::text(Role::User, admission.brief)])
-                } else if let Some(worker) = &file_worker {
-                    Ok(vec![Message::text(Role::User, worker.brief())])
+                let working_view = if consultation.is_none() && file_worker.is_none() {
+                    working_view::WorkingView::read(
+                        &ctx.client, &identity, &attempt, &turn, &attempt_config, &model,
+                    )
                 } else {
-                    load_initial_messages(
+                    None
+                };
+                let (working_view, messages) = if let Some((scope, view)) = working_view {
+                    (Some(scope), Ok(view))
+                } else if let Some(admission) = &consultation {
+                    (None, Ok(vec![Message::text(Role::User, admission.brief)]))
+                } else if let Some(worker) = &file_worker {
+                    (None, Ok(vec![Message::text(Role::User, worker.brief())]))
+                } else {
+                    (None, load_initial_messages(
                         &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
                     ).and_then(|mut messages| {
                         #[cfg(target_os = "linux")]
@@ -3236,7 +3303,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             &ctx.client, conversation_id, &attempt, &attempt_config, &mut messages,
                         ).map_err(|error| error.message)?;
                         Ok(messages)
-                    })
+                    }))
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
@@ -3262,11 +3329,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             Ok(base_store) => {
                                 let fenced =
                                     base_store.with_publication_fence(claim.to_json(), None);
-                                let store = ResidentDurableStore::new(
+                                let mut store = ResidentDurableStore::new(
                                     fenced,
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
+                                store.working_view = working_view;
                                 let session_cfg = SessionConfig {
                                     task_id: task_id.to_owned(),
                                     attempt_id: attempt_id.to_owned(),
@@ -3631,6 +3699,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    if authority.backend == StorageBackend::TofuDb {
+        kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
+    }
     let automation_execution = authority.backend == StorageBackend::TofuDb
         || storage_health[automation::CAPABILITY] == 1;
     if automation_execution {
@@ -3896,6 +3967,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
+        swarms: Arc::clone(&handler.swarms),
         human_gates: Arc::clone(&handler.human_gates),
         transport,
         circuit_breaker,

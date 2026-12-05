@@ -11,6 +11,7 @@
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
 
 use crate::auth::AuthContext;
+use crate::routes::execution::PaperBuildExecutionRequest;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
     v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
@@ -83,6 +84,10 @@ fn require_tasks_scope(
         ));
     }
     Ok(owner)
+}
+
+fn is_hex_24(s: &str) -> bool {
+    s.len() == 24 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_hex_32(s: &str) -> bool {
@@ -356,18 +361,131 @@ pub(crate) async fn handle(
                     ));
                 }
             }
-            // The retired Python paper scheduler owned admission, compilation,
-            // artifact retention and receipt publication. No Rust replacement
-            // is composed yet, so fail closed instead of falling through to a
-            // misleading 404.
-            Some(v4_problem_with_code(
-                method,
-                StatusCode::CONFLICT,
-                "paper_runtime_unavailable",
-                "This paper build action needs the resident paper runtime",
-                path,
-                request_id,
-            ))
+            let source = non_empty_str(&parsed, "source").unwrap_or_default();
+            if source != "overleaf" {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "paper_runtime_unavailable",
+                    "Local paper builds still require the host/desktop build owner; this route compiles bound Overleaf projects.",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some(project_id) = non_empty_str(&parsed, "project_id") else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "project_id is required for an Overleaf build",
+                    path,
+                    request_id,
+                ));
+            };
+            let Some(mcp_server) = non_empty_str(&parsed, "mcp_server") else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "mcp_server is required for an Overleaf build",
+                    path,
+                    request_id,
+                ));
+            };
+            if !is_hex_24(project_id) {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "project_id must be a 24-character lowercase hex Overleaf ID",
+                    path,
+                    request_id,
+                ));
+            }
+            if mcp_server.chars().count() > 160 {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "mcp_server is too long",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some(main_file) = non_empty_str(&parsed, "main_file")
+                .or_else(|| non_empty_str(&parsed, "path"))
+            else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "main_file is required for an Overleaf build",
+                    path,
+                    request_id,
+                ));
+            };
+            if main_file.chars().count() > 512 {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "build_contract",
+                    "main_file is too long",
+                    path,
+                    request_id,
+                ));
+            }
+            let Some(port) = routes.task_execution().cloned() else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "paper_runtime_unavailable",
+                    "The resident paper build owner is unavailable",
+                    path,
+                    request_id,
+                ));
+            };
+            let execution = PaperBuildExecutionRequest {
+                owner_user_id: owner,
+                conversation_id: non_empty_str(&parsed, "conv_id")
+                    .unwrap_or_default()
+                    .to_owned(),
+                project_id: project_id.to_owned(),
+                mcp_server: mcp_server.to_owned(),
+                main_file: main_file.to_owned(),
+            };
+            let result = tokio::task::spawn_blocking(move || port.run_paper_build(&execution))
+                .await;
+            match result {
+                Ok(Ok(value)) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "task_id": value["receipt"]["build_id"],
+                        "document_id": value["document_id"],
+                        "build_id": value["receipt"]["build_id"],
+                        "status": value["receipt"]["status"],
+                        "published": value["published"],
+                        "receipt": value["receipt"],
+                    }),
+                    request_id,
+                )),
+                Ok(Err(failure)) => Some(v4_problem_with_code(
+                    method,
+                    failure.status,
+                    &failure.code,
+                    &failure.detail,
+                    path,
+                    request_id,
+                )),
+                Err(_) => Some(v4_problem_with_code(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "paper_runtime_unavailable",
+                    "The resident paper build task did not complete",
+                    path,
+                    request_id,
+                )),
+            }
         }
         PaperBuildExtRoute::BuildDetach(_task_id) => {
             let parsed =

@@ -729,6 +729,7 @@ impl ChangeIntent {
                 config,
                 *workspace_write,
                 *workspace_exec,
+                true,
             );
         }
         if let Self::RevokeTcpService { service_id } = self {
@@ -1161,6 +1162,15 @@ fn add_service_exports(
     }
 }
 
+pub(crate) fn register_workspace_move_root(
+    config: Map<String, Value>,
+    name: &str,
+    path: &str,
+    share: &NativeShare,
+) -> Result<Map<String, Value>, String> {
+    WorkspaceRegistration::new(name, path, Some(share))?.apply(config, true, false, false)
+}
+
 struct WorkspaceRegistration<'a> {
     root: String,
     name: String,
@@ -1204,6 +1214,7 @@ impl<'a> WorkspaceRegistration<'a> {
         mut config: Map<String, Value>,
         write: bool,
         execution: bool,
+        create_binding: bool,
     ) -> Result<Map<String, Value>, String> {
         let mut root = json!({
             "resource_id": self.resource,
@@ -1275,19 +1286,21 @@ impl<'a> WorkspaceRegistration<'a> {
             "resource_id": self.resource,
             "capabilities": capabilities,
         }));
-        let mut workspaces: Vec<Value> = crate::registered::config_list(&config, "workspaces")?;
-        workspaces.push(json!({
-            "id": self.workspace,
-            "name": self.name,
-            "bindings": [{
-                "alias": REGISTERED_WORKSPACE_ALIAS,
-                "node_id": node,
-                "resource_id": self.resource,
-                "mode": if write { "read_write" } else { "read_only" },
-                "primary": true,
-            }],
-        }));
-        config.insert("workspaces".into(), json!(workspaces));
+        if create_binding {
+            let mut workspaces: Vec<Value> = crate::registered::config_list(&config, "workspaces")?;
+            workspaces.push(json!({
+                "id": self.workspace,
+                "name": self.name,
+                "bindings": [{
+                    "alias": REGISTERED_WORKSPACE_ALIAS,
+                    "node_id": node,
+                    "resource_id": self.resource,
+                    "mode": if write { "read_write" } else { "read_only" },
+                    "primary": true,
+                }],
+            }));
+            config.insert("workspaces".into(), json!(workspaces));
+        }
         config.insert("grants".into(), json!(grants));
         Ok(config)
     }

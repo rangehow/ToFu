@@ -210,6 +210,16 @@ pub struct McpSettingsToolCount {
 }
 
 /// The resident execution owner's route-facing operations.
+/// Owner-scoped Overleaf build delegated to the resident execution host.
+#[derive(Clone, Debug)]
+pub struct PaperBuildExecutionRequest {
+    pub owner_user_id: i64,
+    pub conversation_id: String,
+    pub project_id: String,
+    pub mcp_server: String,
+    pub main_file: String,
+}
+
 pub trait TaskExecutionPort: Send + Sync {
     fn admit_direct_chat(
         &self,
@@ -240,6 +250,18 @@ pub trait TaskExecutionPort: Send + Sync {
 
     fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
         Ok(None)
+    }
+
+    fn run_paper_build(
+        &self,
+        _request: &PaperBuildExecutionRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paper_runtime_unavailable",
+            "Paper build runtime unavailable",
+            "The resident paper build owner is unavailable.",
+        ))
     }
 
     fn connect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {

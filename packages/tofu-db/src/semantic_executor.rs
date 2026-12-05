@@ -10514,6 +10514,7 @@ fn compile_worker_job(
                 .contains(&task_kind.as_str())
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
                 || task_kind == tofu_contracts::assignment_publication::JOB_KIND
+                || task_kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }

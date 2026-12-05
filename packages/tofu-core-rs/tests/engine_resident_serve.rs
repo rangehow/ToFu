@@ -2678,27 +2678,39 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(false, false);
+    exercise_resident_local_background(false, false, false);
 }
 
 #[test]
 fn sqlite_resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(true, false);
+    exercise_resident_local_background(true, false, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(false, true);
+    exercise_resident_local_background(false, true, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(true, true);
+    exercise_resident_local_background(true, true, false);
 }
 
-fn exercise_resident_local_background(sqlite: bool, crash: bool) {
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_stops_a_verified_recovered_background_command() {
+    exercise_resident_local_background(false, true, true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_stops_a_verified_recovered_background_command() {
+    exercise_resident_local_background(true, true, true);
+}
+
+fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
     struct ReleaseGate(PathBuf);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -2724,6 +2736,9 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     let (wake_tx, wake_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
+        let stop_id = request["messages"].as_array().unwrap().last()
+            .and_then(|message| message["content"].as_str())
+            .and_then(|content| content.strip_prefix("Stop the detached command "));
         let wake = request["messages"].as_array().unwrap().iter()
             .any(|message| message["content"].as_str().is_some_and(|content|
                 content.contains("The background commands for the previous task have finished")));
@@ -2731,7 +2746,13 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
             .find(|message| message["role"] == "tool");
         let human_first = request["messages"].as_array().unwrap().last().is_some_and(|message|
             message["content"] == "Complete the newer request first.");
-        let payload = if wake {
+        let stopped = result.filter(|result| result["tool_call_id"] == "stop-background");
+        let payload = if stopped.is_some() {
+            sse_text("Stop request reviewed.") + &sse_finish("stop")
+        } else if let Some(id) = stop_id {
+            let arguments = json!({"id": id});
+            sse_tool_call("stop-background", "kill", &arguments.to_string()) + &sse_finish("tool_calls")
+        } else if wake {
             let _ = wake_tx.send(request);
             sse_text("Background result reviewed.") + &sse_finish("stop")
         } else if human_first {
@@ -2740,8 +2761,13 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
             let _ = resumed_tx.send(result["content"].clone());
             sse_text("Command accepted.") + &sse_finish("stop")
         } else {
+            let command = if stop {
+                "printf 'launched\\n' >> background-started; (trap '' TERM; exec /bin/sleep 120) & printf '%s' \"$!\" > resistant-child; printf captured-before-stop; until test -f background-release; do sleep .05; done"
+            } else {
+                "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
+            };
             let args = json!({
-                "command": "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7",
+                "command": command,
                 "background": true,
             });
             sse_tool_call("explicit-background", "run_command", &args.to_string())
@@ -2861,6 +2887,87 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
             (rows.as_array()?.len() == 1 && ["command_id", "conv_id", "pid", "startedAtMs", "status"]
                 .into_iter().all(|field| rows[0][field] == recovered[0][field])).then_some(())
         });
+        if stop {
+            let resistant = wait_until("TERM-resistant subprocess", || {
+                let pid = fs::read_to_string(data.join("resistant-child")).ok()?.parse().ok()?;
+                tofu_process_identity::checkpoint_writer::capture_pid(pid)
+            });
+            let source_path = record_dir.join("record.json");
+            let endpoint = ControlEndpoint::from_file(&control).unwrap();
+            let stop_from = |conversation: &str, key: &str| {
+                let prompt = format!("Stop the detached command {command_id}");
+                let (stop_turn, _, _) = enqueue_turn(
+                    &client, conversation, &prompt,
+                    json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
+                );
+                CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+                wait_until("stop request Turn settled", || {
+                    let turn = read_turn_record(&client, OWNER_ID, conversation, &stop_turn).ok()?;
+                    if turn["status"] != "completed" { return None }
+                    turn["projection"]["toolRounds"].as_array()?.iter()
+                        .find(|round| round["toolCallId"] == "stop-background")?["toolContent"]
+                        .as_str().map(str::to_owned)
+                })
+            };
+            assert!(!stop_from("conv-background-stop-unrelated", "stop-unrelated").contains("kill signalled"));
+            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            for (field, changed) in [
+                ("owner_user_id", json!(OWNER_ID + 1)),
+                ("tenant_id", json!(OWNER_ID + 1)),
+                ("pid_start", json!(source["child"]["start_ticks"].as_u64().unwrap() + 1)),
+            ] {
+                let mut tampered = source.clone();
+                if field != "pid_start" { tampered[field] = changed; }
+                else { tampered["child"]["start_ticks"] = changed; }
+                fs::write(&source_path, tampered.to_string()).unwrap();
+                let denied = stop_from(conversation, field);
+                assert!(!denied.contains("kill signalled"), "{denied}");
+                assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            }
+            let mut legacy = source.clone();
+            legacy.as_object_mut().unwrap().remove("stop_protocol");
+            fs::write(&source_path, legacy.to_string()).unwrap();
+            assert!(!stop_from(conversation, "legacy-stop-record").contains("kill signalled"));
+            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            fs::write(source_path, bytes).unwrap();
+            let stop_ready = record_dir.join("stop_ready");
+            fs::remove_file(&stop_ready).unwrap();
+            assert!(!stop_from(conversation, "legacy-stop-unavailable").contains("kill signalled"));
+            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            fs::write(stop_ready, []).unwrap();
+            let accepted = stop_from(conversation, "stop-owned");
+            assert!(accepted.contains("kill signalled"), "{accepted}");
+            wait_until("owned supervisor and TERM-resistant descendant exited", || {
+                (tofu_process_identity::checkpoint_writer::quiescent(&source["child"]) == Ok(true)
+                    && tofu_process_identity::checkpoint_writer::quiescent(&resistant) == Ok(true))
+                    .then_some(())
+            });
+            let completion = wait_until("durable interrupted command receipt", || {
+                list(&client)["items"].as_array()?.first().cloned()
+            });
+            let actual = &completion["backgroundCommand"];
+            assert_eq!(actual["interrupted"], true);
+            assert!(actual.get("exitCode").is_none(), "{actual}");
+            let preview = actual["resultPreview"].as_str().unwrap();
+            assert!(preview.contains("captured-before-stop"), "{preview}");
+            assert!(!preview.contains("exit code: -1"), "{preview}");
+            assert_eq!(recover_activity(OWNER_ID), json!([]));
+            wake_rx.recv_timeout(WATCHDOG).expect("interrupted completion was delivered");
+            wait_until("interrupted result wake settled", || {
+                let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+                let state = client.query("conversation.get", scope.as_object(), None, None).ok()?;
+                let health = CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).ok()?;
+                (state.to_string().contains("Background result reviewed.") && health["activeTurns"] == 0)
+                    .then_some(())
+            });
+            assert!(!stop_from(conversation, "stop-already-finished").contains("kill signalled"));
+            child.terminate_and_expect_clean_exit();
+            drop(client);
+            drop(db);
+            drop(sidecar);
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
         let blocker = create_turn_pair(
             &client, conversation, "Complete the newer request first.",
             json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),

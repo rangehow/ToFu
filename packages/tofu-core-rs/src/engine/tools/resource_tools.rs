@@ -839,11 +839,12 @@ fn change_schema() -> Value {
                 "required":["node"],"additionalProperties":false
             },
             "selection":{
-                "type":"object","description":"Resolve a move_workspace by registered names or addresses. Supply this or the workspace and target IDs.",
+                "type":"object","description":"Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs.",
                 "properties":{
                     "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
                     "destination_node":{"type":"string","description":"Registered destination node name or ID."},
-                    "destination_path":{"type":"string","description":"Exact registered destination directory if the node has several."},
+                    "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
+                    "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
                     "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
                 },
                 "required":["workspace","destination_node"],"additionalProperties":false
@@ -1033,20 +1034,38 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         DraftRequest::MoveWorkspace(selection) => {
             let Some(config) = config["value"].as_object() else {
                 return if config.is_null() {
-                    draft_error("Register a workspace and its destination before moving it.")
+                    draft_error("Register the source workspace before moving it.")
                 } else {
                     invalid_registration()
                 };
             };
-            let nodes = match paired_resource_nodes(ctx, "resource_change", None) {
-                Ok(nodes) => nodes.nodes,
+            let paired = match paired_resource_nodes(ctx, "resource_change", None) {
+                Ok(paired) => paired,
                 Err(error) => return error,
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-            let Ok(inventory) = registered::project(config, nodes, Vec::new(), now) else {
+            let Ok(mut inventory) = registered::project(config, paired.nodes, Vec::new(), now) else {
                 return invalid_registration();
             };
-            match selection.resolve(&inventory, now) {
+            let mut resolved = selection.resolve(&inventory, now);
+            if resolved.as_ref().is_err_and(|error| error.code == tofu_resource_fabric::error::codes::NO_CANDIDATE) {
+                if let Ok(node) = selection.destination_node(&inventory) {
+                    let id = node.id.as_str();
+                    if let Some(credential) = paired.credentials.get(id) {
+                        let observation = match read_native_observation(ctx, id, "resource_change") {
+                            Ok(observation) => observation,
+                            Err(error) => return error,
+                        };
+                        if let Some(manifest) = observation.as_ref()
+                            .and_then(|observation| observation.manifest_for(id, credential))
+                        {
+                            inventory.manifests.push(manifest.clone());
+                            resolved = selection.resolve(&inventory, now);
+                        }
+                    }
+                }
+            }
+            match resolved {
                 Ok((intent, review)) => (intent, Some(review), None, None),
                 Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
             }

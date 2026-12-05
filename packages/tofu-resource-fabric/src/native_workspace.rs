@@ -1,7 +1,9 @@
 //! Control frames for the native workspace data plane. Only the content
 //! version travels in the command result. File bytes use the paired link.
 use crate::{
-    migration::TreeVersion, workspace_directory::DirectoryRead, workspace_file::FileRead,
+    migration::TreeVersion,
+    workspace_directory::DirectoryRead,
+    workspace_file::FileRead,
     workspace_mutation::{RemoteMutation, RemoteUpload},
     ResourceId,
 };

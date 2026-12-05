@@ -103,12 +103,13 @@ fn native_execution(
         .with_model_routing_config_dir(config.data_dir.join("config"));
     if let Some(client) = storage_client.clone() {
         factory = factory.with_paid_headless_admitter(Arc::new(move |route, round_id| {
-            let admitted = crate::direct_chat_billing::admit(
-                Some(Arc::clone(&client)),
+            let admitted = crate::direct_chat_billing::admit_headless(
+                Arc::clone(&client),
                 tofu_front_host::routes::execution::DirectChatAdmission {
                     owner: route.owner, wallet: route.wallet.clone(),
                     request_id: round_id.to_owned(), price: route.price.clone(),
                 },
+                route.protocol,
             ).map_err(|error| error.code)?;
             Ok(Box::new(move |usage| admitted.settle(usage).map_err(|error| error.code)))
         }));

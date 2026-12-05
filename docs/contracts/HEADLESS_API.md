@@ -913,8 +913,9 @@ tenant or conversation label. SQLite also requires its owner-scoped sidecar
 capability for client tools. TofuDB binds wallet-backed tasks to the selected
 storage tenant.
 With an authenticated wallet and enabled billing, both authorities accept a
-structured selection for paid OpenAI Chat Completions from a local identity
-on a loopback provider. All four USD rates must be explicit. TofuDB also
+structured selection for paid OpenAI Chat Completions or Anthropic Messages
+from a local identity on a loopback provider. All four USD rates must be
+explicit. TofuDB also
 accepts authorized explicit-zero deployments in this scope. SQLite keeps its
 loopback requirement for zero-price deployments.
 The session keeps the selected deployment and revalidates its exact price
@@ -1546,6 +1547,12 @@ For native paid OpenAI Chat streams, the raw usage object must accompany an
 explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
 usage, a provider error, or data after that marker leave usage unresolved.
 Resident stream reports expose the same evidence for a single physical call.
+Paid Anthropic Messages rounds require a `message_start` for the selected
+wire model with explicit input usage, cumulative output usage in a terminal
+`message_delta`, and an explicit `message_stop`. The wallet prices Anthropic's
+uncached input, cache hits and cache writes separately. A paid cache component
+requires its corresponding counter. Decreasing counters, malformed data and
+additional provider data after `message_stop` leave usage unresolved.
 Paid SQLite and TofuDB client-tool Agent sessions use an independent wallet receipt for
 each model round, tied to the same durable task identity.
 Price conversion, component sums, margin and reserve estimates reject invalid

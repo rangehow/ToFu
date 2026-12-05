@@ -156,12 +156,19 @@ fn apply_file_effect(
     ticket: &MutationTicket,
     apply: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<MutationReceipt> {
-    update(directory, ticket, MutationReceipt::Unknown, Some(|| {
-        Ok(match apply() {
-            Ok(summary) => MutationReceipt::Applied { summary },
-            Err(error) => MutationReceipt::Refused { detail: error.to_string() },
-        })
-    }))
+    update(
+        directory,
+        ticket,
+        MutationReceipt::Unknown,
+        Some(|| {
+            Ok(match apply() {
+                Ok(summary) => MutationReceipt::Applied { summary },
+                Err(error) => MutationReceipt::Refused {
+                    detail: error.to_string(),
+                },
+            })
+        }),
+    )
 }
 
 /// Wait for an entered attempt or atomically fence a request not yet received.
@@ -211,7 +218,9 @@ pub fn execute_remote_command(
                     if stop_receipts && cancelled {
                         MutationReceipt::CommandFinished { cancelled }
                     } else {
-                        MutationReceipt::Applied { summary: "The command supervisor settled.".into() }
+                        MutationReceipt::Applied {
+                            summary: "The command supervisor settled.".into(),
+                        }
                     }
                 }
                 Ok(None) => MutationReceipt::NotStarted,
@@ -313,7 +322,10 @@ mod tests {
     fn a_cancelled_command_has_a_durable_terminal_receipt_without_output() {
         let scratch = tempfile::tempdir().unwrap();
         let directory = scratch.path().join("receipts");
-        let ticket = MutationTicket { stream: "c".repeat(32), sequence: 1 };
+        let ticket = MutationTicket {
+            stream: "c".repeat(32),
+            sequence: 1,
+        };
         let result = execute_remote_command(&directory, &ticket, true, || {
             Ok(Ok(Some(CommandOutput {
                 stdout: "temporary output".into(),
@@ -324,13 +336,20 @@ mod tests {
                 truncated: false,
                 error: None,
             })))
-        }).unwrap();
-        assert_eq!(result.receipt, MutationReceipt::CommandFinished { cancelled: true });
+        })
+        .unwrap();
+        assert_eq!(
+            result.receipt,
+            MutationReceipt::CommandFinished { cancelled: true }
+        );
         assert!(result.output.is_some());
         let replay = execute_remote_command(&directory, &ticket, true, || unreachable!()).unwrap();
         assert_eq!(replay.receipt, result.receipt);
         assert!(replay.output.is_none());
-        assert_eq!(seal_remote_mutation(&directory, &ticket).unwrap(), result.receipt);
+        assert_eq!(
+            seal_remote_mutation(&directory, &ticket).unwrap(),
+            result.receipt
+        );
     }
 
     #[cfg(target_os = "linux")]

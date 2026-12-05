@@ -58,6 +58,18 @@ impl CommandServices {
         self.0.is_empty()
     }
 
+    pub fn addresses(&self) -> BTreeMap<&str, String> {
+        self.0
+            .iter()
+            .map(|(name, service)| {
+                (
+                    name.as_str(),
+                    crate::network::http_service::address(service),
+                )
+            })
+            .collect()
+    }
+
     pub fn service_ids(&self) -> BTreeSet<ServiceId> {
         self.0.values().cloned().collect()
     }

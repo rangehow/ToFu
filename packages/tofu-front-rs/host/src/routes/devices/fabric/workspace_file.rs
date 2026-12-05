@@ -8,14 +8,15 @@ use rustix::fs::FlockOperation;
 use std::{io, os::fd::OwnedFd, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
+    command_services::CommandServices,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
-    workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace},
+    workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath},
     workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
-    AccessKind, WorkspaceId,
+    AccessKind, Inventory, WorkspaceId,
 };
 
 impl NativeRoutes {
@@ -69,20 +70,14 @@ impl NativeRoutes {
         Ok((workspace, alias, lease))
     }
 
-    pub(crate) async fn execute_workspace(
-        &self, owner: i64, request: WorkspaceExecRequest,
-        stop: tokio::sync::watch::Receiver<bool>,
-    ) -> io::Result<WorkspaceExecReply> {
-        request.validate()?;
-        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
+    pub(super) async fn workspace_command_target(
+        &self, owner: i64, inventory: &Inventory, config: &serde_json::Map<String, serde_json::Value>,
+        uri: &str, services: &CommandServices, now: f64,
+    ) -> io::Result<(ResolvedPath, desktop_workspace::Link)> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
-        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
-        let inventory = build_inventory(self, owner, &config).await
-            .map_err(|_| unavailable())?.map_err(io::Error::other)?;
-        let now = now_millis() as f64 / 1000.0;
-        let path = resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_EXEC, now)
+        let path = resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now)
             .map_err(io::Error::other)?;
-        resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_WRITE, now)
+        resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now)
             .map_err(io::Error::other)?;
         if path.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
@@ -101,16 +96,34 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
             .ok_or_else(unavailable_node)?;
-        if !request.services.is_empty() {
+        if !services.is_empty() {
             if !self.desktop_commands.workspace_command_services_available(&link) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "The paired workspace node needs the command TCP service feature.",
                 ));
             }
-            let services = request.services.service_ids();
-            super::tcp::authorize_command_services(&config, &node, &services)?;
+            let services = services.service_ids();
+            super::tcp::authorize_command_services(config, &node, &services)?;
         }
+        Ok((path, link))
+    }
+
+    pub(crate) async fn execute_workspace(
+        &self, owner: i64, request: WorkspaceExecRequest,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<WorkspaceExecReply> {
+        request.validate()?;
+        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
+        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let inventory = build_inventory(self, owner, &config).await
+            .map_err(|_| unavailable())?.map_err(io::Error::other)?;
+        let now = now_millis() as f64 / 1000.0;
+        let (path, link) = self.workspace_command_target(
+            owner, &inventory, &config, &request.uri, &request.services, now,
+        ).await?;
+        let node = path.node_id.clone();
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };

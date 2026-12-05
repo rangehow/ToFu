@@ -71,9 +71,14 @@ pub fn place_network(
     request: &NetworkPlacementRequest,
     now: f64,
 ) -> Result<NetworkPlacementDecision> {
-    place_network_with_exports(inventory, request, now, PlacementPaths::Ordinary, |_| false, |export| {
-        export.target == request.target
-    })
+    place_network_with_exports(
+        inventory,
+        request,
+        now,
+        PlacementPaths::Ordinary,
+        |_| false,
+        |export| export.target == request.target,
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -189,7 +194,8 @@ pub(super) fn place_network_with_exports(
         if export.protocol != request.protocol || !allow_export(export) {
             continue;
         }
-        if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id {
+        if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id
+        {
             continue;
         }
         if request
@@ -253,7 +259,10 @@ pub(super) fn place_network_with_exports(
             continue;
         }
         let try_live_route = topology.is_node_online(&export.provider_node_id)
-            && matches!(provider_state, ReachabilityState::Unknown | ReachabilityState::Stale)
+            && matches!(
+                provider_state,
+                ReachabilityState::Unknown | ReachabilityState::Stale
+            )
             && may_attempt_without_evidence(export);
         if !provider_state.is_usable() && !try_live_route {
             reasons.push(format!(

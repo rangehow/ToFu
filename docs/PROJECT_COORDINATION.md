@@ -8256,8 +8256,12 @@ command identity conflicts. Turn birth and worker admission reuse the normal
 dispatch path after the grant commit. A transport interruption after
 authorization is recoverable through the passive command receipt.
 
-New grants use the native consultation profile and finite one-request
-allowance. This path can extend a ready segmented project and initialize
+New consultation grants use a finite one-request allowance. The HTTP service,
+retry planner, and both storage authorities accept a legacy implicit profile
+or an explicit `consult` profile with empty tool and file scope, zero tool
+calls when specified, and no MCP servers. The grant preserves the original
+profile on readback and the resident uses the tool-free execution path.
+This path can extend a ready segmented project and initialize
 history for a new project. A dispatch mutation on a project with a v1 snapshot
 resumes cutover through its selected storage authority. The route freezes the
 exact source version, copies every collection with its sequence and indexes,

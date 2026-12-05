@@ -4118,8 +4118,8 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
     );
     let start_path = "/api/v4/orchestrations/tasks";
     let model_request = |input: &str| json!({"definition":definition,"input":input});
-    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
-    let refusal = app.request(
+    let without_resident = ComposedHttp::start(&root, &storage);
+    let refusal = without_resident.request(
         "POST",
         start_path,
         token,
@@ -4127,6 +4127,17 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
         501,
     );
     assert_eq!(refusal["code"], "execution_operation_unsupported");
+    drop(without_resident);
+
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let unavailable = app.request(
+        "POST",
+        start_path,
+        token,
+        Some(model_request("Configured resident has not started")),
+        503,
+    );
+    assert_eq!(unavailable["code"], "execution_host_unavailable");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let launch = |worker, stderr| {
         ResidentChild::spawn_with_state(
@@ -7103,7 +7114,12 @@ fn exercise_fenced_project_consultation(
             "request":request,
         }
     });
-    let mut changes = vec![assignment("consult", request("consult")), assignment("revoked", request("revoked"))];
+    let explicit_consult = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[],"maxToolCalls":0,"mcpServers":[]});
+    let mut consult = request("consult");
+    if sql_backend.is_none() {
+        consult["profile"] = explicit_consult.clone();
+    }
+    let mut changes = vec![assignment("consult", consult), assignment("revoked", request("revoked"))];
     let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend {
         use tofu_project::dispatch_repo_core::repo_batch_requests_derive;
 
@@ -7606,6 +7622,7 @@ fn exercise_fenced_project_consultation(
                 Some(body), &[status])
         };
         let mut requested = request("browser-grant");
+        requested["profile"] = explicit_consult;
         requested["budget"]["deadline"] = json!(now_unix_ms() as f64 / 1000.0 + 60.0);
         http.request("POST", single, SQL_PROJECT_TOKEN, Some(requested.clone()), 400);
         let mut stale = requested.clone();

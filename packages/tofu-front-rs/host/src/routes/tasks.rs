@@ -1583,10 +1583,12 @@ async fn handle_by_conv(
             "hasEvents".to_owned(),
             Value::Bool(prev_has || req_c != 0 || st_c != 0 || leg_c != 0),
         );
-        if !task.get("live").and_then(Value::as_bool).unwrap_or(false) {
-            if let Some(tid) = task.get("taskId").and_then(Value::as_str) {
-                selected_persisted_ids.insert(tid.to_owned());
-            }
+        if let Some(tid) = task
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|id| persisted_ids.contains(*id))
+        {
+            selected_persisted_ids.insert(tid.to_owned());
         }
     }
 

@@ -524,6 +524,7 @@ fn exercise(
         "GET", &conversation_tasks_path, TOKEN, None, &[200, 404, 501, 503],
     );
     let [first_page, cursor_page] = live_conversation_tasks.unwrap();
+    assert_eq!(first_page["data"]["hasMore"], false);
     assert_eq!(
         [first_page, cursor_page, settled_conversation_tasks].map(|body| (
             inspection_status(&body),

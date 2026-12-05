@@ -501,7 +501,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "cwd": {"type": "string"},
+                "cwd": {"type": "string", "description": "Project-relative directory or a directory address (tofu://workspace/) with execution approved on its paired Linux node."},
                 "timeout_seconds": {"type": "number"}
             },
             "required": ["command"]

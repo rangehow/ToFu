@@ -24,6 +24,7 @@ use tofu_resource_fabric::{
 #[cfg(target_os = "linux")]
 use tofu_resource_fabric::{
     native_workspace::{NativeWorkspaceMutation, SEAL_MUTATION},
+    workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
 use tokio::{
@@ -62,6 +63,18 @@ impl Drop for Active<'_> {
 }
 
 impl WorkspaceBridge {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn execute(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        command: WorkspaceExecCommand,
+    ) -> io::Result<WorkspaceExecResult> {
+        let params = serde_json::to_value(command).map_err(io::Error::other)?;
+        let reply = self.offer(routes, link, tofu_resource_fabric::native_workspace::EXECUTE, params, None).await?;
+        serde_json::from_value(reply).map_err(io::Error::other)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) async fn mutate(
         &self,

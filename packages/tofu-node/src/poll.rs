@@ -357,7 +357,7 @@ impl Executor {
         }
         let mut result = if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
             let (node, base, credential) = workspace_link;
-            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone())
+            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone(), self.runtime.stop.clone())
         } else {
             commands::dispatch(&cmd_type, &params)
         };

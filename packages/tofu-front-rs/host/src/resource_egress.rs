@@ -9,6 +9,7 @@ use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::socket_address;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
+use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
@@ -56,6 +57,14 @@ enum Request {
     PublicPage(PublicPage),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
+    Execute(WorkspaceExecRequest),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WorkspaceRequest {
+    Read(WorkspaceReadRequest),
+    Execute(WorkspaceExecRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -74,10 +83,13 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
     if bytes.first() == Some(&b'{') {
-        let request: WorkspaceReadRequest =
-            serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        request.validate()?;
-        return Ok(Request::Workspace(request));
+        return match serde_json::from_slice(&bytes).map_err(io::Error::other)? {
+            WorkspaceRequest::Read(request) => {
+                request.validate()?;
+                Ok(Request::Workspace(request))
+            }
+            WorkspaceRequest::Execute(request) => Ok(Request::Execute(request)),
+        };
     }
     if size > MAX_TARGET_BYTES {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -142,6 +154,17 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             };
             if stream.write_u8(status).await.is_ok() {
                 let _ = stream.write_all(message.as_bytes()).await;
+            }
+        }
+        Request::Execute(request) => {
+            let reply = match routes.execute_workspace(owner, request).await {
+                Ok(reply) => reply,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
+                    WorkspaceExecReply::Unknown { detail: error.to_string() },
+                Err(error) => WorkspaceExecReply::Refused { detail: error.to_string() },
+            };
+            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                let _ = stream.write_all(&bytes).await;
             }
         }
     }

@@ -155,6 +155,7 @@
             "workspace_read": {"type": "integer", "minimum": 0},
             "workspace_list": {"type": "integer", "minimum": 0},
             "workspace_mutation": {"type": "integer", "minimum": 0},
+            "workspace_exec": {"type": "integer", "minimum": 0},
             "fabric_public_page": {"type": "integer", "minimum": 0},
             "fabric_public_site": {"type": "integer", "minimum": 0}
           },

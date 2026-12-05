@@ -172,45 +172,36 @@ pub(crate) async fn handle(
                 None => None,
                 _ => return Some(v4_bad_request(method, "The MCP server name must be a string.", path, request_id)),
             };
-            if let Some(target) = target {
-                let unavailable = || crate::routes::v4_problem_with_code(
-                    method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-                    "The resident MCP owner could not confirm disconnection.", path, request_id,
-                );
-                let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
-                    return Some(unavailable());
-                };
-                let principal = principal.clone();
-                let port = port.clone();
-                let target = target.to_owned();
-                let result = tokio::task::spawn_blocking(move || {
-                    port.disconnect_configured_mcp(&principal, &target)
-                }).await;
-                return Some(match result {
-                    Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
-                    Ok(Err(error)) => crate::routes::v4_problem(
-                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
-                    ),
-                    Err(_) => unavailable(),
-                });
-            }
-            if is_split_execution() || routes.has_execution_activity() {
-                return None;
-            }
-            let cfg = load_owner_mcp_config(routes, owner);
-            let mut exec_map = Map::new();
-            for name in cfg.keys() {
-                exec_map.insert(name.clone(), json!({ "state": "not_split" }));
-            }
-            Some(v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({
-                    "message": "All MCP servers disconnected",
-                    "execution": Value::Object(exec_map),
-                }),
-                request_id,
-            ))
+            let unavailable = || crate::routes::v4_problem_with_code(
+                method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+                "The resident MCP owner could not confirm disconnection.", path, request_id,
+            );
+            let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
+                if target.is_none() && !is_split_execution() && !routes.has_execution_activity()
+                    && crate::routes::mcp::load_config(routes, owner).is_some_and(|config| config.is_empty())
+                    && load_owner_mcp_config(routes, owner).is_empty()
+                {
+                    return Some(v4_json_response(
+                        method, StatusCode::OK,
+                        &json!({"message":"All MCP servers disconnected","execution":{}}),
+                        request_id,
+                    ));
+                }
+                return Some(unavailable());
+            };
+            let principal = principal.clone();
+            let port = port.clone();
+            let target = target.map(str::to_owned);
+            let result = tokio::task::spawn_blocking(move || {
+                port.disconnect_configured_mcp(&principal, target.as_deref())
+            }).await;
+            Some(match result {
+                Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                Ok(Err(error)) => crate::routes::v4_problem(
+                    method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                ),
+                Err(_) => unavailable(),
+            })
         }
         McpMediaExtRoute::McpCatalogInstall => {
             let parsed = match parse_json_body(body, headers, false, false, Some(&["env", "id"])) {

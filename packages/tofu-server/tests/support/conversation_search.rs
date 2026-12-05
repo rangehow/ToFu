@@ -136,3 +136,157 @@ fn verify_hit(
     assert_eq!(hit["conversation"]["id"], conversation);
     assert!(hit["conversation"].get("messages").is_none());
 }
+
+#[test]
+fn sqlite_sync_snapshot_returns_owned_turns_and_missing_conversations() {
+    let root = scratch("conversation-sync-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let owner = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let mut foreign = owner.clone();
+    foreign["ownerId"] = json!(2);
+    seed(&root, &owner, 1, "owned-sync", "first owned message");
+    seed(
+        &root,
+        &foreign,
+        2,
+        "foreign-sync",
+        "private foreign message",
+    );
+    let connection = root.join("storage-connection.json");
+    let server = start_server_at_connection(root, owner, |_, _| {});
+    let fetch = |suffix: &str, status| {
+        json_response(
+            &get(server.address, &format!("/api/v4/conversations/{suffix}")),
+            status,
+        )
+    };
+    let full = fetch("owned-sync/sync", 200);
+    assert_eq!(full["contract"], "tofu.conversation-sync.snapshot/v1");
+    assert_eq!(full["scope"]["ownerId"], 1);
+    assert_eq!(full["conversationId"], "owned-sync");
+    assert!(full["cursor"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(full["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(full["turns"][0]["turnId"], "owned-sync-message");
+
+    let bounded = fetch(
+        "owned-sync/sync?turnWindow=tail-96&windowLimit=1&artifactHint=has-any",
+        200,
+    );
+    assert_eq!(bounded["turns"], full["turns"]);
+    assert_eq!(bounded["turnWindow"]["totalTurns"], 1);
+    assert_eq!(bounded["hasArtifacts"], false);
+    fetch("missing-sync/sync", 404);
+    fetch("foreign-sync/sync", 404);
+
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    for payload in [
+        json!({"conversation_id":"foreign-sync", "user_id":2}),
+        json!({"conversation_id":"owned-sync", "user_id":1, "tenant_id":"another-tenant"}),
+    ] {
+        let error = storage
+            .query("turn.sync.snapshot", payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden", "{payload}");
+    }
+    let implicitly_scoped = json!({"conversation_id":"owned-sync"});
+    let snapshot = storage
+        .query(
+            "turn.sync.snapshot",
+            implicitly_scoped.as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(snapshot["conversationId"], "owned-sync");
+
+    let cursor = full["cursor"].as_str().unwrap();
+    let sequence = full["syncSeq"].as_u64().unwrap();
+    let history = fetch(
+        &format!("owned-sync/turns/history?laneId=main&syncSeq={sequence}&cursor={cursor}"),
+        200,
+    );
+    assert_eq!(history["turns"], full["turns"]);
+    assert_eq!(history["cursor"], cursor);
+    let rounds = fetch(
+        &format!("owned-sync/turns/rounds?laneId=main&syncSeq={sequence}"),
+        200,
+    );
+    assert_eq!(rounds["entries"][0]["turnId"], "owned-sync-message");
+    assert_eq!(rounds["entries"][0]["roundNumber"], 1);
+    fetch(
+        &format!("foreign-sync/turns/history?laneId=main&syncSeq={sequence}"),
+        404,
+    );
+    fetch(
+        &format!("foreign-sync/turns/rounds?laneId=main&syncSeq={sequence}"),
+        404,
+    );
+
+    let mut socket = TcpStream::connect(server.address).unwrap();
+    socket
+        .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+        .unwrap();
+    write!(socket, "GET /api/v4/conversations/owned-sync/events?after={cursor} HTTP/1.1\r\nHost: test\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+    let mut stream = BufReader::new(socket);
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+    loop {
+        line.clear();
+        assert_ne!(
+            stream.read_line(&mut line).unwrap(),
+            0,
+            "SSE response closed before its body"
+        );
+        if line == "\r\n" {
+            break;
+        }
+    }
+    for (owner, conversation, turn_id) in [
+        (2, "foreign-sync", "foreign-sync-after-open"),
+        (1, "owned-sync", "owned-sync-after-open"),
+    ] {
+        let operation = "turn.append_settled";
+        let payload = json!({
+            "user_id":owner,"conversation_id":conversation,"command_id":turn_id,
+            "turn_id":turn_id,"actor":"human","projection":{"content":"Committed after subscribe"}
+        });
+        if owner == 1 {
+            storage
+                .command(operation, payload.as_object(), Some(turn_id), None)
+                .unwrap();
+        } else {
+            let config = connection.with_file_name("foreign-sync-storage.json");
+            std::fs::write(&config, foreign.to_string()).unwrap();
+            let foreign_storage =
+                tofu_front_host::storage_auth::open_storage_client(&config, owner).unwrap();
+            foreign_storage
+                .command(operation, payload.as_object(), Some(turn_id), None)
+                .unwrap();
+        }
+    }
+    loop {
+        line.clear();
+        assert_ne!(
+            stream.read_line(&mut line).unwrap(),
+            0,
+            "SSE response closed before replay"
+        );
+        if let Some(payload) = line.strip_prefix("data: ") {
+            let event: Value = serde_json::from_str(payload).unwrap();
+            assert!(!payload.contains("foreign-sync"), "{event}");
+            assert_ne!(event["type"], "sync.reset_required", "{event}");
+            if event["type"] == "turn.upsert" {
+                assert_eq!(
+                    event["payload"]["turns"][0]["turnId"],
+                    "owned-sync-after-open"
+                );
+                assert_eq!(event["syncSeq"], sequence + 1);
+                break;
+            }
+        }
+    }
+}

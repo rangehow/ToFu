@@ -46,6 +46,8 @@ mod myday_linked;
 
 #[path = "support/document_attachments.rs"]
 mod document_attachments;
+#[path = "support/image_attachments.rs"]
+mod image_attachments;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
 #[cfg(target_os = "linux")]

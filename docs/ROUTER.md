@@ -2479,9 +2479,10 @@ check, read-once and resume-below-floor).
 **Digest language mirror.** The browser i18n owner remains the only UI language
 picker. Background digests cannot read a browser's `localStorage`, and a
 conversation's composer-derived `uiLang` is not the owner's current choice.
-The authenticated owner therefore has a durable, manifest-validated mirror
-(`lib/ui_language_settings.py`; `GET`/`POST`/`PUT` on
-`/api/v4/users/me/ui-language`). A page initializes it with the current UI value
+The authenticated owner has a durable, manifest-validated mirror at
+`/api/v4/users/me/ui-language`. It supports `GET`, `POST`, and `PUT`. The Rust
+user route and the SQL Sidecar use the same owner-key and UI language contract.
+A page initializes it with the current UI value
 only when the mirror is absent. Subsequent explicit selections use a revision
 CAS; an equal-value selection advances the revision too, fencing an earlier
 request whose acknowledgement was lost. A page serializes and coalesces its

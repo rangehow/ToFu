@@ -2915,14 +2915,17 @@ fn exercise_resident_local_background(
     let control = root.join("control.json");
     let (resumed_tx, resumed_rx) = mpsc::channel();
     let (wake_tx, wake_rx) = mpsc::channel();
+    let (poll_tx, poll_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let prompt = request["messages"].as_array().unwrap().last()
             .and_then(|message| message["content"].as_str());
         let stop_id = prompt.and_then(|content| content.strip_prefix("Stop the detached command "));
-        let poll_id = prompt.and_then(|content| content.strip_prefix("Poll the detached command "));
-        let dashboard = prompt.is_some_and(|content| content.starts_with("List the detached command "));
-        let legacy_id = prompt.and_then(|content| content.strip_prefix("Check the detached command "));
+        let command_after = |prefix| prompt.and_then(|content| content.strip_prefix(prefix))
+            .and_then(|tail| tail.split_whitespace().next());
+        let poll_id = command_after("Poll the detached command ");
+        let dashboard = command_after("List the detached command ").is_some();
+        let legacy_id = command_after("Check the detached command ");
         let wake = request["messages"].as_array().unwrap().iter()
             .any(|message| message["content"].as_str().is_some_and(|content|
                 content.contains("The background commands for the previous task have finished")));
@@ -2932,7 +2935,14 @@ fn exercise_resident_local_background(
             message["content"] == "Complete the newer request first.");
         let stopped = result.filter(|result| result["tool_call_id"] == "stop-background");
         let polled = result.filter(|result| result["tool_call_id"] == "poll-background");
-        let payload = if polled.is_some() {
+        let payload = if let Some(polled) = polled {
+            let query = request["messages"].as_array().unwrap().iter().rev()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_str())
+                .find(|text| text.contains("the detached command "))
+                .expect("original user prompt for poll reply");
+            let reply = polled["content"].as_str().expect("model received text from poll");
+            let _ = poll_tx.send((query.to_owned(), reply.to_owned()));
             sse_text("Command state reviewed.") + &sse_finish("stop")
         } else if dashboard || poll_id.is_some() {
             assert!(request["tools"].as_array().is_some_and(|specs| {
@@ -3011,21 +3021,21 @@ fn exercise_resident_local_background(
     }
     let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
     let poll_from = |conversation: &str, tool: &str, key: &str| {
+        let prompt = format!("{tool} the detached command {command_id} ({key})");
         let (turn, _, _) = enqueue_turn(
-            &client, conversation, &format!("{tool} the detached command {command_id}"),
+            &client, conversation, &prompt,
             json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
         );
         let endpoint = ControlEndpoint::from_file(&control).unwrap();
         CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
-        wait_until("stored background poll model result", || {
+        let reply = wait_until("background poll result delivered to the model", || {
+            poll_rx.try_iter().find(|(query, _)| query == &prompt).map(|(_, reply)| reply)
+        });
+        wait_until("background poll Turn settled", || {
             let turn = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
-            if turn["status"] != "completed" {
-                return None;
-            }
-            turn["projection"]["toolRounds"].as_array()?.iter()
-                .find(|round| round["toolCallId"] == "poll-background")?["toolContent"]
-                .as_str().map(str::to_owned)
-        })
+            (turn["status"] == "completed").then_some(())
+        });
+        reply
     };
     if let Some(handoff) = handoff {
         assert_eq!(handoff["commandId"], command_id);

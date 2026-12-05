@@ -18,7 +18,9 @@ const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// Protocol features negotiated on every poll (`AgentRegistration.protocol_features`).
 pub fn protocol_features() -> Value {
     let mut features = manifest_protocol_features();
-    features[tofu_resource_fabric::network::public_page::FEATURE] = json!(1);
+    use tofu_resource_fabric::network::public_page::{FEATURE, SITE_FEATURE};
+    features[FEATURE] = json!(1);
+    features[SITE_FEATURE] = json!(1);
     features
 }
 

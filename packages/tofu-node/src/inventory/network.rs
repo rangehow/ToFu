@@ -8,7 +8,7 @@
 use crate::http::{self, HttpError};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
-use tofu_resource_fabric::{network::public_page::PublicPage, ServiceId};
+use tofu_resource_fabric::{network::public_page::PublicWebShare, ServiceId};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_OBSERVATION_TTL_S: f64 = 300.0;
@@ -31,9 +31,9 @@ pub fn collect_observations(
     now: f64,
     revision: u64,
 ) -> Vec<Value> {
-    let pages = public_page_exports(cfg);
+    let shares = public_web_exports(cfg);
     let shared_targets: std::collections::HashSet<_> =
-        pages.iter().map(PublicPage::target).collect();
+        shares.iter().map(PublicWebShare::target).collect();
     let targets = cfg
         .get("resource_fabric")
         .and_then(|rf| rf.get("probe_targets"))
@@ -47,11 +47,10 @@ pub fn collect_observations(
             (!target.is_empty() && !url.is_empty() && !shared_targets.contains(target))
                 .then_some((target, url, protocol, None))
         })
-        .chain(
-            pages
-                .iter()
-                .map(|page| (page.target(), page.target(), page.protocol(), Some(page))),
-        );
+        .chain(shares.iter().map(|share| {
+            let page = share.page();
+            (share.target(), page.target(), page.protocol(), Some(page))
+        }));
     let mut out = Vec::new();
     let mut observations = std::collections::HashMap::new();
     for (target, url, protocol, public_page) in targets {
@@ -104,20 +103,18 @@ pub fn collect_observations(
     out
 }
 
-/// A webpage export has an exact canonical URL as its target. Symbolic
-/// service targets continue to be reported but cannot grant web-page reads.
-pub(crate) fn public_page_exports(cfg: &crate::config::Config) -> Vec<PublicPage> {
+/// Canonical page and site exports use the same scoped keys as the Home.
+pub(crate) fn public_web_exports(cfg: &crate::config::Config) -> Vec<PublicWebShare> {
     let mut targets = std::collections::BTreeSet::new();
     exported_service_items(cfg)
         .filter_map(|item| {
             ServiceId::parse(item["service_id"].as_str()?).ok()?;
-            let page = PublicPage::parse(item["target"].as_str()?)?;
-            (page.target() == item["target"].as_str()?
-                && item["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
-                && item["protocol"].as_str().unwrap_or("https") == page.protocol())
-            .then_some(page)
+            let share = PublicWebShare::from_target(item["target"].as_str()?)?;
+            (item["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
+                && item["protocol"].as_str().unwrap_or("https") == share.page().protocol())
+            .then_some(share)
         })
-        .filter(|page| targets.insert(page.target().to_owned()))
+        .filter(|share| targets.insert(share.target().to_owned()))
         .collect()
 }
 

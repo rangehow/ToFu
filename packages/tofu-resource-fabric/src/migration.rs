@@ -18,9 +18,10 @@ pub struct TreeVersion {
 mod local;
 
 #[cfg(unix)]
-pub use local::{copy_verified, export_tree, import_tree, list_directory, read_file_prefix, transport_tree_version, tree_version};
-#[cfg(unix)]
-pub use local::mutate_file;
+pub use local::{
+    copy_verified, export_tree, import_tree, list_directory, mutate_file, read_file_prefix,
+    transport_tree_version, tree_version, workspace_regular_file,
+};
 
 #[cfg(unix)]
 mod transfer;

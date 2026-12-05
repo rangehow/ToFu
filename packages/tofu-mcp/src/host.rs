@@ -86,6 +86,8 @@ struct Host {
     binding: Arc<dyn crate::callback::BindingCalls>,
     bound_owner: Option<u64>,
     #[cfg(feature = "native-network")]
+    saved_settings: Option<std::path::PathBuf>,
+    #[cfg(feature = "native-network")]
     github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
     #[cfg(feature = "native-network")]
     search: Option<crate::managed_search::ManagedSearch>,
@@ -321,6 +323,27 @@ impl Host {
                     .await
                     .map(|tools| json!(tools))
                     .map_err(CallError::Error)
+            }
+            #[cfg(feature = "native-network")]
+            "reenable_saved_server" => {
+                let owner = owner_param(params)?;
+                let path = self.saved_settings.as_deref().filter(|_| {
+                    owner.is_some() && owner == self.bound_owner
+                }).ok_or_else(|| CallError::Invalid(
+                    "Saved MCP re-enable requires the host's bound owner".into(),
+                ))?;
+                let name = str_param(params, "name")?;
+                let expected = params.get("config").filter(|row| {
+                    row["enabled"].as_bool() == Some(false)
+                }).ok_or_else(|| CallError::Invalid(
+                    "Missing disabled MCP configuration".into(),
+                ))?;
+                let mut enabled = expected.clone();
+                enabled["enabled"] = Value::Bool(true);
+                let bridge = self.bridge(owner);
+                Ok(bridge.connect_saved_server_before_publish(name, enabled.clone(), || {
+                    crate::saved_settings::enable(path, name, expected, &enabled)
+                }).await)
             }
             "connect_saved_server" | "connect_saved_servers" => {
                 let owner = owner_param(params)?;
@@ -773,6 +796,8 @@ pub async fn run() -> std::io::Result<()> {
             binding,
             close: None,
             #[cfg(feature = "native-network")]
+            saved_settings: None,
+            #[cfg(feature = "native-network")]
             github: None,
             #[cfg(feature = "native-network")]
             search: None,
@@ -784,6 +809,8 @@ pub async fn run() -> std::io::Result<()> {
 struct HostCallbacks {
     binding: Arc<dyn crate::callback::BindingCalls>,
     close: Option<Box<dyn FnOnce()>>,
+    #[cfg(feature = "native-network")]
+    saved_settings: Option<std::path::PathBuf>,
     #[cfg(feature = "native-network")]
     github: Option<Arc<crate::network::github_outbox::GitHubMount>>,
     #[cfg(feature = "native-network")]
@@ -814,6 +841,7 @@ pub async fn run_native(
                 native.clone(),
             ))
         });
+        let saved_settings = config_dir.join("mcp_servers").join(format!("{owner_id}.json"));
         let search = crate::managed_search::ManagedSearch::new(
             config_dir,
             native.exact_client(Some("global".into())),
@@ -822,6 +850,7 @@ pub async fn run_native(
         Ok(HostCallbacks {
             binding: native,
             close: Some(Box::new(move || close.close())),
+            saved_settings: Some(saved_settings),
             github,
             search: Some(search),
         })
@@ -852,6 +881,8 @@ async fn run_with_binding(
     let host = Arc::new(Host {
         binding: callbacks.binding,
         bound_owner: owner,
+        #[cfg(feature = "native-network")]
+        saved_settings: callbacks.saved_settings,
         #[cfg(feature = "native-network")]
         github: callbacks.github,
         #[cfg(feature = "native-network")]

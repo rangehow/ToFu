@@ -47,6 +47,9 @@ for await (const line of lines) {
   } else if (method === 'ping') {
     send({ id, result: {} });
   } else if (method === 'tools/list') {
+    while (session.toolsListReleaseFile && !existsSync(session.toolsListReleaseFile)) {
+      await setTimeout(10);
+    }
     const result = { tools: session.tools };
     if (session.catalogVersion) result._meta = { catalogVersion: session.catalogVersion };
     send({ id, result });

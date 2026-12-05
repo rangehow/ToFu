@@ -166,11 +166,38 @@ pub fn read_file_prefix(root: &Path, request: &FileRead) -> io::Result<FilePrefi
 }
 
 fn open_relative_directory(root: &Path, relative: &str) -> io::Result<OwnedFd> {
-    let mut directory = open_absolute(root)?;
+    descend_relative_directory(open_absolute(root)?, relative)
+}
+
+fn descend_relative_directory(mut directory: OwnedFd, relative: &str) -> io::Result<OwnedFd> {
     for name in relative.split('/').filter(|name| !name.is_empty()) {
         directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
     }
     Ok(directory)
+}
+
+/// Inspect a regular file below the authorized root using the same descriptor
+/// walk as reads. Missing entries can wait. Links refuse the observation.
+pub fn workspace_regular_file(root: &Path, relative: &str) -> io::Result<bool> {
+    let path = normalize_relative(relative).map_err(io::Error::other)?;
+    if path.is_empty() {
+        return Err(invalid("A workspace file path is required."));
+    }
+    let root = open_absolute(root)?;
+    let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
+    let directory = match descend_relative_directory(root, parent) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match statat(&directory, filename, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => Err(io::ErrorKind::PermissionDenied.into()),
+            kind => Ok(kind == FileType::RegularFile),
+        },
+    }
 }
 
 pub fn list_directory(root: &Path, request: &DirectoryRead) -> io::Result<FilePrefix> {

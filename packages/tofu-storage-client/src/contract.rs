@@ -438,3 +438,15 @@ mod contract_tests {
         }
     }
 }
+
+pub const ENVIRONMENT_GET: &str = "plugin.tofu.environments.get";
+pub const ENVIRONMENT_PUT: &str = "plugin.tofu.environments.put";
+
+/// Original v1 manifest for durable environment operation checkpoints.
+pub fn environment_operations_manifest() -> &'static serde_json::Value {
+    static MANIFEST: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../contracts/environment_operations_storage_v1.json"))
+            .expect("environment operation storage manifest")
+    })
+}

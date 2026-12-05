@@ -2,6 +2,7 @@
 //! Only operations with verified owner scope and replay semantics are sent.
 
 mod automation;
+mod environments;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -1709,6 +1710,12 @@ impl SessionTransport for SqlSession {
                 self.turn_event_owner_scope,
                 self.manual_compaction,
             )
+        };
+        let kind = match environments::operation_kind(self.owner, operation, payload) {
+            Ok(environment) => environment.or(kind),
+            Err(()) => {
+                return Ok(refusal("database_forbidden", "Environment storage request escaped its configured scope"));
+            }
         };
         let swarm_session_read = matches!(operation, "swarm.session.get" | "swarm.agents.page");
         let swarm_archive_read =

@@ -82,3 +82,58 @@ fn positive_owner(owner: u64) -> bool {
 fn nonempty_text(value: &str, maximum: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= maximum
 }
+
+pub const ADMIN_USER_KEY_MINT: &str = "credential.create";
+pub const ADMIN_USER_KEY_MINT_HEALTH_FIELD: &str = "ownerScopedAdminUserKeyMint";
+pub const ADMIN_USER_KEY_MINT_PROOF_FIELD: &str = "_nativeAdminUserKeyMintProof";
+
+/// SQLite's signed administrator command carries the actor separately from the
+/// target account. The authority checks both in the credential transaction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminUserKeyMint {
+    #[serde(rename = "user_id")]
+    pub requester_owner_user_id: u64,
+    #[serde(rename = "owner_user_id")]
+    pub target_owner_user_id: u64,
+    pub actor: AccountPatchActor,
+    pub credential: AdminUserKey,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminUserKey {
+    pub account_user_id: String,
+    pub credential_id: String,
+    pub name: String,
+    pub prefix: String,
+    pub secret_hash: String,
+    pub scopes: Vec<String>,
+    pub rate_limit_rpm: i64,
+    pub rate_limit_tpd: i64,
+    pub created_at: f64,
+}
+
+impl AdminUserKeyMint {
+    pub fn sqlite_actor_owner(&self) -> Option<u64> {
+        match &self.actor {
+            AccountPatchActor::Credential {
+                owner_user_id,
+                credential_id,
+                tenant_id,
+            } if *owner_user_id == self.requester_owner_user_id
+                && positive_owner(*owner_user_id)
+                && positive_owner(self.target_owner_user_id)
+                && tenant_id.is_empty()
+                && nonempty_text(credential_id, 128) =>
+            {
+                Some(*owner_user_id)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn sqlite_proof_message(&self, command_id: &str) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&("tofu.sqlite.admin-user-key-mint/v1", command_id, self))
+    }
+}

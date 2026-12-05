@@ -1,0 +1,208 @@
+//! Drive native automation Agent actions through HTTP and the real resident.
+
+use super::*;
+
+#[test]
+fn automation_agent_reuses_one_scoped_attempt_on_both_authorities() {
+    for sqlite in [true, false] {
+        exercise_agent(sqlite);
+    }
+}
+
+fn exercise_agent(sqlite: bool) {
+    const TOKEN: &str = "tofu_live_automation_agent_fixture";
+    const OBJECTIVE: &str = "Answer the owner's approved automation prompt";
+    let root = unique_test_dir("automation-agent");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let credential = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"automation-agent-owner",
+        "name":"Automation Agent owner","prefix":"tofu_live_",
+        "scopes":["chat","automations:read","automations:manage","automations:execute","conversation.execute"],
+        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "automation-agent-owner",
+            credential,
+        );
+    } else {
+        client
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("automation-agent-owner"),
+                None,
+            )
+            .unwrap();
+    }
+    let data = root.join("data");
+    fs::create_dir_all(data.join("config")).unwrap();
+    fs::write(
+        data.join("config/server_config.json"),
+        br#"{"model_defaults":{"default_model":"gpt-4.1"}}"#,
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role":"user","content":OBJECTIVE})
+        );
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        observed.fetch_add(1, Ordering::SeqCst);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("Approved automation response")).unwrap();
+        sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let provider_url = provider.base_url();
+    let override_url = if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data.join("config"), &provider_url);
+        ""
+    } else {
+        &provider_url
+    };
+    let app = ComposedHttp::start(&root, &storage);
+    let engine_log = root.join("resident.stderr");
+    let publish = |definition: &str, arguments: Value, max_model_tokens: u64| {
+        let path = format!("/api/v4/automations/definitions/{definition}");
+        let published = app.request(
+            "PUT",
+            &path,
+            TOKEN,
+            Some(json!({
+                "requestId":format!("publish-{definition}"),"expectedRevision":0,"definition":{
+                    "schemaVersion":1,"id":definition,"name":"Run an approved Agent","enabled":true,
+                    "trigger":{"kind":"manual"},
+                    "steps":[{"id":"agent","action":"agent.run","after":[],"arguments":arguments}],
+                "policy":{"maxRuntimeSeconds":120,"maxModelTokens":max_model_tokens,"overlap":"serialize",
+                        "permissionMode":"auto","maxStepAttempts":1},
+                }
+            })),
+            200,
+        );
+        let runs = format!("{path}/runs");
+        let trigger = json!({"requestId":format!("start-{definition}"),"expectedRevision":published["data"]["revision"]});
+        let accepted = app.request("POST", &runs, TOKEN, Some(trigger.clone()), 200);
+        assert_eq!(
+            app.request("POST", &runs, TOKEN, Some(trigger.clone()), 200)["data"]["id"],
+            accepted["data"]["id"]
+        );
+        (runs, trigger, accepted["data"]["id"].clone())
+    };
+    let wait_for_run = |endpoint: &str, id: &Value| {
+        wait_until("automation Agent run to settle", || {
+            let runs = app.request("GET", endpoint, TOKEN, None, 200);
+            let run = runs["data"]["items"]
+                .as_array()?
+                .iter()
+                .find(|item| item["id"] == *id)?;
+            matches!(
+                run["status"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            )
+            .then(|| run.clone())
+        })
+    };
+    let (runs, trigger, id) = publish(
+        "native-agent-new",
+        json!({"objective":OBJECTIVE,"conversationPolicy":"new"}),
+        512,
+    );
+    let _child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &root.join("control.json"),
+        override_url,
+        "automation-agent-resident",
+        engine_log.clone(),
+    );
+    let finished = wait_for_run(&runs, &id);
+    assert_eq!(
+        finished["status"],
+        "succeeded",
+        "sqlite={sqlite} {finished}\n{}",
+        fs::read_to_string(&engine_log).unwrap_or_default()
+    );
+    let output = &finished["steps"]["agent"]["output"];
+    assert_eq!(output["status"], "done");
+    let conversation = output["conversationId"].as_str().unwrap();
+    let turn = read_turn_record(
+        &client,
+        OWNER_ID,
+        conversation,
+        output["turnId"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(turn["currentAttemptId"], output["attemptId"]);
+    assert_eq!(turn["settlement"]["usage"]["totalTokens"], 16);
+    assert_eq!(
+        app.request("POST", &runs, TOKEN, Some(trigger), 200)["data"]["id"],
+        id
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let (reuse_runs, _, reuse_id) = publish(
+        "native-agent-reuse",
+        json!({"objective":OBJECTIVE,"conversationPolicy":"reuse","conversationId":conversation}),
+        512,
+    );
+    let reuse = wait_for_run(&reuse_runs, &reuse_id);
+    assert_eq!(
+        reuse["status"],
+        "succeeded",
+        "sqlite={sqlite} {reuse}\n{}",
+        fs::read_to_string(&engine_log).unwrap_or_default()
+    );
+    assert_eq!(
+        reuse["steps"]["agent"]["output"]["conversationId"],
+        conversation
+    );
+    assert_ne!(
+        reuse["steps"]["agent"]["output"]["attemptId"],
+        output["attemptId"]
+    );
+    let (limited_runs, _, limited_id) = publish(
+        "native-agent-limited",
+        json!({"objective":OBJECTIVE,"conversationPolicy":"new"}),
+        1,
+    );
+    let limited = wait_for_run(&limited_runs, &limited_id);
+    assert_eq!(limited["status"], "failed", "{limited}");
+
+    let reserved = json!({"user_id":OWNER_ID,"conv_id":"coordinator-automation-test",
+        "settings":{"model":"gpt-4.1","projectRole":"coordinator"}});
+    client
+        .command(
+            "conversation.create",
+            reserved.as_object(),
+            Some("reserved-chat"),
+            None,
+        )
+        .unwrap();
+    let (denied_runs, _, denied_id) = publish(
+        "native-agent-reserved",
+        json!({"objective":OBJECTIVE,"conversationPolicy":"reuse","conversationId":"coordinator-automation-test"}),
+        512,
+    );
+    let denied = wait_for_run(&denied_runs, &denied_id);
+    assert_eq!(
+        denied["steps"]["agent"]["error"]["code"], "agent_conversation_owned_elsewhere",
+        "{denied}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

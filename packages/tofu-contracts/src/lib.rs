@@ -7,6 +7,7 @@
 pub mod acceptance_records;
 pub mod account_patch;
 pub mod account_read;
+pub mod password_session;
 pub mod automation_agent;
 pub mod automation_flow;
 pub mod continuation_policy;

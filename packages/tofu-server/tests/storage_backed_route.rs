@@ -156,6 +156,8 @@ mod billing_reads;
 mod cost_experiment_report;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
+#[path = "support/password_session.rs"]
+mod password_session;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
 #[path = "support/automation_action_approval.rs"]

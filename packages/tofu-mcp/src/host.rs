@@ -414,6 +414,19 @@ impl Host {
                 };
                 Ok(result.unwrap_or_else(|error| json!({"error":error.code()})))
             }
+            #[cfg(feature = "native-network")]
+            "remove_saved_server" => {
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let name = str_param(params, "name")?;
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&Some(owner)).cloned();
+                Ok(match bridge {
+                    Some(bridge) => bridge.remove_saved_server(path, name).await,
+                    None => match McpSettingsFile::remove_offline(path, name) {
+                        Ok(()) => json!({"removed":true}),
+                        Err(error) => json!({"error":error.code()}),
+                    },
+                })
+            }
             "configure_server" => {
                 let bridge = self.bridge(self.owner(params)?);
                 bridge.configure(

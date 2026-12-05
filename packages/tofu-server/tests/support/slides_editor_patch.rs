@@ -74,6 +74,9 @@ fn verify_patch(root: PathBuf, owner: Value, other: Value) {
     materialize_deck(&root);
     save_media(&root);
     let deck = root.join("data/slides/jobs/fixture-deck/deck");
+    let manifest = deck.join("deck.pptd");
+    let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{manifest_text}\ntheme:\n  textStyles:\n    bignum: {{fontSize: 48}}\n    body: {{fontSize: 24}}\n")).unwrap();
     let source_page = deck.join("pages/03.page");
     let original = std::fs::read(&source_page).unwrap();
     let server = start_server_at_connection(root.clone(), owner, |_, command| {

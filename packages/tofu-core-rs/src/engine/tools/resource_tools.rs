@@ -428,7 +428,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -916,10 +916,34 @@ fn named_service_move(
 }
 
 fn change_schema() -> Value {
+    let operations = [
+        "register_ssh",
+        "register_workspace",
+        "enable_workspace_execution",
+        "register_service",
+        "share_public_page",
+        "revoke_public_page",
+        "share_public_site",
+        "revoke_public_site",
+        "share_named_service",
+        "extend_named_service_access",
+        "share_http_service",
+        "revoke_http_service",
+        "share_tcp_service",
+        "revoke_tcp_service",
+        "prepare_colab",
+        "move_workspace",
+        "rollback_workspace",
+        "move_service",
+        "rollback_service",
+        "move_model_endpoint",
+        "rollback_model_endpoint",
+        "deploy_oci_service",
+    ];
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "enable_workspace_execution", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_named_service", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": operations},
             "workspace":{"type":"string","description":"For enable_workspace_execution, supply the registered writable workspace name, ID, or tofu://workspace binding URI. This follows the current binding without requiring a host or path."},
             "paired_workspace":{
                 "type":"object",
@@ -950,6 +974,8 @@ fn change_schema() -> Value {
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
             "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move. share_named_service also accepts its tofu://service address."},
+            "consumer":{"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."},
+            "grant":{"type":"string","description":"Approval snapshot from extend_named_service_access review_request."},
             "offer":{
                 "type":"object",
                 "description":"In share_named_service, select a node and protocol from discoveries when one service name has several destinations. If that node and protocol still have several endpoints, include the exact selected endpoint.",
@@ -1071,6 +1097,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             DraftRequest::ShareNamedService(selection) => record.named_service_request.as_ref() == Some(selection)
                 && matches!(recorded_intent, ChangeIntent::ShareHttpService { .. } | ChangeIntent::ShareTcpService { .. }),
             DraftRequest::MoveNamedService(selection) => matches!(recorded_intent, ChangeIntent::MoveNamedService { plan } if plan.request == *selection),
+            DraftRequest::ExtendNamedServiceAccess(selection) => matches!(recorded_intent, ChangeIntent::ExtendNamedServiceAccess { plan } if plan.request == *selection),
             DraftRequest::Exact(intent) => record.workspace_move_review.is_none()
                 && record.paired_workspace_review.is_none() && record.named_service_request.is_none()
                 && *intent == recorded_intent,
@@ -1130,6 +1157,23 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             };
             match selection.resolve(&manifests, now) {
                 Ok(intent) => (intent, None, None, Some(selection)),
+                Err(message) => return draft_error(&message),
+            }
+        }
+        DraftRequest::ExtendNamedServiceAccess(selection) => {
+            let Some(config) = config["value"].as_object() else {
+                return draft_error("Share the named service before extending its access.");
+            };
+            let paired = match paired_resource_nodes(ctx, "resource_change", Some(selection.consumer.as_str())) {
+                Ok(paired) => paired,
+                Err(error) => return error,
+            };
+            if !paired.credentials.contains_key(selection.consumer.as_str()) {
+                return draft_error("The recipient must still have an active pairing with this Home.");
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+            match selection.resolve(config, now) {
+                Ok(plan) => (ChangeIntent::ExtendNamedServiceAccess { plan }, None, None, None),
                 Err(message) => return draft_error(&message),
             }
         }

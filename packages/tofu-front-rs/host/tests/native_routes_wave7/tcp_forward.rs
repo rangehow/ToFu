@@ -392,11 +392,19 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert!(!consumer_root.join("unapproved-dependencies-ran").exists());
 
     let home_only = json!({"SERVICE_ADDR":"tofu://service/home-only"});
-    let plan_refusal = workspace_placement(&directory.0, json!({
+    let pending_extension = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "execute":true, "services":home_only
-    })).await.unwrap_err();
-    assert_eq!(plan_refusal.code, "unauthorized");
-    assert!(plan_refusal.message.contains("not approved for commands on node tcp-consumer"));
+    })).await.unwrap();
+    assert!(pending_extension["execution"].get("run_command").is_none());
+    let extension = &pending_extension["execution"]["service_reviews"][0];
+    assert_eq!(extension["reason"], "consumer_access_missing");
+    assert_eq!(extension["consumer"], "tcp-consumer");
+    let request = &extension["review_request"];
+    assert_eq!(request["operation"], "extend_named_service_access");
+    assert_eq!(request["service_id"], "tofu://service/home-only");
+    assert_eq!(request["consumer"], "tcp-consumer");
+    assert_eq!(request["grant"].as_str().unwrap().len(), 64);
+    assert!(!extension.to_string().contains(&endpoint));
     let home_advice = workspace_placement(&directory.0, json!({"network":"tofu://service/home-only"})).await.unwrap();
     assert_eq!(home_advice["network"], json!({"mode":"service_relay", "consumer":"home",
         "provider":"tcp-provider", "target":"tofu://service/home-only", "protocol":"tcp"}));
@@ -410,12 +418,12 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(plan["execution"]["state"], "approval_required");
     let home_address = plan["storage"]["address"].as_str().unwrap();
     let home_pending = workspace_placement(&directory.0, json!({
-        "workspace_candidates":["Consumer project", "Home project"],
+        "workspace_candidates":["Home project", "Consumer project"],
         "execute":true, "services":home_only,
     })).await.unwrap();
     assert_eq!(home_pending, plan);
     let pending_command = workspace_command(&directory.0, &json!({
-        "workspace_candidates":["Consumer project", "Home project"], "services":home_only,
+        "workspace_candidates":["Home project", "Consumer project"], "services":home_only,
     }), "touch workspace-choice-ran").await;
     assert!(matches!(&pending_command,
         tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { approval: Some(approval), .. }
@@ -425,22 +433,38 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await.unwrap_err();
     assert_eq!(denied_automatic.code, "no_eligible_resource");
     assert!(denied_automatic.reasons.iter().all(|reason| !reason.contains(home_address)));
-    assert!(denied_automatic.reasons.iter().any(|reason| reason.contains("not approved for commands on node tcp-consumer")));
+    assert!(denied_automatic.reasons.iter().any(|reason| reason.contains("owner approval is required")));
     let device_policy = ("desktop.device_policy.v1".into(), "1".into());
     store.records.lock().unwrap().get_mut(&device_policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = false.into();
     let blocked = workspace_placement(&directory.0, home_placement).await;
     store.records.lock().unwrap().get_mut(&device_policy).unwrap().0["ceilings"]["tcp-provider"]["egress"] = true.into();
     assert_eq!(blocked.unwrap_err().code, "network_unavailable");
-    let denied = workspace_placement(&directory.0, json!({
+    let network = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "network":"tofu://service/home-only",
-    })).await.unwrap_err();
-    assert_eq!(denied.code, "unauthorized");
+    })).await.unwrap();
+    assert_eq!(&network["network"], extension);
     let refused = workspace_command(&directory.0, &json!({"cwd":cwd,"services":home_only}), "touch should-not-run").await;
-    assert!(
-        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail, approval: None, service_reviews }
-        if detail.contains("not approved for commands on node tcp-consumer") && service_reviews.is_empty())
-    );
+    let tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused
+        else { panic!("The paired command entered before the recipient was approved."); };
+    assert_eq!(service_reviews[0].advice(), *extension);
     assert!(!consumer_root.join("should-not-run").exists());
+
+    let mut tampered = request.clone();
+    tampered["consumer"] = json!("tcp-provider");
+    assert_eq!(send_raw(address, "POST", reviews, &owner, tampered.to_string().as_bytes()).await.0, 400);
+    let draft = fixture_change(address, &owner, request.clone()).await;
+    assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], endpoint);
+    assert_eq!(draft["data"]["preview"]["intent"]["providers"], json!(["tcp-provider"]));
+    let updated = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":home_only
+    })).await.unwrap();
+    assert!(updated["execution"].get("service_reviews").is_none());
+    check_workspace_tcp(&directory.0, &updated, "tcp-consumer", Some(&cwd)).await;
+    let other = workspace_placement(&directory.0, json!({
+        "workspace":"Provider project", "network":"tofu://service/home-only",
+    })).await.unwrap();
+    assert_eq!(other["network"]["state"], "approval_required");
+    assert_eq!(workspace_placement(&directory.0, json!({"network":"tofu://service/home-only"})).await.unwrap(), home_advice);
 
     let plan = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "execute":true, "services":{"SERVICE_ADDR":"tofu://service/fixture"}

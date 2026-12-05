@@ -7,7 +7,7 @@ use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
-    changes::{ChangeIntent, PublicWebReview},
+    changes::{ChangeIntent, NamedServiceAccess, PublicWebReview},
     network::http_service,
     Inventory,
 };
@@ -172,19 +172,42 @@ impl std::error::Error for WorkspaceExecutionApproval {}
 pub struct NamedServiceReview {
     service_id: crate::ServiceId,
     consumer: crate::NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<String>,
 }
 
 impl NamedServiceReview {
     pub fn new(service_id: crate::ServiceId, consumer: crate::NodeId) -> Self {
-        Self { service_id, consumer }
+        Self { service_id, consumer, grant: None }
+    }
+
+    pub fn extend_access(plan: &NamedServiceAccess) -> Self {
+        Self {
+            service_id: plan.service_id().clone(),
+            consumer: plan.request.consumer.clone(),
+            grant: Some(plan.request.grant.clone()),
+        }
     }
 
     pub fn service_id(&self) -> &crate::ServiceId { &self.service_id }
 
-    pub fn for_home(&self) -> bool { self.consumer.as_str() == "home" }
+    pub fn for_home(&self) -> bool { self.consumer.as_str() == "home" && self.grant.is_none() }
 
     pub fn advice(&self) -> Value {
         let address = http_service::address(&self.service_id);
+        if let Some(grant) = &self.grant {
+            return json!({
+                "state": "approval_required",
+                "reason": "consumer_access_missing",
+                "consumer": self.consumer,
+                "target": address,
+                "review_request": {
+                    "operation": "extend_named_service_access",
+                    "service_id": address, "consumer": self.consumer, "grant": grant,
+                },
+                "next_action": "Use resource_change with review_request to review access for this paired node.",
+            });
+        }
         let mut request = json!({"operation": "share_named_service", "service_id": address});
         if self.consumer.as_str() != "home" {
             request["paired_nodes"] = json!(true);

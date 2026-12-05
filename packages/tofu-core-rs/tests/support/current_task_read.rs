@@ -93,9 +93,31 @@ fn completed_stream_events(app: &ComposedHttp, path: &str) -> Vec<Value> {
         .collect()
 }
 
+fn foreign_task_reader(
+    root: &Path,
+    storage: &Path,
+    seed_credential: &impl Fn(&str, Value),
+) -> ComposedHttp {
+    seed_credential(
+        "foreign-task-reader",
+        json!({
+            "owner_user_id":OWNER_ID+1,"tenant_id":"","credential_id":"foreign-task-reader",
+            "name":"Foreign task reader","prefix":"tofu_live_","scopes":["tasks"],
+            "secret_hash":format!("{:x}", sha2::Sha256::digest(FOREIGN_TOKEN)),
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    let mut storage_config: Value = serde_json::from_slice(&fs::read(storage).unwrap()).unwrap();
+    storage_config["ownerId"] = json!(OWNER_ID + 1);
+    let foreign_storage = root.join("foreign-storage.json");
+    fs::write(&foreign_storage, storage_config.to_string()).unwrap();
+    ComposedHttp::start_for_owner(root, &foreign_storage, None, OWNER_ID + 1)
+}
+
 enum Exit {
     Completed,
     Interrupted,
+    TaskAbort,
 }
 
 fn exercise(
@@ -211,17 +233,26 @@ fn exercise(
     }
     drop(live);
 
-    if matches!(exit, Exit::Interrupted) {
+    if matches!(exit, Exit::Interrupted | Exit::TaskAbort) {
         let attempt_id = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
-        let stopped = app.request(
-            "POST",
-            &format!("/api/v4/attempts/{attempt_id}/abort"),
-            TOKEN,
-            None,
-            200,
-        );
-        assert_eq!(stopped["status"], "abort_signaled");
-        assert_eq!(stopped["attemptId"], attempt_id);
+        let attempt_abort = format!("/api/v4/attempts/{attempt_id}/abort");
+        let task_abort = format!("{path}/abort");
+        if matches!(exit, Exit::TaskAbort) {
+            app.request_with_auth("POST", &task_abort, "", None, &[401]);
+            if client.backend() == tofu_storage_client::StorageBackend::Sqlite {
+                let foreign_http = foreign_task_reader(root, storage, &seed_credential);
+                let refused = foreign_http.request("POST", &task_abort, FOREIGN_TOKEN, None, 404);
+                assert_eq!(refused["code"], "not_found");
+                assert_eq!(read_worker_job(client, task_id)["cancelSequence"], 0);
+            }
+            let stopped = app.request("POST", &task_abort, TOKEN, None, 200);
+            assert_eq!(stopped["data"]["aborted"], true);
+            assert_eq!(stopped["data"]["taskId"], task_id);
+        } else {
+            let stopped = app.request("POST", &attempt_abort, TOKEN, None, 200);
+            assert_eq!(stopped["status"], "abort_signaled");
+            assert_eq!(stopped["attemptId"], attempt_id);
+        }
         let turn = wait_until("interrupted current task", || {
             let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
             (turn["status"] == "interrupted").then_some(turn)
@@ -239,6 +270,15 @@ fn exercise(
         drop(app);
 
         let reopened = ComposedHttp::start(root, storage);
+        if matches!(exit, Exit::TaskAbort) {
+            let repeated = reopened.request("POST", &task_abort, TOKEN, None, 200);
+            assert_eq!(repeated["data"]["aborted"], false);
+            assert_eq!(repeated["data"]["alreadyCancelled"], true);
+            let exact = reopened.request("POST", &attempt_abort, TOKEN, None, 200);
+            assert_eq!(exact["status"], "interrupted");
+            assert_eq!(exact["alreadyTerminal"], true);
+            assert_eq!(read_worker_job(client, task_id)["cancelSequence"], 1);
+        }
         let event_path = format!("{events_path}?view=durable&cursor={cursor}");
         let replay = reopened.request("GET", &event_path, TOKEN, None, 200);
         let replay = &replay["data"];
@@ -349,22 +389,7 @@ fn exercise(
             .unwrap();
         assert_eq!(events, json!([]));
 
-        seed_credential(
-            "foreign-task-reader",
-            json!({
-                "owner_user_id":OWNER_ID+1,"tenant_id":"","credential_id":"foreign-task-reader",
-                "name":"Foreign task reader","prefix":"tofu_live_","scopes":["tasks"],
-                "secret_hash":format!("{:x}", sha2::Sha256::digest(FOREIGN_TOKEN)),
-                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
-            }),
-        );
-        let mut storage_config: Value =
-            serde_json::from_slice(&fs::read(storage).unwrap()).unwrap();
-        storage_config["ownerId"] = json!(OWNER_ID + 1);
-        let foreign_storage = root.join("foreign-storage.json");
-        fs::write(&foreign_storage, storage_config.to_string()).unwrap();
-        let foreign_http =
-            ComposedHttp::start_for_owner(root, &foreign_storage, None, OWNER_ID + 1);
+        let foreign_http = foreign_task_reader(root, storage, &seed_credential);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
     }
@@ -540,4 +565,14 @@ fn public_interrupted_owned_sqlite_conversation_task() {
 #[test]
 fn public_interrupted_owned_tofudb_conversation_task() {
     exercise_tofudb(Exit::Interrupted);
+}
+
+#[test]
+fn public_task_durable_abort_sqlite() {
+    exercise_sqlite(Exit::TaskAbort);
+}
+
+#[test]
+fn public_task_durable_abort_tofudb() {
+    exercise_tofudb(Exit::TaskAbort);
 }

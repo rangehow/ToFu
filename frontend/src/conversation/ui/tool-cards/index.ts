@@ -20,7 +20,7 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
-import { isWorkspaceBindingAddress } from '../../presentation/workspace-execution-approval';
+import { isWorkspaceBindingAddress, workspaceExecutionApprovalAddress } from '../../presentation/workspace-execution-approval';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -197,6 +197,9 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
     renderGenericCardHtml(round, chrome) {
       const view = readToolView(round);
       if (presenter(view) || !SETTLED.has(view.status) || !view.result || view.partial) return '';
+      if (view.name === 'resource_query' && workspaceExecutionApprovalAddress(
+        view.name, view.status, view.round.executionEffect, view.round.toolContent,
+      )) return '';
       const fields = genericFieldsHtml(view.result, context.t, context.markdown);
       if (!fields) return '';
       return cardHtml(view, chrome, chrome.titleHtml, '', fields + debugSection(view, null), 'generic');

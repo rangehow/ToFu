@@ -1,12 +1,14 @@
 //! Ask the existing Resource Fabric planners for compact, read-only advice.
 use crate::{
+    capability::WORKSPACE_WRITE,
     command_services::CommandServices,
-    error::{FabricError, Result},
-    joint_placement::{place_joint, JointPlacementRequest},
+    error::{codes, FabricError, Result},
+    joint_placement::{check_runtime_requirements, place_joint, JointPlacementRequest},
     network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
-    workspace::{locate, logical_workspace_uri, LocatedPath, WorkspaceSelector},
+    workspace::{locate, logical_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceSelector},
+    workspace_execution::WorkspaceExecutionApproval,
     Inventory, NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,7 @@ pub fn schema() -> Value {
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
-            "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node."},
+            "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
             "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to approved tofu://service addresses or public HTTP(S) URLs."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
@@ -183,7 +185,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     if request.execute {
         if let Some((located, _)) = location.as_ref().filter(|(located, _)| located.node == inventory.home.node_id) {
             crate::toolchain_discovery::check_home(&runtimes, std::path::Path::new(&located.absolute), None)
-                .map_err(|detail| FabricError::new(crate::error::codes::NO_CANDIDATE, detail))?;
+                .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
             joint_runtimes.clear();
         }
     }
@@ -211,7 +213,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     let address = location.as_ref().map(|(located, _)| {
         logical_workspace_uri(&located.workspace_id, &located.alias, &located.relative)
     });
-    let requested_placement = JointPlacementRequest {
+    let mut requested_placement = JointPlacementRequest {
         storage: workspace(OperationKind::Read),
         execution: request
             .execute
@@ -225,7 +227,26 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         network: None,
         service_id: request.service_id,
     };
-    let plan = place_joint(inventory, &requested_placement, now)?;
+    let plan = match place_joint(inventory, &requested_placement, now) {
+        Ok(plan) => plan,
+        Err(error) if request.execute => {
+            // Keep the command requirements for the Home to check live. A
+            // writable binding alone cannot authorize an execution review.
+            let Some(writable) = address.as_ref().and_then(|uri| {
+                resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now).ok()
+            }) else {
+                return Err(error);
+            };
+            if WorkspaceExecutionApproval::missing_grant(inventory, &writable, now).is_none() {
+                return Err(error);
+            }
+            check_runtime_requirements(inventory, &writable.node_id, &requested_placement.required_runtimes, now)
+                .map_err(|detail| FabricError::new(codes::NO_CANDIDATE, detail))?;
+            requested_placement.execution = None;
+            place_joint(inventory, &requested_placement, now)?
+        }
+        Err(error) => return Err(error),
+    };
 
     let mut output = json!({"evidence": "authorized_resource_placement"});
     let consumer = plan.execution.as_ref().or(plan.storage.as_ref())
@@ -297,7 +318,31 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{error::codes, registered};
+    use crate::registered;
+
+    #[test]
+    fn writable_binding_keeps_pending_execution_requirements_for_live_home_checks() {
+        let config = json!({
+            "home_roots":[{"resource_id":"source","name":"Source","path":"/work"}],
+            "grants":[{"id":"read-write","node_id":"home","resource_id":"source",
+                "capabilities":["workspace.read","workspace.write"]}],
+            "workspaces":[{"id":"project","name":"Project","bindings":[
+                {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write"}
+            ]}]
+        });
+        let mut inventory = registered::project(config.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
+        let input = json!({"workspace":"tofu://workspace/project/files/subdir", "execute":true,
+            "services":{"FILE_URL":"https://example.com/file"}});
+        let plan = advise(&inventory, AdviceRequest::parse(&input).unwrap(), 1.0).unwrap();
+        assert!(plan.summary.get("execution").is_none());
+        assert_eq!(plan.command.unwrap().arguments(), json!({
+            "cwd":"tofu://workspace/project/files/subdir",
+            "services":input["services"],
+        }));
+        inventory.grants[0].capabilities.insert(crate::capability::capability("workspace.exec"));
+        let plan = advise(&inventory, AdviceRequest::parse(&input).unwrap(), 1.0).unwrap();
+        assert_eq!(plan.summary["execution"]["node"], "home");
+    }
 
     #[test]
     fn shared_network_address_uses_home_by_default_and_preserves_observed_target_input() {

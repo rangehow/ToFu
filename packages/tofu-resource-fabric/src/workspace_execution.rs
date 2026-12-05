@@ -140,7 +140,7 @@ impl WorkspaceExecutionApproval {
             "code": Self::CODE,
             "message": self.to_string(),
             "review_request": ChangeIntent::EnableWorkspaceExecution { workspace: self.workspace.clone(), alias: None },
-            "next_action": "Use resource_change with review_request to prepare the owner review. Wait for approval before retrying the command."
+            "next_action": "Use resource_change with review_request to prepare the owner review. Wait for approval before running the command."
         })
     }
 }

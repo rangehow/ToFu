@@ -131,13 +131,19 @@ fn assert_check_receipt_after_background_delivery(
         .query("conversation.get", conversation.as_object(), None, None)
         .unwrap();
     let messages = stored["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .ends_with("Timer auto-delivery fixture"));
+    assert_eq!(messages[1]["_turnKind"], "timer_reply");
     assert_eq!(
-        messages
-            .iter()
-            .filter(|message| message["_timerId"] == "race-ready")
-            .count(),
-        1,
-        "{messages:?}",
+        messages[1]["_attemptId"].as_str(),
+        committed["timer"]["execution_task_id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("conversation-attempt:"),
     );
     shutdown.send(()).unwrap();
     http.join().unwrap();

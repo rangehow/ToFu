@@ -62,6 +62,7 @@ pub(super) async fn recover_observed_delivery(
         || timer["user_id"] != owner
         || timer["conv_id"] != conversation
         || timer["status"] != "triggered"
+        || timer["last_poll_decision"] != "started"
         || timer["poll_count"].as_u64() != Some(poll_count)
     {
         return Ok(None);
@@ -86,7 +87,7 @@ pub(super) async fn recover_observed_delivery(
         return Ok(None);
     }
     Ok(Some(json!({
-        "ready":true,"decision":"ready","reason":timer["last_poll_reason"],
+        "ready":true,"decision":"ready","reason":timer["last_poll_reason"].as_str().unwrap_or(""),
         "delivery":"started","execution_task_id":task,
     })))
 }

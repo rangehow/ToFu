@@ -218,8 +218,9 @@ fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
     );
     let data = &ready["data"];
     assert_eq!(data["timer"]["status"], "triggered");
-    assert_eq!(data["timer"]["last_poll_decision"], "ready");
-    assert_eq!(data["timer"]["last_poll_reason"], "Committed readiness");
+    assert_eq!(data["timer"]["last_poll_decision"], "started");
+    assert_eq!(data["poll_log"][0]["decision"], "ready");
+    assert_eq!(data["poll_log"][0]["reason"], "Committed readiness");
     // The service may already have delivered before this request read the timer.
     if check.starts_with("HTTP/1.1 409") {
         assert_eq!(json_response(&check, 409)["code"], "timer_inactive");

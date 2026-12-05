@@ -133,18 +133,21 @@ async fn named_service_move(
 ) -> Result<Result<ChangeIntent, String>, RouteStorageError> {
     let nodes = list_node_records(routes, owner).await?;
     let candidates = nodes.iter()
-        .filter(|node| node["state"] == "active" && node["tenantId"].as_str().unwrap_or_default() == tenant)
+        .filter(|node| {
+            node.get("state").and_then(Value::as_str) == Some("active")
+                && node.get("tenantId").and_then(Value::as_str).unwrap_or_default() == tenant
+        })
         .filter_map(|node| {
-            let id = node["nodeId"].as_str()?;
-            let name = node["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
+            let id = node.get("nodeId").and_then(Value::as_str)?;
+            let name = node.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).unwrap_or(id);
             Some((id, name))
         });
     let (id, name) = match select_paired_node(&request.destination_node, candidates) {
         Ok(node) => node,
         Err(error) => return Ok(Err(error.to_string())),
     };
-    let credential = nodes.iter().find(|node| node["nodeId"] == id)
-        .and_then(|node| node["credentialId"].as_str()).unwrap_or_default();
+    let credential = nodes.iter().find(|node| node.get("nodeId").and_then(Value::as_str) == Some(id))
+        .and_then(|node| node.get("credentialId").and_then(Value::as_str)).unwrap_or_default();
     let observation = read_observation(routes, owner, id).await?;
     let now = crate::routes::now_millis() as f64 / 1000.0;
     Ok(request.resolve(config, (id, name, credential), observation.as_ref().map(|(value, _)| value), now)

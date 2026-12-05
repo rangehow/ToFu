@@ -51,11 +51,11 @@ untouched. A timer that still needs a new readiness poll returns
 
 The resident `timer_manage` tool is available in owner conversations with
 scheduling enabled through a full-access conversation submission. Plan mode
-and delegated roles are refused before storage
-entry. The tool uses the calling Turn's authenticated storage owner for
+and delegated roles are refused before storage entry. The tool uses the
+calling Turn's authenticated storage owner for
 listing, status, history, and cancellation. Cancellation uses the tool call's
-stable command identity. The authority stamps newly
-cancelled timers, so replay returns the original receipt without changing
+stable command identity. The authority stamps newly cancelled timers, so
+replay returns the original receipt without changing
 the timestamp or touching another owner's timer.
 
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).

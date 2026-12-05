@@ -3,11 +3,11 @@ use crate::{
     command_services::CommandServices,
     error::{FabricError, Result},
     joint_placement::{place_joint, JointPlacementRequest},
-    network::{place_network, service_exports::DataClassification, NetworkPlacementRequest},
+    network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
     workspace::{locate, logical_workspace_uri, LocatedPath, WorkspaceSelector},
-    Inventory, ResourceId, ServiceId, WorkspaceId,
+    Inventory, NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,9 +25,15 @@ pub fn schema() -> Value {
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},
-            "network":{"type":"object","description":"Optional exact target from registered, observed network evidence.","properties":{
-                "target":{"type":"string"},"protocol":{"type":"string"}
-            },"required":["target","protocol"],"additionalProperties":false}
+            "network":{
+                "description":"Find an approved shared route by public HTTP(S) URL or tofu://service address. Add workspace to check its current node instead of Home. Uses existing evidence without making a request.",
+                "anyOf":[
+                    {"type":"string"},
+                    {"type":"object","description":"Look up an exact target from registered network observations.","properties":{
+                        "target":{"type":"string"},"protocol":{"type":"string"}
+                    },"required":["target","protocol"],"additionalProperties":false}
+                ]
+            }
         },
         "additionalProperties":false
     })
@@ -50,10 +56,10 @@ pub struct AdviceRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Network {
-    target: String,
-    protocol: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Network {
+    Address(String),
+    Observed { target: String, protocol: String },
 }
 
 fn placement(
@@ -142,6 +148,19 @@ impl CommandAdvice {
 pub struct Advice {
     pub summary: Value,
     pub command: Option<CommandAdvice>,
+    pub shared_route: Option<SharedRouteAdvice>,
+}
+
+#[derive(Debug)]
+pub struct SharedRouteAdvice {
+    pub consumer: NodeId,
+    pub target: SharedRouteTarget,
+}
+
+#[derive(Debug)]
+pub enum SharedRouteTarget {
+    PublicPage(PublicPage),
+    NamedService(ServiceId),
 }
 
 pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result<Advice> {
@@ -209,36 +228,45 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     let plan = place_joint(inventory, &requested_placement, now)?;
 
     let mut output = json!({"evidence": "authorized_resource_placement"});
-    if let Some(network) = request.network {
-        let consumer = plan
-            .execution
-            .as_ref()
-            .or(plan.storage.as_ref())
-            .map(|placement| &placement.node_id)
-            .unwrap_or(&inventory.home.node_id);
-        let path = place_network(
-            inventory,
-            &NetworkPlacementRequest {
-                consumer_node_id: consumer.clone(),
-                target: network.target,
-                protocol: network.protocol,
-                data_classification: DataClassification::Restricted,
-                home_id: None,
-                task_id: None,
-                task_scope: None,
-                configured_proxy_available: false,
-                requires_source_egress: false,
-                preferred_provider_nodes: Vec::new(),
-                excluded_provider_nodes: Default::default(),
-            },
-            now,
-        )?;
-        output["network"] = json!({
-            "mode": path.mode,
-            "provider": path.provider_node_id,
-            "target": path.target,
-        });
-    }
+    let consumer = plan.execution.as_ref().or(plan.storage.as_ref())
+        .map_or(&inventory.home.node_id, |placement| &placement.node_id);
+    let shared_route = match request.network {
+        Some(Network::Observed { target, protocol }) => {
+            let path = place_network(
+                inventory,
+                &NetworkPlacementRequest {
+                    consumer_node_id: consumer.clone(),
+                    target,
+                    protocol,
+                    data_classification: DataClassification::Restricted,
+                    home_id: None,
+                    task_id: None,
+                    task_scope: None,
+                    configured_proxy_available: false,
+                    requires_source_egress: false,
+                    preferred_provider_nodes: Vec::new(),
+                    excluded_provider_nodes: Default::default(),
+                },
+                now,
+            )?;
+            output["network"] = json!({
+                "mode": path.mode,
+                "provider": path.provider_node_id,
+                "target": path.target,
+            });
+            None
+        }
+        Some(Network::Address(address)) => {
+            let target = http_service::parse_address(&address)
+                .map(SharedRouteTarget::NamedService)
+                .or_else(|| PublicPage::parse(&address).map(SharedRouteTarget::PublicPage))
+                .ok_or_else(|| FabricError::invalid(
+                    "Provide a tofu://service address or a public HTTP(S) URL without credentials, a query or fragment.",
+                ))?;
+            Some(SharedRouteAdvice { consumer: consumer.clone(), target })
+        }
+        None => None,
+    };
     if let Some(decision) = plan.storage {
         output["storage"] = destination(decision);
         output["storage"]["address"] = json!(address);
@@ -262,6 +290,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     Ok(Advice {
         summary: output,
         command,
+        shared_route,
     })
 }
 
@@ -269,6 +298,29 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 mod tests {
     use super::*;
     use crate::{error::codes, registered};
+
+    #[test]
+    fn shared_network_address_uses_home_by_default_and_preserves_observed_target_input() {
+        let inventory = registered::project(&serde_json::Map::new(), vec![], vec![], 1.0).unwrap();
+        let input = AdviceRequest::parse(&json!({"network":"https://Example.com/page"})).unwrap();
+        let route = advise(&inventory, input, 1.0).unwrap().shared_route.unwrap();
+        assert_eq!(route.consumer, inventory.home.node_id);
+        let SharedRouteTarget::PublicPage(page) = route.target else {
+            panic!("Expected a public page address.");
+        };
+        assert_eq!(page.target(), "https://example.com/page");
+        let input = AdviceRequest::parse(&json!({"network":"tofu://service/builds"})).unwrap();
+        let route = advise(&inventory, input, 1.0).unwrap().shared_route.unwrap();
+        assert!(matches!(route.target, SharedRouteTarget::NamedService(id) if id.as_str() == "builds"));
+
+        for target in ["https://example.com/?token=fixture", "http://127.0.0.1/", "database:5432"] {
+            let input = AdviceRequest::parse(&json!({"network":target})).unwrap();
+            assert_eq!(advise(&inventory, input, 1.0).unwrap_err().code, codes::INVALID);
+        }
+        let observed = json!({"network":{"target":"internal","protocol":"tcp"}});
+        let input = AdviceRequest::parse(&observed).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap()["network"], observed["network"]);
+    }
 
     #[test]
     fn chat_placement_uses_the_registered_binding_and_refuses_undelegated_execution() {

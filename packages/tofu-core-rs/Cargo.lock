@@ -2832,6 +2832,7 @@ dependencies = [
  "tofu-compaction",
  "tofu-core-lib",
  "tofu-core-rs",
+ "tofu-core-utils",
  "tofu-execution-host",
  "tofu-front-host",
  "tofu-front-push",

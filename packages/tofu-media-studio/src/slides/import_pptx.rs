@@ -785,6 +785,27 @@ pub fn import_pptx_preview(pptx_path: &str, out_dir: &str, page_number: usize) -
     import_pptx_into(pptx_path, out_dir, "", Some(&[page_number]), true)
 }
 
+/// Read a template's complete slide list and theme without extracting its media.
+pub fn pptx_template_metadata(pptx_path: &str) -> RpcResult<Value> {
+    let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
+    let (slides, size) = pkg.slide_parts_and_size(true).map_err(RpcError::value_error)?;
+    if slides.is_empty() || size.iter().any(|value| !value.is_finite() || *value < 1.0) {
+        return Err(RpcError::value_error("presentation has no usable slides or dimensions"));
+    }
+    let mut visited = HashSet::new();
+    let slide_tag = clark(NS_P, "sld");
+    for part in &slides {
+        if visited.insert(part) && pkg.read_xml(part).map_err(RpcError::value_error)?.tag != slide_tag {
+            return Err(RpcError::value_error("invalid presentation slide root"));
+        }
+    }
+    Ok(json!({
+        "source_pages": slides.len(),
+        "size": [size[0] as i64, size[1] as i64],
+        "theme": pptd_theme(&pkg.extract_theme(size)),
+    }))
+}
+
 fn import_pptx_into(
     pptx_path: &str,
     out_dir: &str,
@@ -1016,6 +1037,33 @@ fn import_pptx_into(
         pages_out.push(json!({"name": page_name, "data": Value::Object(page)}));
     }
 
+    let resolved_title = if !title.is_empty() {
+        title.to_string()
+    } else {
+        Path::new(pptx_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("deck")
+            .to_string()
+    };
+    let manifest = json!({
+        "version": "v2",
+        "title": resolved_title,
+        "size": [size[0] as i64, size[1] as i64],
+        "theme": pptd_theme(&theme),
+        "pages": page_files,
+    });
+
+    Ok(json!({
+        "deck_dir": out_dir,
+        "manifest": manifest,
+        "pages": pages_out,
+        "theme": manifest["theme"],
+        "skipped": skipped,
+    }))
+}
+
+fn pptd_theme(theme: &Value) -> Value {
     let colors = theme.get("colors").and_then(Value::as_object);
     let color_or = |key: &str, def: &str| -> String {
         colors
@@ -1046,17 +1094,7 @@ fn import_pptx_into(
     let body_fam = font_pick("minorFont").unwrap_or_else(|| "MiSans".to_string());
     let display_fam = font_pick("majorFont").unwrap_or_else(|| body_fam.clone());
 
-    let resolved_title = if !title.is_empty() {
-        title.to_string()
-    } else {
-        Path::new(pptx_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("deck")
-            .to_string()
-    };
-
-    let manifest_theme = json!({
+    json!({
         "colors": {
             "bg": lt1,
             "ink": dk1,
@@ -1088,20 +1126,5 @@ fn import_pptx_into(
                 "bold": true,
             },
         },
-    });
-    let manifest = json!({
-        "version": "v2",
-        "title": resolved_title,
-        "size": [size[0] as i64, size[1] as i64],
-        "theme": manifest_theme,
-        "pages": page_files,
-    });
-
-    Ok(json!({
-        "deck_dir": out_dir,
-        "manifest": manifest,
-        "pages": pages_out,
-        "theme": manifest["theme"],
-        "skipped": skipped,
-    }))
+    })
 }

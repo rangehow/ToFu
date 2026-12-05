@@ -31,6 +31,7 @@ serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundt
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-lib = { path = "../tofu-core-lib" }
+tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-mcp = { path = "../tofu-mcp", features = ["provider-streaming"] }
 tofu-business-domains = { path = "../tofu-business-domains" }
 sha2 = "0.10"

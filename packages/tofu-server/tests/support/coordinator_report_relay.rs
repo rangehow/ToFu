@@ -41,7 +41,7 @@ fn verify(sqlite: bool) {
         }
         None => connect(&root, native.as_ref().unwrap()),
     };
-    let seed = |op, body: Value, id| match &sqlite_authority {
+    let seed = |op: &str, body: Value, id: &str| match &sqlite_authority {
         Some(sql) => sql.seed(op, body, id),
         None => client
             .command(op, body.as_object(), Some(id), None)

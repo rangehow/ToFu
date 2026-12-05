@@ -15,11 +15,7 @@ fn round_trip(sqlite: bool) {
     let root = unique_test_dir("working-fact-files");
     let storage = root.join("storage.json");
     let data = root.join("data");
-    let workspace = root.join("workspace");
     fs::create_dir_all(&data).unwrap();
-    fs::create_dir_all(&workspace).unwrap();
-    let source_file = workspace.join("result.txt");
-    fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
 
     let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
     let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
@@ -58,15 +54,35 @@ fn round_trip(sqlite: bool) {
     let provider_round = Arc::clone(&round);
     let emitted_source = Arc::new(Mutex::new(Value::Null));
     let source = Arc::clone(&emitted_source);
+    let (workspace_ready, provider_ready) = mpsc::channel();
+    let provider_ready = Mutex::new(provider_ready);
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let sequence = provider_round.fetch_add(1, Ordering::SeqCst);
         let messages = request["messages"].as_array().unwrap();
+        if sequence == 0 {
+            provider_ready
+                .lock()
+                .unwrap()
+                .recv_timeout(WATCHDOG)
+                .expect("file fixture in the admitted workspace");
+            let tools = request["tools"]
+                .as_array()
+                .expect("native working-fact tools");
+            for name in ["read_files", "read_working_facts", "record_working_fact"] {
+                assert!(
+                    tools.iter().any(|tool| tool["function"]["name"] == name),
+                    "{name}"
+                );
+            }
+        }
         let tool_result = || {
             let last = messages.last().unwrap();
             assert_eq!(last["role"], "tool", "{sequence}: {last}");
-            serde_json::from_str::<Value>(last["content"].as_str().unwrap())
-                .expect("native working-fact tool JSON")
+            let text = last["content"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap_or_else(|error| {
+                panic!("native working-fact tool JSON at round {sequence}: {error}: {text}")
+            })
         };
         let (body, finish) =
             match sequence {
@@ -123,7 +139,10 @@ fn round_trip(sqlite: bool) {
                     assert_eq!(result["facts"][0]["text"], QUOTE);
                     (sse_text("Working fact verified."), "stop")
                 }
-                _ => panic!("Unexpected Working Facts provider round {sequence}"),
+                _ => (
+                    sse_text("Working facts fixture encountered an unexpected round."),
+                    "stop",
+                ),
             };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(
@@ -158,13 +177,21 @@ fn round_trip(sqlite: bool) {
         Some(json!({
             "commandId":"bound-working-fact-turn",
             "message":{"text":"Keep the verified working file observation."},
-            "config":{"model":"gpt-4.1","workspace":workspace,"streamingToolExec":true},
+            "config":{"model":"gpt-4.1","streamingToolExec":true},
             "conversation":{"allowCreate":true},
         })),
         200,
     );
     let turn = pair["data"]["attempt"]["turnId"].as_str().unwrap();
     let task = &pair["data"]["attempt"]["taskId"];
+    let attempt_id = pair["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let attempt =
+        tofu_core_rs::engine::storage_v2::read_attempt(&client, OWNER_ID, attempt_id, true)
+            .unwrap();
+    let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
+    let source_file = workspace.join("result.txt");
+    fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
+    workspace_ready.send(()).unwrap();
     let final_turn = wait_until("working fact tool settlement", || {
         let row = read_turn_record(&client, OWNER_ID, conversation, turn).ok()?;
         matches!(row["status"].as_str(), Some("completed" | "failed")).then_some(row)

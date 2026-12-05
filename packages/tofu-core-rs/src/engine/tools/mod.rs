@@ -51,7 +51,7 @@ mod web_records;
 #[cfg(unix)]
 mod working_fact_files;
 #[cfg(unix)]
-mod working_facts;
+pub(super) mod working_facts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -613,6 +613,13 @@ impl ToolPort for ProductionToolPort {
 }
 
 impl ProductionToolPort {
+    #[cfg(unix)]
+    pub(super) fn permits_working_facts(config: &Map<String, Value>) -> bool {
+        Self::permits_owner_conversation_tools(config)
+            && !config.get("plan_mode").or_else(|| config.get("planMode"))
+                .is_some_and(|value| value == true)
+    }
+
     #[cfg(unix)]
     pub(super) fn with_working_file_sources(
         mut self,

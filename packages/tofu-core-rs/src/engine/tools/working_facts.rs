@@ -52,6 +52,22 @@ pub(super) fn tool_schemas() -> impl Iterator<Item = (String, Value)> {
         .cloned()
 }
 
+pub(crate) fn project_specifications(tools: &mut Vec<Value>) {
+    for (name, parameters) in tool_schemas() {
+        tools.retain(|tool| tool["function"]["name"] != name);
+        let description = match name.as_str() {
+            "read_files" => "Read file text in the conversation workspace. Set bind_sources to capture a version for an exact working-fact quote.",
+            "read_working_facts" => "Read conversation working facts and the current state of their source bindings.",
+            "record_working_fact" => "Record an exact observation or a derived working fact using the current aggregate revision and verified sources.",
+            _ => unreachable!("known working-fact tool schema"),
+        };
+        tools.push(json!({
+            "type":"function",
+            "function":{"name":name,"description":description,"parameters":parameters},
+        }));
+    }
+}
+
 struct Acquisition<'a, 'storage> {
     ctx: &'a StorageToolContext<'storage>,
     task: &'a TaskSources,

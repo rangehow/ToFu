@@ -81,7 +81,7 @@ impl NativeRoutes {
     pub(super) async fn workspace_command_target(
         &self, owner: i64, inventory: &Inventory, config: &serde_json::Map<String, serde_json::Value>,
         uri: &str, services: &CommandServices, now: f64,
-    ) -> io::Result<(ResolvedPath, desktop_workspace::Link)> {
+    ) -> io::Result<(ResolvedPath, desktop_workspace::Link, std::collections::BTreeSet<tofu_resource_fabric::ServiceId>)> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let path = resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now)
             .map_err(io::Error::other)?;
@@ -104,9 +104,12 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
             .ok_or_else(unavailable_node)?;
+        let http = super::public_page::resolve_command_http(config, &node, &services.service_ids())?;
         if !services.is_empty() {
             let has_web = services.web().next().is_some();
-            let minimum = if has_web {
+            let minimum = if !http.is_empty() {
+                tofu_resource_fabric::native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION
+            } else if has_web {
                 tofu_resource_fabric::native_workspace::EXEC_SERVICES_WEB_VERSION
             } else {
                 1
@@ -114,20 +117,19 @@ impl NativeRoutes {
             if !self.desktop_commands.workspace_command_services_available(&link, minimum) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    if has_web { "The paired workspace node needs the command web service feature." }
+                    if !http.is_empty() { "Update the paired workspace node to use named HTTP services in commands." }
+                    else if has_web { "The paired workspace node needs the command web service feature." }
                     else { "The paired workspace node needs the command TCP service feature." },
                 ));
             }
-            let tcp = services.service_ids();
-            if !tcp.is_empty() {
-                super::tcp::authorize_command_services(config, &node, &tcp)?;
-            }
+            let consumer = Some((&node, link.credential.as_str()));
             if has_web {
                 let pages = services.web().map(|(_, page)| page.clone()).collect();
-                self.check_command_web(owner, Some((&node, &link.credential)), pages).await?;
+                self.check_command_web(owner, consumer, pages).await?;
             }
+            self.check_command_http(owner, consumer, http.clone()).await?;
         }
-        Ok((path, link))
+        Ok((path, link, http))
     }
 
     pub(crate) async fn execute_workspace(
@@ -144,9 +146,10 @@ impl NativeRoutes {
         let inventory = build_inventory(self, owner, &config).await
             .map_err(|_| unavailable())?.map_err(io::Error::other)?;
         let now = now_millis() as f64 / 1000.0;
-        let (path, link) = self.workspace_command_target(
+        let (path, link, http) = self.workspace_command_target(
             owner, &inventory, &config, &request.uri, &request.services, now,
         ).await?;
+        request.services.resolve_http(&http)?;
         let node = path.node_id.clone();
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
         let tcp = request.services.service_ids();

@@ -42,7 +42,7 @@ impl WorkspaceExecRequest {
             ));
         }
         validate_command(&self.command, self.timeout_seconds)?;
-        self.services.validate()
+        self.services.validate_request()
     }
 }
 

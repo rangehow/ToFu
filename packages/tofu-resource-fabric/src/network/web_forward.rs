@@ -1,10 +1,12 @@
 //! Loopback HTTP reader shared by the CLI and command execution. Callers
-//! supply an authenticated reader. Every request is pinned to one origin.
+//! supply an authenticated reader for a public origin or one named endpoint.
 
+use super::http_service;
 use super::public_page::{
     copy_page_body, PublicPage, PublicPageHead, MAX_HEADER_LINE, PAGE_REQUEST_TIMEOUT,
 };
-use crate::command_services::CommandServices;
+use crate::{command_services::CommandServices, ServiceId};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -14,20 +16,84 @@ use std::time::Instant;
 
 pub type PageBody = Box<dyn Read>;
 pub type PageRead = Result<(PublicPageHead, PageBody), u16>;
-pub type PageReader = Arc<dyn Fn(&PublicPage) -> PageRead + Send + Sync>;
+pub type PageReader = Arc<dyn Fn(&WebTarget) -> PageRead + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub enum WebTarget {
+    Public(PublicPage),
+    Named(ServiceId),
+}
+
+impl WebTarget {
+    fn scope_key(&self) -> String {
+        match self {
+            Self::Public(page) => page.origin(),
+            Self::Named(id) => http_service::address(id),
+        }
+    }
+
+    pub fn address(&self) -> Cow<'_, str> {
+        match self {
+            Self::Public(page) => Cow::Borrowed(page.target()),
+            Self::Named(id) => Cow::Owned(http_service::address(id)),
+        }
+    }
+
+    fn public_page(&self) -> Option<&PublicPage> {
+        match self {
+            Self::Public(page) => Some(page),
+            Self::Named(_) => None,
+        }
+    }
+}
+
+struct PinnedWeb {
+    target: WebTarget,
+    named_path: String,
+}
+
+impl PinnedWeb {
+    fn request(&self, path: &str) -> Result<WebTarget, u16> {
+        match &self.target {
+            WebTarget::Public(page) => page.on_same_origin(path).map(WebTarget::Public).ok_or(400),
+            WebTarget::Named(id) if path == self.named_path => Ok(WebTarget::Named(id.clone())),
+            WebTarget::Named(_) => Err(404),
+        }
+    }
+}
+
+fn named_path() -> io::Result<String> {
+    use std::fmt::Write as _;
+    // A 128-bit URL capability keeps private named endpoints from being
+    // available to local clients that only discover the loopback port.
+    let mut token = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let mut path = String::from("/");
+    for byte in token {
+        write!(path, "{byte:02x}").expect("write to a String");
+    }
+    Ok(path)
+}
 
 type Connections = Arc<Mutex<Option<HashMap<usize, Arc<TcpStream>>>>>;
 
 /// A listener and its client sockets, scoped to the running command.
 pub struct WebForward {
     authority: String,
+    scope: Arc<PinnedWeb>,
     listener: TcpListener,
     accept: Option<JoinHandle<io::Result<()>>>,
     connections: Connections,
 }
 
 impl WebForward {
-    pub fn bind(page: PublicPage, port: u16, reader: PageReader) -> io::Result<Self> {
+    pub fn bind(target: WebTarget, port: u16, reader: PageReader) -> io::Result<Self> {
+        let named_path = if matches!(target, WebTarget::Named(_)) {
+            named_path()?
+        } else {
+            String::new()
+        };
+        let scope = Arc::new(PinnedWeb { target, named_path });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let authority = listener.local_addr()?.to_string();
         let connections = Arc::new(Mutex::new(Some(HashMap::new())));
@@ -35,22 +101,28 @@ impl WebForward {
             let listener = listener.try_clone()?;
             let authority = authority.clone();
             let connections = connections.clone();
+            let scope = scope.clone();
             thread::Builder::new()
                 .name("tofu-web-accept".into())
                 .spawn(move || {
-                    accept_connections(listener, page, &authority, reader, connections)
+                    accept_connections(listener, scope, &authority, reader, connections)
                 })?
         };
         Ok(Self {
             authority,
+            scope,
             listener,
             accept: Some(accept),
             connections,
         })
     }
 
-    pub fn url(&self, page: &PublicPage) -> String {
-        format!("http://{}{}", self.authority, page.path())
+    pub fn url(&self, target: &WebTarget) -> String {
+        let path = match target {
+            WebTarget::Named(_) => self.scope.named_path.as_str(),
+            WebTarget::Public(page) => page.path(),
+        };
+        format!("http://{}{path}", self.authority)
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -92,27 +164,34 @@ pub fn bind_command_web(
     reader: PageReader,
 ) -> io::Result<Vec<WebForward>> {
     let mut listeners = BTreeMap::new();
-    for (name, page) in services.web() {
+    let targets = services
+        .web()
+        .map(|(name, page)| (name, WebTarget::Public(page.clone())))
+        .chain(
+            services
+                .named_http()
+                .map(|(name, id)| (name, WebTarget::Named(id.clone()))),
+        );
+    for (name, target) in targets {
         use std::collections::btree_map::Entry;
-        let listener = match listeners.entry(page.origin()) {
+        let listener = match listeners.entry(target.scope_key()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                entry.insert(WebForward::bind(page.clone(), 0, reader.clone())?)
+                entry.insert(WebForward::bind(target.clone(), 0, reader.clone())?)
             }
         };
-        environment.insert(name.into(), listener.url(page));
+        environment.insert(name.into(), listener.url(&target));
     }
     Ok(listeners.into_values().collect())
 }
 
 fn accept_connections(
     listener: TcpListener,
-    pinned: PublicPage,
+    pinned: Arc<PinnedWeb>,
     authority: &str,
     reader: PageReader,
     connections: Connections,
 ) -> io::Result<()> {
-    let pinned = Arc::new(pinned);
     let authority: Arc<str> = Arc::from(authority);
     for socket in listener.incoming() {
         let socket = Arc::new(socket?);
@@ -155,7 +234,7 @@ impl Drop for Connection {
 
 fn serve(
     mut socket: &TcpStream,
-    pinned: &PublicPage,
+    pinned: &PinnedWeb,
     authority: &str,
     reader: &PageReader,
     registration: &Connection,
@@ -175,7 +254,7 @@ fn serve(
     match reader(&page) {
         // On a read failure after the response head, close without the terminal
         // chunk. The client sees a failed download.
-        Ok((head, body)) => reply(&mut socket, &page, head, body),
+        Ok((head, body)) => reply(&mut socket, page.public_page(), head, body),
         Err(status) => refuse(&mut socket, status),
     }
 }
@@ -198,7 +277,7 @@ impl Read for RequestHead<'_> {
     }
 }
 
-fn request_page(input: impl Read, pinned: &PublicPage, authority: &str) -> Result<PublicPage, u16> {
+fn request_page(input: impl Read, pinned: &PinnedWeb, authority: &str) -> Result<WebTarget, u16> {
     const BAD_REQUEST: u16 = 400;
     let mut input = BufReader::new(input.take(MAX_HEADER_LINE as u64));
     let mut scratch = String::new();
@@ -212,7 +291,7 @@ fn request_page(input: impl Read, pinned: &PublicPage, authority: &str) -> Resul
     if method != "GET" {
         return Err(405);
     }
-    let page = pinned.on_same_origin(target).ok_or(BAD_REQUEST)?;
+    let page = pinned.request(target)?;
     let local = |value: &str| value == authority || authority.strip_suffix(":80") == Some(value);
     let mut host_seen = false;
     loop {
@@ -258,7 +337,7 @@ fn refuse(out: &mut impl Write, status: u16) -> io::Result<()> {
 
 fn reply(
     out: &mut impl Write,
-    page: &PublicPage,
+    page: Option<&PublicPage>,
     head: PublicPageHead,
     mut body: impl Read,
 ) -> io::Result<()> {
@@ -284,7 +363,7 @@ fn reply(
         if let Some(path) = head
             .location
             .as_deref()
-            .and_then(|location| page.same_origin_redirect_path(location))
+            .and_then(|location| page?.same_origin_redirect_path(location))
         {
             write!(out, "Location: {path}\r\n")?;
         }
@@ -324,14 +403,19 @@ mod tests {
     #[test]
     fn the_listener_only_accepts_an_origin_form_get_on_its_loopback_address() {
         let authority = "127.0.0.1:4444";
-        let page = PublicPage::parse("https://docs.example:8443/chapter/intro").unwrap();
+        let page = PinnedWeb {
+            target: WebTarget::Public(
+                PublicPage::parse("https://docs.example:8443/chapter/intro").unwrap(),
+            ),
+            named_path: String::new(),
+        };
         let parse = |line: &str, headers: &str| {
             let request = format!("{line} HTTP/1.1\r\n{headers}\r\n\r\n");
             request_page(request.as_bytes(), &page, authority)
         };
         let local_host = "Host: 127.0.0.1:4444";
         assert_eq!(
-            parse("GET /images/a%20b", local_host).unwrap().target(),
+            parse("GET /images/a%20b", local_host).unwrap().address(),
             "https://docs.example:8443/images/a%20b"
         );
         for target in [
@@ -377,6 +461,30 @@ mod tests {
     }
 
     #[test]
+    fn a_named_binding_only_reads_the_exact_registered_endpoint() {
+        let service = PinnedWeb {
+            target: WebTarget::Named(ServiceId::parse("builds").unwrap()),
+            named_path: "/authorized".into(),
+        };
+        let parse = |path| {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n");
+            request_page(request.as_bytes(), &service, "127.0.0.1:4000")
+        };
+        assert_eq!(
+            parse("/authorized").unwrap().address(),
+            "tofu://service/builds"
+        );
+        for path in [
+            "/",
+            "/authorized/other",
+            "/authorized?x=1",
+            "https://elsewhere.example/",
+        ] {
+            assert_eq!(parse(path).unwrap_err(), 404);
+        }
+    }
+
+    #[test]
     fn replies_rewrite_only_same_origin_redirects_and_confirm_complete_bodies() {
         let page = PublicPage::parse("https://docs.example/old/page").unwrap();
         let head = PublicPageHead {
@@ -386,7 +494,7 @@ mod tests {
             content_length: Some(4),
         };
         let mut complete = Vec::new();
-        reply(&mut complete, &page, head.clone(), &b"body"[..]).unwrap();
+        reply(&mut complete, Some(&page), head.clone(), &b"body"[..]).unwrap();
         let complete = String::from_utf8(complete).unwrap();
         assert!(complete.contains("\r\nLocation: /next\r\n"));
         assert!(!complete.contains("\r\nConnection: close\r\n"));
@@ -403,7 +511,7 @@ mod tests {
                 ..head.clone()
             };
             let mut truncated = Vec::new();
-            assert!(reply(&mut truncated, &page, head, &b"par"[..]).is_err());
+            assert!(reply(&mut truncated, Some(&page), head, &b"par"[..]).is_err());
             let truncated = String::from_utf8(truncated).unwrap();
             assert!(!truncated.contains("\r\nLocation:"));
             assert!(truncated.ends_with("\r\n3\r\npar\r\n"));

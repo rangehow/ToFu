@@ -53,7 +53,7 @@ fn tofudb_billing_reads_keep_account_and_admin_scope() {
 }
 
 fn verify_sqlite_scope(connection: &Path) {
-    use tofu_contracts::billing_read::{PAYMENT_LIST, REDEEM_CODE_LIST, SCOPE_FIELD};
+    use tofu_db::billing_read::{PAYMENT_LIST, REDEEM_CODE_LIST, SCOPE_FIELD};
     let client = tofu_front_host::storage_auth::open_storage_client(connection, OWNER).unwrap();
     let mut foreign = json!({
         "user_id":OTHER,"provider":"","status":"","limit":1,"offset":0,

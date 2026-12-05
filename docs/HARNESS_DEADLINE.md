@@ -9,6 +9,17 @@ checks `execution_limit_reason` before rounds; model/tool admission and
 `invocation_deadline_requested` retain their existing cancellation/expiry owners.
 No new tuning parameter, pool, hardware-derived admission or benchmark change.
 
+The Rust resident also honors an explicit deadline-only `executionLimits`
+on a fresh attended main conversation Attempt. It reuses the saved owner
+principal and exact Worker claim, refuses an expired Attempt before a model
+request, and cancels the current stream using the same cancellation path as
+ordinary Stop. A settled deadline is a budget failure with
+`execution_deadline_exceeded`. If a stopped request lacks authoritative usage,
+the terminal projection sets `usageComplete: false` and retains any previously
+confirmed totals. The finite token and tool dimensions require their own
+cumulative admission and recovery proof. The Usage Recovery confirmation
+remains unavailable until those dimensions are enforced.
+
 **Located evidence:** at source base `643bac01bb01021e7f27ac04a8129bbbc19c48d1`,
 the previous proposal's `run_phase.py`, `run_phase_control.py`, test suite and
 `RUN_PHASES.md` were not delivered. There is no delivered sufficiency/reissue gate

@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 26] = [
+pub const METHODS: [&str; 27] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -75,6 +75,7 @@ pub const METHODS: [&str; 26] = [
     "mcp_disconnect_configured",
     "mcp_replace_tool_filter",
     "mcp_remove_configured",
+    "paper_build",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -85,7 +86,7 @@ pub const METHODS: [&str; 26] = [
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 15] = [
+pub const OWNER_METHODS: [&str; 16] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
@@ -94,6 +95,7 @@ pub const OWNER_METHODS: [&str; 15] = [
     "mcp_disconnect_configured",
     "mcp_replace_tool_filter",
     "mcp_remove_configured",
+    "paper_build",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -2347,6 +2349,53 @@ impl ControlHandler for ResidentControlHandler {
                     "result": "manual_detect requires primary scheduler binding",
                 }))
             }
+            "paper_build" => {
+                if closing {
+                    return Err("control_unavailable".into());
+                }
+                let Some(storage) = self.storage_client.get() else {
+                    return Err("control_unavailable".into());
+                };
+                if storage.owner_id() != request.owner_id {
+                    return Err("control_refused".into());
+                }
+                let Some(mcp) = self.mcp_catalog.get() else {
+                    return Err("control_unavailable".into());
+                };
+                let project = request
+                    .params
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let server = request
+                    .params
+                    .get("mcp_server")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let main = request
+                    .params
+                    .get("main_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let conversation = request
+                    .params
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cancel = CancelToken::new();
+                crate::engine::tools::paper_build::run_for_owner(
+                    mcp,
+                    storage,
+                    request.owner_id,
+                    conversation,
+                    "control",
+                    project,
+                    server,
+                    main,
+                    &cancel,
+                )
+                .map_err(|error| format!("paper_build: {error}"))
+            }
             _ => Err("control_refused".into()),
         }
     }
@@ -2477,6 +2526,28 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     v.as_str()
                         .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
                 })
+        }
+        "paper_build" => {
+            params.len() == 4
+                && params
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| {
+                        id.len() == 24
+                            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                && params
+                    .get("mcp_server")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= 160)
+                && params
+                    .get("main_file")
+                    .and_then(Value::as_str)
+                    .is_some_and(|main| !main.trim().is_empty() && main.chars().count() <= 512)
+                && params
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty() && id.chars().count() <= 160)
         }
         _ => params.is_empty(),
     }

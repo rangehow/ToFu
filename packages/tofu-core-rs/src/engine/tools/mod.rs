@@ -37,7 +37,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
-mod paper_build;
+pub(crate) mod paper_build;
 pub mod tool_role_policy;
 mod resource_tools;
 pub(crate) mod resource_download;

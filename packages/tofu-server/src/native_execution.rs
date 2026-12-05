@@ -28,8 +28,9 @@ use tofu_execution_host::{
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
-    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
-    MAX_HUMAN_GATE_RESPONSE_LENGTH,
+    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand,
+    PaperBuildExecutionRequest, TaskExecutionFailure, TaskExecutionPort,
+    MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
 use tofu_mcp::network::native::NativeNetworkBinding;
@@ -705,6 +706,55 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn run_paper_build(
+        &self,
+        request: &PaperBuildExecutionRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "paper_runtime_unavailable",
+                "Paper build runtime unavailable",
+                "The resident paper build owner is unavailable.",
+            )
+        };
+        let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
+        if request.owner_user_id <= 0
+            || storage.owner_id() != request.owner_user_id as u64
+        {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Permission denied",
+                "The paper build belongs to another owner.",
+            ));
+        }
+        let path = self.resident_control.as_ref().ok_or_else(unavailable)?;
+        let endpoint = ControlEndpoint::from_current_service_state(path)
+            .map_err(|_| unavailable())?;
+        CommandControlClient::call(
+            &endpoint,
+            "paper_build",
+            "",
+            storage.owner_id(),
+            json!({
+                "project_id": request.project_id,
+                "mcp_server": request.mcp_server,
+                "main_file": request.main_file,
+                "conversation_id": request.conversation_id,
+            }),
+            None,
+        )
+        .map_err(|error| {
+            TaskExecutionFailure::new(
+                StatusCode::BAD_GATEWAY,
+                "paper_build_unavailable",
+                "Paper build unavailable",
+                format!("The resident paper build failed: {error:?}"),
+            )
+        })
+    }
+
     fn admit_direct_chat(
         &self,
         request: tofu_front_host::routes::execution::DirectChatAdmission,

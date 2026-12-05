@@ -934,6 +934,7 @@ pub enum TransactionIrStep {
         conversation_id: String,
         before_created_at: Option<u64>,
         limit: usize,
+        include_request_counts: bool,
         slot: usize,
     },
     TurnPerceptionRecord {
@@ -4670,6 +4671,7 @@ impl TransactionIr {
                     before_created_at,
                     limit,
                     slot,
+                    ..
                 } => {
                     let initialized = initialized_slots.get_or_insert(*slot);
                     if *initialized {
@@ -8340,6 +8342,7 @@ fn prepare_transaction_ir_mode(
                 conversation_id,
                 before_created_at,
                 limit,
+                include_request_counts,
                 slot,
             } => {
                 slots[*slot] = Some(Some(crate::turn::timing_trace_list(
@@ -8348,6 +8351,7 @@ fn prepare_transaction_ir_mode(
                     conversation_id,
                     *before_created_at,
                     *limit,
+                    *include_request_counts,
                 )?));
             }
             TransactionIrStep::TurnPerceptionRecord { request, slot } => {

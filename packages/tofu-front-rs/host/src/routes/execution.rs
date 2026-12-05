@@ -181,7 +181,7 @@ pub trait TaskExecutionPort: Send + Sync {
         None
     }
 
-    fn connect_configured_mcp(&self, _principal: &AuthContext, _server: &str) -> Result<Value, TaskExecutionFailure> {
+    fn connect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
             "The resident MCP owner could not confirm a connection.",

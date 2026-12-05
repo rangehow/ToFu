@@ -2013,13 +2013,44 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
         .join("../../..")
         .canonicalize()
         .unwrap();
+    let project_root = tmp.0.join("checkout");
+    let static_root = project_root.join("static");
+    let vite = static_root.join("vite");
+    std::fs::create_dir_all(&vite).unwrap();
+    std::fs::copy(repo_root.join("index.html"), project_root.join("index.html")).unwrap();
+    std::fs::copy(repo_root.join("static/admin.html"), static_root.join("admin.html")).unwrap();
+    std::fs::copy(
+        repo_root.join("static/icons/tofu-favicon.svg"),
+        static_root.join("favicon.svg"),
+    )
+    .unwrap();
+    std::fs::write(
+        vite.join("manifest.json"),
+        json!({
+            "frontend/src/main.ts": {"file": "main.js"},
+            "frontend/src/admin.ts": {"file": "admin.js"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(vite.join("admin.js"), "export {};").unwrap();
+    for relative in ["browser_extension", "browser_extension/worker"] {
+        let target = project_root.join(relative);
+        std::fs::create_dir(&target).unwrap();
+        for entry in std::fs::read_dir(repo_root.join(relative)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+        }
+    }
     let store = Wave8MockStore::new();
     store.seed_artifact(1, "art-1", "Hello", "html", "<h1>Wave8</h1>");
 
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_data_dir(tmp.0.join("data"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(&repo_root);
+        .with_project_root(&project_root);
 
     let token = "tofu_admin_standalone_token_0123456789ab";
     let mut tokens = HashMap::new();
@@ -2037,8 +2068,8 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     let host = FrontHost::new(Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         upstream: "http://127.0.0.1:1".parse().unwrap(),
-        static_root: repo_root.join("static"),
-        index_file: repo_root.join("index.html"),
+        static_root,
+        index_file: project_root.join("index.html"),
         push_secret: None,
         push_bridge: None,
         proxy_secret: None,
@@ -2056,6 +2087,12 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     });
 
     let auth = format!("Bearer {token}");
+
+    let (status, _, body) = send_http_raw(addr, "GET", "/api/ready", &[], b"").await;
+    assert_eq!(status, 503);
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["checks"]["shell"]["ok"], false);
+    std::fs::write(vite.join("main.js"), "export {};").unwrap();
 
     // 1. Standalone 404 (NEVER 502 Bad Gateway!)
     let (st, _, raw) = send_http_raw(addr, "GET", "/no-such-standalone-page", &[], b"").await;

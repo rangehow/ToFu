@@ -2857,9 +2857,8 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
 #[tokio::test]
 async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_isolation() {
     let store = MockApiStore::new();
-    // Owner 1 has a seeded model-routing aggregate with providers (and models,
-    // so `/api/v4/providers` and `/api/v4/providers/{id}` serve natively while
-    // `/api/v4/model-routing` falls back for populated model enrichment!).
+    // Owner 1 has a seeded model-routing aggregate with providers and models;
+    // every read (including the populated authority projection) is native.
     store.seed_model_routing(
         1,
         "",
@@ -3020,7 +3019,8 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 4. Populated `/api/v4/model-routing` proxies cleanly; `/providers/templates` is native in Wave 7.
+    // 4. Populated `/api/v4/model-routing` is projected natively;
+    // `/providers/templates` is native too. No route reaches the upstream.
     let templates = send(
         server.addr,
         "GET",
@@ -3044,9 +3044,20 @@ async fn model_routing_and_conversation_diagnostic_routes_enforce_parity_and_iso
     .await;
     assert_eq!(resp.status, 200);
     assert_eq!(
-        resp.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream"),
-        "GET /api/v4/model-routing should proxy"
+        resp.headers.get("x-proxied-by"),
+        None,
+        "GET /api/v4/model-routing must be native"
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(resp.json()["data"]["revision"], 4);
+    assert_eq!(
+        resp.json()["data"]["model_routing"]["models"][0]["model_id"],
+        "gpt-5"
+    );
+    assert!(resp.json()["data"]["reasoning_controls"].is_array());
+    assert_eq!(
+        resp.json()["data"]["model_routing"]
+            .get("subscription_accounts"),
+        None
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

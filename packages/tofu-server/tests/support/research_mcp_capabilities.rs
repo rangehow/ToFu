@@ -532,7 +532,10 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         let response = json_response(&disconnect("owner-scope"), 200);
         assert_eq!(response["data"]["execution"]["state"], "disconnected");
         assert_eq!(read_saved(), saved);
-        assert_eq!(json_response(&read(), 200)["data"]["catalog"], json!([]));
+        assert_eq!(
+            json_response(&read(), 200)["data"]["catalog"]["tools"],
+            json!([])
+        );
         let inventory = json_response(&tools(TOOLS), 200);
         assert_eq!(inventory["data"]["servers_connected"], 2);
         assert_eq!(inventory["data"]["tools"], json!([]));

@@ -932,6 +932,22 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
     if expected.is_some_and(|expected| expected != actual) {
         return fail("database_conflict", "Storage record version conflict");
     }
+    use tofu_contracts::coordinator_report;
+    if let Some(flag) = payload.get(coordinator_report::mark_read_flag()) {
+        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+        if flag != &Value::Bool(true)
+            || owner == 0
+            || !coordinator_report::owned_read_update(owner, payload, |path| {
+                format!("{:x}", Sha256::digest(path.as_bytes()))
+            })
+        {
+            return fail("database_forbidden", "Invalid Coordinator report acknowledgement");
+        }
+        let head = record_get_value(session, &namespace, &key)?;
+        if !coordinator_report::advances_read_pointer(&head["value"], &value) {
+            return fail("database_forbidden", "Coordinator report acknowledgement changed stored evidence");
+        }
+    }
     let version = actual + 1;
     session.execute(UPSERT_RECORD_SQL, &params![&namespace, &key, encoded, version, now])?;
     Ok(json!({"key": key, "version": version, "updated_at_ms": now}))

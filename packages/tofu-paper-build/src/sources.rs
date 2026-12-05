@@ -49,13 +49,13 @@ fn include_pattern() -> &'static Regex {
     CELL.get_or_init(|| Regex::new(r"\\(?:input|include|subfile)\s*\{([^{}]+)\}").expect("regex"))
 }
 
-pub(crate) fn outside() -> Fault {
+pub fn outside() -> Fault {
     Fault::build("source_path", "Source must exist inside the project root")
 }
 
 /// `Path.resolve(strict=True)` without Windows' verbatim `\\?\` prefix, so
 /// paths handed to TeX stay ordinary drive paths.
-pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     let resolved = fs::canonicalize(path)?;
     #[cfg(windows)]
     {
@@ -69,7 +69,7 @@ pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-pub(crate) fn contained_path(root: &Path, path: &Path) -> Outcome<PathBuf> {
+pub fn contained_path(root: &Path, path: &Path) -> Outcome<PathBuf> {
     let root = canonical(root).map_err(|_| outside())?;
     let candidate = if path.is_absolute() {
         path.to_path_buf()
@@ -319,7 +319,7 @@ fn is_tex(path: &Path) -> bool {
 
 /// Explicit root > TeX root directive > unique containing ancestor document.
 /// Traversal stops at the authorized root; ambiguity is an actionable error.
-pub(crate) fn resolve_main(root: &Path, edited: &Path, main_file: &str) -> Outcome<PathBuf> {
+pub fn resolve_main(root: &Path, edited: &Path, main_file: &str) -> Outcome<PathBuf> {
     let root = canonical(root).map_err(|_| outside())?;
     let edited_path = contained_path(&root, edited)?;
     if !main_file.is_empty() {
@@ -409,7 +409,7 @@ impl SourceRow {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SourceSnapshot {
+pub struct SourceSnapshot {
     pub root: PathBuf,
     pub main_file: String,
     pub digest: String,
@@ -492,7 +492,7 @@ fn inventory(root: &Path, main: &Path, cancel: Cancel) -> Outcome<BTreeMap<Strin
 
 /// Freeze a complete project source manifest, binary dependencies included.
 /// The authorized project root is the snapshot boundary.
-pub(crate) fn snapshot_sources(
+pub fn snapshot_sources(
     root: &Path,
     main: &Path,
     destination: &Path,

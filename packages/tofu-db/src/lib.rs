@@ -61,6 +61,7 @@ mod desktop_pairing;
 mod desktop_wait_registration;
 pub use tofu_contracts::{acceptance_records, account_patch, account_read};
 pub use tofu_contracts::conversation_task_read;
+pub use tofu_contracts::coordinator_report;
 pub use tofu_contracts::automation_flow;
 pub use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 pub use tofu_contracts::desktop_device_waits;

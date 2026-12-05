@@ -108,6 +108,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -4336,6 +4337,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
         Arc::clone(&registry),
     );
+    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1
+        && !shutdown.load(Ordering::SeqCst)
+    {
+        coordinator_deadline_recovery::recover(&ctx.client, ctx.owner_user_id, &ctx.data_root);
+    }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let claim_incarnation = random_hex(16);
     let mut claim_seq: u64 = 1;

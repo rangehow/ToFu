@@ -2182,6 +2182,12 @@ the walk visited 53,228 values and rebuilt 13,252 containers, 26-28 ms of CPU
 
 ### Settled-Turn projection reuse (not cached)
 
+A direct settled Turn read runs the same Rust legacy normalizer as snapshot
+and page reads when its fast normalization declines a historical projection.
+Saved activity timelines and stable segment block IDs travel together in the
+existing turn-read envelope.
+
+
 **Problem:** every snapshot and history page re-derives the stable segments
 of each settled Turn it carries, although a settled Turn at one
 `projectionRevision` always derives the same projection. On the benchmark

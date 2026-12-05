@@ -11,6 +11,9 @@ therefore cannot guarantee bounded reads.
 `GET /api/v4/conversations/<conv_id>/diagnostic`. SQL Sidecar and native TofuDB
 implement the same `header` / `turn` / `chunk` contract. The application validates
 cursors and authenticated ownership; storage independently enforces both.
+The SQLite HTTP route uses the connection's configured owner and the default
+tenant. The SQLite diagnostic query binds that owner to the conversation and
+its Turn source on every read.
 The native `tofu ctl inspect-conversation` reads the SQLite authority through
 `tofu-sql-authority inspect`, or the running application through its authenticated
 API, and scans bounded log tails for the same ID. The retired Python

@@ -45,6 +45,13 @@ Open **持仓** on the same page to read saved positions and available cash.
 date order. The row IDs are decimal strings, and purchase prices are the
 recorded book amounts. The page loads the portfolio on demand.
 
+Use **保存** beside available cash to update its retained book amount.
+`GET /api/v4/trading/cash` returns the current amount and row version.
+`POST /api/v4/trading/cash` accepts `amount` and the previously read
+`expected_version`. The browser always sends that version. Repeating the exact
+accepted update returns its receipt while the current balance stays at the
+latest committed version.
+
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day
 must still pass the checkpoint version fence before publication. A completed

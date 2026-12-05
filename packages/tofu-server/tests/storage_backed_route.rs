@@ -1562,12 +1562,35 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         "value":{"id":id,"request":request,"grant":grant,"execution":null},
     });
     let legacy = assignment("legacy", request("legacy-worker"))["value"].clone();
+    let scope_id = tofu_project::dispatch_changes_budget::sc_command_identity(
+        &project_key, &json!("scope-history"), 256,
+    ).unwrap();
+    let notification_id = "ee7c35cf-31de-4ebc-8657-a52f61195072";
+    let mailbox = format!(r#"{{"owner": 1, "project": {}, "recipient": "worker"}}"#,
+        serde_json::to_string(&project).unwrap());
+    call(1, "record.put", json!({
+        "namespace":"project.conversation_messages.v1",
+        "key":format!("{:x}", Sha256::digest(mailbox.as_bytes())),
+        "expected_version":0,
+        "value":{"binding":{"owner":1,"project":project,"recipient":"worker"},"messages":[{
+            "id":notification_id,"revision":4,"state":"input_confirmed","sender":"lead",
+            "kind":"steer","content":"Conclude finished work","decision":"accept",
+        }]},
+    }), Some("scope-notification"));
+    let scope_change = json!({
+        "changeId":scope_id,"owner":1,"tenant":"","subject":"user:1","createdAt":timestamp-3.0,
+        "request":{"projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
+            "kind":"shrink","note":"Conclude finished work","targets":[{"assignmentId":"retained-result","grantRevision":2}]},
+        "revocations":[{"assignmentId":"retained-result","grantRevision":2,"revokedRevision":3,
+            "recipientId":"worker","execution":null,"cancellation":{"state":"unbound","error":"","status":""}}],
+        "notifications":[{"recipientId":"worker","state":"submitted","messageId":notification_id,"error":""}],
+    });
     let read_legacy = || call(1, "record.get", json!({
         "namespace":"project.dispatch.v1","key":project_key,
     }), None);
     call(1, "record.put", json!({
         "namespace":"project.dispatch.v1","key":project_key,"expected_version":0,
-        "value":{"binding":{"owner":1,"projectPath":project},"assignments":[legacy]},
+        "value":{"binding":{"owner":1,"projectPath":project},"assignments":[legacy],"scopeChanges":[scope_change]},
     }), Some("legacy-project-grants"));
     let batch = |id: &str, recipients: &[&str], invalid: bool| {
         let workers: Vec<Value> = recipients.iter().map(|recipient| {
@@ -1630,6 +1653,21 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     );
     let before = get(server.address, &legacy_history);
     assert!(before.starts_with("HTTP/1.1 200 "), "{before}");
+    let scopes = format!("/api/v4/project/coordination/scope-changes?path={}", project.display());
+    let load_scopes = |url: &str| {
+        let response = get(server.address, url);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        body["data"]["scopeChanges"].clone()
+    };
+    let scope_before = load_scopes(&scopes);
+    assert_eq!(scope_before[0]["changeId"], scope_id);
+    assert_eq!(scope_before[0]["stopConfirmed"], true);
+    assert_eq!(scope_before[0]["notifications"][0]["messageEvidence"], json!({
+        "id":notification_id,"revision":4,"state":"input_confirmed","decision":"accept",
+    }));
+    assert_eq!(scope_before, load_scopes(&format!("{scopes}&commandId=scope-history")));
+    assert_eq!(load_scopes(&format!("{scopes}&commandId=other")), json!([]));
     assert_eq!(read_legacy()["version"], 1, "GET must not start cutover");
     let frozen = call(1, "project.dispatch.commit", json!({
         "user_id":1,"project_path":project,"legacy_cutover":true,
@@ -1665,6 +1703,8 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(source_receipt["version"], 3);
     assert_eq!(source_receipt["value"]["sourceVersion"], 1);
     assert_eq!(source_receipt["value"]["original"], Value::Null);
+    assert_eq!(load_scopes(&scopes), scope_before);
+    assert_eq!(load_scopes(&format!("{scopes}&commandId=scope-history")), scope_before);
     let after = get(server.address, &legacy_history);
     let after: Value = serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(after["data"]["assignments"].as_array().unwrap().len(), 1);
@@ -1731,7 +1771,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(head["value"]["state"]["phase"], "ready");
     assert_eq!(head["value"]["state"]["counts"]["assignments"], 2);
     let index = call(1, "project.dispatch.get", json!({
-        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000002",
+        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000003",
     }), None);
     assert_eq!(index["value"]["id"], id);
     let stored = read(&tofu_project::dispatch_repo_ext::seg_key(id));

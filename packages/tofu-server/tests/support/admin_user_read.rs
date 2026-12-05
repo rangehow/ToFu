@@ -169,6 +169,11 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
 }
 
 fn verify(root: PathBuf, connection: Value) {
+    let target_connection = (connection["backend"] == "sqlite").then(|| {
+        let mut target_connection = connection.clone();
+        target_connection["ownerId"] = json!(OWNER + 1);
+        target_connection
+    });
     let mut config = ClientConfig::new(
         "127.0.0.1",
         u16::try_from(connection["port"].as_u64().unwrap()).unwrap(),
@@ -247,7 +252,17 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(key.get("secret_hash").is_none());
     let token = minted["data"]["token"].as_str().unwrap();
     assert!(token.starts_with("tofu_live_"));
-    let identity = json_response(&get("/api/v4/keys/whoami", Some(token)), 200);
+    let target_server = target_connection.map(|connection| {
+        json_response(&get("/api/v4/keys/whoami", Some(token)), 401);
+        start_server_at_connection(scratch("sqlite-issued-key-owner"), connection, |_, command| {
+            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", (OWNER + 1).to_string());
+        })
+    });
+    let target_address = target_server.as_ref().unwrap_or(&server).address;
+    let identity = json_response(
+        &request_with_token(target_address, "GET", "/api/v4/keys/whoami", Some(token)),
+        200,
+    );
     assert_eq!(identity["data"]["authenticated"], true);
     assert_eq!(identity["data"]["owner_id"], OWNER + 1);
     assert_eq!(identity["data"]["account_user_id"], NEIGHBOR);

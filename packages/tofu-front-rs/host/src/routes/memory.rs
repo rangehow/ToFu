@@ -16,7 +16,6 @@
 //! - Legacy unmigrated memory stores (present `.tofu/skills/global`, flat
 //!   `.tofu/skills/*.md`, or package dirs inside `memories/global`) and files
 //!   with nested YAML `metadata:` blocks fall through cleanly to Python.
-//! - Merging missing source IDs falls through cleanly to Python.
 
 use crate::auth::AuthContext;
 use crate::routes::skills::{self, SkillToggleError};
@@ -3294,6 +3293,21 @@ fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> 
     if has_pending_legacy_migration(data_dir, project_path) {
         return LocatedMemory::Fallback;
     }
+    locate_flat_memory_on_disk(data_dir, project_path, memory_id, FlatMemoryLookup::Ordinary)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatMemoryLookup {
+    Ordinary,
+    MergeSource,
+}
+
+fn locate_flat_memory_on_disk(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+    lookup: FlatMemoryLookup,
+) -> LocatedMemory {
     let global_pkg = data_dir.join("skills").join("global").join(memory_id);
     if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
         return LocatedMemory::Package {
@@ -3318,17 +3332,31 @@ fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> 
         ),
     ];
     for (filepath, scope) in candidates {
-        if filepath.exists() {
-            return match read_flat_memory_file(&filepath, scope, true, false) {
-                FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
-                    filepath,
-                    scope,
-                    record,
-                },
-                FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
-                FlatFileOutcome::Fallback => LocatedMemory::Fallback,
-            };
+        let exists = match lookup {
+            FlatMemoryLookup::Ordinary => filepath.exists(),
+            FlatMemoryLookup::MergeSource => match std::fs::symlink_metadata(&filepath) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return LocatedMemory::Fallback,
+            },
+        };
+        if !exists {
+            continue;
         }
+        return match read_flat_memory_file(&filepath, scope, true, false) {
+            FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
+                filepath,
+                scope,
+                record,
+            },
+            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip
+                if lookup == FlatMemoryLookup::MergeSource =>
+            {
+                LocatedMemory::Fallback
+            }
+            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
+            FlatFileOutcome::Fallback => LocatedMemory::Fallback,
+        };
     }
     let proj_pkg = project_path.join(".tofu").join("skills").join(memory_id);
     if proj_pkg.is_dir() && proj_pkg.join("SKILL.md").is_file() {
@@ -3923,30 +3951,52 @@ async fn handle_merge_memories(
     enum MergeOutcome {
         Merged(Value),
         BadRequest(String),
-        Fallback,
+        SourceUnavailable(String),
         IoError(String),
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if has_pending_legacy_migration(&data_dir, &project_path) {
-            return MergeOutcome::Fallback;
+            return MergeOutcome::SourceUnavailable(
+                "Memory sources require legacy storage migration".to_owned(),
+            );
         }
         let mut sources: Vec<(String, PathBuf, &'static str, Map<String, Value>)> =
             Vec::with_capacity(memory_ids.len());
+        let mut missing = Vec::new();
+        let mut unavailable = Vec::new();
+        let mut package = None;
         for sid in &memory_ids {
-            match locate_flat_memory(&data_dir, &project_path, sid) {
+            match locate_flat_memory_on_disk(
+                &data_dir,
+                &project_path,
+                sid,
+                FlatMemoryLookup::MergeSource,
+            ) {
                 LocatedMemory::Flat {
                     filepath,
                     scope,
                     record,
                 } => sources.push((sid.clone(), filepath, scope, record)),
                 LocatedMemory::Package { .. } => {
-                    return MergeOutcome::BadRequest(package_guard_message(sid, "merge"));
+                    package.get_or_insert(sid.as_str());
                 }
-                // Missing source raises ValueError in Python; fall through cleanly.
-                LocatedMemory::NotFound | LocatedMemory::Fallback => return MergeOutcome::Fallback,
+                LocatedMemory::NotFound => missing.push(sid.as_str()),
+                LocatedMemory::Fallback => unavailable.push(sid.as_str()),
             }
+        }
+        if !unavailable.is_empty() {
+            return MergeOutcome::SourceUnavailable(format!(
+                "Cannot read merge sources: {}",
+                unavailable.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            return MergeOutcome::BadRequest(format!("Memories not found: {}", missing.join(", ")));
+        }
+        if let Some(id) = package {
+            return MergeOutcome::BadRequest(package_guard_message(id, "merge"));
         }
         let merged_tags = match explicit_tags {
             Some(t) => t,
@@ -4036,7 +4086,14 @@ async fn handle_merge_memories(
             request_id,
         )),
         MergeOutcome::BadRequest(detail) => Some(v4_bad_request(method, &detail, path, request_id)),
-        MergeOutcome::Fallback => None,
+        MergeOutcome::SourceUnavailable(detail) => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_merge_source_unavailable",
+            &detail,
+            path,
+            request_id,
+        )),
         MergeOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }

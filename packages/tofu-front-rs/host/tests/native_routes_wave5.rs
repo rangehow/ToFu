@@ -2366,6 +2366,153 @@ async fn memory_toggle_preserves_nested_skill_metadata_and_openai_sidecars() {
 }
 
 #[tokio::test]
+async fn memory_merge_lists_all_missing_sources_before_writing() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("merge-project");
+    std::fs::create_dir(&project).unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", project.to_str().unwrap())
+        .finish();
+    let memory_route = format!("/api/v4/memory?{query}");
+    let merge_route = format!("/api/v4/memory/merge?{query}");
+    let global = data_dir.join("memories/global");
+    let project_memories = project.join(".tofu/memories");
+
+    let first = send_body(
+        server.addr,
+        "POST",
+        &memory_route,
+        &[AUTH1, JSON_CT],
+        br#"{"name":"First merge source","body":"Preserve these bytes","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.text());
+    let first_json = first.json();
+    let first_id = first_json["data"]["id"].as_str().unwrap();
+    let first_file = global.join(format!("{first_id}.md"));
+    let first_bytes = std::fs::read(&first_file).unwrap();
+
+    let missing = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": ["missing-zeta", first_id, "missing-alpha"],
+            "name": "Rejected merge",
+            "body": "Unpublished",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(missing.status, 400, "{}", missing.text());
+    assert_eq!(
+        missing.json()["detail"],
+        "Memories not found: missing-zeta, missing-alpha"
+    );
+    assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 1);
+    assert!(!project_memories.exists());
+
+    let invalid_file = global.join("invalid-source.md");
+    std::fs::write(&invalid_file, [0xff, 0x00]).unwrap();
+    let unreadable = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": [first_id, "invalid-source", "also-missing"],
+            "name": "Unreadable merge",
+            "body": "Unpublished",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(unreadable.status, 409, "{}", unreadable.text());
+    assert_eq!(unreadable.json()["code"], "memory_merge_source_unavailable");
+    assert_eq!(
+        unreadable.json()["detail"],
+        "Cannot read merge sources: invalid-source"
+    );
+    assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(&invalid_file).unwrap(), [0xff, 0x00]);
+    assert!(!project_memories.exists());
+    let current = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/memory/{first_id}?{query}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(current.status, 200, "{}", current.text());
+    assert_eq!(current.json()["data"]["body"], "Preserve these bytes");
+
+    let second = send_body(
+        server.addr,
+        "POST",
+        &memory_route,
+        &[AUTH1, JSON_CT],
+        br#"{"name":"Second merge source","body":"Its own content","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(second.status, 201, "{}", second.text());
+    let second_json = second.json();
+    let second_id = second_json["data"]["id"].as_str().unwrap();
+    let merged = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": [first_id, second_id],
+            "name": "Accepted merge",
+            "body": "Verified merged content",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(merged.status, 201, "{}", merged.text());
+    let merged = merged.json();
+    assert_eq!(
+        merged["data"]["merged_memory"]["body"],
+        "Verified merged content"
+    );
+    assert_eq!(merged["data"]["deleted_ids"], json!([first_id, second_id]));
+    assert_eq!(merged["data"]["failed_ids"], json!([]));
+    assert!(!first_file.exists());
+    assert!(!global.join(format!("{second_id}.md")).exists());
+    assert_eq!(std::fs::read(&invalid_file).unwrap(), [0xff, 0x00]);
+    assert_eq!(std::fs::read_dir(&project_memories).unwrap().count(), 1);
+
+    let legacy_project = data_dir.join("unmigrated-project");
+    let legacy_dir = legacy_project.join(".tofu/skills");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_file = legacy_dir.join("legacy-source.md");
+    let legacy_bytes = b"---\nname: Legacy source\n---\nKeep this file in place\n";
+    std::fs::write(&legacy_file, legacy_bytes).unwrap();
+    let legacy_query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", legacy_project.to_str().unwrap())
+        .finish();
+    let legacy = send_body(
+        server.addr,
+        "POST",
+        &format!("/api/v4/memory/merge?{legacy_query}"),
+        &[AUTH1, JSON_CT],
+        br#"{"memory_ids":["legacy-source","missing-legacy-peer"],"name":"Rejected migration"}"#,
+    )
+    .await;
+    assert_eq!(legacy.status, 409, "{}", legacy.text());
+    assert_eq!(legacy.json()["code"], "memory_merge_source_unavailable");
+    assert_eq!(std::fs::read(legacy_file).unwrap(), legacy_bytes);
+    assert!(!legacy_project.join(".tofu/memories").exists());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;

@@ -277,6 +277,11 @@ The first listing of a process also runs the one-time storage migrations; the
 server-store package migration now takes package candidates from the scan's
 entry types instead of a stat per global memory (0.11 s to 0.015 s).
 
+The native HTTP memory merge resolves all source IDs under its mutation lock
+before it writes. Missing IDs return HTTP 400 in request order. Unreadable
+sources and pending legacy migration return a distinct conflict. Either
+preflight error preserves the original files and destination state.
+
 Freshness, the specified contract (`tests/memory/test_resident_memory_listing.py`):
 1. A write through this process's memory repository is listed by every read
    that starts after it returns (a held snapshot applies it; a load re-reads

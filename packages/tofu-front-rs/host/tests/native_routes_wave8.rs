@@ -145,6 +145,16 @@ impl ApiStoragePort for Wave8MockStore {
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
+            "paper.library.get" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |(value, _)| value.clone()))
+            }
             "paper.report.reopen" => {
                 let hash = payload["paper_hash"].as_str().unwrap_or("");
                 let lang = payload["preferred_lang"].as_str().unwrap_or("");
@@ -275,6 +285,30 @@ impl ApiStoragePort for Wave8MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(1);
         match operation {
+            "paper.library.put" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let read_json = |field: &str| {
+                    serde_json::from_str::<Value>(payload[field].as_str().expect(field))
+                        .expect(field)
+                };
+                let row = json!({
+                    "id": id,
+                    "title": payload["title"],
+                    "paperHash": payload["paper_hash"],
+                    "arxivId": payload["arxiv_id"],
+                    "pdfFilename": payload["pdf_filename"],
+                    "parsedText": payload["parsed_text"],
+                    "pageCount": payload["page_count"],
+                    "folderId": payload["folder_id"],
+                    "createdAt": payload["created_at"],
+                    "images": read_json("images"),
+                    "qaHistory": read_json("qa_history"),
+                    "babelCache": read_json("babel_cache"),
+                });
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                self.records.lock().unwrap().insert(key, (row, 1));
+                Ok(json!({"saved": true, "id": id}))
+            }
             "timer.cancel" => Ok(json!({"changed": false})),
             "record.put" => {
                 let ns = payload

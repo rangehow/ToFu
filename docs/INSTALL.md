@@ -13,7 +13,9 @@ bash install.sh --no-update --result-json "$TMPDIR/tofu-install-result.json"
 
 The installer uses the current Tofu checkout, the script’s checkout, or
 `~/tofu` in that order. Use `--dir` for an explicit checkout or empty
-destination. `--no-update` keeps the current Git revision and local edits.
+destination. Updates apply only to the selected Tofu Git worktree. An exported
+source directory can be installed inside another Git project.
+`--no-update` keeps the current Git revision and local edits.
 Cargo and npm resolve from their lockfiles. Offline installation requires their
 cached dependencies and a browser executable.
 
@@ -101,8 +103,8 @@ engine). They never install or start a PostgreSQL server. A fresh install
 defaults to TofuDB; an existing `data/tofu.db` keeps serving SQLite, reports
 `storage_migration_required`, and is migrated through Settings → Database using
 the certified sqlite→tofudb import — the installer never writes a native
-authority over it. `--no-tofudb` (or `TOFU_PERSONAL_STORAGE_BACKEND=sqlite`)
-is the explicit SQLite override. The role contract also accepts the local split
+authority over it. Set `TOFU_PERSONAL_STORAGE_BACKEND=sqlite` to explicitly
+select SQLite. The role contract also accepts the local split
 into `api` and `execution`. `execution` combines worker, recovery, scheduler and
 event maintenance ownership; it has no HTTP watchdog or API restart watcher.
 The existing all-in-one entry point remains available; declaring a role alone

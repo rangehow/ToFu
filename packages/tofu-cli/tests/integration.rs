@@ -155,6 +155,85 @@ fn source_installer_refuses_an_incomplete_checkout_before_writing() {
     assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
 }
 
+#[test]
+fn source_installer_does_not_update_an_enclosing_git_repository() {
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .args(arguments)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let scratch = TempDir::new("nested-source-install");
+    let origin = scratch.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.name", "Installer Fixture"]);
+    git(&origin, &["config", "user.email", "fixture@localhost"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "initial"]);
+    git(scratch.path(), &["clone", "origin", "enclosing"]);
+    let enclosing = scratch.path().join("enclosing");
+    let original_revision = git(&enclosing, &["rev-parse", "HEAD"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "update"]);
+
+    let selected = enclosing.join("exported-tofu");
+    for marker in [
+        "Cargo.lock",
+        "packages/tofu-cli/Cargo.toml",
+        "packages/tofu-server/Cargo.toml",
+        "packages/tofu-core-rs/Cargo.toml",
+        "contracts/storage_v2.json",
+    ] {
+        let path = selected.join(marker);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let bin = scratch.path().join("bin");
+    let tofu = selected.join("target/release/tofu");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(tofu.parent().unwrap()).unwrap();
+    for (path, script) in [
+        (bin.join("node"), "#!/bin/sh\nexit 0\n"),
+        (bin.join("npm"), "#!/bin/sh\nexit 1\n"),
+        (bin.join("make"), "#!/bin/sh\n[ \"$1\" = build-native ]\n"),
+        (
+            tofu,
+            "#!/bin/sh\n[ \"$1 $2 $3 $5\" = 'install source --project --no-launch' ]\n",
+        ),
+    ] {
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let original_path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
+            .unwrap();
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    let output = Command::new("bash")
+        .arg(installer)
+        .arg("--dir")
+        .arg(&selected)
+        .arg("--no-launch")
+        .env("PATH", path)
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(git(&enclosing, &["rev-parse", "HEAD"]), original_revision);
+}
+
 #[derive(Clone, Debug)]
 struct RecordedRequest {
     method: String,

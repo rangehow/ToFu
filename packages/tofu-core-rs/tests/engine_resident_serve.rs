@@ -59,6 +59,9 @@ mod scheduled_agent_history;
 #[path = "support/current_task_read.rs"]
 mod current_task_read_tests;
 
+#[path = "support/headless_owner_config.rs"]
+mod headless_owner_config_tests;
+
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;

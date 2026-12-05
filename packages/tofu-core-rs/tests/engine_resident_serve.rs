@@ -4371,6 +4371,10 @@ impl ComposedHttp {
     }
 
     fn start_with_resident(root: &Path, storage: &Path, state: Option<&Path>) -> Self {
+        Self::start_for_owner(root, storage, state, OWNER_ID)
+    }
+
+    fn start_for_owner(root: &Path, storage: &Path, state: Option<&Path>, owner_id: u64) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let app = tofu_server::composition::compose_with_resident(tofu_server::ServerConfig {
@@ -4380,7 +4384,7 @@ impl ComposedHttp {
             data_dir: root.join("data"),
             storage: Some(tofu_server::StorageConfig {
                 connection_file: storage.into(),
-                owner_id: OWNER_ID,
+                owner_id,
             }),
             proxy_secret: None,
             log_level: tofu_server::LogLevel::Error,
@@ -4392,7 +4396,7 @@ impl ComposedHttp {
             tofu_front_host::storage_auth::AuthGate::with_policy(
                 Arc::new(
                     tofu_front_host::storage_auth::StorageAuth::from_connection_file(
-                        storage, OWNER_ID,
+                        storage, owner_id,
                     )
                     .unwrap(),
                 ),

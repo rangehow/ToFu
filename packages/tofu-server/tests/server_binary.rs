@@ -611,7 +611,9 @@ fn push_socket_does_not_require_an_upstream_bridge() {
 }
 
 #[test]
-fn source_tree_has_no_process_spawning_path() {
+fn only_the_local_oci_client_spawns_a_process_in_server_composition() {
+    const OCI_CALL: &str = "tokio::process::Command::new(executable)";
+    const OCI_EXECUTABLE: &str = "let executable = std::ffi::OsStr::new(\"docker\");";
     fn visit(directory: &Path, offenders: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return;
@@ -621,7 +623,12 @@ fn source_tree_has_no_process_spawning_path() {
             if path.is_dir() {
                 visit(&path, offenders);
             } else if path.extension().is_some_and(|extension| extension == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut text = std::fs::read_to_string(&path).expect("read server source");
+                if path == Path::new(env!("CARGO_MANIFEST_DIR")).join("src/oci_runtime.rs")
+                    && text.contains(OCI_EXECUTABLE)
+                {
+                    text = text.replacen(OCI_CALL, "", 1);
+                }
                 if text.contains("Command::new") || text.contains("process::Command") {
                     offenders.push(path.display().to_string());
                 }
@@ -635,6 +642,6 @@ fn source_tree_has_no_process_spawning_path() {
     );
     assert!(
         offenders.is_empty(),
-        "tofu-server sources must not spawn processes: {offenders:?}"
+        "tofu-server contains process launches outside the local Docker adapter: {offenders:?}"
     );
 }

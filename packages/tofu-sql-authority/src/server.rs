@@ -453,6 +453,7 @@ impl Server {
                     health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
+                        health["ownerScopedAutomationExecution"] = json!(1);
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);

@@ -100,8 +100,10 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
     }
     let inputs =
         |payload: Value| client.query("paper.library.inputs", payload.as_object(), None, None);
-    let pins = inputs(json!({"arxiv_ids":[OWNED_ARXIV_ID, FOREIGN_ARXIV_ID], "max_text_chars":4,"user_id":1}))
-        .unwrap();
+    let pins = inputs(
+        json!({"arxiv_ids":[OWNED_ARXIV_ID, FOREIGN_ARXIV_ID], "max_text_chars":4,"user_id":1}),
+    )
+    .unwrap();
     let pins = pins.as_array().unwrap();
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0]["id"], "owner-paper");
@@ -119,7 +121,9 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
     assert!(
         inputs(json!({"arxiv_ids":[FOREIGN_ARXIV_ID],"max_text_chars":4,"user_id":2})).is_err()
     );
-    assert!(inputs(json!({"arxiv_ids":[OWNED_ARXIV_ID],"max_text_chars":6_001,"user_id":1})).is_err());
+    assert!(
+        inputs(json!({"arxiv_ids":[OWNED_ARXIV_ID],"max_text_chars":6_001,"user_id":1})).is_err()
+    );
     assert!(inputs(json!({"arxiv_ids":vec![OWNED_ARXIV_ID; 41],"user_id":1})).is_err());
     if sqlite {
         let refusal =
@@ -127,4 +131,63 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
                 .unwrap_err();
         assert_eq!(refusal.code, "database_forbidden");
     }
+
+    let editable = format!("{LIBRARY}/editable-paper");
+    let put =
+        |body: Value| request_with_body(server.address, "PUT", &editable, None, &body.to_string());
+    let view = || json_response(&get(server.address, &editable), 200)["data"]["paper"].clone();
+    let original = json_response(
+        &put(json!({
+            "arxivId":"2601.00689","title":"Original title","parsedText":"Retained text","pageCount":2,
+            "createdAt":42,"user_id":2
+        })),
+        200,
+    );
+    assert_eq!(original["data"]["id"], "editable-paper");
+    let saved = view();
+    assert_eq!(saved["createdAt"], 42);
+    assert_eq!(saved["parsedText"], "Retained text");
+    assert_eq!(saved["pageCount"], 2);
+    json_response(&put(json!({"title":"Renamed title","createdAt":91})), 200);
+    let renamed = view();
+    assert_eq!(renamed["title"], "Renamed title");
+    assert_eq!(renamed["createdAt"], 42);
+    assert_eq!(renamed["parsedText"], "Retained text");
+    if sqlite {
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        for (command, payload) in [
+            ("paper.library.put", paper(2)),
+            (
+                "paper.library.delete",
+                json!({"user_id":2,"id":"foreign-paper"}),
+            ),
+            (
+                "paper.library.delete",
+                json!({"user_id":1,"id":"editable-paper","tenant_id":"foreign"}),
+            ),
+        ] {
+            let error = client
+                .command(
+                    command,
+                    payload.as_object(),
+                    Some("forged-paper-write"),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "database_forbidden", "{command}");
+        }
+    }
+    json_response(&request(server.address, "DELETE", &editable), 200);
+    json_response(&request(server.address, "DELETE", &editable), 404);
+    json_response(&get(server.address, &editable), 404);
+    json_response(
+        &request(
+            server.address,
+            "DELETE",
+            &format!("{LIBRARY}/foreign-paper"),
+        ),
+        404,
+    );
+    let untouched = json_response(&get(server.address, &format!("{LIBRARY}/owner-paper")), 200);
+    assert_eq!(untouched["data"]["paper"]["parsedText"], OWNED_TEXT);
 }

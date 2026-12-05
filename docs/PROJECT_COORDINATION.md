@@ -7879,6 +7879,12 @@ fully debited; no refund, reset or rollover. Pause/cancel disables the definitio
 cancel withdraws children, and live source/binding/Stop checks remain. Alternative
 rejected: a second scheduler or refunds split authority or restore uncertain credit.
 
+Both native HTTP read routes load the existing owner-scoped responsibility
+record. They verify the stored owner, project, original human principal and
+reservation evidence before projecting the requested tenant's views. The
+reservation planner uses the same allowance and receipt checks as readback.
+An exact occurrence replay keeps its original command, deadline and debit.
+
 Problem: filenames/model labels cannot prove shared knowledge. Decision:
 `shared_files.py` and `project_shared_files_v1.schema.json` index only declared
 relative file/purpose/source/revision/digest metadata. Adoption requires exact
@@ -8256,8 +8262,12 @@ command identity conflicts. Turn birth and worker admission reuse the normal
 dispatch path after the grant commit. A transport interruption after
 authorization is recoverable through the passive command receipt.
 
-New grants use the native consultation profile and finite one-request
-allowance. This path can extend a ready segmented project and initialize
+New consultation grants use a finite one-request allowance. The HTTP service,
+retry planner, and both storage authorities accept a legacy implicit profile
+or an explicit `consult` profile with empty tool and file scope, zero tool
+calls when specified, and no MCP servers. The grant preserves the original
+profile on readback and the resident uses the tool-free execution path.
+This path can extend a ready segmented project and initialize
 history for a new project. A dispatch mutation on a project with a v1 snapshot
 resumes cutover through its selected storage authority. The route freezes the
 exact source version, copies every collection with its sequence and indexes,

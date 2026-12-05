@@ -10,13 +10,13 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tofu_mcp::bridge::{Bridge, CallOptions, Connected, Connector, Hooks, Session};
 use tofu_mcp::callback::BindingCalls;
 use tofu_mcp::errors::CallError;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Barrier};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Answer {
@@ -86,6 +86,8 @@ struct FakeSession {
     catalog: Arc<Mutex<Vec<Value>>>,
     notifications: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     close_hangs: bool,
+    close_barrier: Option<Arc<Barrier>>,
+    closed: AtomicBool,
 }
 
 #[async_trait]
@@ -109,6 +111,13 @@ impl Session for FakeSession {
         if self.close_hangs {
             std::future::pending::<()>().await;
         }
+        if let Some(barrier) = &self.close_barrier {
+            barrier.wait().await;
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+    fn is_transport_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
     fn sdk_generation(&self) -> u8 {
         self.peer.sdk
@@ -145,6 +154,7 @@ struct FakeConnector {
     senders: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     close_hangs: Mutex<bool>,
+    close_barrier: Mutex<Option<Arc<Barrier>>>,
 }
 
 #[async_trait]
@@ -180,6 +190,8 @@ impl Connector for FakeConnector {
                 catalog: self.catalog.clone(),
                 notifications: Mutex::new(Some(receiver)),
                 close_hangs: *self.close_hangs.lock().unwrap(),
+                close_barrier: self.close_barrier.lock().unwrap().clone(),
+                closed: AtomicBool::new(false),
             }),
             tools: self.catalog.lock().unwrap().clone(),
             catalog_version: String::new(),
@@ -917,6 +929,22 @@ async fn disconnect_all_closes_every_transport_before_returning() {
     assert!(scene.bridge.tool_index_rows().is_empty());
     assert!(scene.bridge.tool_catalog_generation() > generation);
     assert_eq!(scene.bridge.catalog_mirror("")["connected"], false);
+}
+
+#[tokio::test]
+async fn saved_batch_starts_all_closes_before_waiting_for_any_peer() {
+    let scene = Scene::new(Peer::default());
+    *scene.connector.close_barrier.lock().unwrap() = Some(Arc::new(Barrier::new(3)));
+    for name in ["a", "b", "c"] {
+        scene.bridge.connect_server(name, stdio()).await.unwrap();
+    }
+    let requested = BTreeSet::from(["offline".to_owned()]);
+    let receipts = scene.bridge.disconnect_saved_servers(requested).await;
+    assert_eq!(
+        serde_json::to_value(receipts).unwrap(),
+        json!({"a":true,"b":true,"c":true,"offline":true}),
+    );
+    assert!(scene.bridge.list_servers().is_empty());
 }
 
 #[tokio::test]

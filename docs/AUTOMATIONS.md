@@ -74,13 +74,21 @@ readback; an unavailable or different record never implies success.
 
 ## Native task-start presentation
 
-For normal human conversation generation on TofuDB, worker entry derives the
-tenant from its owned job and the origin from the submitted parent Turn. The
-same transaction commits the physical start and any matching delivery job. The
+For normal human conversation generation on TofuDB and the SQLite Sidecar,
+worker entry derives the tenant from its owned job and the origin from the
+submitted parent Turn. The same transaction commits the physical start and any
+matching delivery job. The
 resident walks the event subscription index under the producer fence, then runs
 `task.show_time` from the frozen start evidence. The run transition commits both
 the formatted output and its owned presentation reference. HTTP publication and
 replay decode the storage operation’s versioned definition envelope.
+
+The SQLite Sidecar advertises native automation execution to the storage client
+and resident at negotiation. Its session checks the authenticated owner and the
+tenant-derived record prefix on reads, pagination cursors and named writes.
+Generic automation record writes are refused. Clock suspension uses the owning
+job’s lease and the next UTC schedule slot, including slots beyond the ordinary
+worker deferral horizon.
 
 ## Atomic execution admission
 
@@ -495,6 +503,8 @@ Decision: `automation.project.update` owns one bounded binding in the existing
 owner/tenant target namespace. `project_ + sha256(canonical root)` provides direct
 root lookup without a second index. Registration requires read/manage scope and an
 available canonical directory; this metadata confers no filesystem write grant.
+The SQLite registration session authorizes its configured owner and absent
+tenant, and verifies the project key against the submitted root hash.
 Root/owner/tenant identity is immutable; labels and active state use revision CAS
 and exact request replay. Retirement preserves metadata and history. Registration
 and replay use the same public record envelope (`value`, `version`,

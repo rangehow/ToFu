@@ -40,6 +40,10 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/automation_reads.rs"]
+mod automation_reads;
+#[path = "support/router_reads.rs"]
+mod router_reads;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
 #[path = "support/myday_linked.rs"]
@@ -49,6 +53,8 @@ mod myday_linked;
 mod document_attachments;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
+#[path = "support/owned_video.rs"]
+mod owned_video;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
 #[cfg(target_os = "linux")]
@@ -84,6 +90,8 @@ mod timer_sqlite;
 mod billing_reads;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
+#[path = "support/automation_project_put.rs"]
+mod automation_project_put;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

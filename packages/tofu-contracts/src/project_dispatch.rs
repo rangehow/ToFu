@@ -10,10 +10,33 @@ pub const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 pub const SEGMENTED_GRANTS_CAPABILITY: &str = "projectConsultationSegmentedGrants";
 pub const SCOPE_WRITES_CAPABILITY: &str = "projectScopeChangesWrite";
 pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
+pub const RESPONSIBILITIES_NAMESPACE: &str = "project.responsibilities.v1";
 pub const LINKED_REWORK_CAPABILITY: &str = "projectConsultationLinkedRework";
 pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
 pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
+
+/// The native consultation executor accepts legacy implicit scope and the
+/// explicit consult profile with no tool, file, or MCP permissions.
+pub fn tool_free_consultation_profile(profile: &Value) -> bool {
+    if profile.is_null() {
+        return true;
+    }
+    let Some(fields) = profile.as_object() else {
+        return false;
+    };
+    let empty = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
+    profile["mode"] == "consult"
+        && ["tools", "readPaths", "writePaths"]
+            .iter()
+            .all(|field| empty(&profile[field]))
+        && fields.iter().all(|(field, value)| match field.as_str() {
+            "mode" | "tools" | "readPaths" | "writePaths" => true,
+            "maxToolCalls" => value.as_f64() == Some(0.0),
+            "mcpServers" => empty(value),
+            _ => false,
+        })
+}
 
 /// Exact retired grant association required to publish a cancellation-only job.
 pub struct ScopeCancellation<'a> {
@@ -458,6 +481,30 @@ fn row_in_scope(row: &Value, id: &str, scope: &DependencyScope<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn consultation_accepts_only_an_explicit_empty_scope_or_legacy_null() {
+        assert!(tool_free_consultation_profile(&Value::Null));
+        let profile = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[]});
+        assert!(tool_free_consultation_profile(&profile));
+        let mut explicit_limits = profile.clone();
+        explicit_limits["maxToolCalls"] = json!(0);
+        explicit_limits["mcpServers"] = json!([]);
+        assert!(tool_free_consultation_profile(&explicit_limits));
+        for (field, invalid) in [
+            ("mode", json!("files")),
+            ("tools", json!(["read_file"])),
+            ("tools", Value::Null),
+            ("readPaths", json!(["src"])),
+            ("writePaths", json!(["src"])),
+            ("maxToolCalls", json!(1)),
+            ("mcpServers", json!(["workspace"])),
+            ("extraScope", json!(true)),
+        ] {
+            let mut widened = profile.clone();
+            widened[field] = invalid;
+            assert!(!tool_free_consultation_profile(&widened), "{field}");
+        }
+    }
     #[test]
     fn dispatch_document_keeps_its_storage_address_and_envelope() {
         use super::{DispatchDocument, DispatchDocumentError};

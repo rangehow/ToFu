@@ -20,7 +20,7 @@ fn resident_child() {
     run_serve(&ServeConfig {
         storage_config: root.join("resident-storage.json"),
         data_root: root.join("data"),
-        provider_base_url: Some(std::env::var("TOFU_CHECKPOINT_MOCK").unwrap()),
+        provider_base_url: std::env::var("TOFU_CHECKPOINT_MOCK").ok(),
         worker_id: Some("checkpoint-fixture-resident".into()),
         control_file: None,
         state_file: std::env::var_os("TOFU_TEST_GUIDANCE_STATE").map(PathBuf::from),
@@ -194,6 +194,7 @@ fn verify_attended_resume(operation: &str) {
             ModelMessage::text(Role::User, "Use the saved result"),
             ModelMessage {
                 images: Vec::new(),
+                videos: Vec::new(),
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: vec![ToolCall {

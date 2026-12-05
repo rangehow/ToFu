@@ -494,12 +494,29 @@ resident scope. It waits for a confirmed transport close under the named
 server's lifecycle lock before removing the cached catalog. A repeated
 request can confirm the session is already absent. The command leaves the
 owner's saved settings available to reconnect and never starts a child.
+With no server name, the resident includes saved as well as observed
+sessions and initiates their closes concurrently. A handshake already
+in progress cannot publish into that drain. Every entry reports whether
+its close was confirmed. A slow peer leaves the other confirmations
+visible without clearing runtime state created after its own close.
+If the saved file is unreadable, a live bridge still closes its observed
+sessions and reports that the saved list was unavailable.
 
 `GET /api/v4/mcp/tools` reads the same resident's management inventory
 under one bridge lock. It includes disabled tools with `enabled: false`
 and counts connected servers with zero tools. The exact `server` query
 filters rows and the returned total while preserving the owner-wide
 connection count. The read uses cached data without contacting MCP peers.
+
+`GET /api/v4/mcp/catalog` and `GET /api/v4/mcp/servers` combine the
+owner's saved Settings with the accepted resident's cached server
+and health projection. The catalog includes its enabled-tool summary
+in the same bridge snapshot. A confirmed empty bridge can render
+saved servers as offline. An unconfirmed inventory for enabled settings
+returns a retryable error, so a missing runtime cannot look like a
+disconnection. These reads never start a connector or refresh a remote
+catalog. Querying each connector on Settings refresh would change server
+state and make the page wait for unrelated remote peers.
 
 ### Antigravity account and prompt
 

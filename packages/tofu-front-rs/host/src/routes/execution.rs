@@ -164,6 +164,39 @@ pub struct McpManagementTool {
     pub enabled: bool,
 }
 
+#[derive(Default, Deserialize)]
+pub struct McpSettingsSnapshot {
+    pub servers: std::collections::BTreeMap<String, McpSettingsServer>,
+    #[serde(default)]
+    pub breaker: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub cred_health: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub tool_summary: McpSettingsSummary,
+}
+
+#[derive(Deserialize)]
+pub struct McpSettingsServer {
+    pub parked: bool,
+    pub tool_names: Vec<String>,
+    pub server_version: String,
+    pub server_impl_name: String,
+    pub protocol_version: String,
+    pub compatibility_notice: Option<Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct McpSettingsSummary {
+    pub servers: Vec<McpSettingsToolCount>,
+    pub total: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct McpSettingsToolCount {
+    pub name: String,
+    pub count: u64,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
     fn check_paid_timer(&self, _request: PaidTimerCheckRequest) -> Result<Value, TaskExecutionFailure> {
@@ -181,6 +214,10 @@ pub trait TaskExecutionPort: Send + Sync {
         None
     }
 
+    fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
+        Ok(None)
+    }
+
     fn connect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
@@ -188,7 +225,7 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn disconnect_configured_mcp(&self, _principal: &AuthContext, _server: &str) -> Result<Value, TaskExecutionFailure> {
+    fn disconnect_configured_mcp(&self, _principal: &AuthContext, _server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
             "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",

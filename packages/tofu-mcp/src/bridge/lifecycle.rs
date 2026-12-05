@@ -164,7 +164,7 @@ impl Bridge {
     }
 
     /// `time.time()` plus the test offset.
-    fn wall(&self) -> f64 {
+    pub(super) fn wall(&self) -> f64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64())
@@ -202,11 +202,15 @@ impl Bridge {
     /// `get_breaker_state`: `None`, or `{failures, retry_in, next_retry_ts}`.
     pub fn get_breaker_state(&self, name: &str) -> Option<Value> {
         let (failures, next) = self.lock().breaker.get(name).copied()?;
-        Some(json!({
+        Some(Self::breaker_view(failures, next, self.wall()))
+    }
+
+    pub(super) fn breaker_view(failures: u32, next: f64, now: f64) -> Value {
+        json!({
             "failures": failures,
-            "retry_in": (next - self.wall()).max(0.0),
+            "retry_in": (next - now).max(0.0),
             "next_retry_ts": next,
-        }))
+        })
     }
 
     /// `_breaker_record_failure`: bump the streak, return the backoff applied.
@@ -437,6 +441,33 @@ impl Bridge {
         }
         self.detach_server(name, true, false);
         true
+    }
+
+    /// Disconnect the owner's named and currently observed sessions together.
+    pub async fn disconnect_saved_servers(
+        &self,
+        mut names: BTreeSet<String>,
+    ) -> std::collections::BTreeMap<String, bool> {
+        {
+            let mut state = self.lock();
+            // An earlier handshake must not install a peer after this drain.
+            state.shutdowns += 1;
+            names.extend(state.servers.keys().cloned());
+            names.extend(state.configs.keys().cloned());
+            names.extend(state.breaker.keys().cloned());
+        }
+        {
+            let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+            names.extend(locks.iter().filter_map(|(name, lock)| {
+                lock.try_lock().is_err().then(|| name.clone())
+            }));
+        }
+        // Each name retains its own close acknowledgement. Await them together
+        // so a slow peer cannot delay initiating the other closes.
+        futures::future::join_all(names.into_iter().map(|name| async move {
+            let disconnected = self.disconnect_saved_server(&name).await;
+            (name, disconnected)
+        })).await.into_iter().collect()
     }
 
     /// `_disconnect_one`: close one transport (bounded). `forget` drops the

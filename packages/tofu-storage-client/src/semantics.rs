@@ -218,9 +218,19 @@ mod tests {
         let explicit =
             request_payload("conversation.get", Some(&object(json!({"user_id": 9}))), 7).unwrap();
         assert_eq!(explicit["user_id"], 9);
-        assert!(request_payload("system.schema_version", None, 7)
-            .unwrap()
-            .is_empty());
+        for operation in [
+            "system.schema_version",
+            "worker_job.active.list",
+            "worker_job.defer",
+        ] {
+            assert!(
+                request_payload(operation, None, 7)
+                    .unwrap()
+                    .get("user_id")
+                    .is_none(),
+                "{operation}"
+            );
+        }
     }
 
     #[test]

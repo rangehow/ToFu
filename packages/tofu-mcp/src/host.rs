@@ -718,20 +718,30 @@ impl Host {
                 .await
                 .map(|()| Value::Null)
                 .map_err(CallError::Error),
-            "disconnect_saved_server" => {
+            "disconnect_saved_server" | "disconnect_saved_servers" => {
                 let owner = owner_param(params)?;
                 if owner.is_none() || owner != self.bound_owner {
                     return Err(CallError::Invalid(
                         "Saved MCP disconnection requires the host's bound owner".into(),
                     ));
                 }
-                let name = str_param(params, "name")?;
                 let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
-                let confirmed = match bridge {
-                    Some(bridge) => bridge.disconnect_saved_server(name).await,
-                    None => true,
+                if method == "disconnect_saved_server" {
+                    let name = str_param(params, "name")?;
+                    let confirmed = match bridge {
+                        Some(bridge) => bridge.disconnect_saved_server(name).await,
+                        None => true,
+                    };
+                    return Ok(json!({"disconnected":confirmed}));
+                }
+                let names = params["names"].as_array().and_then(|names| {
+                    names.iter().map(|name| name.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()
+                }).ok_or_else(|| CallError::Invalid("Missing saved MCP server names".into()))?;
+                let disconnections = match bridge {
+                    Some(bridge) => bridge.disconnect_saved_servers(names).await,
+                    None => names.into_iter().map(|name| (name, true)).collect(),
                 };
-                Ok(json!({"disconnected":confirmed}))
+                Ok(json!({"disconnections":disconnections}))
             }
             "disconnect_server" => self
                 .bridge(self.owner(params)?)
@@ -765,6 +775,11 @@ impl Host {
             m if m.starts_with("progressive.") => {
                 let bridge = self.bridge(self.owner(params)?);
                 crate::progressive::host_call(&bridge, m, params).await
+            }
+            "catalog.settings_snapshot" => {
+                let owner = self.owner(params)?;
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
+                Ok(bridge.map_or_else(|| json!({"servers":{}}), |bridge| bridge.settings_snapshot()))
             }
             "catalog.live_snapshot" | "catalog.live_management" => {
                 let owner = self.owner(params)?;

@@ -3,7 +3,8 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::project_dispatch::{
-    dependency_evidence_consumed, dependency_states_permit, LINKED_REWORK_CONFIG, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
+    dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
+    DependencyScope, DispatchDocument, TextDependency, LINKED_REWORK_CONFIG,
     TextDependencyGraph,
 };
 
@@ -234,7 +235,8 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         || coordinator == recipient
         || source["conversationId"] != coordinator
         || !source.as_object().is_some_and(|source| source.len() == 3)
-        || ["profile", "delegation", "coordinatorWake"].iter().any(|field| !frozen[*field].is_null())
+        || !tool_free_consultation_profile(&frozen["profile"])
+        || ["delegation", "coordinatorWake"].iter().any(|field| !frozen[*field].is_null())
         || ["attachments", "acceptance"]
             .iter()
             .any(|field| frozen.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)))

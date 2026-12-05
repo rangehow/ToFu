@@ -428,9 +428,65 @@ pub(super) fn adapter_auth_files(
     )
 }
 
-/// One HTTP request for the server. Network failures come back as `status: 0`
-/// plus `error`; refusals as `error` alone.
+/// Read one node-local webpage export with the node's ordinary route.
+fn public_page_request(params: &Value) -> Value {
+    use tofu_resource_fabric::network::public_page::PublicPage;
+
+    if params["method"] != "GET" {
+        return json!({"error": "Webpage exports only support GET"});
+    }
+    let Some(page) = params["url"].as_str().and_then(PublicPage::parse) else {
+        return json!({"error": "Invalid public webpage"});
+    };
+    if !crate::inventory::network::public_page_exports(&crate::config::load()).contains(&page) {
+        return json!({"error": "This webpage is not shared by the node"});
+    }
+    let timeout = match timeout_seconds(params, 30_000, 1.0, 60.0) {
+        Ok(seconds) => Duration::from_secs_f64(seconds),
+        Err(error) => return json!({"error": error}),
+    };
+    let outcome = crate::http::request_public_page(&page, "GET", timeout)
+        .ok()
+        .and_then(public_page_response);
+    outcome.unwrap_or_else(|| json!({"error": "The node could not read the shared webpage"}))
+}
+
+fn public_page_response(response: ureq::Response) -> Option<Value> {
+    use tofu_resource_fabric::network::public_page::PublicPageReply;
+
+    if response.header("Content-Encoding").is_some_and(|encoding| {
+        !encoding.eq_ignore_ascii_case("identity")
+    }) {
+        return None;
+    }
+    let mut reply = PublicPageReply {
+        status: response.status(),
+        content_type: response.header("Content-Type").unwrap_or_default().into(),
+        location: response.header("Location").map(str::to_owned),
+        body_b64: String::new(),
+        truncated: false,
+    };
+    // Reuse the desktop result envelope, including the space consumed by
+    // serialized metadata and base64 framing.
+    let overhead = serde_json::to_vec(&reply).ok()?.len();
+    let body_capacity = crate::poll::RESULT_TRANSPORT_BYTES.checked_sub(overhead)? / 4 * 3;
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(body_capacity as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    reply.truncated = body.len() > body_capacity;
+    body.truncate(body_capacity);
+    reply.body_b64 = base64::engine::general_purpose::STANDARD.encode(body);
+    serde_json::to_value(reply).ok()
+}
+
+/// One HTTP request for the server. Transport failures report status zero.
 pub fn egress_http(params: &Value) -> Value {
+    if params["target"] == tofu_resource_fabric::network::public_page::FEATURE {
+        return public_page_request(params);
+    }
     let url = text(params, "url", "");
     let target = text(params, "target", "subscription");
     if !host_allowed(&url, &target) {

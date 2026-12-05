@@ -83,6 +83,12 @@ Managed search requests retain their URL and reject cross-origin redirects.
 An operator-configured SearXNG origin can be on a private address. Search tool
 arguments select the query and leave the service origin with the operator.
 Candidate-page reading uses the separate public or paired-browser read tool.
+On Linux Home, the native public page reader can use the Resource Fabric
+route authority after a DNS or TCP failure. It dispatches one credential-free
+GET to a connected provider for an exact, bidirectionally authorized URL. The
+same URL admission applies to every redirect, and HTTP responses terminate
+route fallback. The provider uses its existing outbound proxy policy. See
+[Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers
 and reads SSE incrementally from the owning async runtime. Cancellation drops

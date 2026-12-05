@@ -192,3 +192,30 @@ it('prepares the exact model connection review before confirming the switch', as
     close();
   }
 });
+
+it.each([
+  ['share_public_page', 'devicesPage.change.sharePublicPageReview'],
+  ['revoke_public_page', 'devicesPage.change.revokePublicPageReview'],
+] as const)('shows the exact public page for %s before approval', async (operation, description) => {
+  const endpoint = 'https://pages.example.test/article';
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: { operation, endpoint } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const store = { client: { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm }, refresh: vi.fn() };
+  const close = openResourceChange(store as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    const dialog = document.querySelector('dialog');
+    await vi.waitFor(() => expect(dialog?.textContent).toContain(endpoint));
+    expect(dialog?.textContent).toContain(t(description));
+    expect(confirm).not.toHaveBeenCalled();
+    const button = [...dialog!.querySelectorAll('button')]
+      .find(node => node.textContent === t('devicesPage.wizard.confirm'));
+    button?.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+  } finally {
+    close();
+  }
+});

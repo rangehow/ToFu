@@ -216,6 +216,48 @@ impl DesktopCommands {
         .await
     }
 
+    pub(super) fn public_page_available(&self, binding: &CommandBinding) -> bool {
+        use tofu_resource_fabric::network::public_page::FEATURE;
+
+        let agent = self.engine.agent_snapshot(&binding.agent_key);
+        agent["protocol_features"][FEATURE].as_u64().is_some_and(|version| version >= 1)
+            && agent["capabilities"]["egress"] == true
+            && !self
+                .engine
+                .online_connection(&binding.agent_key, &binding.owner_scope, now_seconds())
+                .is_null()
+    }
+
+    pub(super) async fn read_public_page(
+        &self,
+        binding: CommandBinding,
+        page: &tofu_resource_fabric::network::public_page::PublicPage,
+    ) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+        use tofu_resource_fabric::network::public_page::FEATURE;
+
+        if !self.public_page_available(&binding) {
+            return None;
+        }
+        let ttl = tofu_desktop::config::command_ttl_s();
+        let result = self
+            .run_command(
+                NewCommand {
+                    cmd_type: "egress_http".into(),
+                    params: json!({"target": FEATURE, "method": "GET", "url": page.target()}),
+                    target_agent_id: Some(binding.agent_key),
+                    user_id: binding.owner_scope,
+                    cmd_id: format!("{FEATURE}:{}", random_hex(16).ok()?),
+                    ttl: Some(ttl),
+                    stream_limits: None,
+                    fire_and_forget: false,
+                    now: now_seconds(),
+                },
+                Duration::from_secs_f64(ttl),
+            )
+            .await?;
+        serde_json::from_value(result).ok()
+    }
+
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
         let deadline = Instant::now() + ttl;
         let id = command.cmd_id.clone();

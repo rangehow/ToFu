@@ -22,6 +22,9 @@ mod colab_allocation;
 mod desktop_presence;
 #[path = "native_routes_wave7/adapter_status.rs"]
 mod adapter_status;
+#[cfg(target_os = "linux")]
+#[path = "native_routes_wave7/public_page.rs"]
+mod public_page;
 
 #[derive(Default)]
 struct Wave7MockStore {

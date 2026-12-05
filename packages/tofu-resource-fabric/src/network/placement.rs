@@ -11,7 +11,9 @@ use crate::domain::Inventory;
 use crate::error::{codes, FabricError, Result};
 use crate::ids::{GrantId, NodeId};
 use crate::network::reachability::ReachabilityState;
-use crate::network::service_exports::{evaluate_export_permission, BridgeKind, DataClassification};
+use crate::network::service_exports::{
+    evaluate_export_permission, BridgeKind, DataClassification, NetworkServiceExport,
+};
 use crate::network::topology::NetworkTopology;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -68,6 +70,15 @@ pub fn place_network(
     inventory: &Inventory,
     request: &NetworkPlacementRequest,
     now: f64,
+) -> Result<NetworkPlacementDecision> {
+    place_network_with_exports(inventory, request, now, |_| true)
+}
+
+pub(super) fn place_network_with_exports(
+    inventory: &Inventory,
+    request: &NetworkPlacementRequest,
+    now: f64,
+    allow_export: impl Fn(&NetworkServiceExport) -> bool,
 ) -> Result<NetworkPlacementDecision> {
     if request.target.is_empty() || request.protocol.is_empty() {
         return Err(FabricError::new(
@@ -163,7 +174,10 @@ pub fn place_network(
     // 3 & 4. Authorized single-hop Service Relay / Task-scoped Egress / Network Gateway.
     let mut candidates: Vec<(u8, u8, usize, f64, NetworkPlacementDecision)> = Vec::new();
     for export in &inventory.network_exports {
-        if export.target != request.target || export.protocol != request.protocol {
+        if export.target != request.target
+            || export.protocol != request.protocol
+            || !allow_export(export)
+        {
             continue;
         }
         if export.provider_node_id == request.consumer_node_id {

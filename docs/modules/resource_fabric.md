@@ -199,16 +199,47 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   falling back to an unauthorized node or multi-hop relay.
 - **Registered-target probing only**: `tofu-node/src/inventory/network.rs`
   probes only explicitly registered targets — never scans LAN/subnet ranges.
-- **Shared outbound network authority**: `lib/network_routes.py`'s
-  `export_fabric_observations()` projects live `RouteManager` route health into
-  `tofu.network-observation/v1` records without creating a second retry loop or
-  circuit breaker.
-- **Node service relay**: `lib/desktop/egress.py`'s `service_relay_request()`
-  validates placement via Rust `fabric.network_place(...)` and forwards through
-  `egress_http(..., target='node_service')`. On the node side,
-  `packages/tofu-node/src/commands/egress.rs` restricts `target == "node_service"`
-  strictly to explicitly declared local model-service endpoints (`allowlist`
-  enforced; never an arbitrary proxy).
+### Shared public webpage reads
+
+**Problem.** A paired node could report that it could reach an endpoint, but
+the ordinary conversation had no way to read the page through that node.
+
+**Decision.** On Linux Home, `web_fetch` and its `fetch_url` alias use the
+ordinary connection first. After a DNS or TCP connection failure, they
+may dispatch one credential-free GET through an authorized, connected native
+node. Home uses the existing network placement authority and paired desktop
+command queue. Each request checks the current Home grant, device ceiling,
+node credential, fresh reachable observation, and the node's own declaration
+of the same URL. The paired process checks its local export and egress switch
+before opening the connection. Home rejects cross-owner requests on the
+process-local socket and accepts the current execution process. Normal extraction, cancellation, and redirect validation
+also apply to replies from a paired node.
+
+A public web share covers an exact HTTP(S) URL with no query, fragment, or
+credentials. On the paired node, run `tofu node config share-page <URL>`.
+This declares the URL and the node probes it automatically. The node and
+Home egress switches still apply. In the normal conversation, ask Tofu to
+share that URL. The `resource_change` tool returns a review link. One Home
+confirmation grants access through the live, eligible nodes that already
+offer the same URL. It writes explicit provider grants to the existing
+`network_exports` authority. Subsequent web reads only need the URL.
+
+Ask in chat to withdraw the URL to revoke the Home grants in one review.
+The node operator can also run `tofu node config unshare-page <URL>`.
+The paired connection advertises the `fabric_public_page` feature in its
+poll. The current execution authority exposes this path to personal Home
+conversations on Linux. Managed tenant-bound execution requires a tenant
+identity at the process boundary.
+
+Once an HTTP response is available, its result takes precedence over any
+alternative path. A redirect re-enters ordinary URL admission and receives
+a separate authorization if it also needs a relay. Responses use the existing
+buffered Desktop result envelope and report truncation.
+
+Alternative designs considered included an origin-wide proxy, transferring
+the task to the node, and selecting a route in the conversation before each
+fetch. Exact-page sharing avoids forwarding task payloads or requiring
+explicit node selection for routine reads.
 
 ## Unified Resource Graph & 5D joint scheduling
 

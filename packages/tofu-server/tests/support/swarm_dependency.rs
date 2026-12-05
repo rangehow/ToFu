@@ -1,0 +1,345 @@
+//! Actual parent inference, fenced prerequisite evidence, and dependent Worker entry.
+#![cfg(target_os = "linux")]
+
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
+use super::knowledge_batch_upload::json_response;
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{
+    connect, connect_authority, launch_server, member_status, read_member_archive, read_request,
+    send, CONVERSATION, MODEL, SWARM,
+};
+use super::*;
+use tofu_storage_client::StorageV2Client;
+
+const PREREQUISITE: &str = "Check the prerequisite and report its synthetic outcome.";
+const DEPENDENT: &str = "Read the exact reported prerequisite, then reply.";
+const CALL: &str = "one-swarmed-dependency";
+
+#[derive(Clone, Copy, Debug)]
+enum Predecessor {
+    ConfirmedFailure,
+    AgentStop,
+    LostStream,
+}
+
+impl Predecessor {
+    fn final_status(self) -> &'static str {
+        match self {
+            Self::AgentStop => "cancelled",
+            Self::ConfirmedFailure | Self::LostStream => "failed",
+        }
+    }
+
+    fn releases(self) -> bool {
+        !matches!(self, Self::LostStream)
+    }
+}
+
+#[test]
+fn sqlite_swarm_releases_only_confirmed_prerequisites() {
+    for predecessor in [
+        Predecessor::ConfirmedFailure,
+        Predecessor::AgentStop,
+        Predecessor::LostStream,
+    ] {
+        exercise(true, predecessor);
+    }
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_releases_only_confirmed_prerequisites() {
+    for predecessor in [
+        Predecessor::ConfirmedFailure,
+        Predecessor::AgentStop,
+        Predecessor::LostStream,
+    ] {
+        exercise(false, predecessor);
+    }
+}
+
+fn exercise(sqlite: bool, predecessor: Predecessor) {
+    let root = scratch("swarm-native-dependency");
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = |sql: Option<&Sidecar>, native: Option<&RunningServer>| {
+        if let Some(sql) = sql {
+            let connection = json!({
+                "host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+                "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+            });
+            let client = connect_authority(&root, &connection);
+            (connection, client)
+        } else {
+            connect(&root, native.unwrap())
+        }
+    };
+    let (config, client) = connection(sql.as_ref(), native.as_ref());
+    let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = provider.local_addr().unwrap();
+    let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
+    catalog["document"]["models"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+        "input":0,"output":0,"cache_read":0,"cache_write":0,
+        "currency":"USD","unit":"per_million_tokens",
+    });
+    client
+        .command(
+            "model_routing.commit",
+            catalog.as_object(),
+            Some("swarm-prerequisite-model"),
+            None,
+        )
+        .unwrap();
+
+    let initial = launch_server(&root, &config, false);
+    let created = json_response(&request_with_body(
+        initial.address, "POST", &format!("/api/v4/conversations/{CONVERSATION}/turns"), None,
+        &json!({"commandId":"swarm-prerequisite","message":"Assign the prerequisite and its dependent.",
+            "conversation":{"allowCreate":true},"config":{"model":MODEL}}).to_string(),
+    ), 200);
+    let attempt = created["data"]["attempt"]["attemptId"].as_str().unwrap();
+    drop(initial);
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident-dependency.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
+    let api = launch_server(&root, &config, true);
+
+    let (published, observed) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let responder = thread::spawn(move || {
+        let mut prerequisite = Some(proceed);
+        let mut handlers = Vec::new();
+        for _ in 0..(3 + usize::from(predecessor.releases())) {
+            let (socket, _) = provider.accept().unwrap();
+            socket
+                .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                .unwrap();
+            let mut wire = BufReader::new(socket);
+            let request = read_request(&mut wire);
+            let messages = request["messages"].as_array().unwrap();
+            let child = messages
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .find(|content| {
+                    content.starts_with(PREREQUISITE) || content.starts_with(DEPENDENT)
+                });
+            if child == Some(PREREQUISITE) {
+                let proceed = prerequisite
+                    .take()
+                    .expect("native prerequisite called once");
+                published.send(("prerequisite", Value::Null)).unwrap();
+                handlers.push(thread::spawn(move || {
+                    proceed.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+                    match predecessor {
+                        Predecessor::ConfirmedFailure => send(
+                            &mut wire,
+                            json!({"content":"Stopped at provider length."}),
+                            "length",
+                        ),
+                        Predecessor::AgentStop => {
+                            let mut unexpected = [0];
+                            match wire.read(&mut unexpected) {
+                                Ok(0) => {}
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                                unexpected => panic!(
+                                    "Stopped prerequisite provider still held: {unexpected:?}"
+                                ),
+                            }
+                        }
+                        Predecessor::LostStream => {}
+                    }
+                }));
+            } else if let Some(content) = child {
+                let evidence = content
+                    .strip_prefix(DEPENDENT)
+                    .and_then(|rest| rest.strip_prefix("\n\nResults from prerequisite tasks:\n"))
+                    .unwrap();
+                let evidence: Value = serde_json::from_str(evidence).unwrap();
+                assert_eq!(evidence["agent_id"], "first");
+                assert_eq!(evidence["status"], predecessor.final_status());
+                assert!(evidence["result"]["error_message"].is_string());
+                published.send(("dependent", evidence)).unwrap();
+                send(
+                    &mut wire,
+                    json!({"content":"The dependent received the exact known outcome."}),
+                    "stop",
+                );
+            } else if let Some(receipt) = messages
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == CALL)
+            {
+                let text = receipt["content"].as_str().unwrap();
+                published
+                    .send((
+                        "receipt",
+                        serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}")),
+                    ))
+                    .unwrap();
+                send(
+                    &mut wire,
+                    json!({"content":"The workers were accepted.\n[END_TURN: done]"}),
+                    "stop",
+                );
+            } else {
+                assert!(request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "spawn_agents"
+                        && tool["function"]["parameters"]["properties"]["agents"]["items"]
+                            ["properties"]["depends_on"]["type"]
+                            == "array"));
+                let agents = json!({"agents":[
+                    {"agent_id":"second","role":"analyst","objective":DEPENDENT,"depends_on":["first"]},
+                    {"agent_id":"first","role":"researcher","objective":PREREQUISITE},
+                ]});
+                send(
+                    &mut wire,
+                    json!({"tool_calls":[{"index":0,"id":CALL,"type":"function",
+                    "function":{"name":"spawn_agents","arguments":agents.to_string()}}]}),
+                    "tool_calls",
+                );
+            }
+        }
+        for handler in handlers {
+            handler.join().unwrap();
+        }
+    });
+
+    let observe = || {
+        observed
+            .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{error}; {predecessor:?}\n{}",
+                    std::fs::read_to_string(&log_path).unwrap()
+                )
+            })
+    };
+    let mut receipt = None;
+    for _ in 0..2 {
+        match observe() {
+            ("prerequisite", _) => {}
+            ("receipt", value) => receipt = Some(value),
+            (phase, _) => panic!("Unexpected {phase} before prerequisite settlement"),
+        }
+    }
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt["ok"], true);
+    let run = receipt["swarm_run_id"].as_str().unwrap();
+    let task = |id| {
+        receipt["spawned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["agent_id"] == id)
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+    };
+    let worker = |client: &StorageV2Client, id| {
+        client
+            .query(
+                "worker_job.get",
+                json!({"user_id":1,"task_id":task(id)}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert!(
+        worker(&client, "second").is_null(),
+        "A dependent cannot have a claimable job before the prerequisite settles"
+    );
+    let status_path = format!("/api/v4/swarm/status/{SWARM}?run={run}");
+    let live = json_response(&get(api.address, &status_path), 200);
+    assert_eq!(member_status(&live["data"], "first"), Some("running"));
+    assert_eq!(member_status(&live["data"], "second"), Some("pending"));
+    if matches!(predecessor, Predecessor::AgentStop) {
+        let stop_path = format!("/api/v4/swarm/runs/{run}/agents/first/stop");
+        let stop = json_response(
+            &request_with_body(api.address, "POST", &stop_path, None, ""),
+            200,
+        );
+        assert_eq!(stop["data"]["stopped"], true);
+    }
+    release.send(()).unwrap();
+    if predecessor.releases() {
+        assert_eq!(observe().0, "dependent");
+    }
+    responder.join().unwrap();
+    wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
+
+    let until = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let status = json_response(&get(api.address, &status_path), 200);
+        if status["data"]["terminated"] == true {
+            assert_eq!(
+                member_status(&status["data"], "first"),
+                Some(predecessor.final_status())
+            );
+            assert_eq!(
+                member_status(&status["data"], "second"),
+                Some(if predecessor.releases() {
+                    "completed"
+                } else {
+                    "cancelled"
+                })
+            );
+            break;
+        }
+        assert!(Instant::now() < until, "{predecessor:?}: {status}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(resident);
+    drop(api);
+    drop(client);
+    drop(sql);
+    drop(native);
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| serve_native_authority_for_owner(&root, 1, false));
+    let (_, client) = connection(sql.as_ref(), native.as_ref());
+    let first = worker(&client, "first");
+    let second = worker(&client, "second");
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(first["resultRef"], run);
+    assert_eq!(
+        second["attempt"],
+        if predecessor.releases() { 1 } else { 0 }
+    );
+    let (_, archived) = read_member_archive(&client, run, "second");
+    if predecessor.releases() {
+        assert_eq!(
+            archived["value"]["result"]["final_answer"],
+            "The dependent received the exact known outcome."
+        );
+    } else {
+        assert_eq!(
+            archived["value"]["result"]["recovery_reason"],
+            "swarm_dependency_not_released"
+        );
+        assert_eq!(second["cancelReason"], "swarm_dependency_not_released");
+    }
+}

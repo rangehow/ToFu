@@ -1449,7 +1449,14 @@ A replacement Worker does not repeat an already-entered model call. Terminal
 runs created before this archive write retain their current-session result.
 The SQLite mixed-outcome fixture retained 910 bytes of result bodies and 262
 bytes of archive keys across two members before database overhead.
-Dependencies between members, paid routes and child tool timelines remain pending.
+A two-member local-text roster can declare one prerequisite. Admission freezes
+both plans and queues the prerequisite. Its exact terminal transaction archives
+the outcome and releases the dependent with a digest of that archive. The
+dependent rechecks the archive and the original caller before model entry. A
+confirmed model failure or individual Stop becomes prerequisite evidence. An
+unconfirmed outcome, stopped caller, or whole-run cancellation records the
+dependent as cancelled before any invocation. Larger dependency graphs, paid
+routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.

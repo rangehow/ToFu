@@ -1465,7 +1465,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            trading_holdings_write::handle(self, method, path, headers, &body, principal, request_id).await
+            trading_holdings_write::handle(self, method, path, query, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

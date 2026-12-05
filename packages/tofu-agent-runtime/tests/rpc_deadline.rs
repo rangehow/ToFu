@@ -77,3 +77,52 @@ fn a_probe_reaps_a_cli_that_never_acknowledges_initialization() {
     drop(runtime);
     assert!(!storage.path().join("finished").exists());
 }
+
+#[test]
+fn a_prompt_deadline_covers_streaming_after_session_setup() {
+    use std::os::unix::fs::PermissionsExt;
+    use tofu_agent_runtime::{acp::AcpRuntime, RuntimeBinding};
+
+    let storage = tempfile::tempdir().unwrap();
+    let executable = storage.path().join("agy");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+while IFS= read -r frame; do
+    case "$frame" in
+        *'"method":"initialize"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"prompt-deadline"}}' ;;
+        *'"method":"session/prompt"'*)
+            : > prompted
+            /bin/sleep 5
+            : > finished ;;
+        *) exit 70 ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut runtime = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "stalled-test-prompt".into(),
+        driver: "acp".into(),
+        environment_id: "local".into(),
+        executable: executable.to_str().unwrap().into(),
+        cwd: storage.path().to_str().unwrap().into(),
+        model_provider: String::new(),
+        options: Default::default(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let error = runtime
+        .prompt_once("One text turn".into(), deadline, deadline)
+        .unwrap_err();
+    assert!(
+        matches!(error, RuntimeError::Unavailable { kind } if kind == "agent_cli_request_timeout")
+    );
+    assert!(storage.path().join("prompted").is_file());
+    drop(runtime);
+    assert!(!storage.path().join("finished").exists());
+}

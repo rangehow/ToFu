@@ -26,6 +26,7 @@ flate2 = "1.1"
 hex = "0.4"
 indexmap = "2"
 percent-encoding = "2"
+png = "0.18"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

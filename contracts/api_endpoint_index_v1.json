@@ -12803,6 +12803,42 @@
       "handler": "handle"
     },
     {
+      "method": "DELETE",
+      "path": "/api/v4/trading/holdings/<holding_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Remove an owned book position",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/trading/holdings/<holding_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Edit an owned book position",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/nav_history",
       "transport": "http",

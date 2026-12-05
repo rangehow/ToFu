@@ -61,6 +61,18 @@ Each accepted addition retains one receipt for the life of the book so a later
 retry can recover the original command. Its compact JSON payload is at most
 203 bytes, excluding the storage key and document envelope.
 
+Open **编辑** beside a position to replace shares, purchase price, date and
+note. `PUT /api/v4/trading/holdings/{holding_id}` takes the version from the
+list result and rejects a stale version. An accepted edit keeps the original
+asset and purchase transaction. Its receipt has the same 203-byte payload
+bound and lets a retry recover the original result after a newer edit.
+
+Use **移除** to close a position in the book. The
+`DELETE /api/v4/trading/holdings/{holding_id}` command compares its version and
+commits the removal with a sell entry at the retained purchase price and an
+immutable acceptance receipt. Available cash has its own update command. The
+journal uses the application server’s local calendar date.
+
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.
 `POST /api/v4/trading/cash` accepts `amount` and the previously read

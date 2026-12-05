@@ -3,6 +3,7 @@ import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
 
 export interface TradingHolding {
   id: string;
+  version: string;
   symbol: string;
   asset_name: string;
   shares: number;
@@ -19,6 +20,8 @@ export interface TradingHoldingInput {
   buy_date: string;
   note: string;
 }
+
+export type TradingHoldingEdit = Omit<TradingHoldingInput, 'symbol' | 'asset_name'>;
 
 export interface TradingPortfolio {
   holdings: TradingHolding[];
@@ -82,6 +85,14 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     addHolding: (input: TradingHoldingInput, key: string, signal?: AbortSignal) => request<{holding_id: string}>(
       `${_TRADING_BASE}/holdings`,
       {method: 'POST', json: input, headers: {'Idempotency-Key': key}, parse: 'json', signal},
+    ),
+    editHolding: (holdingId: string, input: TradingHoldingEdit, version: string, key: string, signal?: AbortSignal) => request<{holding_id: string}>(
+      `${_TRADING_BASE}/holdings/${encodeURIComponent(holdingId)}`,
+      {method: 'PUT', json: {...input, expected_version: version}, headers: {'Idempotency-Key': key}, parse: 'json', signal},
+    ),
+    removeHolding: (holdingId: string, version: string, key: string, signal?: AbortSignal) => request<{holding_id: string}>(
+      `${_TRADING_BASE}/holdings/${encodeURIComponent(holdingId)}?expected_version=${encodeURIComponent(version)}`,
+      {method: 'DELETE', headers: {'Idempotency-Key': key}, parse: 'json', signal},
     ),
     cash: (signal?: AbortSignal) => request<TradingCash>(
       `${_TRADING_BASE}/cash`, {method: 'GET', parse: 'json', signal},

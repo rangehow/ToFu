@@ -7485,6 +7485,8 @@
   "trading.transactionsEmpty": "Aucune transaction",
   "trading.addHolding": "Ajouter une position",
   "trading.assetName": "Nom de l’actif",
+  "trading.holdingActions": "Actions",
+  "trading.confirmRemoveHolding": "Retirer cette position et enregistrer une vente dans le journal ?",
   "trading.marketHistory": "Archives de marché",
   "trading.startDate": "Date de début",
   "trading.endDate": "Date de fin",

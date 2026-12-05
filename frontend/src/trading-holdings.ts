@@ -1,10 +1,11 @@
 /** Owner-scoped book positions loaded when the portfolio is opened. */
 
+import type { TradingHolding } from './api/endpoint-registry/trading';
 import { newIdempotencyKey } from './api/transport';
 import { t } from './i18n';
 import type { PluginHostV1 } from './plugins/ports';
 
-export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): void {
+export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1, refreshJournal?: () => Promise<void>): void {
   const details = root.querySelector<HTMLDetailsElement>('#tradingPortfolio');
   const status = root.querySelector<HTMLElement>('#tradingPortfolioStatus');
   const content = root.querySelector<HTMLElement>('#tradingPortfolioContent');
@@ -12,13 +13,65 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): voi
   const cash = cashForm?.querySelector<HTMLInputElement>('#tradingPortfolioCash');
   const save = cashForm?.querySelector<HTMLButtonElement>('button');
   const rows = root.querySelector<HTMLTableSectionElement>('#tradingPortfolioRows');
-  const addForm = root.querySelector<HTMLFormElement>('#tradingAddHolding');
-  const addButton = addForm?.querySelector<HTMLButtonElement>('button');
-  if (!details || !status || !content || !cashForm || !cash || !save || !rows || !addForm || !addButton) return;
+  const editor = root.querySelector<HTMLDetailsElement>('#tradingHoldingEditor');
+  const editorLabel = editor?.querySelector('summary');
+  const holdingForm = root.querySelector<HTMLFormElement>('#tradingAddHolding');
+  const saveHolding = holdingForm?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  const cancelEdit = root.querySelector<HTMLButtonElement>('#tradingCancelHoldingEdit');
+  const symbol = holdingForm?.querySelector<HTMLInputElement>('input[name="symbol"]');
+  const assetName = holdingForm?.querySelector<HTMLInputElement>('input[name="asset_name"]');
+  if (!details || !status || !content || !cashForm || !cash || !save || !rows
+      || !editor || !editorLabel || !holdingForm || !saveHolding || !cancelEdit || !symbol || !assetName) return;
 
   let pending: AbortController | null = null;
   let cashVersion: string | null = null;
   let pendingHolding: { input: string; key: string } | null = null;
+  let editing: TradingHolding | null = null;
+  const pendingRemovals = new Map<string, string>();
+  const setEditing = (holding: TradingHolding | null): void => {
+    editing = holding;
+    pendingHolding = null;
+    holdingForm.reset();
+    symbol.readOnly = holding !== null;
+    assetName.readOnly = holding !== null;
+    cancelEdit.hidden = holding === null;
+    const label = holding ? 'context.edit' : 'trading.addHolding';
+    editorLabel.setAttribute('data-i18n', label);
+    editorLabel.textContent = t(label);
+    if (holding) {
+      for (const name of ['symbol', 'asset_name', 'shares', 'buy_price', 'buy_date', 'note'] as const) {
+        const input = holdingForm.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+        if (input) input.value = String(holding[name]);
+      }
+      editor.open = true;
+      holdingForm.querySelector<HTMLInputElement>('input[name="shares"]')?.focus();
+    }
+  };
+  const removeHolding = async (holding: TradingHolding): Promise<void> => {
+    if (pending || !window.confirm(t('trading.confirmRemoveHolding'))) return;
+    const identity = holding.id + ':' + holding.version;
+    const key = pendingRemovals.get(identity) ?? newIdempotencyKey();
+    pendingRemovals.set(identity, key);
+    const controller = new AbortController();
+    pending = controller;
+    status.textContent = '';
+    let accepted = false;
+    try {
+      await host.api.trading.removeHolding(holding.id, holding.version, key, controller.signal);
+      if (controller.signal.aborted) return;
+      pendingRemovals.delete(identity);
+      if (editing?.id === holding.id) setEditing(null);
+      accepted = true;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        status.textContent = error instanceof Error ? error.message : t('context.saveFailed');
+      }
+    } finally {
+      if (pending === controller) pending = null;
+    }
+    if (accepted) await Promise.all([load(), refreshJournal?.()]);
+  };
+
   const load = async (): Promise<void> => {
     pending?.abort();
     if (!details.open) return;
@@ -48,6 +101,21 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): voi
           cell.textContent = value || '—';
           row.append(cell);
         }
+        const actions = doc.createElement('td');
+        const edit = doc.createElement('button');
+        edit.type = 'button';
+        edit.disabled = !holding.version;
+        edit.textContent = t('context.edit');
+        edit.addEventListener('click', () => {
+          if (!pending) setEditing(holding);
+        });
+        const remove = doc.createElement('button');
+        remove.type = 'button';
+        remove.disabled = !holding.version;
+        remove.textContent = t('common.remove');
+        remove.addEventListener('click', () => void removeHolding(holding));
+        actions.append(edit, remove);
+        row.append(actions);
         fragment.append(row);
       }
       rows.replaceChildren(fragment);
@@ -83,42 +151,49 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): voi
       }
     });
   });
-  const addHolding = async (): Promise<void> => {
+  const submitHolding = async (): Promise<void> => {
     if (pending) return;
-    const fields = new FormData(addForm);
+    const createsJournalEntry = editing === null;
+    const fields = new FormData(holdingForm);
     const text = (name: string) => String(fields.get(name) ?? '');
-    const payload = {
-      symbol: text('symbol').trim(), asset_name: text('asset_name'),
+    const position = {
       shares: Number(text('shares')), buy_price: Number(text('buy_price')),
       buy_date: text('buy_date'), note: text('note'),
     };
-    const input = JSON.stringify(payload);
+    const addPayload = { symbol: text('symbol').trim(), asset_name: text('asset_name'), ...position };
+    const input = JSON.stringify(editing ? [editing.id, editing.version, position] : addPayload);
     if (pendingHolding?.input !== input) pendingHolding = { input, key: newIdempotencyKey() };
     const controller = new AbortController();
     pending = controller;
-    addButton.disabled = true;
+    saveHolding.disabled = true;
+    cancelEdit.disabled = true;
     status.textContent = '';
     let accepted = false;
     try {
-      await host.api.trading.addHolding(payload, pendingHolding.key, controller.signal);
+      if (editing) {
+        await host.api.trading.editHolding(editing.id, position, editing.version, pendingHolding.key, controller.signal);
+      } else {
+        await host.api.trading.addHolding(addPayload, pendingHolding.key, controller.signal);
+      }
       if (controller.signal.aborted) return;
-      pendingHolding = null;
-      addForm.reset();
+      setEditing(null);
       accepted = true;
     } catch (error) {
       if (!controller.signal.aborted) {
         status.textContent = error instanceof Error ? error.message : t('context.saveFailed');
       }
     } finally {
-      addButton.disabled = false;
+      saveHolding.disabled = false;
+      cancelEdit.disabled = false;
       if (pending === controller) pending = null;
     }
-    if (accepted) await load();
+    if (accepted) await Promise.all([load(), createsJournalEntry ? refreshJournal?.() : undefined]);
   };
-  addForm.addEventListener('submit', (event) => {
+  holdingForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    void addHolding();
+    void submitHolding();
   });
+  cancelEdit.addEventListener('click', () => setEditing(null));
   details.addEventListener('toggle', () => void load());
   window.addEventListener('pagehide', () => pending?.abort());
   if (details.open) void load();

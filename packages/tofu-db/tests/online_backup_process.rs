@@ -23,8 +23,11 @@ use tofu_db::authority::AuthorityDatabase;
 use tofu_db::daemon::derive_auth_token;
 use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
 use tofu_db::protocol::{
-    read_frame, write_frame, Hello, Message, Request, Response, PROTOCOL_VERSION,
+    read_frame, write_frame, Hello, Message, NegotiatedProtocol, Request, Response,
+    PROTOCOL_VERSION,
 };
+use tofu_db::semantic::{admit_request, AuthenticatedScope};
+use tofu_db::semantic_executor::execute_admitted_request;
 
 /// Generous so a slow mount never decides the test: assertions are about
 /// receipt contents and on-disk state, never about latency numbers.
@@ -467,6 +470,43 @@ fn wait_for_boot_epoch(client: &mut WireClient) -> u64 {
     0
 }
 
+// These fixtures count explicit generations. Disable the built-in schedule
+// before starting the daemon so a slow write batch cannot race a fallback.
+fn initialize_manual_backup_fixture(data_dir: &Path) {
+    let mut database = AuthorityDatabase::initialize(data_dir).unwrap();
+    let now = now_unix_ms();
+    let request = Request {
+        correlation_id: [1; 16],
+        deadline_unix_ms: now + BACKUP_DEADLINE.as_millis() as u64,
+        owner_id: 11,
+        tenant_id: Some(7),
+        command_id: Some("fixture-manual-backup".into()),
+        schema_id: STORAGE_SCHEMA_VERSION,
+        operation: "scheduler.task.ensure".into(),
+        payload: serde_json::to_vec(&json!({
+            "user_id": 11, "task_id": "system-11-storage-backup",
+            "system_key": "storage-backup", "name": "Storage Backup",
+            "task_type": "storage_backup", "command": "storage.system.backup",
+            "schedule": "0 2 * * *", "enabled": false
+        }))
+        .unwrap(),
+    };
+    let admitted = admit_request(
+        &request,
+        NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: STORAGE_SCHEMA_VERSION,
+        },
+        AuthenticatedScope {
+            owner_id: request.owner_id,
+            tenant_id: request.tenant_id,
+        },
+        now,
+    )
+    .unwrap();
+    execute_admitted_request(&mut database, admitted, now).unwrap();
+}
+
 /// The maintenance worker drains a write's overlay delta with a merge commit
 /// of its own, at a time the test does not choose; epochs on either side of
 /// that commit anchor different committed sequences. Waits until it landed.
@@ -593,7 +633,7 @@ fn system_backup_publishes_a_complete_restorable_snapshot() {
     let backup_dir = root.path().join("backup");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&backup_dir).unwrap();
-    AuthorityDatabase::initialize(&data_dir).unwrap();
+    initialize_manual_backup_fixture(&data_dir);
     let daemon = spawn_daemon(&data_dir, &backup_dir);
     let mut client = WireClient::connect(daemon.port);
 
@@ -719,7 +759,7 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
     let backup_dir = root.path().join("backup");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&backup_dir).unwrap();
-    AuthorityDatabase::initialize(&data_dir).unwrap();
+    initialize_manual_backup_fixture(&data_dir);
     let daemon = spawn_daemon(&data_dir, &backup_dir);
     let mut client = WireClient::connect(daemon.port);
     wait_for_boot_epoch(&mut client);

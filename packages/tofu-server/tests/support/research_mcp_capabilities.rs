@@ -649,6 +649,12 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&tools(TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
     );
+    for path in ["/api/v4/mcp/catalog", "/api/v4/mcp/servers"] {
+        assert_eq!(
+            json_response(&tools(path), 503)["code"],
+            "mcp_runtime_unavailable"
+        );
+    }
     assert_eq!(
         json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 503)["code"],
         "mcp_runtime_unavailable",

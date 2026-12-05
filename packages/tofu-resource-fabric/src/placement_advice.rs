@@ -1,12 +1,12 @@
 //! Ask the existing Resource Fabric planners for compact, read-only advice.
 use crate::{
     command_services::CommandServices,
-    error::{codes, FabricError, Result},
+    error::{FabricError, Result},
     joint_placement::{place_joint, JointPlacementRequest},
     network::{place_network, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
-    workspace::{encode_path, locate, parse_workspace_uri, LocatedPath, WORKSPACE_URI_PREFIX},
+    workspace::{locate, logical_workspace_uri, LocatedPath, WorkspaceSelector},
     Inventory, ResourceId, ServiceId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
@@ -93,70 +93,28 @@ impl AdviceRequest {
         if self.workspace.is_some() && self.workspace_id.is_some() {
             return Err(FabricError::invalid("Use workspace or workspace_id."));
         }
-        let (id, path) = if let Some(reference) = self.workspace.as_deref() {
-            let reference = reference.trim();
-            if reference.starts_with(WORKSPACE_URI_PREFIX) {
-                if self.path.is_some() {
-                    return Err(FabricError::invalid(
-                        "Include the relative path in the workspace address.",
-                    ));
-                }
-                let (id, alias, relative) = parse_workspace_uri(reference)?;
-                if !inventory
-                    .workspace(&id)
-                    .is_some_and(|workspace| workspace.binding_for_alias(&alias).is_some())
-                {
-                    return Err(FabricError::new(
-                        codes::UNKNOWN_ALIAS,
-                        "Choose a registered workspace binding address.",
-                    ));
-                }
-                (id, format!("{alias}/{relative}"))
-            } else {
-                let workspace = if let Some(workspace) = inventory
-                    .workspaces
-                    .iter()
-                    .find(|workspace| workspace.id.as_str() == reference)
-                {
-                    workspace
-                } else {
-                    let reference = reference.to_lowercase();
-                    let mut matches = inventory
-                        .workspaces
-                        .iter()
-                        .filter(|workspace| workspace.name.to_lowercase() == reference);
-                    let workspace = matches.next().ok_or_else(|| {
-                        FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
-                    })?;
-                    if let Some(second) = matches.next() {
-                        return Err(FabricError::invalid(
-                            "Several workspaces have that name. Choose its ID or binding address.",
-                        )
-                        .with_reasons(
-                            [workspace, second]
-                                .into_iter()
-                                .chain(matches)
-                                .map(|workspace| workspace.id.to_string()),
-                        ));
-                    }
-                    workspace
-                };
-                (workspace.id.clone(), self.path.clone().unwrap_or_default())
-            }
-        } else if let Some(id) = &self.workspace_id {
-            (id.clone(), self.path.clone().unwrap_or_default())
-        } else {
+        if let Some(reference) = &self.workspace {
+            let (id, alias, relative) = WorkspaceSelector::resolve_reference(
+                reference,
+                self.path.as_deref(),
+                &inventory.workspaces,
+            )?;
+            let path = format!("{alias}/{relative}");
+            return Ok(Some((locate(inventory, &id, &path)?, path)));
+        }
+        let Some(id) = &self.workspace_id else {
             return Ok(None);
         };
+        let path = self.path.clone().unwrap_or_default();
         let path = if path.is_empty() {
             inventory
-                .workspace(&id)
+                .workspace(id)
                 .and_then(|workspace| workspace.bindings.iter().find(|binding| binding.primary))
                 .map_or(path, |binding| binding.alias.clone())
         } else {
             path
         };
-        Ok(Some((locate(inventory, &id, &path)?, path)))
+        Ok(Some((locate(inventory, id, &path)?, path)))
     }
 }
 
@@ -164,6 +122,7 @@ impl AdviceRequest {
 pub struct CommandAdvice {
     pub cwd: String,
     pub services: CommandServices,
+    pub runtimes: std::collections::BTreeSet<String>,
 }
 
 impl CommandAdvice {
@@ -171,6 +130,9 @@ impl CommandAdvice {
         let mut arguments = json!({"cwd":self.cwd});
         if !self.services.is_empty() {
             arguments["services"] = json!(self.services.addresses());
+        }
+        if !self.runtimes.is_empty() {
+            arguments["runtimes"] = json!(self.runtimes);
         }
         arguments
     }
@@ -219,31 +181,23 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         })
     };
     let address = location.as_ref().map(|(located, _)| {
-        format!(
-            "{WORKSPACE_URI_PREFIX}{}/{}/{}",
-            located.workspace_id,
-            located.alias,
-            encode_path(&located.relative)
-        )
+        logical_workspace_uri(&located.workspace_id, &located.alias, &located.relative)
     });
-    let plan = place_joint(
-        inventory,
-        &JointPlacementRequest {
-            storage: workspace(OperationKind::Read),
-            execution: request
-                .execute
-                .then(|| workspace(OperationKind::Execute))
-                .flatten(),
-            required_runtimes: request.runtimes,
-            model: request
-                .model_resource_id
-                .map(|id| placement(OperationKind::Infer, None, None, Some(id))),
-            model_residency: None,
-            network: None,
-            service_id: request.service_id,
-        },
-        now,
-    )?;
+    let requested_placement = JointPlacementRequest {
+        storage: workspace(OperationKind::Read),
+        execution: request
+            .execute
+            .then(|| workspace(OperationKind::Execute))
+            .flatten(),
+        required_runtimes: request.runtimes,
+        model: request
+            .model_resource_id
+            .map(|id| placement(OperationKind::Infer, None, None, Some(id))),
+        model_residency: None,
+        network: None,
+        service_id: request.service_id,
+    };
+    let plan = place_joint(inventory, &requested_placement, now)?;
 
     let mut output = json!({"evidence": "authorized_resource_placement"});
     if let Some(network) = request.network {
@@ -291,7 +245,11 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
     }
     let command = address
         .filter(|_| request.execute)
-        .map(|cwd| CommandAdvice { cwd, services });
+        .map(|cwd| CommandAdvice {
+            cwd,
+            services,
+            runtimes: requested_placement.required_runtimes,
+        });
     Ok(Advice {
         summary: output,
         command,
@@ -301,7 +259,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registered;
+    use crate::{error::codes, registered};
 
     #[test]
     fn chat_placement_uses_the_registered_binding_and_refuses_undelegated_execution() {
@@ -368,6 +326,27 @@ mod tests {
             advise(&primary, by_workspace, 1.0).unwrap().summary["storage"]["address"],
             "tofu://workspace/project/files/"
         );
+        let mut selected = WorkspaceSelector {
+            workspace: "project".into(),
+            path: Some("archive/docs".into()),
+        };
+        let (id, alias, relative) = selected.resolve(&primary.workspaces).unwrap();
+        assert_eq!(
+            logical_workspace_uri(&id, &alias, &relative),
+            "tofu://workspace/project/archive/docs"
+        );
+        selected.path = Some("../other".into());
+        assert_eq!(
+            selected.resolve(&primary.workspaces).unwrap_err().code,
+            codes::PATH_ESCAPE
+        );
+        let command_args = CommandAdvice {
+            cwd: logical_workspace_uri(&id, &alias, &relative),
+            services: Default::default(),
+            runtimes: ["git".into()].into(),
+        }
+        .arguments();
+        assert_eq!(command_args["runtimes"], json!(["git"]));
         let mut command = input;
         command["execute"] = json!(true);
         let denied = advise(&inventory, serde_json::from_value(command).unwrap(), 1.0).unwrap_err();

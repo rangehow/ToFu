@@ -35,9 +35,19 @@ async fn run_fixture_workspace(
     let request = WorkspaceExecRequest {
         services: Default::default(),
         uri: cwd.into(),
+        selection: None,
+        runtimes: Default::default(),
         command: command.into(),
         timeout_seconds: Some(15.0),
     };
+    submit_fixture_workspace(data, request).await
+}
+
+#[cfg(target_os = "linux")]
+async fn submit_fixture_workspace(
+    data: std::path::PathBuf,
+    request: tofu_resource_fabric::workspace_execution::WorkspaceExecRequest,
+) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
     tokio::task::spawn_blocking(move || {
         let socket = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
         relay_socket::request_workspace_exec(socket, 1, &request).unwrap()
@@ -387,6 +397,29 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
                 }
                 other => panic!("Registered command did not run: {other:?}"),
             }
+
+            use tofu_resource_fabric::workspace::WorkspaceSelector;
+            let subdirectory = target.join("tool check");
+            std::fs::create_dir(&subdirectory).unwrap();
+            let named_request = |runtime: &str, command: &str| WorkspaceExecRequest {
+                services: Default::default(),
+                uri: String::new(),
+                selection: Some(WorkspaceSelector { workspace: "Fixture".into(), path: Some("files/tool check".into()) }),
+                runtimes: [runtime.into()].into(),
+                command: command.into(),
+                timeout_seconds: Some(15.0),
+            };
+            let refused = submit_fixture_workspace(data.clone(), named_request("fixture-toolchain-not-installed", "touch should-not-run")).await;
+            assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+                if detail.contains("fixture-toolchain-not-installed")));
+            assert!(!subdirectory.join("should-not-run").exists());
+            let named = submit_fixture_workspace(data.clone(), named_request("git", "pwd && git --version")).await;
+            assert!(matches!(&named, WorkspaceExecReply::Finished { node, output }
+                if node.as_str() == "fixture-native" && output.exit_code == Some(0)
+                    && output.stdout.starts_with(subdirectory.to_str().unwrap())
+                    && output.stdout.contains("git version ")), "{named:?}");
+            std::fs::remove_dir(&subdirectory).unwrap();
+
             let result = run_fixture_workspace(data.clone(), cwd, "printf failure >&2; exit 7").await;
             assert!(matches!(result, WorkspaceExecReply::Finished { output, .. }
                 if output.exit_code == Some(7) && output.stderr == "failure"));
@@ -400,6 +433,8 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             relay_socket::send_workspace_exec(&mut socket, 1, &WorkspaceExecRequest {
                 services: Default::default(),
                 uri: cwd.into(),
+                selection: None,
+                runtimes: Default::default(),
                 command: r#"sh -c 'printf "%s" $$ > entering.pid; mv entering.pid entering; while test ! -e release; do sleep 0.03; done; touch escaped' & wait"#.into(),
                 timeout_seconds: Some(15.0),
             }).unwrap();

@@ -1,4 +1,4 @@
-use crate::common::{py_round_i64, py_str, py_str_or_empty, RpcError};
+use crate::common::{py_round_i64, py_str, py_str_or_empty, RpcError, RpcResult};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -181,6 +181,37 @@ pub fn resolve_media(deck_root: &str, src: &Value) -> Result<String, RpcError> {
         return Ok(s.to_string());
     }
     safe_rel(deck_root, src)
+}
+
+/// The editor's bounded display projection of the page's editable elements.
+pub fn page_element_inventory(page: &Value) -> RpcResult<Vec<Value>> {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    let markup = MARKUP.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid markup pattern"));
+    let elements = super::components::expand_page_components(page)?;
+    Ok(elements
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|element| {
+            let content = element.get("content").and_then(Value::as_object);
+            let field = |key| content.and_then(|content| content.get(key));
+            let text = py_str_or_empty(field("text"));
+            let text: String = markup.replace_all(&text, "").trim().chars().take(120).collect();
+            let style: Map<String, Value> = ["fontSize", "color", "bold", "italic", "fontFamily", "align"]
+                .into_iter()
+                .filter_map(|key| field(key).filter(|value| !value.is_null())
+                    .map(|value| (key.to_owned(), value.clone())))
+                .collect();
+            let source: String = py_str_or_empty(element.get("src")).chars().take(200).collect();
+            json!({
+                "elementId": py_str_or_empty(element.get("elementId")),
+                "elementType": py_str_or_empty(element.get("elementType")),
+                "bounds": element.get("bounds"),
+                "text": text,
+                "style": style,
+                "src": (!source.is_empty()).then_some(source),
+            })
+        })
+        .collect())
 }
 
 pub fn table_rows(element: &Value) -> Vec<Vec<Value>> {

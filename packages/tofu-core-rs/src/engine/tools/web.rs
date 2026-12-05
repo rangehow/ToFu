@@ -30,6 +30,7 @@ use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
+use tofu_resource_fabric::{changes::PublicWebReview, network::public_page::PublicWebRead};
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
 use tofu_search_native::evidence::EvidencePage;
 use tofu_search_native::passages::select_relevant_passages;
@@ -320,6 +321,7 @@ pub enum HttpFetchError {
     Refused(String),
     Cancelled,
     Network(String),
+    SharedRouteApproval { direct_failure: String, review: PublicWebReview },
 }
 
 impl fmt::Display for HttpFetchError {
@@ -328,6 +330,7 @@ impl fmt::Display for HttpFetchError {
             Self::Refused(msg) => write!(f, "refused: {msg}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
+            Self::SharedRouteApproval { direct_failure, .. } => write!(f, "network error: {direct_failure}"),
         }
     }
 }
@@ -698,7 +701,7 @@ fn read_shared_public_page(
     config: &WebToolConfig,
     url: &str,
     cancel: &CancelToken,
-) -> Result<Option<(ResponseHeaders, Vec<u8>, bool)>, HttpFetchError> {
+) -> Result<PublicWebRead<(ResponseHeaders, Vec<u8>, bool)>, HttpFetchError> {
     #[cfg(target_os = "linux")]
     {
         use base64::Engine;
@@ -706,37 +709,35 @@ fn read_shared_public_page(
         use tofu_resource_fabric::network::relay_socket;
 
         let Some(egress) = &config.home_resources else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let Some(page) = PublicPage::parse(url) else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
         let Ok(stream) = relay_socket::connect(&egress.data_dir, config.timeout) else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let Ok(cancel_stream) = stream.try_clone() else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let _guard = cancel.on_cancel(move || {
             let _ = cancel_stream.shutdown(Shutdown::Both);
         });
-        let reply = relay_socket::request(stream, egress.owner, &page);
+        let reply = relay_socket::request_with_review(stream, egress.owner, &page);
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
-        let Some(reply) = reply
-            .ok()
-            .flatten()
-            .filter(|reply| (200..600).contains(&reply.status))
-        else {
-            return Ok(None);
+        let reply = match reply {
+            Ok(PublicWebRead::Response(reply)) if (200..600).contains(&reply.status) => reply,
+            Ok(PublicWebRead::ApprovalRequired { review }) => return Ok(PublicWebRead::ApprovalRequired { review }),
+            _ => return Ok(PublicWebRead::Unavailable),
         };
         let mut body = match base64::engine::general_purpose::STANDARD.decode(reply.body_b64) {
             Ok(body) => body,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(PublicWebRead::Unavailable),
         };
         let truncated = reply.truncated || body.len() > config.max_body_bytes;
         body.truncate(config.max_body_bytes);
@@ -750,12 +751,12 @@ fn read_shared_public_page(
             etag: String::new(),
             last_modified: String::new(),
         };
-        Ok(Some((headers, body, truncated)))
+        Ok(PublicWebRead::Response((headers, body, truncated)))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (config, url, cancel);
-        Ok(None)
+        Ok(PublicWebRead::Unavailable)
     }
 }
 
@@ -863,7 +864,7 @@ fn fetch_body<T>(
         if method != "GET" || !extra_headers.is_empty() || body.is_some() {
             return Err(HttpFetchError::Refused("Named HTTP resources support GET without caller headers or a body.".into()));
         }
-        let Some((headers, Some(body))) = receive_shared_web_stream(
+        let PublicWebRead::Response((headers, Some(body))) = receive_shared_web_stream(
             config, SharedWebTarget::Service(&id), cancel, &mut receive,
         )? else {
             return Err(HttpFetchError::Network("No authorized paired node can read this HTTP service.".into()));
@@ -983,24 +984,33 @@ fn fetch_body<T>(
                     }
                 }
             }
-            Err(failure @ HttpFetchError::Network(_))
-                if method == "GET" && extra_headers.is_empty() && body.is_none() =>
+            Err(HttpFetchError::Network(direct_failure))
+                if method == "GET" && body.is_none() && extra_headers.iter().all(|(name, _)| {
+                    name.eq_ignore_ascii_case("if-none-match") || name.eq_ignore_ascii_case("if-modified-since")
+                }) =>
             {
-                if download {
+                let shared = if download {
                     let Some(page) = tofu_resource_fabric::network::public_page::PublicPage::parse(&current_url) else {
-                        return Err(failure);
+                        return Err(HttpFetchError::Network(direct_failure));
                     };
-                    let Some(response) = receive_shared_web_stream(config, SharedWebTarget::PublicPage(&page), cancel, &mut receive)? else {
-                        return Err(failure);
-                    };
-                    response
+                    receive_shared_web_stream(config, SharedWebTarget::PublicPage(&page), cancel, &mut receive)?
                 } else {
-                    let Some((headers, body, truncated)) = read_shared_public_page(config, &current_url, cancel)? else {
-                        return Err(failure);
-                    };
-                    let result = if redirects(&headers) { None }
-                        else { Some(receive(&headers, &mut body.as_slice(), truncated)?) };
-                    (headers, result)
+                    match read_shared_public_page(config, &current_url, cancel)? {
+                        PublicWebRead::Response((headers, body, truncated)) => {
+                            let result = if redirects(&headers) { None }
+                                else { Some(receive(&headers, &mut body.as_slice(), truncated)?) };
+                            PublicWebRead::Response((headers, result))
+                        }
+                        PublicWebRead::Unavailable => PublicWebRead::Unavailable,
+                        PublicWebRead::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review },
+                    }
+                };
+                match shared {
+                    PublicWebRead::Response(result) => result,
+                    PublicWebRead::Unavailable => return Err(HttpFetchError::Network(direct_failure)),
+                    PublicWebRead::ApprovalRequired { review } => {
+                        return Err(HttpFetchError::SharedRouteApproval { direct_failure, review });
+                    }
                 }
             }
             Err(error) => return Err(error),
@@ -1069,27 +1079,29 @@ fn receive_shared_web_stream<T>(
     target: SharedWebTarget<'_>,
     cancel: &CancelToken,
     receive: &mut impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
-) -> Result<Option<(ResponseHeaders, Option<T>)>, HttpFetchError> {
+) -> Result<PublicWebRead<(ResponseHeaders, Option<T>)>, HttpFetchError> {
     #[cfg(target_os = "linux")]
     {
         use tofu_resource_fabric::network::relay_socket;
         let Some(endpoint) = config.home_resources.as_ref() else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let Ok(stream) = relay_socket::connect(&endpoint.data_dir, config.timeout) else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let cancel_stream = stream.try_clone().map_err(|e| HttpFetchError::Network(e.to_string()))?;
         let _cancel = cancel.on_cancel(move || { let _ = cancel_stream.shutdown(Shutdown::Both); });
         let reply = match target {
-            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream(stream, endpoint.owner, page),
-            SharedWebTarget::Service(id) => relay_socket::request_http_service(stream, endpoint.owner, id),
+            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream_with_review(stream, endpoint.owner, page),
+            SharedWebTarget::Service(id) => relay_socket::request_http_service(stream, endpoint.owner, id).map(PublicWebRead::from),
         };
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
-        let Some((head, mut body)) = reply.map_err(|error| HttpFetchError::Network(format!("shared HTTP stream: {error}")))? else {
-            return Ok(None);
+        let (head, mut body) = match reply.map_err(|error| HttpFetchError::Network(format!("shared HTTP stream: {error}")))? {
+            PublicWebRead::Response(value) => value,
+            PublicWebRead::Unavailable => return Ok(PublicWebRead::Unavailable),
+            PublicWebRead::ApprovalRequired { review } => return Ok(PublicWebRead::ApprovalRequired { review }),
         };
         let headers = ResponseHeaders {
             status: head.status, location: head.location, content_type: head.content_type,
@@ -1099,10 +1111,10 @@ fn receive_shared_web_stream<T>(
         let result = if redirects(&headers) { None } else {
             Some(receive(&headers, &mut body, false)?)
         };
-        Ok(Some((headers, result)))
+        Ok(PublicWebRead::Response((headers, result)))
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (config, cancel, receive); match target { SharedWebTarget::PublicPage(page) => { let _ = page; }, SharedWebTarget::Service(id) => { let _ = id; } }; Ok(None) }
+    { let _ = (config, cancel, receive); match target { SharedWebTarget::PublicPage(page) => { let _ = page; }, SharedWebTarget::Service(id) => { let _ = id; } }; Ok(PublicWebRead::Unavailable) }
 }
 
 fn connect_http_hop(
@@ -1803,6 +1815,7 @@ fn fetch_single_url(
     max_chars: usize,
     cancel: &CancelToken,
     feeds: Option<&HashMap<String, PublicFeed>>,
+    pending_review: &mut Option<PublicWebReview>,
 ) -> ToolRun {
     if let Some(posting) = AshbyPosting::from_url(url) {
         let local = PublicFeed::new();
@@ -1842,7 +1855,7 @@ fn fetch_single_url(
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
-        Err(HttpFetchError::Network(msg)) => {
+        Err(error) => {
             if let Some(cached) = cached {
                 if let Some(archive) = archive.as_ref() {
                     archive.touch(url);
@@ -1852,8 +1865,19 @@ fn fetch_single_url(
             if let Some(page) = super::web_evidence::fallback_page(config, url, "", "", cancel) {
                 return project_evidence_page(&page, query, max_chars, cancel);
             }
+            if cancel.is_cancelled() {
+                return ToolRun::Cancelled { entered: true };
+            }
+            let message = match error {
+                HttpFetchError::SharedRouteApproval { direct_failure, review } => {
+                    *pending_review = Some(review);
+                    direct_failure
+                }
+                HttpFetchError::Network(message) => message,
+                other => other.to_string(),
+            };
             return ToolRun::Finished {
-                output: format!("Error fetching {url}: {msg}"),
+                output: format!("Error fetching {url}: {message}"),
                 is_error: true,
             };
         }
@@ -2559,6 +2583,7 @@ mod evidence_tests {
             &config,
             &json!({"url": format!("{base}/doc"), "query": "controlling value"}),
             &CancelToken::new(),
+            false,
         );
         server.join().unwrap();
         let ToolRun::Finished {
@@ -2678,6 +2703,7 @@ mod evidence_tests {
             &config,
             &json!({"url": format!("{base}/doc"), "query": "controlling value"}),
             &CancelToken::new(),
+            false,
         );
         server.join().unwrap();
         let ToolRun::Finished {
@@ -2692,6 +2718,76 @@ mod evidence_tests {
             output.contains("The controlling value is 42 units."),
             "{output}"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn web_fetch_keeps_batch_evidence_and_opens_only_valid_home_reviews() {
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            changes::PublicWebReviewReason,
+            network::{public_page::{PublicPage, PublicPageReply}, relay_socket::socket_address},
+            NodeId,
+        };
+
+        let root = archive_root("web-shared-review");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", unavailable.local_addr().unwrap());
+        drop(unavailable);
+        let cached = "https://assets.example/cached";
+        let pending = "https://assets.example/pending";
+        let other = "https://assets.example/other";
+        let home = NodeId::parse("home").unwrap();
+        let review = PublicWebReview::new(&PublicPage::parse(pending).unwrap(), &home, &home, PublicWebReviewReason::ShareMissing);
+        let expected = review.advice();
+        let peer = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut socket, _) = relay.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 10];
+                socket.read_exact(&mut header).unwrap();
+                assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+                let mut url = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+                socket.read_exact(&mut url).unwrap();
+                let reply = match std::str::from_utf8(&url).unwrap() {
+                    address if address == cached => PublicWebRead::Response(PublicPageReply {
+                        status: 200, content_type: "text/plain".into(), location: None, truncated: false,
+                        body_b64: base64::engine::general_purpose::STANDARD.encode("Fresh shared text"),
+                    }),
+                    address if address == pending || address == other => PublicWebRead::ApprovalRequired { review: review.clone() },
+                    address => panic!("unexpected requested URL {address}"),
+                };
+                serde_json::to_writer(socket, &reply).unwrap();
+            }
+        });
+        let config = WebToolConfig {
+            home_resources: Some(HomeResourceEndpoint { data_dir: root.clone(), owner: 7 }),
+            proxy_url: Some(proxy),
+            wayback_endpoint: String::new(),
+            wayback_cdx_endpoint: String::new(),
+            ..WebToolConfig::default()
+        };
+        EvidenceArchive::open(&config).unwrap().record(
+            cached, cached, "Old title", "", "Old cached text", "fixture", "", "direct", "",
+        ).unwrap();
+        let cancel = CancelToken::new();
+        let ToolRun::Finished { output, is_error: false } =
+            tool_web_fetch(&config, &json!({"urls":[cached, pending, pending]}), &cancel, true)
+        else { panic!("the batch must retain its successful response"); };
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["service_reviews"], json!([expected]));
+        assert!(result["output"].as_str().unwrap().contains("Fresh shared text"));
+        assert!(!result["output"].as_str().unwrap().contains("Old cached text"));
+        for (url, can_review) in [(pending, false), (other, true)] {
+            assert!(matches!(
+                tool_web_fetch(&config, &json!({"url":url}), &cancel, can_review),
+                ToolRun::Finished { output, is_error: true } if !output.contains("review_request"),
+            ));
+        }
+        peer.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2968,7 +3064,9 @@ mod evidence_tests {
 
 /// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or
 /// concurrent batch `urls: [...]` without any worker-pool concurrency cap.
-pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken) -> ToolRun {
+pub fn tool_web_fetch(
+    config: &WebToolConfig, args: &Value, cancel: &CancelToken, exposes_reviews: bool,
+) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -3011,12 +3109,13 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
             .filter_map(|target| AshbyPosting::from_url(target))
             .map(|posting| (posting.feed, PublicFeed::new()))
             .collect();
-        let results: Vec<(String, ToolRun)> = thread::scope(|scope| {
+        let results = thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .iter()
                 .map(|target| {
                     let feeds = &feeds;
                     scope.spawn(move || {
+                        let mut review = None;
                         let run = fetch_single_url(
                             config,
                             target,
@@ -3024,8 +3123,9 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
                             per_budget,
                             cancel,
                             Some(feeds),
+                            &mut review,
                         );
-                        (target.clone(), run)
+                        (target.clone(), run, review)
                     })
                 })
                 .collect();
@@ -3039,17 +3139,20 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
                                 output: "Error: fetch worker panicked".into(),
                                 is_error: true,
                             },
+                            None,
                         )
                     })
                 })
-                .collect()
+                .collect::<Vec<_>>()
         });
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: true };
         }
         let mut sections = Vec::with_capacity(results.len());
         let mut all_err = true;
-        for (target, run) in results {
+        let mut reviews = Vec::new();
+        for (target, run, review) in results {
+            reviews.extend(review.filter(|_| exposes_reviews));
             match run {
                 ToolRun::Finished { output, is_error } => {
                     if !is_error {
@@ -3068,10 +3171,7 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
                 }
             }
         }
-        return ToolRun::Finished {
-            output: sections.join("\n\n"),
-            is_error: all_err,
-        };
+        return public_web_read_result(sections.join("\n\n"), all_err, reviews);
     }
 
     let Some(url) = args
@@ -3085,7 +3185,31 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
             is_error: true,
         };
     };
-    fetch_single_url(config, url, query, max_chars, cancel, None)
+    let mut review = None;
+    let run = fetch_single_url(config, url, query, max_chars, cancel, None, &mut review);
+    match run {
+        ToolRun::Finished { output, is_error } if exposes_reviews => public_web_read_result(output, is_error, review),
+        other => other,
+    }
+}
+
+pub(super) fn public_web_read_result(
+    output: String, is_error: bool, reviews: impl IntoIterator<Item = PublicWebReview>,
+) -> ToolRun {
+    let reviews = reviews.into_iter()
+        .map(|review| (review.target().to_owned(), review))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let output = if reviews.is_empty() {
+        output
+    } else {
+        json!({
+            "code": "public_web_approval_required",
+            "state": "approval_required",
+            "service_reviews": reviews.values().map(PublicWebReview::advice).collect::<Vec<_>>(),
+            "output": output,
+        }).to_string()
+    };
+    ToolRun::Finished { output, is_error }
 }
 
 #[derive(Debug, Clone)]
@@ -3284,7 +3408,7 @@ fn execute_single_search(
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
-        Err(HttpFetchError::Network(msg)) => {
+        Err(HttpFetchError::Network(msg) | HttpFetchError::SharedRouteApproval { direct_failure: msg, .. }) => {
             return ToolRun::Finished {
                 output: format!("Error executing web_search for {trimmed:?}: {msg}"),
                 is_error: true,

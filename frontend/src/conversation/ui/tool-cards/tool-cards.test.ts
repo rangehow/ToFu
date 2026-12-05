@@ -911,4 +911,10 @@ it('leaves a placement approval to the result renderer that owns the review butt
   expect(cards.renderGenericCardHtml({ ...round, toolContent: JSON.stringify({
     evidence, execution: { node: 'home' },
   }) }, header)).toContain('home');
+  const endpoint = 'https://example.com/guide';
+  expect(cards.renderGenericCardHtml({ ...round, toolName: 'web_fetch', toolContent: JSON.stringify({
+    code: 'public_web_approval_required', state: 'approval_required', output: 'A fetched passage.',
+    service_reviews: [{ state: 'approval_required', target: endpoint, reason: 'share_missing', consumer: 'home',
+      review_request: { operation: 'share_public_page', endpoint, follow_delegated_providers: true } }],
+  }) }, header)).toBe('');
 });

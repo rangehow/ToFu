@@ -42,7 +42,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "goal.run.transition", OperationSpec::command(true, goal::transition));
     add(registry, "goal.run.get", OperationSpec::query(goal::get));
     add(registry, "goal.run.latest", OperationSpec::query(goal::latest));
-    add(registry, "swarm.session.save", OperationSpec::command(true, swarm::session_save));
+    add(registry, "swarm.session.save", OperationSpec::command(true, swarm::public_session_save));
     add(registry, "swarm.session.terminate", OperationSpec::command(true, swarm::session_terminate));
     add(
         registry,
@@ -52,9 +52,9 @@ pub fn register(registry: &mut Registry) {
     add(registry, "swarm.session.delete", OperationSpec::command(true, swarm::session_delete));
     add(registry, "swarm.session.delete_exact", OperationSpec::command(true, swarm_teardown::delete_exact));
     add(registry, "swarm.session.lifecycle.get", OperationSpec::query(swarm_teardown::read_lifecycle));
-    add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::agent_save));
-    add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::agent_append));
-    add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::agent_checkpoint_mark));
+    add(registry, "swarm.agent.save", OperationSpec::command(true, swarm::public_agent_save));
+    add(registry, "swarm.agent.append", OperationSpec::command(true, swarm::public_agent_append));
+    add(registry, "swarm.agent.checkpoint.mark", OperationSpec::command(true, swarm::public_agent_checkpoint_mark));
     add(registry, "swarm.agents.mark_delivered", OperationSpec::command(true, swarm::agents_mark_delivered));
     add(registry, "swarm.agents.acknowledge_results", OperationSpec::command(true, swarm::agents_acknowledge_results));
     add(registry, "swarm.session.get", OperationSpec::query(swarm::session_get));

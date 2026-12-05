@@ -10,8 +10,10 @@ use std::{
     sync::OnceLock,
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::coordinator_report_files::ReportAttachment;
 use tofu_conversation_sync::{
     execution_identity::{validate_restore_execution_identity, IdentityContract},
     workspace::verify_workspace_binding,
@@ -171,6 +173,63 @@ fn read_snapshot(path: &Path, cancel: &CancelToken) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn resolve_file(root: &PublicationRoot, path: &Value) -> Option<PathBuf> {
+    artifact_op(
+        "art_resolve_snapshot_path",
+        &json!({"path": path, "roots": [root.path]}),
+    )?["candidate"]
+        .as_str()
+        .map(PathBuf::from)
+}
+
+pub(super) fn prepare_report_file(
+    root: &PublicationRoot,
+    path: &str,
+    cancel: &CancelToken,
+) -> Result<ReportAttachment, ToolRun> {
+    let refuse = |reason: &str| ToolRun::RefusedBeforeEntry {
+        reason: reason.to_owned(),
+    };
+    if cancel.is_cancelled() {
+        return Err(ToolRun::Cancelled { entered: false });
+    }
+    let source = resolve_file(root, &json!(path))
+        .ok_or_else(|| refuse("Report file is outside the verified conversation workspace"))?;
+    let filename = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| refuse("Invalid report filename"))?;
+    let bytes = match read_snapshot(&source, cancel) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+            return Err(ToolRun::Cancelled { entered: false });
+        }
+        Err(_) => {
+            return Err(refuse(
+                "Report file is not an unchanged regular workspace file",
+            ))
+        }
+    };
+    let (format, info) = tofu_core_utils::artifacts::response_file_info(&bytes, filename)
+        .map_err(|_| refuse("Report file is unsupported or malformed"))?;
+    let content = if format == "file" {
+        artifact_op(
+            "art_response_file_envelope",
+            &json!({"data_b64": STANDARD.encode(bytes)}),
+        )
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| refuse("Report file could not be encoded"))?
+    } else {
+        String::from_utf8(bytes).map_err(|_| refuse("Report document is not UTF-8"))?
+    };
+    Ok(ReportAttachment {
+        path: path.to_owned(),
+        format: format.to_owned(),
+        content,
+        info,
+    })
+}
+
 pub(super) fn publish(
     root: &PublicationRoot,
     ctx: &StorageToolContext<'_>,
@@ -196,15 +255,7 @@ pub(super) fn publish(
     ) {
         return error("The publication conversation is unavailable");
     }
-    let Some(path) = artifact_op(
-        "art_resolve_snapshot_path",
-        &json!({
-            "path":args["path"], "roots":[root.path],
-        }),
-    ) else {
-        return error("File outside the verified conversation workspace");
-    };
-    let Some(path) = path["candidate"].as_str().map(Path::new) else {
+    let Some(path) = resolve_file(root, &args["path"]) else {
         return error("File outside the verified conversation workspace");
     };
     let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
@@ -229,7 +280,7 @@ pub(super) fn publish(
     if artifact_op("art_validate_publish_title", &json!({"title":title})).is_none() {
         return error("Invalid response file title");
     }
-    let bytes = match read_snapshot(path, cancel) {
+    let bytes = match read_snapshot(&path, cancel) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::Interrupted => return cancelled(),
         Err(_) => return error("Response file is not an unchanged regular workspace file"),

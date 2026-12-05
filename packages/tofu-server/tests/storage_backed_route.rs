@@ -98,6 +98,8 @@ mod research_direction_reads;
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]
 mod timer_evaluation;
+#[path = "support/timer_model_payer.rs"]
+mod timer_model_payer;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]

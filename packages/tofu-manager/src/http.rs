@@ -335,7 +335,8 @@ impl Server {
             }
         }
         let source_fingerprint = fingerprint::installed_source_fingerprint().to_owned();
-        let executable = std::env::current_exe().map_err(|error| format!("Resolve manager executable: {error}"))?;
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("Resolve manager executable: {error}"))?;
         Ok(Arc::new(Server {
             config,
             managers,
@@ -369,11 +370,19 @@ impl Server {
     }
 
     pub fn reload_request(&self) -> Option<Object> {
-        self.reload_request.lock().unwrap().as_ref().map(|reload| reload.request.clone())
+        self.reload_request
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|reload| reload.request.clone())
     }
 
     pub fn pending_exec(&self) -> Option<(Object, PathBuf)> {
-        self.reload_request.lock().unwrap().as_ref().map(|reload| (reload.request.clone(), reload.executable()))
+        self.reload_request
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|reload| (reload.request.clone(), reload.executable()))
     }
 
     fn manager(&self, project: &str) -> Option<Arc<LifecycleManager>> {
@@ -567,9 +576,15 @@ impl Server {
         let expected = expected.trim().to_owned();
         let disk = match fingerprint::checkout_source_fingerprint(&self.config.source_root) {
             Ok(disk) => disk,
-            Err(error) => return (409, json!({"ok":false,"message":format!("Cannot fingerprint native manager source: {error}")})),
+            Err(error) => {
+                return (
+                    409,
+                    json!({"ok":false,"message":format!("Cannot fingerprint native manager source: {error}")}),
+                )
+            }
         };
-        if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+        if expected.len() != 64
+            || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
             || disk.as_ref().is_some_and(|disk| disk != &expected)
         {
             return (
@@ -579,11 +594,17 @@ impl Server {
             );
         }
         let Ok(image) = std::fs::File::open(&self.executable) else {
-            return (409, json!({"ok": false, "message": "Could not open the installed lifecycle manager executable."}));
+            return (
+                409,
+                json!({"ok": false, "message": "Could not open the installed lifecycle manager executable."}),
+            );
         };
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
         let Ok(candidate_sha256) = crate::certification::sha256_file(&pinned) else {
-            return (409, json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}));
+            return (
+                409,
+                json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}),
+            );
         };
         if expected == self.source_fingerprint && candidate_sha256 == self.binary_sha256 {
             return (
@@ -599,13 +620,20 @@ impl Server {
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok());
         if candidate_source.as_deref().map(str::trim) != Some(expected.as_str())
-            || crate::certification::sha256_file(&self.executable).ok().as_deref() != Some(candidate_sha256.as_str())
-            || crate::certification::sha256_file(&pinned).ok().as_deref() != Some(candidate_sha256.as_str())
+            || crate::certification::sha256_file(&self.executable)
+                .ok()
+                .as_deref()
+                != Some(candidate_sha256.as_str())
+            || crate::certification::sha256_file(&pinned).ok().as_deref()
+                != Some(candidate_sha256.as_str())
         {
-            return (409, json!({
-                "ok":false,"message":"The installed manager must be built from the expected native source before reloading.",
-                "expectedFingerprint":expected,
-            }));
+            return (
+                409,
+                json!({
+                    "ok":false,"message":"The installed manager must be built from the expected native source before reloading.",
+                    "expectedFingerprint":expected,
+                }),
+            );
         }
         let mut pending = self.reload_request.lock().unwrap();
         if pending.is_some() {
@@ -617,7 +645,10 @@ impl Server {
         let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected,
             "binarySha256": candidate_sha256, "source": source, "requestedAt": now()});
         audit_log("supervisor_reload_requested", request.clone());
-        *pending = Some(PendingReload { request: request.as_object().unwrap().clone(), image });
+        *pending = Some(PendingReload {
+            request: request.as_object().unwrap().clone(),
+            image,
+        });
         drop(pending);
         // The accept loop exits after this response flushes; main re-execs.
         self.request_shutdown();
@@ -845,11 +876,16 @@ mod tests {
 
     #[test]
     fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {
-        let root = std::env::temp_dir().join(format!("tofu-manager-reload-image-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("tofu-manager-reload-image-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let config = Config {
-            source_root: root.clone(), allowlist: BTreeSet::new(), host: "127.0.0.1".into(),
-            port: 0, python: String::new(), owner_pid: None,
+            source_root: root.clone(),
+            allowlist: BTreeSet::new(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            python: String::new(),
+            owner_pid: None,
         };
         let mut server = Server::new(config).unwrap();
         let instance = Arc::get_mut(&mut server).unwrap();
@@ -862,8 +898,13 @@ mod tests {
         assert_eq!(unchanged["reloading"], false);
         let write_candidate = |digest: &str| {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&server.executable, format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n")).unwrap();
-            std::fs::set_permissions(&server.executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                &server.executable,
+                format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&server.executable, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
         };
         write_candidate(&"0".repeat(64));
         let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
@@ -874,12 +915,18 @@ mod tests {
         assert_eq!(status, 202);
         assert_eq!(changed["reloading"], true);
         assert_ne!(changed["binarySha256"], unchanged["binarySha256"]);
-        assert_eq!(server.reload_request().unwrap()["binarySha256"], changed["binarySha256"]);
+        assert_eq!(
+            server.reload_request().unwrap()["binarySha256"],
+            changed["binarySha256"]
+        );
         let replacement = root.join("other-image");
         std::fs::write(&replacement, b"another publication").unwrap();
         std::fs::rename(replacement, &server.executable).unwrap();
         let (_, pinned) = server.pending_exec().unwrap();
-        assert_eq!(changed["binarySha256"], crate::certification::sha256_file(&pinned).unwrap());
+        assert_eq!(
+            changed["binarySha256"],
+            crate::certification::sha256_file(&pinned).unwrap()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

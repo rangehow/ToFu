@@ -2,7 +2,7 @@
 //! registered, authorized one-hop provider when Home cannot connect.
 
 use super::placement::{
-    place_network_with_exports, PlacementPaths, NetworkPlacementDecision, NetworkPlacementRequest,
+    place_network_with_exports, NetworkPlacementDecision, NetworkPlacementRequest, PlacementPaths,
 };
 use super::service_exports::{BridgeKind, DataClassification, NetworkServiceExport};
 use crate::discovery::NodeManifest;
@@ -152,8 +152,7 @@ impl PublicWebShare {
 
     pub fn matches_export(&self, export: &NetworkServiceExport) -> bool {
         export.bridge_kind == BridgeKind::ServiceRelay
-            && (export.service_scope == self.scope.service_scope()
-                || self.delegates_export(export))
+            && (export.service_scope == self.scope.service_scope() || self.delegates_export(export))
             && export.target == self.target
             && export.protocol == self.probe_page.protocol()
     }
@@ -235,7 +234,8 @@ pub fn place_public_page(
         page,
         |node, scope, delegated| !delegated && provider_supports_scope(node, scope),
         now,
-    ).map(|(decision, scope, _)| (decision, scope))
+    )
+    .map(|(decision, scope, _)| (decision, scope))
 }
 
 pub fn place_public_page_for(
@@ -260,18 +260,29 @@ pub fn place_public_page_for(
         excluded_provider_nodes: [consumer.clone()].into(),
     };
     let shares: Vec<_> = public_web_shares(page).collect();
-    let decision = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary,
-        |export| shares.iter().any(|share| share.delegates_export(export)), |export| {
-        export.data_policy.allowed_environments.is_empty()
-            && shares.iter().any(|share| {
-                let delegated = share.delegates_export(export);
-                share.matches_export(export)
-                    && provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
-                    && (delegated || inventory
-                        .manifest(&export.provider_node_id)
-                        .is_some_and(|manifest| share.is_declared_by(manifest, now)))
-            })
-    })?;
+    let decision = place_network_with_exports(
+        inventory,
+        &request,
+        now,
+        PlacementPaths::Ordinary,
+        |export| shares.iter().any(|share| share.delegates_export(export)),
+        |export| {
+            export.data_policy.allowed_environments.is_empty()
+                && shares.iter().any(|share| {
+                    let delegated = share.delegates_export(export);
+                    share.matches_export(export)
+                        && provider_supports_scope(
+                            &export.provider_node_id,
+                            share.scope(),
+                            delegated,
+                        )
+                        && (delegated
+                            || inventory
+                                .manifest(&export.provider_node_id)
+                                .is_some_and(|manifest| share.is_declared_by(manifest, now)))
+                })
+        },
+    )?;
     let (scope, delegated) = inventory
         .network_exports
         .iter()
@@ -406,7 +417,6 @@ mod tests {
     }
 }
 
-
 impl PublicPageReply {
     /// Adapt a legacy reply only when it contains the complete response.
     pub fn into_complete_body(self) -> std::io::Result<Option<(PublicPageHead, Vec<u8>)>> {
@@ -417,11 +427,14 @@ impl PublicPageReply {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(self.body_b64)
             .map_err(std::io::Error::other)?;
-        Ok(Some((PublicPageHead {
-            status: self.status,
-            content_type: self.content_type,
-            location: self.location,
-            content_length: Some(bytes.len() as u64),
-        }, bytes)))
+        Ok(Some((
+            PublicPageHead {
+                status: self.status,
+                content_type: self.content_type,
+                location: self.location,
+                content_length: Some(bytes.len() as u64),
+            },
+            bytes,
+        )))
     }
 }

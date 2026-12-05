@@ -1299,14 +1299,25 @@ mod tests {
     #[test]
     fn server_environment_whitelists_the_native_budget_and_lifecycle_contracts() {
         let budget: BTreeSet<_> = resource_policy().classes.keys().cloned().collect();
-        let base: BTreeSet<_> = SERVER_ENV_BASE_KEYS.iter().map(|key| (*key).to_owned()).collect();
+        let base: BTreeSet<_> = SERVER_ENV_BASE_KEYS
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect();
         let allowed = server_env_keys();
         assert_eq!(allowed, base.union(&budget).cloned().collect());
         for lifecycle_key in ["PORT", "BIND_HOST", "TOFU_TLS"] {
             assert!(allowed.contains(lifecycle_key));
         }
-        for ambient_only in ["LD_PRELOAD", "PATH", "CODEX_HOME", RESOURCE_BUDGET_POLICY_ENV] {
-            assert!(!allowed.contains(ambient_only), "serverEnv unexpectedly forwards {ambient_only}");
+        for ambient_only in [
+            "LD_PRELOAD",
+            "PATH",
+            "CODEX_HOME",
+            RESOURCE_BUDGET_POLICY_ENV,
+        ] {
+            assert!(
+                !allowed.contains(ambient_only),
+                "serverEnv unexpectedly forwards {ambient_only}"
+            );
         }
     }
 

@@ -150,7 +150,10 @@ pub fn resource_center_with_graph(
 ) -> ResourceCenter {
     let topology = NetworkTopology::build(inventory, now).ok();
     let network_resources = crate::network::catalog::network_resources(
-        inventory, &delegated_public_web, topology.as_ref(), now,
+        inventory,
+        &delegated_public_web,
+        topology.as_ref(),
+        now,
     );
     let mut resources = 0;
     let mut model_services = 0;

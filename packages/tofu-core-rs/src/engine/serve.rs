@@ -1929,7 +1929,7 @@ fn build_provider_from_config(
 #[derive(Default)]
 struct ResidentRouteContext {
     window: Option<u64>,
-    scheduled_budget: Option<ContextBudgetConfig>,
+    scheduled_quote: Option<scheduled_compaction::Quote>,
 }
 
 fn build_provider_with_context_window(
@@ -2036,11 +2036,15 @@ fn build_provider_with_context_window(
         if let [route] = resolved_list.as_slice() {
             if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
                 let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
-                context.scheduled_budget = route.scheduled_summary_context(output).and_then(|window| {
+                context.scheduled_quote = route.scheduled_summary_context(output).and_then(|window| {
                     let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
                     budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
                     let ceiling = super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;
-                    (budget.tool_schema_tokens < ceiling).then_some(budget)
+                    (budget.tool_schema_tokens < ceiling).then(|| scheduled_compaction::Quote {
+                        budget,
+                        revision: route.revision,
+                        tenant: primary_lookup.tenant_id.clone(),
+                    })
                 });
             }
         }
@@ -3413,7 +3417,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
-                                let scheduled_provider = route_context.scheduled_budget.as_ref().and_then(|_| {
+                                let scheduled_provider = route_context.scheduled_quote.as_ref().and_then(|_| {
                                     if configured_window.is_some() {
                                         return None;
                                     }
@@ -3435,23 +3439,22 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         circuit_breaker: provider.circuit_breaker.clone(),
                                     })
                                 });
-                                let marker = working_view.as_ref().and_then(|view| {
+                                let scheduled_scope = working_view.as_ref().and_then(|view| {
                                     if restricted_project || staged_automation_agent || cancel.is_cancelled() {
                                         return None;
                                     }
-                                    let marker = scheduled_compaction::Marker::read(&ctx.client, &identity)?;
-                                    if view.carries_scheduled_request(&marker.request_id) {
-                                        marker.retire(&ctx.client);
-                                        return None;
-                                    }
-                                    scheduled_provider.as_ref()?;
-                                    marker.claim(&ctx.client, &identity, &claim)
+                                    let summary = route_context.scheduled_quote.as_ref().zip(
+                                        scheduled_provider.as_ref().map(|provider| provider as &dyn ProviderPort),
+                                    );
+                                    scheduled_compaction::Scope::new(
+                                        &ctx.client, &identity, &claim, summary,
+                                        view.scheduled_request_id().map(str::to_owned),
+                                    )
                                 });
                                 let run_options = RuntimeOptions {
-                                    scheduled_summary: marker.as_ref().zip(scheduled_provider.as_ref())
-                                        .zip(route_context.scheduled_budget).map(|((marker, provider), budget)| super::context::ScheduledSummary {
-                                            budget, provider, request_id: &marker.request_id, attempt_id,
-                                        }),
+                                    scheduled_summary: scheduled_scope.as_ref().map(
+                                        |scope| scope as &dyn super::context::ScheduledSummarySource,
+                                    ),
                                     ..runtime_opts
                                 };
                                 store.working_view = working_view;
@@ -3481,7 +3484,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     &cancel,
                                 );
                                 if outcome.terminal_committed {
-                                    if let Some(marker) = marker {
+                                    if let Some(marker) = scheduled_scope.and_then(scheduled_compaction::Scope::into_claimed_marker) {
                                         if working_view::WorkingView::stored_scheduled_request(
                                             &ctx.client, &identity, &marker.request_id,
                                         ) {

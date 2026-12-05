@@ -172,7 +172,7 @@ A completed auto-research direction opens an owner-scoped Research Foundry progr
 
 `GET /api/v4/research/capabilities` projects the enabled tools already indexed
 by the authenticated owner and tenant's live resident MCP bridge. The API uses
-the signed private control endpoint for the current execution incarnation and
+the authenticated control endpoint for the current execution incarnation and
 reads its catalog snapshot. A catalog read performs no new connection, remote
 tool listing, or invocation. For an owner with no enabled MCP server it returns
 the built-in capability list with an empty tool inventory. An enabled owner

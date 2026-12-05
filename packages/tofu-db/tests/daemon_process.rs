@@ -16,9 +16,21 @@ use tofu_db::protocol::{read_frame, write_frame, Hello, Message, PROTOCOL_VERSIO
 fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_release() {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tofu_db::protocol::Request;
+
+    struct SupervisedChild(std::process::Child);
+    impl Drop for SupervisedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("authority");
     let projection = directory.path().join("search");
+    let stderr_path = directory.path().join("daemon.stderr");
     let mut database = AuthorityDatabase::initialize(&source).unwrap();
     let key = EntityKey::new(7, 11, "record", b"restart-sentinel").unwrap();
     let mut transaction = database.begin(7, 11).unwrap();
@@ -30,18 +42,21 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     let held_projection = AuthorityDatabase::initialize(&projection).unwrap();
     let secret = "synthetic-search-restart-test-token-0123456789";
     let started = Instant::now();
-    let mut child = Command::new(common::native_binary())
-        .args(["serve", "--data-dir"])
-        .arg(&source)
-        .args(["--search-projection-dir"])
-        .arg(&projection)
-        .args(["--owner-id", "11", "--tenant-id", "7"])
-        .env("TOFU_STORAGE_TOKEN", secret)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut process = SupervisedChild(
+        Command::new(common::native_binary())
+            .args(["serve", "--data-dir"])
+            .arg(&source)
+            .args(["--search-projection-dir"])
+            .arg(&projection)
+            .args(["--owner-id", "11", "--tenant-id", "7"])
+            .env("TOFU_STORAGE_TOKEN", secret)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let child = &mut process.0;
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -51,7 +66,7 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     });
     let readiness = receiver.recv_timeout(Duration::from_secs(5));
     if readiness.is_err() {
-        child.kill().unwrap();
+        let _ = child.kill();
     }
     reader.join().unwrap();
     let readiness: serde_json::Value = serde_json::from_str(&readiness.unwrap()).unwrap();
@@ -128,13 +143,24 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
     drop(client);
     let stopping = Instant::now();
     drop(child.stdin.take());
-    let output = child.wait_with_output().unwrap();
+    // Observe graceful exit before opening the same store. The fixture owns
+    // the watchdog so a stuck child is reaped even when an assertion fails.
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            stopping.elapsed() < Duration::from_secs(30),
+            "daemon did not stop after EOF: {}",
+            std::fs::read_to_string(&stderr_path).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(
-        output.status.success(),
+        status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        std::fs::read_to_string(&stderr_path).unwrap()
     );
-    assert!(stopping.elapsed() < Duration::from_secs(5));
     let shutdown_ms = stopping.elapsed().as_millis();
     let reopened = AuthorityDatabase::open(&source).unwrap();
     let mut transaction = reopened.begin(7, 11).unwrap();

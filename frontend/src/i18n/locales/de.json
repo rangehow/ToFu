@@ -5957,6 +5957,7 @@
   "tool.hallucinatedTip": "Das Modell hat ein Tool aufgerufen, das in diesem Durchgang nicht existiert. Der Aufruf wurde abgelehnt und nicht ausgeführt.",
   "tool.noContent": "Kein Inhalt zurückgegeben.",
   "tool.notStarted": "Nicht gestartet",
+  "tool.resourcesRequireApproval": "Für Ressourcen ist eine Genehmigung erforderlich.",
   "tool.publicWebShareApprovalRequired": "Zum Freigeben dieser öffentlichen Webseite ist eine Genehmigung erforderlich.",
   "tool.publicWebAudienceApprovalRequired": "Das gekoppelte Netzwerk benötigt eine Genehmigung, um diese öffentliche Webseite zu verwenden.",
   "tool.workspaceExecutionApprovalRequired": "Zum Ausführen von Befehlen in diesem Arbeitsbereich ist eine Genehmigung erforderlich.",

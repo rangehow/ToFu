@@ -5,14 +5,20 @@ use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
-use std::io;
+use std::{collections::BTreeMap, io};
 use tofu_resource_fabric::{
     changes::{public_web_approval, ChangeIntent, PublicWebApproval},
+    command_services::CommandServices,
     error::{codes, FabricError, Result},
     network::{http_service, public_page::PublicPage, tcp_service, NetworkPlacementMode, NetworkTopology, ReachabilityState},
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
     Inventory, NodeId,
 };
+
+enum PublicWebRoute {
+    Ready(NodeId),
+    Review(Value),
+}
 
 impl NativeRoutes {
     pub(crate) async fn advise_resource_placement(
@@ -46,33 +52,20 @@ impl NativeRoutes {
                 )
                 .await
                 .map_err(command_refusal)?;
-            match target {
-                WorkspaceCommandTarget::Local(path) => {
-                    self.open_home_workspace(&inventory, &path).await.map_err(command_refusal)?;
-                    if !command.services.is_empty() {
-                        let network = tofu_resource_fabric::network::relay_socket::CommandNetworkRequest::from_services(&command.services);
-                        let http = self.admit_home_command_network(owner, &network).await.map_err(command_refusal)?;
-                        let mut tcp = network.ids;
-                        tcp.retain(|id| !http.contains(id));
-                        if !tcp.is_empty() {
-                            self.check_tcp_service_placement(owner, None, &path.node_id, &config, &tcp).await?;
-                        }
-                    }
-                }
-                WorkspaceCommandTarget::Paired { path, link, http } => {
-                    let mut tcp = command.services.service_ids();
-                    tcp.retain(|id| !http.contains(id));
-                    if !tcp.is_empty() {
-                        self.check_tcp_service_placement(owner, Some(&link), &path.node_id, &config, &tcp).await?;
-                    }
-                }
-            }
+            let service_reviews = self.command_service_reviews(
+                owner, &inventory, &config, target, &command.services,
+            ).await?;
             if let Some(approval) = approval {
                 let mut requirement = approval.refusal();
                 requirement["state"] = json!("approval_required");
                 advice.summary["execution"] = requirement;
-            } else {
+            } else if service_reviews.is_empty() {
                 advice.summary["execution"]["run_command"] = command.arguments();
+            }
+            if !service_reviews.is_empty() {
+                let execution = &mut advice.summary["execution"];
+                execution["state"] = json!("approval_required");
+                execution["service_reviews"] = json!(service_reviews);
             }
         }
         if let Some(route) = advice.shared_route {
@@ -87,6 +80,58 @@ impl NativeRoutes {
             advice.summary["network"] = network;
         }
         Ok(advice.summary)
+    }
+
+    async fn command_service_reviews(
+        &self,
+        owner: i64,
+        inventory: &Inventory,
+        config: &Map<String, Value>,
+        target: WorkspaceCommandTarget,
+        services: &CommandServices,
+    ) -> Result<Vec<Value>> {
+        let mut tcp = services.service_ids();
+        let (node, link, http) = match target {
+            WorkspaceCommandTarget::Local(path) => {
+                self.open_home_workspace(inventory, &path).await.map_err(command_refusal)?;
+                let http = resolve_command_http(config, &path.node_id, &tcp).map_err(command_refusal)?;
+                (path.node_id, None, http)
+            }
+            WorkspaceCommandTarget::Paired { path, link, http } => (path.node_id, Some(link), http),
+        };
+        let source = link.as_ref().map(|link| (&node, link.credential.as_str()));
+        tcp.retain(|id| !http.contains(id));
+        self.check_command_http(owner, source, http).await.map_err(command_refusal)?;
+        if !tcp.is_empty() {
+            self.check_tcp_service_placement(owner, link.as_ref(), &node, config, &tcp).await?;
+        }
+        let pages: BTreeMap<_, _> = services.web().map(|(_, page)| (page.target(), page)).collect();
+        let mut reviews = Vec::new();
+        for page in pages.into_values() {
+            if let PublicWebRoute::Review(review) = self
+                .advise_public_web(owner, inventory, config, &node, source, page).await?
+            {
+                reviews.push(review);
+            }
+        }
+        Ok(reviews)
+    }
+
+    async fn advise_public_web(
+        &self,
+        owner: i64,
+        inventory: &Inventory,
+        config: &Map<String, Value>,
+        consumer: &NodeId,
+        source: Option<(&NodeId, &str)>,
+        page: &PublicPage,
+    ) -> Result<PublicWebRoute> {
+        match self.command_web_provider_in_config(owner, source, page, config).await
+            .map_err(|_| network_unavailable("The shared webpage inventory is unavailable."))?
+        {
+            Some(provider) => Ok(PublicWebRoute::Ready(provider)),
+            None => public_route_requirement(inventory, config, consumer, page).map(PublicWebRoute::Review),
+        }
     }
 
     async fn advise_shared_route(
@@ -111,14 +156,12 @@ impl NativeRoutes {
         let source = link.as_ref().map(|link| (&consumer, link.credential.as_str()));
         let route_error = |error: io::Error| network_unavailable(error.to_string());
         let (address, provider, protocol) = match target {
-            SharedRouteTarget::PublicPage(page) => {
-                let Some(provider) = self.command_web_provider_in_config(owner, source, &page, config)
-                    .await.map_err(|_| network_unavailable("The shared webpage inventory is unavailable."))?
-                else {
-                    return public_route_requirement(inventory, config, &consumer, &page);
-                };
-                (page.target().to_owned(), provider, page.protocol().to_owned())
-            }
+            SharedRouteTarget::PublicPage(page) => match self
+                .advise_public_web(owner, inventory, config, &consumer, source, &page).await?
+            {
+                PublicWebRoute::Ready(provider) => (page.target().to_owned(), provider, page.protocol().to_owned()),
+                PublicWebRoute::Review(review) => return Ok(review),
+            },
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
                 let http = resolve_command_http(config, &consumer, &[id.clone()].into())

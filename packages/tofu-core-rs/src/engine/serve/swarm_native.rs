@@ -1,4 +1,4 @@
-//! Single local text Swarm dispatch through the resident Worker queue and shared Session.
+//! Local text Swarm dispatch through the resident Worker queue and shared Session.
 
 use super::*;
 use crate::engine::ports::{ProviderRequest, StreamItem};
@@ -8,20 +8,21 @@ use crate::engine::tools::ClientOnlyToolPort;
 use crate::engine::types::{ProviderOutcome, ToolRun};
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
-    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
+    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
 };
 
 pub(super) const TOOL: &str = "spawn_agents";
 
 pub(super) fn specification() -> Value {
     json!({"type":"function","function":{
-        "name":TOOL,"description":"Run independent local text agents in the background.",
+        "name":TOOL,"description":"Run local text agents in the background. A roster can share one prerequisite.",
         "parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{
             "agents":{"type":"array","minItems":1,"items":{
                 "type":"object","additionalProperties":false,"required":["agent_id","role","objective"],
                 "properties":{"agent_id":{"type":"string"},
                      "role":{"type":"string","enum":["researcher","analyst","reviewer","writer","general"]},
-                     "objective":{"type":"string"}}
+                     "objective":{"type":"string"},
+                     "depends_on":{"type":"array","items":{"type":"string"}}}
              }}
         }}
     }})
@@ -125,7 +126,7 @@ impl LaunchPort {
             return ToolRun::Cancelled { entered: false };
         }
         let Some(agents) = args.get("agents").and_then(Value::as_array) else {
-            return refuse("Native Swarm requires a roster of independent local agents");
+            return refuse("Native Swarm requires a roster of local agents");
         };
         if args.as_object().is_none_or(|fields| fields.len() != 1) {
             return refuse("Native Swarm accepts an agent ID, role and objective");
@@ -134,7 +135,7 @@ impl LaunchPort {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         };
         let mut agents = agents.into_iter();
-        let Some(NativeSwarmAgent { agent_id, role, objective }) = agents.next() else {
+        let Some(NativeSwarmAgent { agent_id, role, objective, depends_on }) = agents.next() else {
             return refuse("Native Swarm requires at least one agent");
         };
         let launch = NativeSwarmLaunch {
@@ -145,6 +146,7 @@ impl LaunchPort {
             agent_id,
             role,
             objective,
+            depends_on,
             additional_agents: agents.collect(),
             price: self.price.clone(),
             parent_claim: self.parent_claim.clone(),
@@ -202,6 +204,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         .ok_or("No accepted Swarm key")?;
     let run = identity["run_id"].as_str().ok_or("No accepted Swarm run")?;
     let price = &launch.price;
+    let cancel = CancelToken::new();
     let store = WorkerStore {
         ctx,
         task_id,
@@ -211,6 +214,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         #[cfg(target_os = "linux")]
         conversation: &launch.conversation_id,
         agent_id: &launch.agent_id,
+        cancel: &cancel,
+        model_terminal: AtomicBool::new(false),
     };
     let Some(target) = bound_target(ctx, price) else {
         return store.finish(
@@ -218,7 +223,6 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             json!({"error_message":"The owned zero-price local route changed"}),
         );
     };
-    let cancel = CancelToken::new();
     let _heartbeat = HeartbeatGuard::start_with_shutdown(
         Arc::clone(&ctx.client),
         task_id.into(),
@@ -240,7 +244,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         } else {
             store.finish(
                 "failed",
-                json!({"error_message":"No new model entry is authorized for this Swarm worker"}),
+                json!({"error_message":"No new model entry is authorized for this Swarm worker", "recovery_reason":MODEL_OUTCOME_UNCONFIRMED}),
             )
         };
     }
@@ -312,8 +316,24 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         resumed_accepted_model: None,
         auto_turn_retry_max: 0,
     };
+    let mut objective = launch.objective.clone();
+    if let [prerequisite] = launch.depends_on.as_slice() {
+        let evidence = entry.as_ref().ok().map(|receipt| &receipt["prerequisite"]);
+        let Some(evidence) = evidence.filter(|archive| archive["agentId"] == prerequisite.as_str()) else {
+            return store.finish("failed", json!({
+                "error_message":"The accepted prerequisite result was unavailable",
+                "recovery_reason":MODEL_OUTCOME_UNCONFIRMED,
+            }));
+        };
+        let result = json!({
+            "agent_id":prerequisite,"role":evidence["role"],"objective":evidence["objective"],
+            "status":evidence["status"],"result":evidence["result"],
+        });
+        objective.push_str("\n\nResults from prerequisite tasks:\n");
+        objective.push_str(&result.to_string());
+    }
     let messages =
-        super::parse_checkpoint_messages(&json!([{"role":"user","content":launch.objective}]))
+        super::parse_checkpoint_messages(&json!([{"role":"user","content":objective}]))
             .map_err(|error| error.to_string())?;
     let outcome = run_with_runtime(
         &session,
@@ -396,7 +416,11 @@ impl ProviderPort for SingleRound<'_> {
                 };
             }
         }
-        self.inner.stream(request, on_item, cancel)
+        let outcome = self.inner.stream(request, on_item, cancel);
+        if matches!(outcome, ProviderOutcome::Completed { .. }) {
+            self.store.model_terminal.store(true, Ordering::Release);
+        }
+        outcome
     }
 }
 
@@ -414,6 +438,8 @@ struct WorkerStore<'a> {
     #[cfg(target_os = "linux")]
     conversation: &'a str,
     agent_id: &'a str,
+    cancel: &'a CancelToken,
+    model_terminal: AtomicBool,
 }
 
 fn refused(message: &str) -> StoreError {
@@ -468,7 +494,7 @@ impl DurableStore for WorkerStore<'_> {
         Ok(())
     }
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
-        let (status, result) = match (terminal["type"].as_str(), terminal["finishReason"].as_str())
+        let (status, mut result) = match (terminal["type"].as_str(), terminal["finishReason"].as_str())
         {
             (Some("done"), Some("stop"))
                 if projection["content"]
@@ -489,6 +515,15 @@ impl DurableStore for WorkerStore<'_> {
                 json!({"error_message":"The Swarm model did not complete"}),
             ),
         };
+        if status == "cancelled" {
+            match self.cancel.reason().as_deref() {
+                Some("swarm_abort") => result["recovery_reason"] = json!(RUN_CANCELLED),
+                Some("swarm_agent_stop") => {}
+                _ => result["recovery_reason"] = json!(MODEL_OUTCOME_UNCONFIRMED),
+            }
+        } else if status == "failed" && !self.model_terminal.load(Ordering::Acquire) {
+            result["recovery_reason"] = json!(MODEL_OUTCOME_UNCONFIRMED);
+        }
         self.finish(status, result)
             .map_err(|message| refused(&message))
     }

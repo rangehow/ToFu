@@ -4,8 +4,9 @@
 use super::*;
 use crate::worker_job::{self, EnqueueRequest};
 use tofu_contracts::swarm_native_dispatch::{
-    native_run_digest, NativeSwarmLaunch, LAUNCH_MODE, RUN_ID_PREFIX, WORKER_JOB_CONTRACT,
-    WORKER_JOB_KIND, WORKER_TASK_PREFIX,
+    native_run_digest, NativeSwarmLaunch, DEPENDENCY_NOT_RELEASED, LAUNCH_MODE,
+    MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED, RUN_ID_PREFIX, WORKER_JOB_CONTRACT, WORKER_JOB_KIND,
+    WORKER_TASK_PREFIX,
 };
 
 pub(super) fn launch(
@@ -87,7 +88,7 @@ pub(super) fn launch(
         .iter()
         .map(|agent| {
             json!({
-                "id":agent.agent_id,"role":agent.role,"objective":agent.objective,"depends_on":[],
+                "id":agent.agent_id,"role":agent.role,"objective":agent.objective,"depends_on":agent.depends_on,
             })
         })
         .collect();
@@ -139,39 +140,16 @@ pub(super) fn launch(
     let mut jobs = Vec::with_capacity(plans.len());
     let mut spawned = Vec::with_capacity(plans.len());
     let group = plans.len() > 1;
-    for plan in plans {
-        write_worker(
-            database,
-            tx,
-            request,
-            &identity,
-            &plan,
-            "pending",
-            json!({}),
-        )?;
+    let dependents: Vec<_> = plans.iter().filter(|plan| !plan.depends_on.is_empty()).collect();
+    for plan in &plans {
+        write_worker(database, tx, request, &identity, plan, "pending", json!({}))?;
         let worker_task = task_id(&run_digest, &plan.agent_id, group);
-        let job_payload = json!({
-            "contract":WORKER_JOB_CONTRACT,"identity":identity,"launch":plan,"caller_task_id":caller,
-        });
-        let request_digest = sha256_text(&job_payload)?;
-        let queued: Value = serde_json::from_slice(&worker_job::enqueue(
-            database,
-            tx,
-            EnqueueRequest {
-                task_id: worker_task.clone(),
-                user_id: owner,
-                tenant_id: tenant.clone(),
-                task_kind: WORKER_JOB_KIND.into(),
-                payload: job_payload,
-                idempotency_key: worker_task.clone(),
-                request_digest,
-                priority: 100,
-                available_at_ms: at_ms,
-                now_ms: at_ms,
-            },
-        )?)?;
         spawned.push(json!({"agent_id":plan.agent_id,"role":plan.role,"status":"pending","task_id":worker_task}));
-        jobs.push(queued["job"].clone());
+        if plan.depends_on.is_empty() {
+            let mut payload = worker_payload(&identity, plan, &caller);
+            NativeSwarmLaunch::freeze_dependents(&mut payload, &dependents)?;
+            jobs.push(enqueue_member(database, tx, &worker_task, payload, at_ms)?);
+        }
     }
     bounded_response(&json!({"admitted":true,"identity":identity,"job":jobs[0],"spawned":spawned}))
 }
@@ -193,6 +171,53 @@ fn hex_digest(digest: impl AsRef<[u8]>) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn worker_payload(identity: &Value, plan: &NativeSwarmLaunch, caller: &str) -> Value {
+    json!({"contract":WORKER_JOB_CONTRACT,"identity":identity,"launch":plan,"caller_task_id":caller})
+}
+
+fn enqueue_member(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task: &str,
+    payload: Value,
+    at_ms: u64,
+) -> io::Result<Value> {
+    let request_digest = sha256_text(&payload)?;
+    let owner = tx.owner_user_id();
+    let tenant = tx.tenant_id().to_string();
+    let response: Value = serde_json::from_slice(&worker_job::enqueue(
+        database,
+        tx,
+        EnqueueRequest {
+            task_id: task.to_owned(),
+            user_id: owner,
+            tenant_id: tenant,
+            task_kind: WORKER_JOB_KIND.into(),
+            payload,
+            idempotency_key: task.to_owned(),
+            request_digest,
+            priority: 100,
+            available_at_ms: at_ms,
+            now_ms: at_ms,
+        },
+    )?)?;
+    Ok(response["job"].clone())
+}
+
+fn dependency_proof(archive: &Value, agent: &str) -> io::Result<Value> {
+    Ok(json!({"agent_id":agent,"archiveDigest":sha256_text(archive)?}))
+}
+
+fn unentered_dependency(job: &Value) -> bool {
+    job["status"] == "cancelled"
+        && job["cancelReason"] == DEPENDENCY_NOT_RELEASED
+        && job["attempt"] == 0
+        && job["fencingToken"] == 0
+        && job["payload"]["launch"]["depends_on"]
+            .as_array()
+            .is_some_and(|deps| deps.len() == 1)
 }
 
 fn retire_predecessor(
@@ -236,7 +261,7 @@ fn retire_predecessor(
         if job["taskKind"] != WORKER_JOB_KIND
             || job["payload"]["contract"] != WORKER_JOB_CONTRACT
             || job["payload"]["identity"] != identity
-            || job["resultRef"] != old_run.as_str()
+            || (job["resultRef"] != old_run.as_str() && !unentered_dependency(&job))
         {
             return Err(refused());
         }
@@ -351,6 +376,19 @@ pub(super) fn worker_start(
     {
         return Err(conflict("The Swarm caller was stopped before child entry"));
     }
+    let prerequisite = match launch.depends_on.as_slice() {
+        [agent] => {
+            let archive = lifecycle::native_dependency_archive(database, tx, identity, agent)?;
+            if job["payload"]["prerequisite"] != dependency_proof(&archive, agent)? {
+                return Err(conflict(
+                    "Swarm prerequisite evidence changed before model entry",
+                ));
+            }
+            archive
+        }
+        [] => Value::Null,
+        _ => return Err(conflict("Invalid Swarm dependency plan")),
+    };
     verify_free_price(database, tx, &launch.price)?;
     lifecycle::admit(
         database,
@@ -370,7 +408,7 @@ pub(super) fn worker_start(
         json!({}),
     )?;
     bounded_response(
-        &json!({"entered":true,"agents":lifecycle::native_live_roster(database,tx,identity)?}),
+        &json!({"entered":true,"agents":lifecycle::native_live_roster(database,tx,identity)?,"prerequisite":prerequisite}),
     )
 }
 
@@ -417,7 +455,7 @@ pub(super) fn worker_complete(
         identity,
         &launch,
         final_status,
-        result,
+        result.clone(),
     )?;
     let run = identity["run_id"]
         .as_str()
@@ -425,7 +463,7 @@ pub(super) fn worker_complete(
     let task_id = job["taskId"]
         .as_str()
         .ok_or_else(|| invalid_data("Missing Swarm job task ID"))?;
-    let result: Value = serde_json::from_slice(&worker_job::complete_job(
+    let worker_receipt: Value = serde_json::from_slice(&worker_job::complete_job(
         database,
         tx,
         worker_job::CompleteRequest {
@@ -439,11 +477,82 @@ pub(super) fn worker_complete(
             error: json!({}),
         },
     )?)?;
-    if result["ok"] != true {
+    if worker_receipt["ok"] != true {
         return Err(conflict("Worker lease changed before Swarm outcome commit"));
     }
     lifecycle::archive_native_agent(database, tx, identity, &launch.agent_id, request.now_ms)?;
-    let terminated = lifecycle::finish_native_member(database, tx, identity)?;
+    let mut terminated = lifecycle::finish_native_member(database, tx, identity)?;
+    let dependents = launch.frozen_dependents(&job["payload"]).map_err(invalid_data)?;
+    if !dependents.is_empty() {
+        if terminated {
+            return Err(conflict("Swarm dependent differs from the frozen edge"));
+        }
+        let caller = job["payload"]["caller_task_id"]
+            .as_str()
+            .ok_or_else(|| invalid_data("Missing Swarm caller"))?;
+        let digest =
+            native_run_digest(run).ok_or_else(|| invalid_data("Missing native Swarm run"))?;
+        let archive =
+            lifecycle::native_dependency_archive(database, tx, identity, &launch.agent_id)?;
+        let owner = tx.owner_user_id();
+        let parent_job = worker_job::get(database, tx, caller, owner)?
+            .map(|raw| serde_json::from_slice::<Value>(&raw)).transpose()?;
+        let parent_open = parent_job.is_some_and(|parent| {
+            matches!(parent["status"].as_str(), Some("running" | "succeeded"))
+                && parent["cancelRequestedAtMs"] == 0
+                && parent["payload"]["attemptId"] == launch.attempt_id
+        });
+        let block = !parent_open || matches!(
+            result["recovery_reason"].as_str(),
+            Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED)
+        );
+        let prerequisite = dependency_proof(&archive, &launch.agent_id)?;
+        for dependent in dependents {
+            let task = self::task_id(digest, &dependent.agent_id, true);
+            let mut payload = worker_payload(identity, &dependent, caller);
+            payload["prerequisite"] = prerequisite.clone();
+            let accepted = enqueue_member(database, tx, &task, payload, request.now_ms)?;
+            if accepted["status"] != "queued" || accepted["attempt"] != 0 {
+                return Err(conflict("Swarm dependent admission was already entered"));
+            }
+            if block {
+                let cancellation: Value = serde_json::from_slice(
+                    &worker_job::request_cancel(
+                        database,
+                        tx,
+                        &task,
+                        owner,
+                        request.now_ms,
+                        DEPENDENCY_NOT_RELEASED,
+                    )?
+                    .ok_or_else(|| conflict("Swarm blocked Worker disappeared"))?,
+                )?;
+                if !unentered_dependency(&cancellation["job"]) {
+                    return Err(conflict("Swarm blocked Worker did not settle before entry"));
+                }
+                write_worker(
+                    database,
+                    tx,
+                    request,
+                    identity,
+                    &dependent,
+                    "cancelled",
+                    json!({
+                        "recovery_reason":DEPENDENCY_NOT_RELEASED,
+                        "error_message":"The Swarm prerequisite could not authorize dependent execution",
+                    }),
+                )?;
+                lifecycle::archive_native_agent(
+                    database,
+                    tx,
+                    identity,
+                    &dependent.agent_id,
+                    request.now_ms,
+                )?;
+                terminated = lifecycle::finish_native_member(database, tx, identity)?;
+            }
+        }
+    }
     if terminated {
         lifecycle::session_terminate_exact(
             database,

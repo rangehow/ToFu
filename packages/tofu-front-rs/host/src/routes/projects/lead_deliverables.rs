@@ -2,13 +2,13 @@
 
 use super::{
     load_committed_history_entries, normalize_project_path, report_links_prefix, ProjectRouteError,
-    REPORT_LINK_NAMESPACE,
 };
 use crate::routes::{NativeRoutes, RouteStorageError};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use tofu_channels_router::router::relay_forwarding::notice_references;
+use tofu_contracts::coordinator_report;
 use tofu_turn_lifecycle::deliverables;
 
 struct Contract {
@@ -202,7 +202,10 @@ async fn report_links(
     let mut after = String::new();
     loop {
         let mut request = Map::from_iter([
-            ("namespace".into(), json!(REPORT_LINK_NAMESPACE)),
+            (
+                "namespace".into(),
+                json!(coordinator_report::link_namespace()),
+            ),
             ("prefix".into(), json!(prefix)),
             ("user_id".into(), json!(owner)),
             ("limit".into(), json!(PAGE_SIZE)),
@@ -322,17 +325,13 @@ pub(super) async fn read(
     let (board, links) = if project.is_empty() {
         (Vec::new(), Map::new())
     } else {
-        let entries = load_committed_history_entries(
-            routes,
-            owner,
-            &normalize_project_path(project),
-            Some(conversation),
-        )
-        .await?
-        .map_or_else(Vec::new, |(_, _, entries)| entries);
+        let project = normalize_project_path(project);
+        let entries = load_committed_history_entries(routes, owner, &project, Some(conversation))
+            .await?
+            .map_or_else(Vec::new, |(_, _, entries)| entries);
         (
             entries,
-            report_links(routes, owner, project, conversation).await?,
+            report_links(routes, owner, &project, conversation).await?,
         )
     };
     let payload = Map::from_iter([

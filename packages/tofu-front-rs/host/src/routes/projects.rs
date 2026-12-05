@@ -67,7 +67,6 @@ mod shared_files;
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
-const REPORT_LINK_NAMESPACE: &str = "project.coordinator.report_links.v1";
 const PROGRESS_HEAD_NAMESPACE: &str = "project.coordinator.progress.v1";
 const PROGRESS_HISTORY_NAMESPACE: &str = "project.coordinator.progress.history.v1";
 const SHARED_FILES_NAMESPACE: &str = "project.shared-files.v1";
@@ -88,7 +87,6 @@ const PROGRESS_HISTORY_GROUPS: [&str; 5] = [
 ];
 const PROGRESS_HISTORY_PAGE_SIZE: usize = 64;
 const COORD_CONVS_PAGE_SIZE: i64 = 64;
-const REPORT_KINDS: [&str; 4] = ["progress", "decision", "blocked", "delivery"];
 
 const FORBIDDEN_CREATE_ROOTS: [&str; 18] = [
     "/",
@@ -4677,12 +4675,10 @@ fn task_history_scope_prefix(owner: i64, project: &str, coord_id: &str, rev: i64
     format!("{owner}:{d}:")
 }
 
-fn report_links_prefix(owner: i64, project: &str, coord_id: &str) -> String {
-    let d = task_history_digest_parts(&[
-        Value::String(project.to_owned()),
-        Value::String(coord_id.to_owned()),
-    ]);
-    format!("{owner}:{d}:")
+fn report_links_prefix(owner: i64, project: &str, coordinator: &str) -> String {
+    tofu_contracts::coordinator_report::link_prefix(owner as u64, project, coordinator, |scope| {
+        sha256_hex(scope.as_bytes())
+    })
 }
 
 fn history_page_fingerprint(group: Option<&str>, needle: &str) -> String {
@@ -5561,14 +5557,6 @@ async fn handle_coordination_progress_history(
 
 // ── Wave 5.6: POST /api/v4/project/coordination/report-links ─────────
 
-fn is_coordinator_report_turn(turn: &Value) -> bool {
-    let kind = turn.get("kind").and_then(Value::as_str).unwrap_or("");
-    let Some(suffix) = kind.strip_prefix("coordinator_report.") else {
-        return false;
-    };
-    REPORT_KINDS.contains(&suffix) && turn.get("actor").and_then(Value::as_str) == Some("assistant")
-}
-
 fn resolve_report_tasks_pure(known: &[Value], titles: &[String]) -> (Vec<Value>, Vec<String>) {
     let mut wanted = Vec::new();
     let mut seen_w = HashSet::new();
@@ -5649,6 +5637,8 @@ async fn handle_coordination_report_links(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    use tofu_contracts::coordinator_report;
+
     let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
         Ok(id) => id,
         Err(resp) => return *resp,
@@ -5671,7 +5661,10 @@ async fn handle_coordination_report_links(
     if raw_path.is_empty() {
         return v4_bad_request(method, "path is required", path, request_id);
     }
-    let project = raw_path.to_owned();
+    let project = match coordination_identity(owner, raw_path) {
+        Ok((project, _)) => project,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
     let coord_id = parsed
         .get("conversationId")
         .and_then(Value::as_str)
@@ -5712,16 +5705,12 @@ async fn handle_coordination_report_links(
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     }
 
-    let known_tasks = match load_committed_history_entries(
-        routes,
-        owner,
-        &normalize_project_path(&project),
-        Some(&coord_id),
-    )
-    .await
+    let known_tasks = match load_committed_history_entries(routes, owner, &project, Some(&coord_id))
+        .await
     {
         Ok(Some((_, _, entries))) => entries,
-        _ => Vec::new(),
+        Ok(None) => Vec::new(),
+        Err(err) => return project_error_response(method, path, request_id, err),
     };
 
     let prefix = report_links_prefix(owner, &project, &coord_id);
@@ -5744,8 +5733,12 @@ async fn handle_coordination_report_links(
         );
         tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
         tq.insert("user_id".to_owned(), Value::from(owner));
-        let turn_opt = routes.query("turn.get", tq).await.ok();
-        let is_report = turn_opt.as_ref().is_some_and(is_coordinator_report_turn);
+        tq.insert("include_projection".to_owned(), Value::Bool(false));
+        let is_report = match routes.query("turn.get", tq).await {
+            Ok(turn) => coordinator_report::is_report_turn(&turn),
+            Err(err) if err.code == "database_not_found" => false,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
         if !is_report {
             unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
             continue;
@@ -5767,20 +5760,32 @@ async fn handle_coordination_report_links(
             let mut get_p = Map::new();
             get_p.insert(
                 "namespace".to_owned(),
-                Value::String(REPORT_LINK_NAMESPACE.to_owned()),
+                Value::String(coordinator_report::link_namespace().to_owned()),
             );
             get_p.insert("key".to_owned(), Value::String(full_key.clone()));
-            let exists = matches!(
-                routes.query("record.get", get_p).await,
-                Ok(Value::Object(_))
-            );
+            get_p.insert("user_id".to_owned(), Value::from(owner));
+            let exists = match routes.query("record.get", get_p).await {
+                Ok(Value::Object(_)) => true,
+                Ok(Value::Null) => false,
+                Ok(_) => {
+                    return project_error_response(
+                        method,
+                        path,
+                        request_id,
+                        integrity_err("Invalid report link record").into(),
+                    );
+                }
+                Err(err) if err.code == "database_not_found" => false,
+                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+            };
             if !exists {
                 let mut put_p = Map::new();
                 put_p.insert(
                     "namespace".to_owned(),
-                    Value::String(REPORT_LINK_NAMESPACE.to_owned()),
+                    Value::String(coordinator_report::link_namespace().to_owned()),
                 );
                 put_p.insert("key".to_owned(), Value::String(full_key));
+                put_p.insert("user_id".to_owned(), Value::from(owner));
                 put_p.insert(
                     "value".to_owned(),
                     json!({

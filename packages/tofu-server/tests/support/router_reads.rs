@@ -203,9 +203,12 @@ fn verify_projects(
     assert!(!directory.to_string().contains("private full report body"));
     verify_report_read_receipt(server, project, &key, &reports_path, path);
 
+    let report_task_key = "a1111111111111111111111111111111";
     let mut board = json!({
         "scope":{"owner":1,"projectPath":project,"coordinatorId":"project-router-conv-1","bindingRevision":2},
-        "board":{"summary":"Review the prototype","revision":7,"updatedAt":2,"tasks":[]},
+        "board":{"summary":"Review the prototype","revision":7,"updatedAt":2,
+            "tasks":[{"title":"Review the prototype","status":"completed"}]},
+        "taskKeys":[report_task_key],
         "commitments":[
             {"title":"Reviewed after wake","state":"open","firstDueAt":1,"dueAt":1,"createdAt":0,"slips":0,
                 "wake":{"dueAt":1,"at":2,"via":"notice","commandId":"board-wake"}},
@@ -245,6 +248,7 @@ fn verify_projects(
     assert_eq!(summary["openCommitments"], 3);
     assert_eq!(summary["overdueCommitments"], 1);
     assert_eq!(summary["overdueTitles"], json!(["Reviewed after wake"]));
+    verify_report_task_link(server, project, report_task_key);
 
     let worker = |id: &str, source: &str| {
         json!({
@@ -354,6 +358,101 @@ fn verify_projects(
     let visible = older["data"]["assignments"].as_array().unwrap();
     assert_eq!(visible.len(), 8, "{older}");
     assert!(older["data"]["newerCursor"].is_string());
+}
+
+fn verify_report_task_link(server: &RunningServer, project: &str, task_key: &str) {
+    let link_path = "/api/v4/project/coordination/report-links";
+    let request = json!({
+        "path":project,"conversationId":"project-router-conv-1",
+        "links":[{"turnId":"router-report-turn","tasks":["Review the prototype"]}],
+    });
+    let link = |request: Value| {
+        let response = request_with_body(
+            server.address,
+            "POST",
+            link_path,
+            None,
+            &request.to_string(),
+        );
+        let body = json_response(&response, 200);
+        assert_eq!(
+            body["data"]["linked"],
+            json!([{
+                "turnId":"router-report-turn","tasks":[{"key":task_key,"title":"Review the prototype"}]
+            }])
+        );
+        assert_eq!(body["data"]["unlinked"], json!([]));
+    };
+    let mut alias = request.clone();
+    alias["path"] = json!(format!("{project}/"));
+    thread::scope(|scope| {
+        scope.spawn(|| link(request.clone()));
+        scope.spawn(|| link(alias));
+    });
+    link(request);
+    let project_json = serde_json::to_string(project).unwrap();
+    let digest = tofu_project::dispatch_repo_ext::seg_key(&format!(
+        "[{project_json}, \"project-router-conv-1\"]"
+    ));
+    let query =
+        json!({"namespace":"project.coordinator.report_links.v1","prefix":format!("1:{digest}:")});
+    let connection = server
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("storage-connection.json");
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    if storage.backend() == tofu_storage_client::StorageBackend::Sqlite {
+        storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let forged = json!({
+            "namespace":query["namespace"],
+            "key":format!("1:{digest}:missing-report:{task_key}"),
+            "expected_version":0,
+            "value":{
+                "owner":1,"projectPath":project,"coordinatorId":"project-router-conv-1",
+                "reportTurnId":"missing-report",
+                "task":{"key":task_key,"title":"Review the prototype"},"linkedAt":1,
+            },
+        });
+        let error = storage
+            .command(
+                "record.put",
+                forged.as_object(),
+                Some("invalid-report-link"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+    let records = storage
+        .query("record.list", query.as_object(), None, None)
+        .unwrap();
+    let rows = records.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{records}");
+    assert_eq!(rows[0]["version"], 1);
+    assert_eq!(rows[0]["value"]["task"]["key"], task_key);
+    assert_eq!(rows[0]["value"]["reportTurnId"], "router-report-turn");
+    assert_eq!(rows[0]["value"]["projectPath"], project);
+    let path: String = format!("{project}/")
+        .bytes()
+        .map(|byte| format!("%{byte:02X}"))
+        .collect();
+    let deliverables = json_response(
+        &get(
+            server.address,
+            &format!("/api/v4/project/coordination/deliverables?conversationId=project-router-conv-1&path={path}&task={task_key}"),
+        ),
+        200,
+    );
+    let items = deliverables["data"]["items"].as_array().unwrap();
+    let report = items
+        .iter()
+        .find(|item| item["id"] == "report:router-report-turn")
+        .unwrap();
+    assert_eq!(
+        report["tasks"],
+        json!([{"key":task_key,"title":"Review the prototype"}])
+    );
 }
 
 fn verify_report_read_receipt(

@@ -16,7 +16,7 @@ import { renderSendAgentMessageHtml } from './send-agent-message-presentation';
 import { renderToolArtifactHeaderHtml, renderToolArtifactRequestHtml } from './tool-artifact-presentation';
 import { toolFailureText } from './tool-failure-presentation';
 import { toolEffectOutcome } from './tool-effect-presentation';
-import { toolResourceReview } from './resource-review';
+import { toolResourceReviews, type ToolResourceReviewRequest } from './resource-review';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
 import { resolveToolResultText, toolResultSurfacePolicy } from './tool-result-surfaces';
 import type { Translator } from '../../i18n';
@@ -1170,12 +1170,14 @@ export function createToolResultPresentation(
     const awaitScopeBadgeHtml = renderAwaitScopeBadgeHtml(round, translate);
     const queryHtml = renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const effectOutcome = toolEffectOutcome(round.executionEffect, stringField(round, 'status'));
-    const review = isDeferred ? null : toolResourceReview(
+    const reviews = isDeferred ? [] : toolResourceReviews(
       round.toolName, stringField(round, 'status'), round.executionEffect, round.toolContent,
     );
+    const [review] = reviews;
+    const grouped = reviews.length > 1;
     // An unknown effect is named by the header chip and explained by the
     // effect notice; a reason line here would only repeat the chip.
-    const failure = review ? translate(review.label)
+    const failure = grouped ? translate('tool.resourcesRequireApproval') : review ? translate(review.label)
       : failed && effectOutcome === 'not_started'
       ? toolFailureText(authoritative.text, translate('tool.notStartedTip'))
       : failed && effectOutcome ? ''
@@ -1185,8 +1187,15 @@ export function createToolResultPresentation(
     )) : '';
     const failureHtml = failure
       ? `<span class="ptool-artifact-failure ptool-error-reason"${effectOutcome ? ` data-tool-effect-outcome="${effectOutcome}"` : ''}>${escapeHtmlText(failure)}</span>` : '';
-    const reviewHtml = review
-      ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(review.request))}">${escapeHtmlText(translate('devicesPage.change.review'))}</button>` : '';
+    const reviewButton = (request: ToolResourceReviewRequest, accessibleLabel?: string) =>
+      `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(request))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
+    const reviewHtml = review && !grouped ? reviewButton(review.request) : '';
+    const reviewListHtml = grouped ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight">${reviews.map(({ request, label }) => {
+      const address = request.operation === 'enable_workspace_execution' ? request.workspace : request.endpoint;
+      const reason = translate(label);
+      return `<div class="ui-row ui-row--between ui-row--wrap"><span>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></span>${reviewButton(request, `${translate('devicesPage.change.review')} · ${address}`)}</div>`;
+    }).join('')}</div>` : '';
+    const closingHtml = `</details>${reviewListHtml}`;
     const openingHtml = `<details class="ptool-result-block"${failed ? ' data-tool-failure-evidence="collapsed"' : ''}${isDeferred ? ' data-lazy-tool-result=""' : ''} data-tool-result-authority="${
       authoritative.source
     }" data-rn="${escapeHtmlText(round.roundNum)}">
@@ -1205,11 +1214,11 @@ export function createToolResultPresentation(
     // parsing/highlighting and large DOM bodies until the reader opens it.
     // Snapshot references retain their existing transport-owned preview path.
     if (round._deferToolResultBody === true && !isDeferred) {
-      return `${openingHtml}<div class="ptool-result-body" data-deferred-tool-body=""></div></details>`;
+      return `${openingHtml}<div class="ptool-result-body" data-deferred-tool-body=""></div>${closingHtml}`;
     }
 
     if (!authoritative.text.trim() && !isDeferred) {
-      return `${openingHtml}</details>`;
+      return `${openingHtml}${closingHtml}`;
     }
 
     const reportPolicy = toolResultSurfacePolicy(round.toolName);
@@ -1224,7 +1233,7 @@ export function createToolResultPresentation(
       catch { html = escapeHtmlText(shown); }
       return `${openingHtml}<div class="ptool-result-body md-content">${html}${truncated
         ? `<div class="ptool-result-trunc">${escapeHtmlText(translate('tool.resultTruncated',
-          { n: RESULT_VIEW_MAX_CHARS.toLocaleString() }))}</div>` : ''}</div></details>`;
+          { n: RESULT_VIEW_MAX_CHARS.toLocaleString() }))}</div>` : ''}</div>${closingHtml}`;
     }
 
     let shown = authoritative.text.replace(/\s+$/, '');
@@ -1280,7 +1289,7 @@ export function createToolResultPresentation(
           }</code></pre>
          ${truncationNoteHtml}
        </div>
-     </details>`;
+     ${closingHtml}`;
   }
 
   return Object.freeze({

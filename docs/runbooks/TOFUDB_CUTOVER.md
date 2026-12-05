@@ -84,7 +84,9 @@ The resulting `record` is the exact `migration.record.restore` payload. It
 preserves the JSON string, version and timestamp under the same offline source
 lease and fingerprint. Namespaces that require dedicated adapters are refused.
 In particular, `model.continuation.v1` uses the dedicated continuation replay
-operations and its owner-bound record key.
+operations and its owner-bound record key. The native
+`migration.import.doc.continuation_restore_payload` transform supplies the
+canonical projection expected by that adapter.
 Use the explicit, verified target tenant and owner mapping, then compare the
 whole record with `migration.record.get`. This point check covers one key.
 The generic SQLite record table has no owner column. Owner-attributed

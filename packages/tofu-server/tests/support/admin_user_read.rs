@@ -204,7 +204,6 @@ fn verify(root: PathBuf, connection: Value) {
     };
     json_response(&mint(&key_path, None), 401);
     json_response(&mint(&key_path, Some(USER_TOKEN)), 403);
-    json_response(&mint(&format!("{missing}/keys"), Some(ADMIN_TOKEN)), 404);
     let minted = json_response(&mint(&key_path, Some(ADMIN_TOKEN)), 201);
     let key = &minted["data"]["key"];
     assert_eq!(key["owner_user_id"], OWNER + 1);
@@ -214,6 +213,7 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(minted["data"]["token"]
         .as_str()
         .is_some_and(|token| token.starts_with("tofu_live_")));
+    json_response(&mint(&format!("{missing}/keys"), Some(ADMIN_TOKEN)), 404);
 
     let patch = |token, body| {
         request_with_body(server.address, "PATCH", &neighbor, Some(token), body)

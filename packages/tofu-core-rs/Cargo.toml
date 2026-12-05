@@ -44,6 +44,7 @@ tofu-scheduler = { path = "../tofu-scheduler" }
 tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
 tofu-tasks-core = { path = "../tofu-tasks-core" }
 tofu-tools = { path = "../tofu-tools" }
+tofu-memory = { path = "../tofu-memory" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }

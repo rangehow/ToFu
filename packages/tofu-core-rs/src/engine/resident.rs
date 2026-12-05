@@ -26,12 +26,14 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use tofu_storage_client::{StorageObserver, StorageV2Client};
+use tofu_storage_client::{StorageBackend, StorageObserver, StorageV2Client};
 
 use super::cancel::CancelToken;
 use super::client_tool_handoff::{self, ClientToolOutcome, ClientToolReply, PendingClientTool};
@@ -364,6 +366,88 @@ struct ForegroundCommandSlot {
     interrupt: CancelToken,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct BackgroundStopScope {
+    backend: StorageBackend,
+    tenant: Option<u64>,
+}
+
+impl BackgroundStopScope {
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_storage(storage: &StorageV2Client) -> Option<Self> {
+        let backend = storage.backend();
+        matches!(backend, StorageBackend::TofuDb | StorageBackend::Sqlite).then_some(Self {
+            backend,
+            tenant: storage.tenant_id(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(super) struct HandoffStop {
+    scope: BackgroundStopScope,
+    requests: mpsc::Sender<mpsc::Sender<bool>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HandoffStop {
+    pub(super) fn request(&self) -> bool {
+        let (reply, result) = mpsc::channel();
+        self.requests.send(reply).is_ok() && result.recv().unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) enum BackgroundStopTarget {
+    Recorded(Value),
+    Handoff(HandoffStop),
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_handoff_stop(
+    child: &mut Child,
+    identity: Value,
+    requests: mpsc::Receiver<mpsc::Sender<bool>>,
+    streams_finished: impl Fn() -> bool,
+) -> io::Result<std::process::ExitStatus> {
+    use super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+    use tofu_process_identity::checkpoint_writer::capture_pid;
+
+    let pid = child.id();
+    let group = pid as libc::pid_t;
+    loop {
+        let reply = match requests.recv_timeout(Duration::from_millis(COMMAND_POLL_MS)) {
+            Ok(reply) => Some(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait(),
+        };
+        // Descendants may still own the pipes after the leader exits. Retain
+        // the unreaped Child until those streams close or the group is stopped.
+        if streams_finished() {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+        }
+        let Some(reply) = reply else { continue };
+        // SAFETY: verify the held Child still owns this isolated process group.
+        let signalled = capture_pid(pid).as_ref() == Some(&identity)
+            && unsafe {
+                libc::getsid(group) == group
+                    && libc::getpgid(group) == group
+                    && libc::kill(-group, libc::SIGTERM) == 0
+            };
+        let _ = reply.send(signalled);
+        if signalled {
+            thread::sleep(Duration::from_millis(REAP_GRACE_MS));
+            // SAFETY: the same direct Child remains unreaped and reserves the
+            // process group identity, even if the leader exited on TERM.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            return child.wait();
+        }
+    }
+}
+
 /// Live backgrounded command tracked by the resident execution host.
 pub struct BackgroundCommandHandle {
     pub owner_user_id: u64,
@@ -380,6 +464,8 @@ pub struct BackgroundCommandHandle {
     reaper: Mutex<Option<JoinHandle<()>>>,
     #[cfg(target_os = "linux")]
     supervisor_identity: Option<Value>,
+    #[cfg(target_os = "linux")]
+    handoff_stop: Option<HandoffStop>,
 }
 
 // BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
@@ -417,10 +503,11 @@ impl BackgroundCommandHandle {
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
+        handoff_scope: Option<BackgroundStopScope>,
     ) -> Arc<Self> {
         Self::spawn_tracker_with_completion(
-            owner_user_id, task_id, conversation_id, command_id, command, pid, child, stdout_handle, stderr_handle,
-            services, None,
+            owner_user_id, task_id, conversation_id, command_id, command, pid, child,
+            stdout_handle, stderr_handle, services, None, handoff_scope,
         )
     }
 
@@ -437,6 +524,7 @@ impl BackgroundCommandHandle {
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::tools::command_services::CommandServiceLease>,
         completion: Option<super::tools::command_background::Completion>,
+        handoff_scope: Option<BackgroundStopScope>,
     ) -> Arc<Self> {
         let started_at_ms = completion.as_ref()
             .and_then(super::tools::command_background::Completion::started_at_ms)
@@ -450,10 +538,33 @@ impl BackgroundCommandHandle {
         #[cfg(target_os = "linux")]
         let supervisor_identity = completion.as_ref()
             .map(super::tools::command_background::Completion::supervisor_identity);
+        #[cfg(target_os = "linux")]
+        let (handoff_stop, handoff_receiver) = handoff_scope
+            .and_then(|scope| {
+                let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
+                let (requests, receiver) = mpsc::channel();
+                Some((HandoffStop { scope, requests }, (identity, receiver)))
+            })
+            .unzip();
+        #[cfg(not(target_os = "linux"))]
+        let _ = handoff_scope;
         let reaper = thread::spawn(move || {
             let (status, timed_out) = match completion.as_ref() {
                 Some(completion) => completion.wait_for_exit(&mut child),
-                None => (child.wait().ok(), false),
+                None => {
+                    #[cfg(target_os = "linux")]
+                    if let Some((identity, receiver)) = handoff_receiver {
+                        let status = wait_for_handoff_stop(&mut child, identity, receiver, || {
+                            stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                                && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                        }).ok();
+                        (status, false)
+                    } else {
+                        (child.wait().ok(), false)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    (child.wait().ok(), false)
+                }
             };
             drop(services);
             let stdout = stdout_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
@@ -483,6 +594,8 @@ impl BackgroundCommandHandle {
             reaper: Mutex::new(Some(reaper)),
             #[cfg(target_os = "linux")]
             supervisor_identity,
+            #[cfg(target_os = "linux")]
+            handoff_stop,
         })
     }
 
@@ -512,6 +625,12 @@ impl BackgroundCommandHandle {
         let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(handoff_stop) = &self.handoff_stop {
+            handoff_stop.request();
+            let _ = handle.join();
+            return;
+        }
         if self.is_running() && self.pid > 0 {
             #[cfg(unix)]
             // SAFETY: signaling the isolated process group of the backgrounded child.
@@ -548,6 +667,7 @@ struct ActiveTurnEntry {
     pid: Option<u32>,
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
+    handoff_stop_scope: Option<BackgroundStopScope>,
     command_rounds: HashMap<String, u32>,
     command_events: HashMap<(String, std::thread::ThreadId), (String, super::ports::ToolEventPublisher)>,
     started_at_ms: u64,
@@ -679,6 +799,7 @@ impl ActiveTurnRegistry {
                 pid: reg.pid,
                 work_unit: None,
                 foreground_commands: Vec::new(),
+                handoff_stop_scope: None,
                 command_rounds: HashMap::new(),
                 command_events: HashMap::new(),
                 started_at_ms: now_unix_ms(),
@@ -863,15 +984,27 @@ impl ActiveTurnRegistry {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_handoff_stop_scope(
+        &self, owner: u64, task: &str, conversation: &str, scope: BackgroundStopScope,
+    ) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = turns.get_mut(task).filter(|turn| {
+            turn.owner_user_id == owner && turn.conversation_id == conversation
+                && !turn.cancel.is_cancelled()
+        }) {
+            turn.handoff_stop_scope = Some(scope);
+        }
+    }
     /// Transfer a still-live command occurrence before the handoff deadline.
     /// Removal and the interrupt check share the live Turn lock.
-    pub(crate) fn claim_background_command(
+    pub(super) fn claim_background_command(
         &self,
         owner_user_id: u64,
         task_id: &str,
         pid: u32,
         deadline: Instant,
-    ) -> Option<(Instant, String)> {
+    ) -> Option<(Instant, String, Option<BackgroundStopScope>)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
         let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
@@ -883,7 +1016,7 @@ impl ActiveTurnRegistry {
         }
         turn.foreground_commands.remove(index);
         turn.pid = turn.foreground_commands.last().map(|slot| slot.pid);
-        Some((now, turn.conversation_id.clone()))
+        Some((now, turn.conversation_id.clone(), turn.handoff_stop_scope))
     }
 
     pub fn register_background_command(&self, handle: Arc<BackgroundCommandHandle>) {
@@ -921,19 +1054,24 @@ impl ActiveTurnRegistry {
             exit_code: Arc::new(Mutex::new(None)),
             reaper: Mutex::new(None),
             supervisor_identity: Some(supervisor_identity.clone()),
+            handoff_stop: None,
         });
         entry.insert(Arc::clone(&handle));
         Some(RecoveredBackgroundObservation(handle))
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn owned_background_supervisor(
-        &self, owner: u64, conversation: &str, command_id: &str,
-    ) -> Option<Value> {
-        self.background_commands.lock().unwrap_or_else(|e| e.into_inner()).get(command_id)
-            .filter(|handle| handle.owner_user_id == owner && handle.conversation_id == conversation
-                && handle.is_running())
-            .and_then(|handle| handle.supervisor_identity.clone())
+    pub(super) fn owned_background_stop(
+        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundStopScope,
+    ) -> Option<BackgroundStopTarget> {
+        let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = commands.get(command_id).filter(|handle| {
+            handle.owner_user_id == owner && handle.conversation_id == conversation && handle.is_running()
+        })?;
+        if let Some(handoff) = &handle.handoff_stop {
+            return (handoff.scope == scope).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
+        }
+        handle.supervisor_identity.clone().map(BackgroundStopTarget::Recorded)
     }
 
     pub(super) fn register_direct_background_command(
@@ -3111,6 +3249,33 @@ mod tests {
             })
             .unwrap();
         (cancel, guard)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn handed_off_stop_uses_the_original_owner_tenant_conversation_and_backend() {
+        use std::process::{Command, Stdio};
+
+        let registry = ActiveTurnRegistry::new();
+        let scope = BackgroundStopScope { backend: StorageBackend::Sqlite, tenant: Some(3) };
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let handle = BackgroundCommandHandle::spawn_tracker(
+            7, "task".into(), "conv".into(), "handle".into(), "cat".into(), child.id(),
+            child, None, None, None, Some(scope),
+        );
+        registry.register_background_command(handle);
+        let target = |owner, conversation, scope| {
+            registry.owned_background_stop(owner, conversation, "handle", scope)
+        };
+        assert!(matches!(target(7, "conv", scope), Some(BackgroundStopTarget::Handoff(_))));
+        assert!(target(8, "conv", scope).is_none());
+        assert!(target(7, "other", scope).is_none());
+        assert!(target(7, "conv", BackgroundStopScope { tenant: Some(4), ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundStopScope { tenant: None, ..scope }).is_none());
+        assert!(target(7, "conv", BackgroundStopScope { backend: StorageBackend::TofuDb, ..scope }).is_none());
+        drop(input);
+        registry.shutdown_background_commands();
     }
 
     #[test]

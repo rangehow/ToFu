@@ -3018,6 +3018,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification(), super::tools::swarm_archive::specification()]));
     }
 
+    let automation_mcp = match automation_budget {
+        Some(budget) => match automation::McpReadScope::load(ctx, &job, &attempt["config"], budget, &cancel) {
+            Ok(scope) => scope,
+            Err(detail) => {
+                settle_checkpoint_refusal(ctx, &identity, &claim, "automation_agent_mcp_unavailable", &detail);
+                return;
+            }
+        },
+        None => None,
+    };
+    if let Some(scope) = &automation_mcp {
+        attempt_config.insert("tools".into(), json!(scope.specs()));
+    }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
         &attempt_config,
@@ -3060,7 +3073,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         data_root: &ctx.data_root,
     };
     let file_provider = file_worker.as_ref().map(|worker| project_file_worker::FileProvider::new(&provider, worker));
-    let agent_provider = automation_budget.map(|budget| automation::AgentProvider::new(&provider, budget));
+    let agent_provider = automation_budget
+        .map(|budget| automation::AgentProvider::new(&provider, budget, automation_mcp.as_ref()));
     let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider, &agent_provider) {
         (Some(provider), _, _) => provider,
         (_, Some(provider), _) => provider,
@@ -3188,10 +3202,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
     }
     let no_tools = project_consultation::NoTools;
-    let tool_port: &dyn ToolPort = match &file_worker {
-        Some(worker) => worker,
-        None if consultation.is_some() || staged_automation_agent => &no_tools,
-        None => &tools,
+    let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        (Some(worker), _) => worker,
+        (None, Some(scope)) => scope,
+        (None, None) if consultation.is_some() || staged_automation_agent => &no_tools,
+        (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
         worker.specs().into_iter().map(|spec| {

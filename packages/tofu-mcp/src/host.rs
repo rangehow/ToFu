@@ -730,6 +730,58 @@ impl Host {
                 .await
             }
             "network_get" => crate::network::host_get(self.binding.clone(), params).await,
+            #[cfg(feature = "native-network")]
+            "native_automation_mcp_catalog" => {
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let servers: Vec<_> = params["servers"].as_array()
+                    .and_then(|names| names.iter().map(Value::as_str).collect::<Option<_>>())
+                    .ok_or_else(|| CallError::Invalid("The automation MCP selection is invalid".into()))?;
+                let rows = {
+                    let file = McpSettingsFile::open(path)
+                        .map_err(|error| CallError::Invalid(error.code().into()))?;
+                    servers.iter().map(|name| {
+                        file.server(name).filter(|row| row.is_object()
+                            && row.get("enabled").is_none_or(|value| value == true))
+                            .map(|row| (*name, row.clone()))
+                            .ok_or_else(|| CallError::Invalid("A selected MCP server is unavailable".into()))
+                    }).collect::<Result<Vec<_>, _>>()?
+                };
+                let bridge = self.bridge(Some(owner));
+                let cancel = CancellationToken::new();
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
+                let connects = futures::future::try_join_all(rows.into_iter().map(|(name, config)| {
+                    let bridge = &bridge;
+                    async move {
+                        let result = bridge.connect_saved_server_before_publish(name, config.clone(), || {
+                            McpSettingsFile::open(path).and_then(|file| file.confirm(name, &config))
+                                .map_err(settings_connection_error)
+                        }).await;
+                        if !result["tools"].is_array() {
+                            return Err(CallError::Invalid("A selected MCP server could not be verified".into()));
+                        }
+                        Ok(())
+                    }
+                }));
+                let result = tokio::select! {
+                    result = connects => result.map(|_| bridge.automation_read_catalog(&servers)),
+                    () = cancel.cancelled() => Err(CallError::Cancelled("Automation MCP selection cancelled".into())),
+                };
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                result
+            }
+            #[cfg(feature = "native-network")]
+            "native_automation_mcp_read" => {
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let name = str_param(params, "name")?;
+                let proof = str_param(params, "proof")?;
+                let bridge = self.bridge(Some(owner));
+                let cancel = CancellationToken::new();
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
+                let result = bridge.automation_read(name, proof, params["arguments"].clone(), path, cancel)
+                    .await.map(|output| output.relay_encode());
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                result
+            }
             #[cfg(all(feature = "native-network", target_os = "linux"))]
             "native_skill_metadata_admit" => {
                 self.saved_settings_owner(params)?;

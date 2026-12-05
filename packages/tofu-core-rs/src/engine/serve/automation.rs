@@ -6,6 +6,7 @@ mod agent;
 mod clock;
 mod event;
 mod flow;
+mod mcp_reads;
 mod responsibility;
 #[cfg(target_os = "linux")]
 mod skill_source;
@@ -15,6 +16,7 @@ mod verification;
 pub(super) use agent::{load_skill_material, AgentProvider};
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
+pub(super) use mcp_reads::McpReadScope;
 use tofu_business_domains::automations::{
     contract_and_conditions::storage_schema,
     definitions_and_events::{show_task_start_time_op, validate_event_job_op},

@@ -211,12 +211,18 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
         json!({
             "user_id":1,"task_id":TASK,"sequence":3,
             "event":{"type":"messages_snapshot","roundNum":3,"kind":"request",
-                     "prefixLen":4,"newMessages":[{"role":"assistant","content":"Missing baseline"}],
-                     "messageCount":5},
+                     "prefixLen":2,"prefixHash":"wrong-prefix-proof","newMessages":[{"role":"assistant","content":"Missing baseline"}],
+                     "messageCount":3},
         }),
         "wire-snapshot-incomplete",
     );
     assert_eq!(invalid["inserted"], true);
+    let invalid_round = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/3")),
+        200,
+    );
+    assert_eq!(invalid_round["data"]["degraded"], true);
+    assert_eq!(invalid_round["data"]["messages"], json!([]));
     let partial = json_response(
         &get(
             server.address,
@@ -228,6 +234,93 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
     assert_eq!(partial["data"]["readError"], true);
     assert_eq!(partial["data"]["messages"], json!([]));
     assert_eq!(partial["data"]["turns"][0]["turnId"], turn);
+    let earlier = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/2")),
+        200,
+    );
+    assert_eq!(
+        earlier["data"]["messages"][1]["content"],
+        "Wire continuation"
+    );
+
+    let record_snapshot =
+        |sequence, round, fields: Value, seed: &mut dyn FnMut(&str, Value, &str) -> Value| {
+            let mut event = json!({"type":"messages_snapshot","roundNum":round,"kind":"request"});
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            seed(
+                "event.append",
+                json!({"user_id":1,"task_id":TASK,"sequence":sequence,"event":event}),
+                &format!("wire-lineage-{sequence}"),
+            )
+        };
+    record_snapshot(
+        4,
+        4,
+        json!({
+            "prefixLen":3,"newMessages":[{"role":"assistant","content":"Dependent delta"}],
+            "messageCount":4,
+        }),
+        &mut seed,
+    );
+    let dependent = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/4")),
+        200,
+    );
+    assert_eq!(dependent["data"]["degraded"], true);
+    assert_eq!(dependent["data"]["messages"], json!([]));
+
+    record_snapshot(
+        5,
+        5,
+        json!({
+            "messages":[{"role":"user","content":"New baseline"}],
+            "toolsHash":"registered-tools",
+            "tools":[{"type":"function","function":{"name":"local_fixture"}}],
+        }),
+        &mut seed,
+    );
+    record_snapshot(
+        6,
+        6,
+        json!({
+            "prefixLen":1,"deltaMessages":[{"role":"assistant","content":"Recovered history"}],
+            "messageCount":2,"toolsHash":"registered-tools",
+        }),
+        &mut seed,
+    );
+    let recovered = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/6")),
+        200,
+    );
+    assert_eq!(
+        recovered["data"]["messages"][1]["content"],
+        "Recovered history"
+    );
+    assert_eq!(
+        recovered["data"]["tools"][0]["function"]["name"],
+        "local_fixture"
+    );
+    assert_eq!(recovered["data"]["degraded"], Value::Null);
+    record_snapshot(
+        7,
+        7,
+        json!({
+            "prefixLen":2,"newMessages":[],"messageCount":2,
+            "tools":[{"type":"function","function":{"name":"replacement_fixture"}}],
+        }),
+        &mut seed,
+    );
+    let inline_tools = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/7")),
+        200,
+    );
+    assert_eq!(
+        inline_tools["data"]["tools"][0]["function"]["name"],
+        "replacement_fixture"
+    );
     json_response(
         &get(
             server.address,

@@ -80,6 +80,8 @@ mod knowledge_batch_upload;
 mod slides_template_import;
 #[path = "support/slides_page_elements.rs"]
 mod slides_page_elements;
+#[path = "support/slides_editor_html.rs"]
+mod slides_editor_html;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]

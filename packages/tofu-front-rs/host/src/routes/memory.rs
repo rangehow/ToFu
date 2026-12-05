@@ -38,8 +38,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use working_fact_sources::QuotedSources;
 
-const WORKING_FACTS_NAMESPACE: &str = "working_facts_v1";
-const WORKING_FACT_CONSUMERS_NAMESPACE: &str = "working_fact_consumers_v1";
+use tofu_contracts::working_facts_records;
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
@@ -265,16 +264,7 @@ pub(crate) async fn handle(
 // ── Working Facts (100% storage-backed) ───────────────────────────────
 
 fn working_facts_key(owner: i64, tenant: Option<&str>, conv_id: &str) -> String {
-    let tenant_val = tenant
-        .map(|s| Value::String(s.to_owned()))
-        .unwrap_or(Value::Null);
-    let tuple = Value::Array(vec![
-        Value::from(owner),
-        tenant_val,
-        Value::String(conv_id.to_owned()),
-    ]);
-    let canonical = serde_json::to_string(&tuple).unwrap_or_else(|_| "[]".to_owned());
-    sha256_hex(canonical.as_bytes())
+    working_facts_records::key(owner as u64, tenant, conv_id, sha256_hex)
 }
 
 fn project_fact_graph(
@@ -422,9 +412,10 @@ async fn handle_read_working_facts(
     let mut rec_payload = Map::new();
     rec_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     rec_payload.insert("key".to_owned(), Value::String(key));
+    rec_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     rec_payload.insert("user_id".to_owned(), Value::from(owner_id));
 
     let row = match routes.query("record.get", rec_payload).await {
@@ -813,9 +804,10 @@ async fn handle_update_working_facts(
     let mut get_payload = Map::new();
     get_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     get_payload.insert("key".to_owned(), Value::String(key.clone()));
+    get_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     get_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let row = match routes.query("record.get", get_payload).await {
         Ok(val) => val,
@@ -1126,9 +1118,10 @@ async fn handle_update_working_facts(
     let mut put_payload = Map::new();
     put_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     put_payload.insert("user_id".to_owned(), Value::from(owner_id));
     put_payload.insert("value".to_owned(), Value::Object(document));
     put_payload.insert(
@@ -1266,7 +1259,7 @@ async fn handle_read_working_fact_consumers(
     let mut list_payload = Map::new();
     list_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACT_CONSUMERS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::CONSUMERS.to_owned()),
     );
     list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
     list_payload.insert(
@@ -1278,6 +1271,7 @@ async fn handle_read_working_fact_consumers(
         }),
     );
     list_payload.insert("limit".to_owned(), Value::from((page_size + 1) as i64));
+    list_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     list_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let rows = match routes.query("record.list", list_payload).await {
         Ok(Value::Array(items)) => items,
@@ -1289,9 +1283,10 @@ async fn handle_read_working_fact_consumers(
     let mut facts_payload = Map::new();
     facts_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     facts_payload.insert("key".to_owned(), Value::String(scope_key));
+    facts_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     facts_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let facts_row = match routes.query("record.get", facts_payload).await {
         Ok(val) => val,

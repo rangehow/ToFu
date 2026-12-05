@@ -25,7 +25,27 @@ pub(crate) fn page_html(bytes: &[u8], index: usize) -> io::Result<(String, u32, 
     let width = dimension(&size[0])?;
     let height = dimension(&size[1])?;
     let theme = report["theme"].take();
-    let body_style = pptd::text_style(&json!({"style":"$body"}), &theme);
+    let page = &mut report["pages"][0]["data"];
+    if let Some(elements) = page["elements"].as_array_mut() {
+        for element in elements {
+            if element["elementType"] == "image" {
+                let source = embedded_image(deck_root, &element["src"])?;
+                element["src"] = Value::String(source);
+            }
+        }
+    }
+    let html = render_page(i64::from(width), i64::from(height), deck_root, &theme, page)?;
+    Ok((html, width, height))
+}
+
+pub(crate) fn render_page(
+    width: i64,
+    height: i64,
+    deck_root: &str,
+    theme: &Value,
+    page: &Value,
+) -> io::Result<String> {
+    let body_style = pptd::text_style(&json!({"style":"$body"}), theme);
     let chart_font = body_style
         .get("fontFamily")
         .and_then(|value| {
@@ -35,19 +55,11 @@ pub(crate) fn page_html(bytes: &[u8], index: usize) -> io::Result<(String, u32, 
                 .or_else(|| value["latin"].as_str())
         })
         .unwrap_or("sans-serif");
-    let page = &mut report["pages"][0]["data"];
-    if let Some(elements) = page["elements"].as_array_mut() {
-        for element in elements {
-            if element["elementType"] == "image" {
-                inline_media(deck_root, &mut element["src"])?;
-            }
-        }
-    }
     let rendered = render_html::render_page_html(
-        i64::from(width),
-        i64::from(height),
+        width,
+        height,
         deck_root,
-        &theme,
+        theme,
         page,
         &HashMap::new(),
         chart_font,
@@ -56,7 +68,7 @@ pub(crate) fn page_html(bytes: &[u8], index: usize) -> io::Result<(String, u32, 
     let html = rendered["html"]
         .as_str()
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((html.to_owned(), width, height))
+    Ok(html.to_owned())
 }
 
 fn dimension(value: &Value) -> io::Result<u32> {
@@ -66,8 +78,11 @@ fn dimension(value: &Value) -> io::Result<u32> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-fn inline_media(deck_root: &str, source: &mut Value) -> io::Result<()> {
+pub(crate) fn embedded_image(deck_root: &str, source: &Value) -> io::Result<String> {
     let path = pptd::safe_rel(deck_root, source).map_err(|_| io::ErrorKind::InvalidData)?;
+    if !Path::new(&path).is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let bytes = fs::read(&path)?;
     let mime = match Path::new(&path)
         .extension()
@@ -85,6 +100,5 @@ fn inline_media(deck_root: &str, source: &mut Value) -> io::Result<()> {
         Some("ico") => "image/x-icon",
         _ => "application/octet-stream",
     };
-    *source = Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
-    Ok(())
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }

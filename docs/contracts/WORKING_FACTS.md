@@ -65,6 +65,11 @@ SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
 must query; there is no blind retry or exactly-once claim.
 
+The SQLite transport recomputes the existing aggregate key and verifies the
+consumer cursor prefix from the configured owner and named conversation. The
+SQLite authority checks conversation ownership in the same transaction as the
+record operation. Existing keys and durable documents remain readable.
+
 `GET/POST /api/v4/conversations/{conv_id}/working-facts` uses the normal `chat`
 authority. POST accepts a proposal or an explicit owner confirm/correct/retract
 with a note and aggregate revision. Stale revisions return 409, missing/foreign

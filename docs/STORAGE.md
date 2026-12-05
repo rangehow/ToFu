@@ -357,36 +357,13 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
   This shared publication avoids a completed native copy appearing absent in
   the panel; backend-specific success returns are insufficient evidence.
 - The panel has no performance benchmark or idle benchmark scheduler. Engine comparison and workload acceptance remain explicit offline harnesses (see `STORAGE_PERFORMANCE_CHARTER.md`), not engine-selection scores in Settings.
-- **Switch refusals keep their cause and typed code.** Problem: `resolve_tofudb_binary` collapsed the supervisor's engine resolution/admission refusal (missing binary, source identity or certification mismatch) to `None`, so the switch reported "engine binary is not installed" even when the binary existed; `kind=exc.code` on a string error was dropped by the v4 Problem adapter, leaving only `bad_request`. Decision: the probe raises `EngineUnavailableError('engine_unavailable', <supervisor reason>)`; `request_switch` re-publishes it as a `SwitchError` carrying that same code and remedy text; the route uses `error_code=exc.code`, which is both an additive legacy-body field and the v4 Problem `code`. The settings owner renders failures through `apiFailureMessage` (the typed error owner: Problem detail, legacy string, envelope detail/hint and request IDs survive, no wire object is ever `String()`-ified) and passes a string Toast type, so a failure is red and readable instead of an info Toast showing `[object Object]`; unexpected non-typed failures stay server faults (500), not client refusals. Alternatives rejected: treating the refusal as an absence hides the remedy; inferring the error shape in each feature owner duplicates parsing and loses request IDs.
-- Backend switching writes `TOFU_PERSONAL_STORAGE_BACKEND` to the project `.env` and takes effect through the existing approval-gated restart — the no-runtime-switching rule above is unchanged. The maintenance-window procedure, settle checkpoint, backup, verification and rollback are in [the cutover runbook](runbooks/TOFUDB_CUTOVER.md). sqlite→tofudb may first run
-  the certified offline import (`tofudb_migration_import`) against a
-  verified snapshot of the live SQLite authority; the import target is a fresh
-  or checkpoint-bound authority, never one holding user content. Each backend
-  keeps its own data; a switch deletes nothing. Status reports `backendSource`
-  and `migrationRequired`; when the default resolver detects legacy SQLite data
-  (`legacy_sqlite`), the panel presents SQLite as the current authority and
-  this same switch starts the import, so the upgrade is explicit and the old
-  store stays readable throughout.
-- **The panel migration owns a write pause and is cancellable.** Problem: the
-  former online-backup path copied a changing WAL-backed source page by page;
-  live writers made SQLite restart the copy continuously, the panel showed only
-  an opaque `snapshot` phase, and there was no way to abandon it. Decision: the
-  migration job first calls `system.begin_migration`, which sets the SQLite
-  writer gate, lets already-accepted jobs drain, and rejects new writes with a
-  retryable `database_unavailable`; only then does it snapshot and import. The
-  UI locks the database panel, publishes phase/domain/row progress from the
-  importer's atomic progress file, and offers `Abandon migration`. Abandoning
-  releases the gate with `system.end_migration` (also cancelling an in-flight
-  backup), reverts a selection already written to `.env`, and deletes only the
-  migration-owned target authority, checkpoint and progress file. The SQLite
-  source is never modified. The gate remains held after a successful import
-  until the approval-gated restart activates TofuDB, so no post-snapshot write
-  can be lost. Alternatives rejected: keep serving writes during the copy
-  (observed multi-terabyte restart thrash and a non-exact snapshot), stop the
-  whole server before the job (no progress or cancel surface), and release the
-  gate on abort after writing `.env` (would boot a partial selection).
-  `system.begin_migration`/`system.end_migration` are private maintenance
-  operations; no ordinary caller may select a backend or suppress writes.
+- The lifecycle manager selects the authority at worker startup. The Rust
+  database settings route has no cross-engine import. The former SQLite-to-TofuDB
+  importer was removed with the Python runtime. The native tools can settle a
+  disposable SQLite copy and verify a closed TofuDB authority. A migration must
+  bind the source snapshot and target authority, preserve the verified rollback
+  backup, and preserve the SQLite write pause until an approved target restart.
+  See [the cutover runbook](runbooks/TOFUDB_CUTOVER.md).
 - **Both engines have optional Fast Path, off by default.** SQLite uses capability-gated `TOFU_STORAGE_FASTPATH*`; native uses explicit `TOFU_DB_FASTPATH_DIR` ([native lifecycle](TOFUDB_FASTPATH.md)). The panel distinguishes saved next-launch configuration from actual activation and pending restart. Native local commits are Strict; remote shadow snapshots are asynchronous, so local-volume loss can lose the unreplicated tail. Native activation/fencing locks disable and relocation; exit requires offline verified export, not flipping a checkbox.
 - **TofuDB's reconstructible search projection is required and independent of Fast Path.** It has its own placement controls; changing the index never relocates the database authority. Active/pending/default paths and reset semantics follow [Database path settings](contracts/API_CONTRACT.md#database-path-settings). Before initial status resolves, the panel renders a stable loading structure with disabled actions, never a generic engine's fake state; refresh invalidates editable state and preserves only the loading structure, not stale running-state claims. Failed status disables mutations and offers retry. Normal entry performs no disk capability scan or engine artifact verification; runtime reads, placement discovery and mandatory launch admission are independent.
 - Daemon and embedded launchers share `lib/storage_authority_sql/projection_paths.py`. `TOFUDB_SEARCH_PROJECTION_DIR` overrides persisted `tofudb_search_projection_dir`; custom bases receive an authority-path namespace, preventing shared-disk collisions. No authority bytes are moved or deleted.

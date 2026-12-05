@@ -7,32 +7,25 @@ must remain usable without importing the server application.
 
 ## Owners
 
-- TypeScript: `src/index.ts` exports the facade. `client.ts` assembles clients;
-  `protocol.ts`, `transport.ts`, `streaming.ts` / `sse-framer.ts`, and
-  `tasks.ts` / `agents.ts` / `accounts.ts` own the corresponding boundaries.
+- `src/index.ts` exports the facade. `client.ts` assembles clients.
+  `protocol.ts`, `transport.ts`, `streaming.ts`, `sse-framer.ts`, and
+  `tasks.ts`, `agents.ts`, `accounts.ts` own their respective boundaries.
   `types.ts` contains public types. Resource-to-client imports are type-only.
-- Runtime versions live in Python `_version.py` and TypeScript `version.ts`;
-  keep them aligned with each package's release metadata.
+- Keep `src/version.ts` aligned with the package's release metadata.
 
 ## Editing rules
 
-- `contracts/api_v4.yaml` is the wire authority. Files named `generated` are
-  regenerated with `scripts/gen_api_v4_contract.py`, never hand-edited.
-- Keep both SDKs aligned on paths, authentication, request/response types,
-  pagination, streaming, timeouts, cancellation, and typed error envelopes.
-- Handwritten clients may add ergonomic transport behavior but may not widen or
-  reinterpret the contract silently.
-- Preserve package boundaries and supported runtime versions. Do not depend on
-  repository-relative data, the application database, or server internals.
+- `contracts/api_v4.yaml` owns the wire contract. Regenerate
+  `src/api-v4.generated.ts` with `make contracts`.
+- Keep paths, authentication, request and response types, pagination, streaming,
+  timeouts, cancellation, and typed errors aligned with the native API.
+- Preserve package boundaries and supported runtime versions. The SDK depends on
+  the wire contract and standard client APIs.
 - Examples and fixtures use fake credentials and deterministic local endpoints.
 
 ## Verification
 
-Run `npm run check:api-v4`, the API-v4 contract tests, the TypeScript package's
-`npm test`, and the focused Python SDK tests. Build/package each changed SDK
-before changing its published version metadata.
-
-`tests/fixtures/sdk/stream_frames.json` is the shared cross-language stream
-specification. Python tests use the repository's declared source finder;
-TypeScript tests consume built `dist`. Verify installed wheel/npm tarballs
-outside the repository so source imports cannot conceal missing package files.
+Run `make contracts-check test-sdk`. The SDK tests consume built `dist` and
+`tests/fixtures/sdk/stream_frames.json` supplies the stream cases. For package
+layout changes, pack the SDK and import the installed tarball from outside the
+repository.

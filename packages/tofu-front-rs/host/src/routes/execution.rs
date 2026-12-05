@@ -382,7 +382,7 @@ pub trait TaskExecutionPort: Send + Sync {
 
     /// Confirm the resident owner's signal against a swarm or an exact live agent.
     fn control_swarm(
-        &self, _owner: i64, _swarm: &str, _agent: Option<&str>,
+        &self, _principal: &AuthContext, _swarm: &str, _agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,

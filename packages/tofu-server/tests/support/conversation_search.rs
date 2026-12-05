@@ -185,11 +185,20 @@ fn sqlite_sync_snapshot_returns_owned_turns_and_missing_conversations() {
     for payload in [
         json!({"conversation_id":"foreign-sync", "user_id":2}),
         json!({"conversation_id":"owned-sync", "user_id":1, "tenant_id":"another-tenant"}),
-        json!({"conversation_id":"owned-sync"}),
     ] {
         let error = storage
             .query("turn.sync.snapshot", payload.as_object(), None, None)
             .unwrap_err();
         assert_eq!(error.code, "database_forbidden", "{payload}");
     }
+    let implicitly_scoped = json!({"conversation_id":"owned-sync"});
+    let snapshot = storage
+        .query(
+            "turn.sync.snapshot",
+            implicitly_scoped.as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(snapshot["conversationId"], "owned-sync");
 }

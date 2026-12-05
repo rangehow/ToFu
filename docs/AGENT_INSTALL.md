@@ -1,5 +1,9 @@
 # Install Tofu with a coding agent
 
+> The unattended `install.sh` procedure below applies to older releases. The
+> current Rust checkout requires a different bootstrap. For a source checkout,
+> follow the [Docker Compose setup](INSTALL.md#docker).
+
 This page is written for a coding agent (Codex, Claude Code, OpenCode, Cursor,
 Tofu, or any other agent that can run shell commands) whose user asked it to
 install Tofu. People start it by pasting one line into the agent's chat:

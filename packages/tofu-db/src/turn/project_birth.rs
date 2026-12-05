@@ -3,6 +3,7 @@
 use super::*;
 use crate::generated_project_dispatch_storage as contract;
 use crate::versioned_document::{self, PutRequest};
+use tofu_contracts::project_file_grant::{FileGrantLimits, MARKER as FILE_GRANT};
 use tofu_contracts::project_dispatch::{
     dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
     DependencyScope, DispatchDocument, TextDependency, LINKED_REWORK_CONFIG,
@@ -18,6 +19,9 @@ pub(crate) const CONSULTATION: &str = "_projectConsultationV1";
 #[path = "project_birth/model_settlement.rs"]
 mod model_settlement;
 pub(crate) use model_settlement::settle_model_request;
+#[path = "project_birth/file_effects.rs"]
+mod file_effects;
+pub(crate) use file_effects::apply_file_grant_effect;
 
 fn put(
     database: &AuthorityDatabase,
@@ -328,6 +332,7 @@ pub(super) fn create_pair(
     let grant = &row["grant"];
     let frozen = &row["request"];
     let source = &frozen["authorizationSource"];
+    let file_limits = FileGrantLimits::from_request(frozen).filter(|_| birth.tenant.is_null());
     let budget = &frozen["budget"];
     let coordinator = frozen["coordinatorId"]
         .as_str()
@@ -372,7 +377,7 @@ pub(super) fn create_pair(
         || coordinator == request.conversation_id
         || source["conversationId"] != coordinator
         || !source.as_object().is_some_and(|source| source.len() == 3)
-        || !tool_free_consultation_profile(&frozen["profile"])
+        || (file_limits.is_none() && !tool_free_consultation_profile(&frozen["profile"]))
         || ["delegation", "coordinatorWake"]
             .iter()
             .any(|field| !frozen[*field].is_null())
@@ -385,7 +390,7 @@ pub(super) fn create_pair(
             })
     {
         return Err(conflict(
-            "Project grant does not admit a new tool-free consultation",
+            "Project grant does not admit this native worker",
         ));
     }
     let (binding, version) = record(database, transaction, BINDINGS, &project_key)?
@@ -439,6 +444,11 @@ pub(super) fn create_pair(
             "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
         },
     }).as_object().unwrap().clone();
+    if let Some(limits) = file_limits {
+        pair.config.remove(CONSULTATION);
+        pair.config.insert(FILE_GRANT.into(), json!(request_fingerprint(frozen)));
+        pair.config.insert("executionLimits".into(), json!(limits));
+    }
     if !frozen["reworkOf"].is_null() {
         pair.config.insert(LINKED_REWORK_CONFIG.into(), Value::Bool(true));
     }
@@ -687,7 +697,7 @@ pub(super) fn check_queue_association(
         || admission["owner"] != owner
         || admission["tenant"] != *tenant
         || admission["recipientId"] != conversation_id
-        || config[CONSULTATION].as_str().is_none()
+        || (!config[CONSULTATION].is_string() && !config[FILE_GRANT].is_string())
     {
         return Err(refusal());
     }
@@ -707,7 +717,10 @@ pub(super) fn check_queue_association(
         || !tofu_contracts::project_dispatch::queue_grant_matches(&row["grant"], admission, cancel_only)
         || row["request"]["projectPath"] != project
         || row["request"]["recipientId"] != conversation_id
-        || config[CONSULTATION] != request_fingerprint(&row["request"])
+        || {
+            let marker = if row["request"]["profile"]["mode"] == "files" { FILE_GRANT } else { CONSULTATION };
+            config[marker] != request_fingerprint(&row["request"])
+        }
     {
         return Err(refusal());
     }

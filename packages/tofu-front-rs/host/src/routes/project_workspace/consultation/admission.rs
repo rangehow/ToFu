@@ -35,7 +35,7 @@ fn finite_budget(budget: &Value) -> bool {
             .is_some_and(|value| value.is_finite() && value > 0.0)
 }
 
-fn check_request(row: &Value, text_dependencies: bool, linked_rework: bool) -> Result<(), Error> {
+fn check_request(row: &Value, text_dependencies: bool, linked_rework: bool, file_grants: bool) -> Result<(), Error> {
     let request = &row["request"];
     let source = &request["authorizationSource"];
     if !fields(
@@ -62,7 +62,7 @@ fn check_request(row: &Value, text_dependencies: bool, linked_rework: bool) -> R
     {
         return Err(Error::InvalidInput);
     }
-    if !supported(row, text_dependencies, linked_rework)
+    if !supported(row, text_dependencies, linked_rework, file_grants)
         || request.get("delegationInputHash").is_some()
     {
         return Err(Error::Unsupported);
@@ -143,7 +143,7 @@ impl Proposal {
                     "revision":1,"lifecycleVersion":1,"revoked":false,"createdAt":dispatch.now,
                 },
             });
-            check_request(&row, dispatch.text_dependencies, dispatch.linked_rework)?;
+            check_request(&row, dispatch.text_dependencies, dispatch.linked_rework, dispatch.file_grants)?;
             Ok(row)
         }).collect::<Result<_, Error>>()?;
         Ok(Self {

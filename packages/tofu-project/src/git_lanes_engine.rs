@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
+pub(crate) use integration::linear_checkpoint;
 pub use integration::{
-    create_integration_writer, integration_checkpoint_diff, integration_porcelain,
+    create_assignment_writer, create_integration_writer, integration_checkpoint_diff, integration_porcelain,
     integration_project_root, integration_status_facts, integration_writer,
     prepare_integration_checkpoint, prune_integration_worktrees, CandidatePreparation,
     update_integration_refs, CandidateTransaction, CheckpointPin, IntegrationRefAction,

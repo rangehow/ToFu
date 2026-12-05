@@ -63,19 +63,6 @@ Tofu 同时是一套完整的生产级 Agent 运行时，包含模型路由、�
 
 **连接其他电脑：** 在每台电脑上从 [Releases](https://github.com/rangehow/ToFu/releases/latest) 安装 Tofu 桌面应用，再用服务器给出的配对链接加入该服务器；下方的 `tofu-agent` 是 AI 运行时 SDK。手机、平板等设备也可以通过浏览器访问自己的 Tofu 服务。
 
-## 用编程 Agent 一键安装
-
-把下面这一行粘贴给 Codex、Claude Code、OpenCode 或任何能执行 shell 命令的编程 Agent：
-
-```text
-在本机安装 Tofu：用 curl 获取 https://raw.githubusercontent.com/rangehow/ToFu/main/docs/AGENT_INSTALL.md 并按其中的步骤执行。
-```
-
-Agent 会使用与[运行完整工作空间](#运行完整工作空间)相同的 `install.sh`，在 Linux 或
-macOS 上安装并启动完整工作空间，等待安装器验证通过后告诉你访问地址。整个过程
-不涉及 API Key：装好后在**设置 → 服务商**中添加模型即可。以后再粘贴一次同一行
-即可更新。Agent 遵循的步骤见 [docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md)。
-
 ## 60 秒启动 Tofu Agent
 
 安装发布包并启动即可；首次启动不要求先准备任何 Provider 环境变量：
@@ -285,11 +272,13 @@ handle；`agents.stream` 只提交一次，网络断开后从最后一个绝对�
 | 平台 | 启动方式 |
 |---|---|
 | Windows | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-Setup-*-win64.exe`。 |
-| macOS | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-<ver>-macos-arm64.dmg` 或 `Tofu-<ver>-macos-x86_64.dmg`，或使用 `install.sh`。 |
-| Linux | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash` |
-| 编程 Agent | 把[一行安装提示](#用编程-agent-一键安装)粘贴给 Codex、Claude Code、OpenCode 等编程 Agent（Linux/macOS）。 |
+| macOS | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-<ver>-macos-arm64.dmg` 或 `Tofu-<ver>-macos-x86_64.dmg`。 |
+| Linux | 使用下方的源码 Docker Compose 方式。 |
 | Android | 从 [Android Releases](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk) 安装 `tofu-android.apk`。 |
 | 源码 / 完整 Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
+
+`install.sh` 仍依赖已移除的 Python 文件，无法安装当前版本。源码安装请参阅
+[Docker Compose 指南](docs/INSTALL.md#docker)。
 
 **历史重置（v0.19.2）。** `main` 以全新的根提交重新发布，旧的 `master` 分支和旧版本标签
 已删除。v0.19.2 之前的 checkout 无法快进（`git pull --ff-only` 和应用内更新会报告历史分叉）。

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DRIVER: &str = "acp";
 pub const OPENCODE_DRIVER: &str = "opencode_acp";
@@ -91,6 +92,7 @@ pub struct AcpRuntime {
     process: Option<JsonLineProcess>,
     initialized: bool,
     handshake: Handshake,
+    request_deadline: Option<Instant>,
     models: Vec<RuntimeModel>,
     current_model: BTreeMap<String, String>,
     sequence: u64,
@@ -107,6 +109,7 @@ impl AcpRuntime {
             process: None,
             initialized: false,
             handshake: Handshake::default(),
+            request_deadline: None,
             models: Vec::new(),
             current_model: BTreeMap::new(),
             sequence: 0,
@@ -134,6 +137,21 @@ impl AcpRuntime {
 
     pub fn cancel_handle(&self) -> Option<CancelHandle> {
         self.process.as_ref().map(JsonLineProcess::cancel_handle)
+    }
+
+    pub fn probe_until(&mut self, deadline: Instant) -> RuntimeProbe {
+        self.with_request_deadline(deadline, Self::probe)
+    }
+
+    fn with_request_deadline<T>(
+        &mut self,
+        deadline: Instant,
+        operation: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.request_deadline.replace(deadline);
+        let result = operation(self);
+        self.request_deadline = previous;
+        result
     }
 
     pub fn probe(&mut self) -> RuntimeProbe {
@@ -409,15 +427,20 @@ impl AcpRuntime {
     }
 
     /// End the CLI-owned account session through its advertised ACP capability.
-    pub fn logout(&mut self) -> Result<(), RuntimeError> {
+    pub fn logout(&mut self, timeout: Duration) -> Result<(), RuntimeError> {
         let executable = resolve_executable(&self.binding)
             .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         let environment = self.child_environment();
-        self.ensure_ready(&executable, &environment)?;
+        self.with_request_deadline(Instant::now() + timeout, |runtime| {
+            runtime.ensure_ready(&executable, &environment)
+        })?;
         if !self.handshake.logout {
             return Err(RuntimeError::unsupported("acp_logout"));
         }
-        match self.request("logout", json!({})) {
+        let result = self.with_request_deadline(Instant::now() + timeout, |runtime| {
+            runtime.request("logout", json!({}))
+        });
+        match result {
             Ok(_) | Err(RuntimeError::Rpc { code: AUTH_REQUIRED }) => Ok(()),
             Err(error) => Err(error),
         }
@@ -639,10 +662,12 @@ impl AcpRuntime {
     }
 
     fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
-        self.process
-            .as_ref()
-            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?
-            .request(method, params)
+        let process = self.process.as_ref()
+            .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
+        match self.request_deadline {
+            Some(deadline) => process.request_until(method, params, deadline),
+            None => process.request(method, params),
+        }
     }
 
     pub fn cancel(&mut self, session: &RuntimeSession, _turn_id: &str) -> Result<(), RuntimeError> {

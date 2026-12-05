@@ -1,7 +1,7 @@
 //! Admit ordinary human text through atomic Turn birth and worker dispatch.
 
 use std::collections::BTreeSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use tofu_conversation_sync::command_policy::{
@@ -11,7 +11,9 @@ use tofu_conversation_sync::command_policy::{
 use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
 use tofu_contracts::video_attachments::submitted_video_ids;
-use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
+use tofu_conversation_sync::execution_identity::{
+    capture_execution_identity, validate_restore_execution_identity, IdentityContract,
+};
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
 use super::turn_references::owned_references;
@@ -214,6 +216,32 @@ pub(super) fn attended_tenant(
     scoped_tenant(routes, principal).map(Some)
 }
 
+fn workspace_runtime_root(root: &Path, tenant: Option<&str>) -> PathBuf {
+    root.join("conversation-tenants")
+        .join(sha256_hex(tenant.unwrap_or_default().as_bytes()))
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_managed_owner_workspace(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    config: &Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Option<PathBuf> {
+    let owner = i64::try_from(owner).ok()?;
+    let tenant = attended_tenant(routes, principal, owner).ok()?;
+    let identity = validate_restore_execution_identity(identity_contract(), config, owner).ok()?;
+    if identity["kind"] != "user" || identity["tenant_id"] != json!(tenant) {
+        return None;
+    }
+    let root = routes.data_dir().canonicalize().ok()?;
+    let tenant_root = workspace_runtime_root(&root, tenant.as_deref());
+    tofu_conversation_sync::workspace::verify_workspace_binding(
+        config, tenant_root.to_str()?, conversation, owner, false,
+    ).ok().map(PathBuf::from)
+}
+
 pub(super) fn ordinary_config(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -308,9 +336,7 @@ pub(super) fn ordinary_config(
         Ok(path) => path,
         Err(_) => return Err(AdmissionError::Unavailable),
     };
-    let tenant_root = root
-        .join("conversation-tenants")
-        .join(sha256_hex(tenant.unwrap_or_default().as_bytes()));
+    let tenant_root = workspace_runtime_root(&root, tenant);
     let resolved = match resolve_workspace_config(
         &identity,
         conversation_id,

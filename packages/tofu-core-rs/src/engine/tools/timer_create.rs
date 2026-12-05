@@ -1,7 +1,7 @@
-//! Create a supported literal timer from the exact live owner Attempt.
+//! Create a supported timer from the exact live owner Attempt.
 
 use serde_json::{json, Value};
-use tofu_contracts::timer_management::{LiteralTimerArguments, LiteralTimerCreation};
+use tofu_contracts::timer_management::{workspace_file_path, LiteralTimerArguments, LiteralTimerCreation};
 
 use super::super::{cancel::CancelToken, types::ToolRun};
 use super::storage_tools::{storage_err_run, StorageToolContext};
@@ -64,10 +64,16 @@ pub(super) fn execute(
             detail: "Timer creation returned no exact receipt".into(),
         };
     }
+    let manual = workspace_file_path(&request.arguments.condition_command).is_some();
+    let (readiness, message) = if manual {
+        ("manual", "Saved for this conversation. Use Check to evaluate the managed workspace file.")
+    } else {
+        ("scheduled", "Saved for this conversation. The server checks this timer on its interval. Use Check for an immediate evaluation.")
+    };
     ToolRun::Finished {
         output: json!({
-            "timer_id":request.timer_id, "status":"active", "readiness":"scheduled",
-            "message":"Saved for this conversation. The server checks this timer on its interval. Use Check for an immediate evaluation.",
+            "timer_id":request.timer_id, "status":"active", "readiness":readiness,
+            "message":message,
         })
         .to_string(),
         is_error: false,
@@ -76,6 +82,6 @@ pub(super) fn execute(
 
 fn unsupported() -> ToolRun {
     ToolRun::RefusedBeforeEntry {
-        reason: "timer_create requires exact true or false and a continuation message".into(),
+        reason: "timer_create requires true, false, or test -f with one plain relative path, plus a continuation message".into(),
     }
 }

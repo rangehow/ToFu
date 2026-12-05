@@ -22,6 +22,8 @@ pub mod errors;
 pub mod generated_pyunicode;
 pub mod health_probe;
 pub mod host;
+#[cfg(feature = "native-network")]
+mod saved_settings;
 pub mod launcher;
 #[cfg(feature = "native-network")]
 mod managed_search;

@@ -92,6 +92,7 @@ const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
+mod automation;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
 mod research_review;
@@ -2255,6 +2256,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == automation::EVENT_KIND {
+        automation::execute_event(ctx, &job, task_id, &claim);
+        return;
+    }
+    if job["taskKind"] == automation::RUN_KIND {
+        automation::execute_run(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
@@ -2444,6 +2453,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         &claim,
         worker_process,
         attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
+        ctx.client.backend() == StorageBackend::TofuDb,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,
@@ -3461,6 +3471,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    if authority.backend == StorageBackend::TofuDb {
+        kinds.extend([automation::EVENT_KIND, automation::RUN_KIND]);
+    }
     let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
     if research_harvest_available {
         kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);

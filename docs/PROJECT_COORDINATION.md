@@ -120,6 +120,11 @@ checkpoint recovery tool policy. Regenerate starts from the original human
 input and can use the bound Coordinator report tool.
 Checkpoint rewind retains the confirmed tool rounds and records the discarded
 draft in the Turn's rollback history without sending it to the next model call.
+After a resident restarts, a late human answer can start the verified successor
+on SQLite and TofuDB. This reuses the saved question and paid-round receipt
+without asking or billing for that round again. An omitted resume anchor resolves
+to the current durable question. A changed binding or stale projection prevents
+admission.
 
 ## Interactive Coordinator and workers
 

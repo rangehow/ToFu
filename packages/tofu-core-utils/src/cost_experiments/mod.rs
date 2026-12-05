@@ -13,6 +13,9 @@ mod aggregate;
 mod config;
 mod outcome;
 mod repository;
+mod report;
+
+pub use report::CostExperimentReport;
 
 use serde_json::{Map, Value};
 

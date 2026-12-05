@@ -122,6 +122,8 @@ mod browser_extension_download;
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]
 mod billing_reads;
+#[path = "support/cost_experiment_report.rs"]
+mod cost_experiment_report;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
 #[path = "support/automation_project_put.rs"]

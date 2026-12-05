@@ -2300,8 +2300,7 @@ async fn handle_turn_read(
         obj.insert("presentationId".to_owned(), Value::String(fallback_id));
     }
     adapt_turn_read(&mut stored);
-    if !normalize_public_turn(&mut stored) {
-        // Legacy archived Turn requiring Python backfill; fall through to proxy.
+    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
         return None;
     }
 

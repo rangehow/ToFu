@@ -1474,13 +1474,28 @@ impl SwarmSessionRegistry {
                 current.task_aliases.push(alias);
             }
         }
-        if let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) {
-            let member = session.agents.remove(index);
-            if current.terminated {
-                member.cancel.cancel("swarm_abort");
-            } else if let Some(previous) = current.agents.iter_mut().find(|agent| agent.agent_id == agent_id) {
-                *previous = member;
-            }
+        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
+            return;
+        };
+        let mut member = session.agents.remove(index);
+        if current.terminated {
+            drop(sessions);
+            member.cancel.cancel("swarm_abort");
+            return;
+        }
+        let Some(previous) = current.agents.iter_mut().find(|agent| agent.agent_id == agent_id) else {
+            return;
+        };
+        // A sibling can expose this member's durable start before its own token
+        // is registered. Preserve a Stop already accepted against that roster.
+        let accepted_stop = (previous.status == "stopped").then(|| {
+            member.status = previous.status.clone();
+            member.cancel.clone()
+        });
+        *previous = member;
+        drop(sessions);
+        if let Some(cancel) = accepted_stop {
+            cancel.cancel("swarm_agent_stop");
         }
     }
 
@@ -1585,12 +1600,21 @@ impl SwarmSessionRegistry {
     pub fn stop_agent_owned(
         &self,
         owner_user_id: u64,
-        swarm_id: &str,
+        swarm_run_id: &str,
         agent_id: &str,
     ) -> Option<Value> {
         let action: Result<CancelToken, String> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let session = map.get_mut(&(owner_user_id, swarm_id.to_owned())).filter(|session| session.active && !session.terminated)?;
+            let mut owned = map.values_mut().filter(|session| {
+                session.owner_user_id == owner_user_id
+                    && session.swarm_run_id == swarm_run_id
+                    && session.active
+                    && !session.terminated
+            });
+            let session = owned.next()?;
+            if owned.next().is_some() {
+                return None;
+            }
             let agent = session.agents.iter_mut().find(|a| a.agent_id == agent_id)?;
             if agent.status == "running" && !agent.cancel.is_cancelled() {
                 agent.status = "stopped".to_owned();
@@ -1617,7 +1641,12 @@ impl SwarmSessionRegistry {
         let mut rows: Vec<Value> = map
             .values()
             .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
-            .map(Self::project_status)
+            .map(|session| {
+                let mut activity = Self::project_status(session);
+                activity["swarm_key"] = json!(session.swarm_id);
+                activity["swarm_id"] = json!(session.swarm_run_id);
+                activity
+            })
             .collect();
         rows.sort_by(|a, b| a["swarm_id"].as_str().cmp(&b["swarm_id"].as_str()));
         rows
@@ -2143,6 +2172,14 @@ impl ResidentControlHandler {
 
 impl ControlHandler for ResidentControlHandler {
     fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String> {
+        if matches!(request.method.as_str(), "swarm_status" | "swarm_agent_stop" | "swarm_abort") {
+            if let Some(tenant) = request.params.get("tenantId") {
+                let storage = self.storage_client.get().ok_or("control_unavailable")?;
+                if tenant.as_u64() != storage.tenant_id() {
+                    return Err("control_refused".into());
+                }
+            }
+        }
         match request.method.as_str() {
             "health" => {
                 let (service_id, host, port) = match self.endpoint.get() {
@@ -2328,12 +2365,6 @@ impl ControlHandler for ResidentControlHandler {
                     .unwrap_or(Value::Null))
             }
             "swarm_status" => {
-                if let Some(tenant) = request.params.get("tenantId") {
-                    let storage = self.storage_client.get().ok_or("control_unavailable")?;
-                    if tenant.as_u64() != storage.tenant_id() {
-                        return Err("control_refused".into());
-                    }
-                }
                 Ok(self.swarms.status_owned(request.owner_id, &request.task_id).unwrap_or(Value::Null))
             }
             "browser_poll" | "browser_status" => {
@@ -2646,6 +2677,10 @@ impl ControlHandler for ResidentControlHandler {
     }
 }
 
+fn valid_control_tenant(tenant: Option<&Value>) -> bool {
+    tenant.is_some_and(|tenant| tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0))
+}
+
 fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> bool {
     match method {
         "manual_detect" => {
@@ -2668,13 +2703,11 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty())
         }
-        "swarm_status" => {
-            params.is_empty() || (params.len() == 1 && params.get("tenantId").is_some_and(|tenant| {
-                tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
-            }))
+        "swarm_status" | "swarm_abort" => {
+            params.is_empty() || (params.len() == 1 && valid_control_tenant(params.get("tenantId")))
         }
         "swarm_agent_stop" => {
-            params.len() == 1
+            (params.len() == 1 || params.len() == 2 && valid_control_tenant(params.get("tenantId")))
                 && params
                     .get("agent_id")
                     .and_then(Value::as_str)
@@ -3318,6 +3351,76 @@ mod tests {
 
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn native_swarm_stop_survives_local_member_registration() {
+        let registry = SwarmSessionRegistry::new();
+        let pending_cancel = CancelToken::new();
+        let member_cancel = CancelToken::new();
+        let sibling_cancel = CancelToken::new();
+        let snapshot = |run: &str, first: CancelToken, sibling: CancelToken| SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "native-swarm".into(),
+            swarm_run_id: run.into(),
+            task_aliases: Vec::new(),
+            active: true,
+            terminated: false,
+            awaiting_continue: false,
+            cancel: CancelToken::new(),
+            agents: vec![
+                SwarmAgentState {
+                    agent_id: "first".into(),
+                    role: "researcher".into(),
+                    status: "running".into(),
+                    cancel: first,
+                },
+                SwarmAgentState {
+                    agent_id: "sibling".into(),
+                    role: "analyst".into(),
+                    status: "running".into(),
+                    cancel: sibling,
+                },
+            ],
+        };
+
+        // The authority has acknowledged both starts. The sibling publishes the
+        // first roster locally while the first Worker still holds its own token.
+        registry.register_native_member(
+            snapshot("run-1", pending_cancel.clone(), sibling_cancel.clone()),
+            "sibling",
+        );
+        assert!(registry.stop_agent_owned(8, "run-1", "first").is_none());
+        assert_eq!(
+            registry.stop_agent_owned(7, "run-1", "first").unwrap()["stopped"],
+            true,
+        );
+        assert!(pending_cancel.is_cancelled());
+
+        registry.register_native_member(
+            snapshot("run-1", member_cancel.clone(), CancelToken::new()),
+            "first",
+        );
+
+        assert_eq!(member_cancel.reason().as_deref(), Some("swarm_agent_stop"));
+        assert!(!sibling_cancel.is_cancelled());
+        let status = registry.status_owned(7, "native-swarm").unwrap();
+        assert_eq!(status["agents"][0]["status"], "stopped");
+        assert_eq!(status["agents"][0]["aborted"], true);
+        assert_eq!(status["agents"][1]["status"], "running");
+        assert_eq!(
+            registry.stop_agent_owned(7, "run-1", "first").unwrap()["reason"],
+            "not_running",
+        );
+
+        let next_cancel = CancelToken::new();
+        registry.register_native_member(
+            snapshot("run-2", next_cancel.clone(), CancelToken::new()),
+            "first",
+        );
+        assert!(registry.stop_agent_owned(7, "run-1", "first").is_none());
+        assert!(registry.stop_agent_owned(7, "native-swarm", "first").is_none());
+        assert!(!next_cancel.is_cancelled());
+    }
 
     fn register_turn(
         registry: &Arc<ActiveTurnRegistry>,
@@ -4131,11 +4234,13 @@ mod tests {
         let activity_7 =
             CommandControlClient::call(&ep, "background_activity", "", 7, json!({}), None).unwrap();
         assert_eq!(activity_7["swarms"].as_array().unwrap().len(), 1);
+        assert_eq!(activity_7["swarms"][0]["swarm_id"], "run-1");
+        assert_eq!(activity_7["swarms"][0]["swarm_key"], "swarm-1");
         let activity_9 =
             CommandControlClient::call(&ep, "background_activity", "", 9, json!({}), None).unwrap();
         assert!(activity_9["swarms"].as_array().unwrap().is_empty());
 
-        for (key, owner) in [("task-swarm-alias", 7), ("run-1", 7), ("swarm-1", 9)] {
+        for (key, owner) in [("task-swarm-alias", 7), ("swarm-1", 7), ("run-1", 9)] {
             let result = CommandControlClient::call(
                 &ep, "swarm_agent_stop", key, owner, json!({"agent_id":"agent-a"}), None,
             ).unwrap();
@@ -4147,7 +4252,7 @@ mod tests {
         let stop_a = CommandControlClient::call(
             &ep,
             "swarm_agent_stop",
-            "swarm-1",
+            "run-1",
             7,
             json!({"agent_id": "agent-a"}),
             None,
@@ -4162,7 +4267,7 @@ mod tests {
             sessions.get_mut(&(7, "swarm-1".to_owned())).unwrap().agents[1].status = "queued".into();
         }
         let queued = CommandControlClient::call(
-            &ep, "swarm_agent_stop", "swarm-1", 7, json!({"agent_id":"agent-b"}), None,
+            &ep, "swarm_agent_stop", "run-1", 7, json!({"agent_id":"agent-b"}), None,
         ).unwrap();
         assert_eq!(queued, json!({"stopped":false, "reason":"not_running", "status":"queued"}));
         assert!(!agent_b_cancel.is_cancelled());
@@ -4171,7 +4276,7 @@ mod tests {
         let stop_a_again = CommandControlClient::call(
             &ep,
             "swarm_agent_stop",
-            "swarm-1",
+            "run-1",
             7,
             json!({"agent_id": "agent-a"}),
             None,

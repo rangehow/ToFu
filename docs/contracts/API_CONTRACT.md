@@ -1460,12 +1460,10 @@ representations; lifecycle times such as `created_at` remain seconds.
 
 `POST /api/v4/swarm/runs/<swarm_id>/agents/<agent_id>/stop` (scope
 `agents:swarm`) stops one running agent of the caller's live run and returns
-`{stopped: true, swarmId, agentId}`. It sends the model-facing `kill` tool's
-signal (`lib.swarm.integration.stop_swarm_agent` →
-`MasterOrchestrator.kill_agent`): the agent settles `cancelled` through its
-ordinary abort checkpoints and its coordinator receives that settlement;
-siblings and the run continue, and dependents start with the cancelled
-prerequisite as evidence. `swarm_id` is the exact run identity
+`{stopped: true, swarmId, agentId}`. The Rust resident signals the member's own cancellation token and its Worker
+settles `cancelled` through the same fenced terminal write. Siblings continue
+independently. A Stop accepted when a sibling has already exposed the member's
+durable start is carried into the member's local registration. `swarm_id` is the exact run identity
 `swarms[].swarm_id` from the background-activity snapshot below, never the
 reusable session key or a task alias, so a later run that reuses the key or
 the agent ID is unreachable from an older row. 404 `swarm_agent_not_found`:

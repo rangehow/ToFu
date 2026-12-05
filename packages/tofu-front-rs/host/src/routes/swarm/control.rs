@@ -12,7 +12,7 @@ pub(super) async fn dispatch(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some((ctx, owner)) = principal.zip(require_owner_id(principal)) else {
+    let Some((ctx, _)) = principal.zip(require_owner_id(principal)) else {
         return v4_unauthorized(method, path, request_id);
     };
     if !ctx.has_scope("agents:swarm") {
@@ -22,10 +22,11 @@ pub(super) async fn dispatch(
         .task_execution()
         .cloned()
         .expect("mounted swarm control");
+    let principal = ctx.clone();
     let swarm = swarm.to_owned();
     let agent = agent.map(str::to_owned);
     match tokio::task::spawn_blocking(move || {
-        execution.control_swarm(owner, &swarm, agent.as_deref())
+        execution.control_swarm(&principal, &swarm, agent.as_deref())
     })
     .await
     {

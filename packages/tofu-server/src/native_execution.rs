@@ -619,9 +619,13 @@ impl NativeExecution {
                 "Execution host unavailable", "The swarm execution owner is unavailable.",
             ));
         }
+        let mut params = json!({});
+        if let Some((storage, _)) = &self.compaction_storage {
+            params["tenantId"] = json!(storage.tenant_id());
+        }
         match agent {
             None => {
-                if self.remote_control("swarm_abort", owner, swarm, json!({}), "aborted")?.is_none() {
+                if self.remote_control("swarm_abort", owner, swarm, params, "aborted")?.is_none() {
                     return Err(TaskExecutionFailure::new(
                         StatusCode::NOT_FOUND, "not_found", "Swarm not found", "Swarm not found",
                     ));
@@ -630,7 +634,7 @@ impl NativeExecution {
             }
             Some(agent) => {
                 let result = self.remote_control(
-                    "swarm_agent_stop", owner, swarm, json!({"agent_id":agent}), "stopped",
+                    "swarm_agent_stop", owner, swarm, params, "stopped",
                 )?.ok_or_else(|| TaskExecutionFailure::new(
                     StatusCode::NOT_FOUND, "swarm_agent_not_found", "Swarm agent not found",
                     "No live swarm agent with this run and agent ID",
@@ -1202,10 +1206,20 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn control_swarm(
-        &self, owner: i64, swarm: &str, agent: Option<&str>,
+        &self, principal: &AuthContext, swarm: &str, agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = principal.owner_user_id.and_then(|owner| u64::try_from(owner).ok())
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let tenant = self.compaction_storage.as_ref().and_then(|(storage, _)| storage.tenant_id());
+        if !Self::control_tenant_matches(principal, tenant) {
+            let (code, title, detail) = if agent.is_some() {
+                ("swarm_agent_not_found", "Swarm agent not found", "No live swarm agent with this run and agent ID")
+            } else {
+                ("not_found", "Swarm not found", "Swarm not found")
+            };
+            return Err(TaskExecutionFailure::new(StatusCode::NOT_FOUND, code, title, detail));
+        }
         self.send_swarm_control(owner, swarm, agent)
     }
 
@@ -2125,19 +2139,20 @@ mod tests {
         }
         let stop_path = "/api/v4/swarm/runs/swarm-exact/agents/member/stop";
         let public_abort_path = "/api/v4/agents/swarm/abort/parent-task";
-        for (path, owner, scope, expected) in [
-            (stop_path, 7, "chat", StatusCode::FORBIDDEN),
-            (stop_path, 9, "agents:swarm", StatusCode::NOT_FOUND),
-            (stop_path, 7, "agents:swarm", StatusCode::OK),
-            (stop_path, 7, "agents:swarm", StatusCode::CONFLICT),
-            (public_abort_path, 7, "agents:swarm", StatusCode::OK),
-            ("/api/v4/swarm/abort/parent-task", 7, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
+        for (path, owner, tenant, scope, expected) in [
+            (stop_path, 7, None, "chat", StatusCode::FORBIDDEN),
+            (stop_path, 7, Some("19"), "agents:swarm", StatusCode::NOT_FOUND),
+            (stop_path, 9, None, "agents:swarm", StatusCode::NOT_FOUND),
+            (stop_path, 7, None, "agents:swarm", StatusCode::OK),
+            (stop_path, 7, None, "agents:swarm", StatusCode::CONFLICT),
+            (public_abort_path, 7, None, "agents:swarm", StatusCode::OK),
+            ("/api/v4/swarm/abort/parent-task", 7, None, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let principal = tofu_front_host::auth::AuthContext {
                 key_id: format!("k-{owner}"), name: "swarm control".into(),
                 scopes: [scope].into_iter().map(str::to_owned).collect(),
                 rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
-                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: None,
+                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: tenant.map(str::to_owned),
             }.validate().unwrap();
             let response = routes.handle(
                 &Method::POST, path, None, &headers, Default::default(), Some(&principal), "swarm-test",

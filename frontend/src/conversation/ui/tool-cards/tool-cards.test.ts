@@ -136,6 +136,42 @@ describe('delegate_project_work', () => {
   });
 });
 
+it('opens one execution review and tracks the conversation that requested it', async () => {
+  const workspace = 'tofu://workspace/reports/files/';
+  const button = document.createElement('button');
+  button.dataset.toolWorkspaceExecutionReview = workspace;
+  const openConversation = vi.fn();
+  let finishReview!: () => void;
+  const pending = new Promise<void>((resolve) => { finishReview = resolve; });
+  const openReview = vi.fn((_address: string, _isCurrent: () => boolean) => pending);
+  const location = document.defaultView!.location;
+  const originalRoute = location.hash;
+  const click = () => {
+    const event = new MouseEvent('click', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: button });
+    handleToolCardClick(event, openConversation, openReview);
+    return event;
+  };
+  try {
+    location.hash = '#/c/reports';
+    expect(click().defaultPrevented).toBe(true);
+    expect(button.disabled).toBe(true);
+    click();
+    expect(openReview).toHaveBeenCalledTimes(1);
+    const [address, isCurrent] = openReview.mock.calls[0];
+    expect(address).toBe(workspace);
+    expect(isCurrent()).toBe(true);
+    location.hash = '#/c/other';
+    expect(isCurrent()).toBe(false);
+    finishReview();
+    await pending;
+    expect(button.disabled).toBe(false);
+    expect(openConversation).not.toHaveBeenCalled();
+  } finally {
+    location.hash = originalRoute;
+  }
+});
+
 describe('update_task_progress', () => {
   const round = first('update_task_progress');
   const tasks = args(round).tasks as { title: string; status: string; progress?: string }[];

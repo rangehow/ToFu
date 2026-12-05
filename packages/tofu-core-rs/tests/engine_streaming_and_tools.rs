@@ -277,6 +277,7 @@ fn make_resilient_provider(
 
 fn simple_request(model: &str) -> ProviderRequest {
     ProviderRequest {
+        allow_tools: true,
         model: model.to_owned(),
         messages: vec![Message::text(Role::User, "hello")],
         round: 1,

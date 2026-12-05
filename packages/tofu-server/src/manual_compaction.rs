@@ -325,6 +325,7 @@ fn summarize_once(
 ) -> (ProviderOutcome, u32) {
     provider.stream_with_stats(
         &ProviderRequest {
+            allow_tools: false,
             model,
             messages: prompt,
             round: 1,

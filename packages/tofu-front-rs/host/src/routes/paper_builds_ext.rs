@@ -11,8 +11,6 @@
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/detach`
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
 
-use std::sync::Arc;
-
 use crate::auth::AuthContext;
 use crate::routes::execution::PaperBuildExecutionRequest;
 use crate::routes::{

@@ -1,11 +1,13 @@
 # tofu-trading
 
 > **Rust migration status.** Native historical replay, order admission, risk
-> exits, fee and equity calculations live in `src/`. Run `make test-trading` for executable
-> specifications. Connecting the retained browser UI and `trading-sim` task
-> runtime remains part of the coverage gap in
-> [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json).
-> The install/enable instructions below describe the retired Python plugin.
+> exits, fee and equity calculations live in `src/`. Run `make test-trading` for
+> executable specifications. The deleted Python test corpus is mapped to these
+> native suites in
+> [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json);
+> connecting the retained browser UI and `trading-sim` task runtime remains a
+> separate integration gap. The install/enable instructions below describe the
+> retired Python plugin.
 
 Trading subsystem for **Tofu (豆腐)** — extracted from the core repo into a
 installable workspace plugin so trading keeps an explicit boundary from the

@@ -655,6 +655,21 @@ pub fn start_attempt(
     task_id: &str,
     claim: &WorkerClaim,
     worker_process: Option<Value>,
+    command_id: &str,
+) -> Result<Value, StoreError> {
+    start_attempt_with_project_grant(
+        client, owner_user_id, attempt_id, task_id, claim, worker_process, false, command_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_attempt_with_project_grant(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    attempt_id: &str,
+    task_id: &str,
+    claim: &WorkerClaim,
+    worker_process: Option<Value>,
     segmented_project_grant: bool,
     command_id: &str,
 ) -> Result<Value, StoreError> {

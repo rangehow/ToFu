@@ -1416,7 +1416,6 @@ pub fn open_accepted_successor(
         &expected_task_id,
         &claim,
         req.worker_process.clone(),
-        false,
         &format!("{}:start", req.command_id),
     )?;
     if started.get("status").and_then(Value::as_str) != Some("running") {

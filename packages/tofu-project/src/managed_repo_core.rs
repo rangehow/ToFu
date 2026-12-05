@@ -16,7 +16,7 @@ use crate::error::{ProjectError, ProjectResult};
 const SECTION_BEGIN: &str = "# BEGIN Tofu managed repository (generated; edits here are replaced)";
 const SECTION_END: &str = "# END Tofu managed repository";
 const NESTED_PROJECT_DECISIONS: [&str; 2] = ["shared", "versioned"];
-const PREPARE_SCRIPT: &str = "scripts/prepare_project_folder.py";
+const PREPARE_SCRIPT: &str = "tofu-project-cli prepare-folder";
 
 const SOURCE_SUFFIXES: &[&str] = &[
     ".py",

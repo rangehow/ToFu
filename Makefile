@@ -35,6 +35,7 @@ build-native: ## Build the native application, storage, execution and frontend b
 	$(CARGO) build --locked --release --target-dir packages/tofu-core-rs/target --manifest-path $(ENGINE_MANIFEST) --bin tofu-engine
 	$(CARGO) build --locked --release --target-dir packages/tofu-server/target --manifest-path packages/tofu-server/Cargo.toml --bin tofu-server
 	$(CARGO) build --locked --release --target-dir packages/tofu-mcp/target --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host
+	$(CARGO) build --locked --release --target-dir packages/tofu-project/target --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli
 	$(CARGO) build --locked --release --target-dir packages/tofu-tasks-runtime/target --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
 
 test: ## Run the root Cargo workspace tests

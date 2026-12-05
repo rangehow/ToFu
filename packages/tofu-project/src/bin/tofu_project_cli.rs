@@ -3,10 +3,12 @@
 
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::Path;
 use std::process;
 
 use serde_json::{json, Map, Value};
 use tofu_project::git_landing_engine::{publication, queue::LandingQueue};
+use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
 use tofu_project::rpc::{dispatch_op, RpcState};
 
 const USAGE: &str = "\
@@ -16,6 +18,7 @@ USAGE:
   tofu-project-cli <COMMAND> [--json <PAYLOAD>]
   tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>]
   tofu-project-cli prepare-landing <BRANCH> --resolution-dir <NEW_DIRECTORY> [--into <CHECKOUT>]
+  tofu-project-cli prepare-folder <PATH> [--apply | --hash] [--nested-projects shared|versioned] [--shared-folder <DIRECTORY>]
   tofu-project-cli recover-landing [--into <CHECKOUT>]
   tofu-project-cli queue-landing <BRANCH> --into <CHECKOUT> --owner <CONVERSATION> --user-id <ID>
   tofu-project-cli landing-queue-status --into <CHECKOUT>
@@ -215,6 +218,29 @@ fn run_landing(args: &[String]) -> Result<bool, String> {
     ))
 }
 
+fn run_prepare_folder(args: &[String]) -> Result<Value, String> {
+    let Some((root, args)) = args.split_first() else {
+        return Err("prepare-folder requires a project path".into());
+    };
+    let mut options = ManagedFolderOptions::default();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--apply" => options.apply = true,
+            "--hash" => options.hash = true,
+            "--nested-projects" if options.nested_projects.is_none() => {
+                options.nested_projects = Some(args.next().ok_or("Missing nested-project decision")?.clone());
+            }
+            "--shared-folder" => {
+                options.shared_folders.push(args.next().ok_or("Missing shared folder")?.clone());
+            }
+            _ => return Err(format!("Unknown or repeated prepare-folder option: {flag}")),
+        }
+    }
+    prepare_managed_folder(Path::new(root), &options, || Ok(()))
+        .map_err(|error| error.to_json_string())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -223,6 +249,16 @@ fn main() {
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
         println!("tofu-project-cli {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args[0] == "prepare-folder" {
+        match run_prepare_folder(&args[1..]) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        }
         return;
     }
     if matches!(

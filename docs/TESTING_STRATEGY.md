@@ -674,12 +674,11 @@ test-health debt without behavior coverage, and raising the census would hide
 future regressions. Verify all six media mutation cases and the complete
 suite-health ratchet.
 
-Problem: a release test sliced shell text by log-message anchors, so the test
-depended on source layout. Decision: `scripts/release_open_gates.sh` is the
-executable lint/collection gate called by `release_open.sh` and exercised with
-controlled tool exits and an explicit candidate directory. Alternatives
-rejected: checking command strings cannot prove failure propagation, and
-duplicating the gate in a fixture can diverge from the release path.
+Run `scripts/release_open_gates.sh <exported-candidate>` from a release
+checkout with the candidate's locked Cargo and Node dependencies available.
+The gate runs the Makefile's Rust formatting, full native tests, HTTP contract
+checks and frontend tests against that explicit directory. Make continues
+independent checks after a failure and the script returns its failing status.
 
 Focused tool fixtures retain real admission before the handler under test.
 Fixtures with a conversation and project path supply an owner-checked project

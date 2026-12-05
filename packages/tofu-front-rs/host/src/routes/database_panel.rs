@@ -519,10 +519,23 @@ fn handle_database_backend(
         ));
     }
     if routes.has_database_migration_mutation() {
-        return None;
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "database_migration_in_progress",
+            "A database migration is already in progress",
+            path,
+            request_id,
+        ));
     }
-    // Actual .env backend switch & migration thread fall through to Python.
-    None
+    Some(v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "database_backend_switch_unavailable",
+        "Switching the storage backend needs the lifecycle manager",
+        path,
+        request_id,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -2671,32 +2671,33 @@ fn tts_resolve_config(payload: &Value) -> TailResult<Value> {
                 v
             }))
         }
-        "speed" => {
-            let speed = cfg
-                .get("speed")
-                .and_then(|v| if !py_truthy(v) { None } else { as_f64_loose(v) })
-                .filter(|&v| (0.25..=4.0).contains(&v))
-                .unwrap_or(1.0);
-            Ok(json!(speed))
-        }
-        "max_input_chars" => {
-            if let Some(v) = cfg.get("max_input_chars").and_then(strict_int) {
-                if v > 0 {
-                    return Ok(json!(v.clamp(TTS_MIN_INPUT_CHARS, TTS_MAX_INPUT_CHARS)));
-                }
-            }
-            let env_raw = py_strip(get_str(payload, "env_max"));
-            if let Ok(env_v) = env_raw.parse::<i64>() {
-                if env_v > 0 {
-                    return Ok(json!(env_v.clamp(TTS_MIN_INPUT_CHARS, TTS_MAX_INPUT_CHARS)));
-                }
-            }
-            Ok(json!(2000))
-        }
+        "speed" => Ok(json!(speech_speed(cfg.get("speed")))),
+        "max_input_chars" => Ok(json!(speech_input_limit(
+            cfg.get("max_input_chars"),
+            get_str(payload, "env_max"),
+        ))),
         other => Err(TailError::value(format!(
             "unknown tts config field: {other}"
         ))),
     }
+}
+
+/// Resolve the configured speech rate using the existing provider bounds.
+pub fn speech_speed(configured: Option<&Value>) -> f64 {
+    configured
+        .filter(|value| py_truthy(value))
+        .and_then(as_f64_loose)
+        .filter(|value| (0.25..=4.0).contains(value))
+        .unwrap_or(1.0)
+}
+
+/// The existing TTS configuration precedence and provider-facing text limit.
+pub fn speech_input_limit(configured: Option<&Value>, env: &str) -> usize {
+    configured
+        .and_then(strict_int)
+        .filter(|value| *value > 0)
+        .or_else(|| py_strip(env).parse::<i64>().ok().filter(|value| *value > 0))
+        .map_or(2000, |value| value.clamp(TTS_MIN_INPUT_CHARS, TTS_MAX_INPUT_CHARS) as usize)
 }
 
 fn tts_filter_sort_slots(payload: &Value) -> TailResult<Value> {
@@ -2748,8 +2749,18 @@ struct ParsedWav<'a> {
 }
 
 fn parse_wav_blob(bytes: &[u8]) -> TailResult<ParsedWav<'_>> {
+    parse_wav_blob_checked(bytes, false)
+}
+
+fn parse_wav_blob_checked(bytes: &[u8], strict: bool) -> TailResult<ParsedWav<'_>> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(TailError::value("file does not start with RIFF/WAVE id"));
+    }
+    if strict {
+        let declared = u32::from_le_bytes(bytes[4..8].try_into().expect("RIFF header"));
+        if u64::from(declared) + 8 != bytes.len() as u64 {
+            return Err(TailError::value("invalid WAV RIFF size"));
+        }
     }
     let mut channels: Option<u16> = None;
     let mut framerate: Option<u32> = None;
@@ -2767,7 +2778,7 @@ fn parse_wav_blob(bytes: &[u8]) -> TailResult<ParsedWav<'_>> {
         ) as usize;
         let body = pos + 8;
         if chunk_id == b"fmt " {
-            if body.checked_add(16).is_none_or(|end| end > n) {
+            if (strict && chunk_size < 16) || body.checked_add(16).is_none_or(|end| end > n) {
                 return Err(TailError::value("truncated WAV fmt chunk"));
             }
             let fmt_tag = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
@@ -2786,6 +2797,15 @@ fn parse_wav_blob(bytes: &[u8]) -> TailResult<ParsedWav<'_>> {
             let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
             if ch == 0 || bits == 0 || bits % 8 != 0 {
                 return Err(TailError::value("invalid WAV fmt parameters"));
+            }
+            if strict {
+                let alignment = u16::from_le_bytes([bytes[body + 12], bytes[body + 13]]);
+                let byte_rate = u32::from_le_bytes(bytes[body + 8..body + 12].try_into().expect("PCM format"));
+                if ch.checked_mul(bits / 8) != Some(alignment)
+                    || rate.checked_mul(u32::from(alignment)) != Some(byte_rate)
+                {
+                    return Err(TailError::value("invalid WAV byte rate or frame alignment"));
+                }
             }
             channels = Some(ch);
             framerate = Some(rate);
@@ -2811,6 +2831,9 @@ fn parse_wav_blob(bytes: &[u8]) -> TailResult<ParsedWav<'_>> {
     let data = pcm.ok_or_else(|| TailError::value("WAV missing data chunk"))?;
     let frame_size = usize::from(ch) * usize::from(sw);
     let nframes = data.len().checked_div(frame_size).unwrap_or(0);
+    if strict && (rate == 0 || nframes == 0 || data.len() % frame_size != 0 || !matches!(sw, 1 | 2 | 3 | 4)) {
+        return Err(TailError::value("invalid WAV PCM frames"));
+    }
     Ok(ParsedWav {
         channels: ch,
         sampwidth: sw,
@@ -2857,6 +2880,17 @@ fn encode_wav_blob(
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(pcm);
     Ok(out)
+}
+
+/// Inspect complete PCM WAV bytes as channels, sample width, sample rate and frame count.
+pub fn pcm_wav_params(bytes: &[u8]) -> TailResult<[u64; 4]> {
+    let wav = parse_wav_blob_checked(bytes, true)?;
+    Ok([wav.channels.into(), wav.sampwidth.into(), wav.framerate.into(), wav.nframes as u64])
+}
+
+/// Assemble same-format PCM parts with the owner-supplied pauses.
+pub fn join_pcm_wavs(parts: &[Vec<u8>], pause_ms: &[i64], byte_limit: usize) -> TailResult<Vec<u8>> {
+    concat_pcm_parts(parts, pause_ms, Some(byte_limit)).map(|(wav, _)| wav)
 }
 
 fn tts_wav_params(payload: &Value) -> TailResult<Value> {
@@ -2911,42 +2945,59 @@ fn tts_concat_wavs(payload: &Value) -> TailResult<Value> {
             }
         }
     }
-    if blobs.is_empty() {
-        return Err(TailError::value("concat_wavs: no parts"));
-    }
+    let pauses = pause_ms
+        .map(|values| values.iter().map(|value| as_i64_loose(value).unwrap_or(0)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let (wav, warnings) = concat_pcm_parts(&blobs, &pauses, None)?;
+    Ok(json!({
+        "audio_b64": B64.encode(wav),
+        "warnings": warnings,
+    }))
+}
 
-    let first = parse_wav_blob(&blobs[0])?;
+fn concat_pcm_parts(
+    blobs: &[Vec<u8>],
+    pause_ms: &[i64],
+    byte_limit: Option<usize>,
+) -> TailResult<(Vec<u8>, Vec<String>)> {
+    let Some(first) = blobs.first() else {
+        return Err(TailError::value("concat_wavs: no parts"));
+    };
+    let strict = byte_limit.is_some();
+    let first = parse_wav_blob_checked(first, strict)?;
     let (channels, sampwidth, rate) = (first.channels, first.sampwidth, first.framerate);
     let frame_size = usize::from(channels) * usize::from(sampwidth);
-
-    let mut pcm_out: Vec<u8> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut pcm_out = Vec::new();
+    let mut warnings = Vec::new();
     for (i, blob) in blobs.iter().enumerate() {
-        if i > 0 {
-            let pause = pause_ms
-                .and_then(|arr| arr.get(i))
-                .and_then(as_i64_loose)
-                .unwrap_or(0);
-            if pause > 0 {
-                let silence_frames = ((f64::from(rate) * (pause as f64)) / 1000.0) as usize;
-                pcm_out.resize(pcm_out.len() + silence_frames * frame_size, 0u8);
-            }
-        }
-        let parsed = parse_wav_blob(blob)?;
+        let parsed = parse_wav_blob_checked(blob, strict)?;
         if (parsed.channels, parsed.sampwidth, parsed.framerate) != (channels, sampwidth, rate) {
+            if strict {
+                return Err(TailError::value("inconsistent WAV PCM format"));
+            }
             warnings.push(format!(
                 "part {i} params ({}, {}, {}) differ from first ({channels}, {sampwidth}, {rate}) — writing frames as-is",
                 parsed.channels, parsed.sampwidth, parsed.framerate
             ));
         }
+        let silence_frames = if i == 0 {
+            0
+        } else {
+            let pause = pause_ms.get(i).copied().unwrap_or(0).max(0);
+            ((f64::from(rate) * (pause as f64)) / 1000.0) as usize
+        };
+        let pause_end = silence_frames.checked_mul(frame_size)
+            .and_then(|silence| pcm_out.len().checked_add(silence))
+            .ok_or_else(|| TailError::overflow("WAV assembly size overflow"))?;
+        let end = pause_end.checked_add(parsed.pcm.len())
+            .ok_or_else(|| TailError::overflow("WAV assembly size overflow"))?;
+        if byte_limit.is_some_and(|limit| end.checked_add(44).is_none_or(|total| total > limit)) {
+            return Err(TailError::overflow("WAV assembly exceeds the byte limit"));
+        }
+        pcm_out.resize(pause_end, 0u8);
         pcm_out.extend_from_slice(parsed.pcm);
     }
-
-    let wav = encode_wav_blob(channels, sampwidth, rate, &pcm_out)?;
-    Ok(json!({
-        "audio_b64": B64.encode(wav),
-        "warnings": warnings,
-    }))
+    Ok((encode_wav_blob(channels, sampwidth, rate, &pcm_out)?, warnings))
 }
 
 fn tts_estimate_mp3_duration(payload: &Value) -> TailResult<Value> {
@@ -3423,6 +3474,25 @@ mod tests {
             json!({"text": "aaaa\n\nbbbb\n\ncccc", "max_chunk": 10}),
         );
         assert_eq!(chunks, json!(["aaaa\n\nbbbb", "cccc"]));
+    }
+
+    #[test]
+    fn complete_pcm_audio_preserves_measured_samples_and_rejects_inconsistent_parts() {
+        let first = encode_wav_blob(1, 2, 8000, &[1, 0, 2, 0]).unwrap();
+        let second = encode_wav_blob(1, 2, 8000, &[3, 0, 4, 0]).unwrap();
+        let mixed = encode_wav_blob(1, 2, 16000, &[3, 0, 4, 0]).unwrap();
+        assert_eq!(pcm_wav_params(&first).unwrap(), [1, 2, 8000, 2]);
+        let joined = join_pcm_wavs(&[first.clone(), second], &[0, 1], 128).unwrap();
+        assert_eq!(pcm_wav_params(&joined).unwrap(), [1, 2, 8000, 12]);
+        assert_eq!(&joined[44..48], &[1, 0, 2, 0]);
+        assert_eq!(&joined[48..64], &[0; 16]);
+        assert_eq!(&joined[64..], &[3, 0, 4, 0]);
+        assert!(pcm_wav_params(&first[..first.len() - 1]).is_err());
+        let mut bad_alignment = first.clone();
+        bad_alignment[32] = 4;
+        assert!(pcm_wav_params(&bad_alignment).is_err());
+        assert!(join_pcm_wavs(&[first.clone(), mixed], &[0, 1], 128).is_err());
+        assert!(join_pcm_wavs(&[first], &[0], 45).is_err());
     }
 
     #[test]

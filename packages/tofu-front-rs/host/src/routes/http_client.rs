@@ -953,6 +953,8 @@ pub(crate) async fn stream_post_lines(
 }
 
 mod canonical_chat;
+mod speech;
+pub(super) use speech::request_wav_speech;
 
 /// Resolved provider target for live LLM / image / audio / embedding calls.
 #[derive(Clone, Debug)]
@@ -1046,13 +1048,23 @@ pub(super) async fn resolve_free_local_owner_chat_target(
     requested_model: Option<&str>,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::FreeLocalChat,
+        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::FreeLocal,
+    ).await
+}
+
+pub(super) async fn resolve_free_local_owner_speech_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, None, None, "tts", OwnedRouteCatalog::FreeLocal,
     ).await
 }
 
 enum OwnedRouteCatalog<'a> {
     Flat,
-    FreeLocalChat,
+    FreeLocal,
     Chat(Option<&'a tofu_model_routing::domain::NativeModelSelection>),
 }
 
@@ -1085,12 +1097,12 @@ async fn resolve_provider_target(
     if !matches!(catalog, OwnedRouteCatalog::Flat) {
         let (structured, free_local_only) = match catalog {
             OwnedRouteCatalog::Chat(selection) => (selection, false),
-            OwnedRouteCatalog::FreeLocalChat => (None, true),
+            OwnedRouteCatalog::FreeLocal => (None, true),
             OwnedRouteCatalog::Flat => unreachable!(),
         };
         if doc.contains_key("contract_version") {
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, free_local_only,
+                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, free_local_only, capability,
             ).await;
         }
         if free_local_only || structured.is_some() {

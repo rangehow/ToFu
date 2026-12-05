@@ -1726,6 +1726,7 @@ dependencies = [
  "tofu-desktop",
  "tofu-front-push",
  "tofu-knowledge-studio",
+ "tofu-lib-tail",
  "tofu-licensing",
  "tofu-llm",
  "tofu-memory",
@@ -1787,6 +1788,22 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "tofu-lib-tail"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "indexmap",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
 ]
 
 [[package]]

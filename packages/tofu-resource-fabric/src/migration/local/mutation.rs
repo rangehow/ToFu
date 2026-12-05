@@ -1,6 +1,9 @@
 //! Confined atomic writes on a registered POSIX filesystem.
 
-use super::{invalid, open_relative_directory, permissions, reject_special_modes, FileAccess, ScopedFilesystem};
+use super::{
+    invalid, open_relative_directory, permissions, reject_special_modes, FileAccess,
+    ScopedFilesystem,
+};
 use crate::{
     path::normalize_relative,
     workspace_mutation::{looks_binary, FileMutation, FileUpload},
@@ -25,7 +28,11 @@ pub struct FileDurabilityError(io::Error);
 
 impl std::fmt::Display for FileDurabilityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "The file was published but its directory could not be synced: {}", self.0)
+        write!(
+            formatter,
+            "The file was published but its directory could not be synced: {}",
+            self.0
+        )
     }
 }
 
@@ -113,32 +120,53 @@ pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::
 }
 
 pub fn upload_file(
-    root: &Path, relative: &str, file: FileUpload, mut input: impl Read,
+    root: &Path,
+    relative: &str,
+    file: FileUpload,
+    mut input: impl Read,
 ) -> io::Result<String> {
     publish_file(root, relative, FileSource::Upload(file, &mut input))
 }
 
 pub(super) fn mutate_scoped_file(
-    scope: &ScopedFilesystem<'_>, relative: &str, mutation: FileMutation,
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    mutation: FileMutation,
 ) -> io::Result<String> {
     scope.require(FileAccess::Write(relative))?;
     let create = matches!(mutation, FileMutation::Write { .. });
     let (directory, name) = scope.parent(relative, create)?;
-    publish_at(directory, name, FileSource::Mutation(mutation), Some((scope, relative)))
+    publish_at(
+        directory,
+        name,
+        FileSource::Mutation(mutation),
+        Some((scope, relative)),
+    )
 }
 
 pub(super) fn replace_scoped_edit(
-    scope: &ScopedFilesystem<'_>, relative: &str, previous: &[u8], content: &[u8],
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: &[u8],
+    content: &[u8],
 ) -> io::Result<String> {
     scope.require(FileAccess::Write(relative))?;
     let (directory, name) = scope.parent(relative, false)?;
-    publish_at(directory, name, FileSource::ScopedEdit { previous, content }, Some((scope, relative)))
+    publish_at(
+        directory,
+        name,
+        FileSource::ScopedEdit { previous, content },
+        Some((scope, relative)),
+    )
 }
 
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
-    ScopedEdit { previous: &'a [u8], content: &'a [u8] },
+    ScopedEdit {
+        previous: &'a [u8],
+        content: &'a [u8],
+    },
 }
 
 fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Result<String> {
@@ -152,7 +180,9 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
 }
 
 fn publish_at(
-    directory: OwnedFd, filename: &str, source: FileSource<'_>,
+    directory: OwnedFd,
+    filename: &str,
+    source: FileSource<'_>,
     scope: Option<(&ScopedFilesystem<'_>, &str)>,
 ) -> io::Result<String> {
     flock(&directory, FlockOperation::LockExclusive)?;
@@ -189,7 +219,11 @@ fn publish_at(
 
     let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref())?;
     let receipt = match source {
-        FileSource::Mutation(FileMutation::Write { content, append, overwrite }) => {
+        FileSource::Mutation(FileMutation::Write {
+            content,
+            append,
+            overwrite,
+        }) => {
             if append && entry.is_some() {
                 io::copy(&mut open_current()?, &mut output)?;
             } else if !overwrite && entry.is_some() {
@@ -221,11 +255,16 @@ fn publish_at(
         }
         FileSource::Upload(file, input) => {
             if !file.overwrite && entry.is_some() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file already exists and overwrite is false"));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "file already exists and overwrite is false",
+                ));
             }
             let bytes = io::copy(&mut (&mut *input).take(file.bytes), &mut output)?;
             if bytes != file.bytes || input.read(&mut [0])? != 0 {
-                return Err(invalid("The uploaded file length does not match the completed download."));
+                return Err(invalid(
+                    "The uploaded file length does not match the completed download.",
+                ));
             }
             format!("wrote {bytes} bytes")
         }

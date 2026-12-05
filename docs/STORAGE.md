@@ -5,6 +5,14 @@ running system; Git history contains migration plans and past measurements. Loca
 
 ## One authority
 
+The distributed chart uses `tofu-server probe-storage` to authenticate over
+loopback using the Pod's storage connection document and read the authority's
+readiness. The existing 1.5-second RPC deadline fits the two-second startup
+and readiness probe timeout. `probe-storage --liveness` validates the local
+handoff without connecting to PostgreSQL, so a database outage affects
+readiness while the Kubernetes liveness check can still pass. The offline
+SQLite `tofu-sql-authority status` command serves manual maintenance.
+
 Foreground native RPC admission is FIFO at both the Python session pool and
 the Rust authority mutex. Only the head native waiter polls the mutex; others
 park and retain deadline/cancellation checks. Health-lane lock acquisition,
@@ -388,6 +396,12 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
 **Decision: separate authority acceleration from index placement.** Problem: generic static switches appeared before status, then disappeared for TofuDB while the same picker became an index picker; native Fast Path existed but lacked a panel entry. Keep independent optional Fast Path, required search index and verified backup sections with explicit configured/active/pending witnesses. Reject equating search with Fast Path, claiming an absent runtime witness is active, and silently disabling a fenced native authority. Search candidates may be ephemeral because the index is reconstructible; authority/front and backup candidates may not.
 
 ## Owners and entry points
+
+The distributed chart's pre-install and pre-upgrade Job runs
+`tofu-sql-authority pg-migrate` against the mounted PostgreSQL DSN file. Its
+integrity CronJob uses `pg-integrity-check` against the same secret file.
+The integrity command reads the PostgreSQL primary and data checksums status
+through one connection and fails if the server is unreachable or in recovery.
 
 | Concern | Owner |
 |---|---|

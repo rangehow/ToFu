@@ -263,7 +263,7 @@ fn exercise(sqlite: bool, public_check: bool) {
             eprintln!("Timer fixture observed phases: {phases:?}");
         }
         endpoint.join().unwrap();
-        let result = json_response(&reply, 200);
+        let result = json_response(&reply, 200)["data"].clone();
         assert_eq!(result["decision"], "wait");
         assert_eq!(result["reason"], "Condition is still waiting");
         let payload = json!({"timer_id":"model-only","user_id":owner});
@@ -289,7 +289,7 @@ fn exercise(sqlite: bool, public_check: bool) {
                 None,
             )
         });
-        let ready = json_response(&check_at("model-only"), 200);
+        let ready = json_response(&check_at("model-only"), 200)["data"].clone();
         endpoint.join().unwrap();
         assert_eq!(ready["decision"], "ready");
         assert!(ready["execution_task_id"]

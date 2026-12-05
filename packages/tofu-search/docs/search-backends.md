@@ -42,6 +42,51 @@ documentation warns that many public instances disable JSON output; tofu-search
 therefore supports HTML fallback, but a self-host is the reproducible ChatUI
 configuration.
 
+## Hosted fast lane and Pi patterns (2026-12-05)
+
+**Problem:** the free multi-engine path is slow when compared with agents that
+use one hosted search API. The live depth cases took 22-49 s because search
+waited for slow free engines and then read pages inline. OpenCode's search feels
+much faster because it does less per call, not because it crawls better.
+
+**Observed OpenCode V2 behavior.** The `websearch` tool selects one of Exa,
+Firecrawl, Parallel, Tavily or TinyFish (or Claude Agent's model-backed search).
+The provider returns ranked results and LLM-ready excerpts/content; a separate
+`webfetch` tool reads a chosen page. Rate-limit, quota and provider errors fail
+over to another available provider and start a cooldown. No free multi-engine
+fan-out or automatic page-read pass is part of the search call. Parallel's own
+Search API documents `turbo`/`fast`/`basic`/`advanced` presets, with `fast`
+targeting a one-second budget, cached index content by default, and live fetch
+as a latency-increasing opt-in. Its response is URLs plus compressed excerpts.
+Sources: [OpenCode web search](https://opencode.ai/docs/websearch/),
+[Parallel Search API](https://docs.parallel.ai/api-reference/search/search).
+
+**Observed Pi packages.** Pi Coding Agent's `pi-wsearch` runs every configured
+provider in parallel and merges by reciprocal rank fusion, displays which
+providers corroborated a result, deduplicates URL variants, limits results per
+domain, and exposes a section map for `WebFetch` so the model reads only chosen
+sections. `pi-web-access` uses an ordered provider fallback chain, optional
+`includeContent`, a bounded content cache, and a `source_check` tool that returns
+claim passages with exact offsets. Sources:
+[pi-wsearch](https://pi.dev/packages/pi-wsearch),
+[pi-web-access](https://github.com/nicobailon/pi-web-access).
+
+**Decision candidate, not yet implemented.** Add a latency-first hosted lane for
+deployments that configure a BYOK/gateway provider: request excerpts in the
+search call, return them as evidence immediately, and run free engines only as
+fallback/probes. Independently port the already-documented probe/early-settle
+policy into the native search wave so a long-running host stops waiting for
+engines that recently failed. Keep the free/no-key path as the default. Do not
+adopt provider-generated answer summaries as evidence; they do not preserve
+source offsets. A section-map fetch mode is a separate cost optimization and
+must not replace exact passages in the dossier.
+
+**Alternatives rejected for now:** making a paid provider mandatory would break
+the free-search product constraint; replacing RRF with one provider's ranking
+would lose independent coverage; running one merged multi-source gateway
+request loses per-source rank evidence; trusting provider excerpts without
+provenance would collapse retrieval and evidence into one unreviewable step.
+
 ## Agent search patterns reviewed on 2026-10-20
 
 These are capability comparisons from upstream documentation, not measured

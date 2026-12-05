@@ -15,9 +15,10 @@
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
+use crate::routes::review_fact_bindings::{capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts};
 use crate::routes::rsa2::base64_decode_strict;
 use crate::routes::turn_review::{
-    command_has_fact_bindings, decisions_have_fact_bindings, is_hex64, is_valid_criterion_id,
+    is_hex64, is_valid_criterion_id,
     principal_subject_id, project_criteria, put_review_record, read_review_record,
     review_error_response, review_record_key, review_status, validate_and_generate_requirements,
     ReviewError, MAX_REVIEW_REQUEST_BYTES,
@@ -1002,17 +1003,14 @@ pub(crate) async fn read_artifact_criteria(
     Ok(project_criteria(&requirements, revision))
 }
 
-fn build_artifact_review_view(
+async fn build_artifact_review_view(
+    routes: &NativeRoutes,
+    scope: ReviewFactScope<'_>,
     meta: &Map<String, Value>,
     root_id: &str,
-    requirements: &Map<String, Value>,
-    req_rev: i64,
-    decisions: &Map<String, Value>,
-    dec_rev: i64,
+    (requirements, req_rev): (&Map<String, Value>, i64),
+    (decisions, dec_rev): (&Map<String, Value>, i64),
 ) -> Result<Value, ReviewError> {
-    if decisions_have_fact_bindings(decisions) {
-        return Err(ReviewError::Fallthrough);
-    }
     let artifact_id = meta.get("id").and_then(Value::as_str).unwrap_or("");
     let artifact_digest = meta
         .get("content_sha256")
@@ -1026,6 +1024,7 @@ fn build_artifact_review_view(
         .unwrap_or_default();
     let items_map = decisions.get("items").and_then(Value::as_object);
 
+    let review_facts = ReviewFacts::load_for_decisions(routes, scope, &criteria, decisions).await?;
     let mut projected = Vec::with_capacity(criteria.len());
     for item in criteria {
         let Some(item_obj) = item.as_object() else {
@@ -1034,10 +1033,12 @@ fn build_artifact_review_view(
         let cid = item_obj.get("id").and_then(Value::as_str).unwrap_or("");
         let cdigest = item_obj.get("digest").and_then(Value::as_str).unwrap_or("");
         let evidence = items_map.and_then(|m| m.get(cid)).cloned();
+        let dependencies = review_facts.project_for_decision(evidence.as_ref())?;
         let state = if let Some(Value::Object(ref ev)) = evidence {
             let valid = ev.get("criterionDigest").and_then(Value::as_str) == Some(cdigest)
                 && ev.get("artifactDigest").and_then(Value::as_str) == Some(artifact_digest)
-                && ev.get("artifactId").and_then(Value::as_str) == Some(artifact_id);
+                && ev.get("artifactId").and_then(Value::as_str) == Some(artifact_id)
+                && review_dependencies_current(&dependencies);
             if valid {
                 ev.get("verdict").and_then(Value::as_str).unwrap_or("stale")
             } else {
@@ -1053,7 +1054,7 @@ fn build_artifact_review_view(
             "digest": cdigest,
             "state": state,
             "evidence": evidence.unwrap_or(Value::Null),
-            "factDependencies": [],
+            "factDependencies": dependencies,
         }));
     }
     let status = review_status(&projected, true);
@@ -1102,6 +1103,10 @@ async fn handle_read_review(
         Ok(res) => res,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
+    let scope = ReviewFactScope {
+        owner: owner_id, tenant: tenant_opt,
+        conversation: meta.get("conv_id").and_then(Value::as_str).unwrap_or_default(),
+    };
     let req_key = review_record_key(
         owner_id,
         tenant_opt,
@@ -1138,7 +1143,7 @@ async fn handle_read_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(&meta, &root_id, &requirements, req_rev, &decisions, dec_rev) {
+    match build_artifact_review_view(routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev)).await {
         Ok(view) => Some(v4_conditional_read_response(
             method, headers, &view, request_id,
         )),
@@ -1189,9 +1194,6 @@ async fn handle_update_review(
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    if command_has_fact_bindings(&parsed) {
-        return None;
-    }
     let Some(action) = parsed
         .get("action")
         .and_then(Value::as_str)
@@ -1226,6 +1228,10 @@ async fn handle_update_review(
     let (meta, root_id) = match load_owned_artifact_lineage(routes, artifact_id, owner_id).await {
         Ok(res) => res,
         Err(err) => return review_error_response(method, err, path, request_id),
+    };
+    let scope = ReviewFactScope {
+        owner: owner_id, tenant: tenant_opt,
+        conversation: meta.get("conv_id").and_then(Value::as_str).unwrap_or_default(),
     };
     let req_key = review_record_key(
         owner_id,
@@ -1264,13 +1270,8 @@ async fn handle_update_review(
         Err(err) => return review_error_response(method, err, path, request_id),
     };
     let current = match build_artifact_review_view(
-        &meta,
-        &root_id,
-        &requirements,
-        req_rev,
-        &decisions,
-        dec_rev,
-    ) {
+        routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev),
+    ).await {
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
@@ -1413,6 +1414,12 @@ async fn handle_update_review(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let fact_bindings = match capture_review_facts(
+            routes, scope, parsed.get("factBindings"), next_items.get(criterion_id),
+        ).await {
+            Ok(bindings) => bindings,
+            Err(error) => return review_error_response(method, error, path, request_id),
+        };
         next_items.insert(
             criterion_id.to_owned(),
             json!({
@@ -1422,7 +1429,7 @@ async fn handle_update_review(
                 "artifactDigest": current_digest,
                 "verdict": verdict,
                 "note": note,
-                "factBindings": [],
+                "factBindings": fact_bindings,
                 "reviewedAt": now_millis(),
                 "reviewer": principal_subject_id(ctx, owner_id),
                 "basis": "owner_attestation",
@@ -1471,7 +1478,7 @@ async fn handle_update_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(&meta, &root_id, &requirements, req_rev, &decisions, dec_rev) {
+    match build_artifact_review_view(routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev)).await {
         Ok(view) => Some(v4_json_response(method, StatusCode::OK, &view, request_id)),
         Err(err) => review_error_response(method, err, path, request_id),
     }

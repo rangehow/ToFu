@@ -5034,7 +5034,7 @@ pub(super) async fn coordinator_progress_summary(
     Ok(Some(summary))
 }
 
-async fn read_progress_head(
+pub(super) async fn read_progress_head(
     routes: &NativeRoutes,
     owner: i64,
     project: &str,

@@ -31,11 +31,17 @@ receipts by exact operation and resource identity. It never repeats a provider w
 `tofu-job-runner` reads job-runner v1 or v2 input from standard input. It
 executes the specified argv with the shared Rust process supervisor, waits for
 the job's descendants to exit, and returns a typed exit and output receipt.
+Embeddings use `jobs::JobService` with an owned `JobProviders` resolver to
+plan, submit, inspect, reconcile and cancel batch jobs. On Linux, `collect`
+streams successful job outputs into the actor's project after sealing them
+through the same repository. The provider owns the external execution and
+supplies its exact typed reference and exit evidence.
+
 See the [provider contract](../../docs/ENVIRONMENT_PROVIDERS.md) for deployment
 ownership and approved job limits.
 
 Run the SDK, storage and runner suites with the existing
 `make test-environment-runner` target. The
 [migration ledger](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json)
-records the status of the retired Docker/private providers, compute workflow and
+records the status of the retired Docker/private providers, source staging and
 MCP launcher.

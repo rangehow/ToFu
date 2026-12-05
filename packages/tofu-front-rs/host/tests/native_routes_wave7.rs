@@ -99,6 +99,8 @@ impl ApiStoragePort for Wave7MockStore {
                         | "resource_fabric.ssh_observation.v1"
                         | tofu_contracts::desktop_device_waits::WAITS
                         | tofu_contracts::desktop_device_waits::PENDING
+                        | "automation.definitions.v1"
+                        | "automation.targets.v1"
                 ) {
                     return Ok(json!(items));
                 }
@@ -610,6 +612,27 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
             .await
             .expect("desktop wait route");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn audit_mock_lists_automation_records_in_the_native_array_shape() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    for path in ["/api/v4/automations/definitions", "/api/v4/automations/projects"] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                path,
+                None,
+                &HeaderMap::new(),
+                bytes::Bytes::new(),
+                Some(&admin),
+                "automation-read-audit",
+            )
+            .await
+            .expect("native automation list");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
 }
 

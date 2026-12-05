@@ -111,10 +111,13 @@ pub fn gateway_trait<'v>(profiles: &'v [Value], name: &str, base_url: &str) -> O
 
 /// Features this port evaluates; any other declaration refuses, since the
 /// Python adapters may act on it.
-const KNOWN_FEATURES: [&str; 3] = [
-    "cache_affinity_mt_session_id",
-    "chat_cache_breakpoints",
-    "responses_reasoning_replay",
+const PROTOCOL_FEATURES: &[(&str, &str)] = &[
+    ("chat_cache_breakpoints", "openai"),
+    ("responses_reasoning_replay", "responses"),
+];
+const AFFINITY_HEADER_CARRIERS: &[(&str, &str)] = &[
+    ("cache_affinity_mt_session_id", "Mt-Session-Id"),
+    ("cache_affinity_opencode_session", "x-opencode-session"),
 ];
 
 pub fn check_profile(profile: Option<&Value>) -> Result<()> {
@@ -130,10 +133,12 @@ pub fn check_profile(profile: Option<&Value>) -> Result<()> {
                 let Value::Object(features) = value else {
                     return unsupported("non-object profile features");
                 };
-                if let Some(name) = features
-                    .keys()
-                    .find(|name| !KNOWN_FEATURES.contains(&name.as_str()))
-                {
+                if let Some(name) = features.keys().find(|name| {
+                    !PROTOCOL_FEATURES
+                        .iter()
+                        .chain(AFFINITY_HEADER_CARRIERS)
+                        .any(|(feature, _)| *feature == name.as_str())
+                }) {
                     return unsupported(&format!("route feature {name}"));
                 }
             }
@@ -153,13 +158,13 @@ fn declared_feature<'v>(profile: Option<&'v Value>, feature: &str) -> Option<&'v
 /// closed-world declaration bound to the feature's wire.
 pub fn route_feature(profile: Option<&Value>, feature: &str, protocol: &str) -> Option<bool> {
     profile?;
-    let wire = match feature {
-        "cache_affinity_mt_session_id" => None,
-        "chat_cache_breakpoints" => Some("openai"),
-        "responses_reasoning_replay" => Some("responses"),
-        _ => return Some(false),
-    };
-    if wire.is_some_and(|wire| wire != protocol) {
+    if !AFFINITY_HEADER_CARRIERS
+        .iter()
+        .any(|(name, _)| *name == feature)
+        && !PROTOCOL_FEATURES
+            .iter()
+            .any(|(name, wire)| *name == feature && *wire == protocol)
+    {
         return Some(false);
     }
     Some(declared_feature(profile, feature).and_then(Value::as_str) == Some("supported"))
@@ -188,7 +193,7 @@ pub fn cache_affinity_key(lineage: &str) -> String {
     )
 }
 
-/// `merge_cache_affinity_headers` for the one declared carrier.
+/// Merge the declared gateway carriers without replacing caller-supplied headers.
 pub fn merge_affinity_headers(
     headers: &mut Vec<(String, String)>,
     profile: Option<&Value>,
@@ -196,15 +201,18 @@ pub fn merge_affinity_headers(
     lineage: &str,
 ) {
     let key = cache_affinity_key(lineage);
-    if key.is_empty()
-        || route_feature(profile, "cache_affinity_mt_session_id", protocol) != Some(true)
-        || headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("mt-session-id"))
-    {
+    if key.is_empty() {
         return;
     }
-    headers.push(("Mt-Session-Id".to_owned(), key));
+    for &(feature, header) in AFFINITY_HEADER_CARRIERS {
+        if route_feature(profile, feature, protocol) == Some(true)
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(header))
+        {
+            headers.push((header.to_owned(), key.clone()));
+        }
+    }
 }
 
 // ── tool-name budget ───────────────────────────────────────────────────────
@@ -534,6 +542,38 @@ mod tests {
         assert_eq!(key.len(), 36);
         assert_eq!(&key[14..15], "5");
         assert_eq!(cache_affinity_key(""), "");
+    }
+
+    #[test]
+    fn opencode_go_seals_the_declared_session_header() {
+        let mut request = json!({
+            "protocol": "openai",
+            "model": "deepseek-v4.1-flash",
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "api_key": "fixture-key",
+            "lineage": "conv-opencode",
+            "messages": [{"role":"user", "content":"Hello"}],
+            "inference_profile": {
+                "features": {"cache_affinity_opencode_session": "supported"}
+            }
+        });
+        let seal = |request: &Value| {
+            crate::wire::prepare_request_json(request).expect("OpenCode Go route must seal")
+        };
+        let header = |request: &Value| {
+            seal(request)
+                .headers
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+                .map(|(_, value)| value)
+        };
+        assert_eq!(header(&request), Some(cache_affinity_key("conv-opencode")));
+        request["lineage"] = json!("");
+        assert_eq!(header(&request), None);
+        request["lineage"] = json!("conv-opencode");
+        request["inference_profile"]["features"]["cache_affinity_opencode_session"] =
+            json!("unsupported");
+        assert_eq!(header(&request), None);
     }
 
     #[test]

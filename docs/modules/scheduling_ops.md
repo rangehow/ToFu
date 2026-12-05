@@ -50,7 +50,8 @@ untouched. A timer that still needs a new readiness poll returns
 `timer_readiness_unavailable` until a native poll executor is composed.
 
 The resident `timer_manage` tool is available in owner conversations with
-scheduling enabled. Plan mode and delegated roles are refused before storage
+scheduling enabled through a full-access conversation submission. Plan mode
+and delegated roles are refused before storage
 entry. The tool uses the calling Turn's authenticated storage owner for
 listing, status, history, and cancellation. Cancellation uses the tool call's
 stable command identity. The authority stamps newly

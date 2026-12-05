@@ -554,6 +554,7 @@ export interface ResourceChange {
     address: string;
     source: { node: string; name: string; path: string };
     destination: { node: string; name: string; path: string };
+    register_destination?: boolean;
   };
   workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
     version: { sha256: string; files: number; bytes: number }; reason?: string | null };

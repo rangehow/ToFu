@@ -971,8 +971,8 @@ define the provider boundary.
 From chat, ask to move a registered workspace to a named destination node.
 `resource_change` accepts `move_workspace` with a `selection` containing the
 workspace name, ID, or binding URI and the destination node name or ID.
-Supply the exact registered destination path when several eligible roots
-match. A workspace with several bindings needs its alias or binding URI.
+Supply a directory name, advertised ID, or exact path when several eligible
+roots match. A workspace with several bindings needs its alias or binding URI.
 Ambiguous input returns the matching names, paths, or addresses for a
 follow-up question. A resolved request creates the ordinary review directly.
 The review shows the stable address and both node names and paths. It pins
@@ -987,6 +987,28 @@ administrator confirms in Resources. The source requires a root read grant and t
 destination requires root read and write grants. The destination is an empty
 directory or an available path in an existing parent. A copy that already
 matches the approved version can be reused after an interrupted request.
+
+**Problem.** Moving to a writable directory the paired node already advertises
+required a separate registration and approval before the move could be reviewed.
+
+**Decision.** An eligible registered destination takes precedence. When no
+registered destination matches, Home can offer an unregistered writable
+directory from the destination's current paired manifest. When there are
+several matches, the tool asks the caller to choose. The existing move review
+shows the directory and the read/write registration that approval will add.
+Home rechecks the exact offer and current write policy before copying and
+before publishing. The verified cutover stores the root, its read, search and
+write grants, and the existing workspace's new binding in one configuration
+revision. Command execution continues to require its own explicit permission.
+Replays settle the same candidate and command ID. Rolling back preserves
+the registration and both copies. The directory-selection fixture stores
+the 542-byte compact review in the existing change record. Publication adds
+one root and one grant to the existing configuration.
+
+**Alternatives considered.** Registering before copying would publish the
+grant even when the move later failed. Adding a second logical workspace at
+the destination would give clients two names for the same directory and
+complicate the original binding's lifecycle.
 
 The migration holds a Home-wide exclusive lease scoped to the owner,
 workspace, and alias. It measures the source, copies into a private sibling

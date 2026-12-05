@@ -2401,6 +2401,14 @@ done
             .unwrap();
         assert_eq!(document["receipt"]["build_id"], body["data"]["build_id"]);
         assert_eq!(document["receipt"]["status"], "success");
+        let current_payload = json!({"user_id": 7, "conversation_id": "conv-paper"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let current = client
+            .query("paper.document.current", Some(&current_payload), None, None)
+            .unwrap();
+        assert_eq!(current["receipt"]["build_id"], body["data"]["build_id"]);
 
         control.close();
         drop(client);

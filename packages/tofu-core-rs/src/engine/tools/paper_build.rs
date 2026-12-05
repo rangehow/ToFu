@@ -13,7 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tofu_paper::overleaf_build::OverleafMcp;
 use tofu_paper::paper_build::{
-    run_overleaf_paper_build, OverleafPaperBuildRequest, PaperBuildStore,
+    read_paper_build_diagnostics, run_overleaf_paper_build, OverleafPaperBuildRequest,
+    PaperBuildStore,
 };
 use tofu_storage_client::StorageV2Client;
 
@@ -67,6 +68,52 @@ fn build_id(owner: u64, conversation: &str, task: &str) -> String {
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let seed = format!("{owner}:{conversation}:{task}:{}:{sequence}", now_ms());
     hex_digest(&seed).chars().take(32).collect()
+}
+
+fn diagnostics_verdict(view: &Value) -> (String, bool) {
+    if view["document_id"].is_null() {
+        return (
+            "No paper document is selected in this conversation; select a source and call action=compile."
+                .into(),
+            false,
+        );
+    }
+    let document = view["document_id"]
+        .as_str()
+        .map(|id| id.chars().take(12).collect::<String>())
+        .unwrap_or_default();
+    let receipt = &view["receipt"];
+    if receipt.is_null() {
+        return (
+            format!(
+                "No retained build for document {document} (status {}). Call action=compile to verify the current sources.",
+                view["status"].as_str().unwrap_or("unknown")
+            ),
+            false,
+        );
+    }
+    let build = receipt["build_id"]
+        .as_str()
+        .map(|id| id.chars().take(8).collect::<String>())
+        .unwrap_or_default();
+    if receipt["status"].as_str() == Some("success") {
+        return (
+            format!(
+                "Latest retained build {build} succeeded (document {document}, main {}).",
+                receipt["main_file"].as_str().unwrap_or("")
+            ),
+            false,
+        );
+    }
+    let detail = receipt["diagnostics"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row["message"].as_str())
+        .unwrap_or("inspect the retained build log");
+    (
+        format!("Latest retained build {build} failed: {detail}"),
+        false,
+    )
 }
 
 fn verdict(outcome: &Value) -> (String, bool) {
@@ -134,11 +181,6 @@ impl ProductionToolPort {
         args: &Value,
         cancel: &CancelToken,
     ) -> ToolRun {
-        let Some(mcp) = self.mcp_client.as_ref() else {
-            return ToolRun::RefusedBeforeEntry {
-                reason: "paper_build requires the owner MCP host".into(),
-            };
-        };
         let Some(storage) = self.storage_client.as_ref() else {
             return ToolRun::RefusedBeforeEntry {
                 reason: "paper_build requires the owner storage authority".into(),
@@ -148,12 +190,34 @@ impl ProductionToolPort {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("compile");
+        if action == "diagnostics" {
+            let store = StorageStore { client: storage };
+            return match read_paper_build_diagnostics(
+                &store,
+                self.owner_user_id,
+                &self.conversation_id,
+            ) {
+                Ok(view) => {
+                    let (output, is_error) = diagnostics_verdict(&view);
+                    ToolRun::Finished { output, is_error }
+                }
+                Err(error) => ToolRun::Finished {
+                    output: format!("Could not read the retained paper build: {}", error.message),
+                    is_error: true,
+                },
+            };
+        }
         if action != "compile" {
             return ToolRun::Finished {
-                output: "paper_build action=diagnostics is not available in the native tool yet; call action=compile to verify the current sources.".into(),
+                output: "paper_build action must be compile or diagnostics.".into(),
                 is_error: true,
             };
         }
+        let Some(mcp) = self.mcp_client.as_ref() else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "paper_build requires the owner MCP host".into(),
+            };
+        };
         let source = args
             .get("source")
             .and_then(Value::as_str)
@@ -221,6 +285,36 @@ mod tests {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         let second = build_id(7, "conv", "task");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn diagnostics_report_unselected_empty_and_retained_builds() {
+        let (output, error) = diagnostics_verdict(&json!({
+            "document_id": null, "status": "unselected", "receipt": null
+        }));
+        assert!(!error);
+        assert!(output.contains("No paper document"), "{output}");
+
+        let (output, error) = diagnostics_verdict(&json!({
+            "document_id": "d".repeat(64), "status": "ready", "receipt": null
+        }));
+        assert!(!error);
+        assert!(output.contains("No retained build"), "{output}");
+
+        let (output, error) = diagnostics_verdict(&json!({
+            "document_id": "d".repeat(64), "status": "ready",
+            "receipt": {"build_id": "b".repeat(32), "status": "failed",
+                "diagnostics": [{"message": "Undefined control sequence"}]}
+        }));
+        assert!(!error);
+        assert!(output.contains("Undefined control sequence"), "{output}");
+
+        let (output, error) = diagnostics_verdict(&json!({
+            "document_id": "d".repeat(64), "status": "ready",
+            "receipt": {"build_id": "b".repeat(32), "status": "success", "main_file": "main.tex"}
+        }));
+        assert!(!error);
+        assert!(output.contains("succeeded"), "{output}");
     }
 
     #[test]

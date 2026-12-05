@@ -460,7 +460,6 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await.unwrap();
     assert!(updated["execution"].get("service_reviews").is_none());
     assert_eq!(updated["execution"]["run_command"]["cwd"], cwd);
-    check_workspace_tcp(&directory.0, &updated, "tcp-consumer", None).await;
     let other = workspace_placement(&directory.0, json!({
         "workspace":"Provider project", "network":"tofu://service/home-only",
     })).await.unwrap();
@@ -492,6 +491,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(automatic["execution"]["run_command"]["runtimes"], json!(["git"]));
     assert!(matches!(automatic["execution"]["node"].as_str(), Some("tcp-consumer" | "tcp-provider")));
     assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.workspace_write.v1"));
+    check_workspace_tcp(&directory.0, &updated, "tcp-consumer", None).await;
     let direct = json!({"execution":{"run_command":{
         "workspace_candidates":["Home project", "Consumer project", "Provider project"],
         "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}

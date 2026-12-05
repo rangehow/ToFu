@@ -706,6 +706,9 @@ he checks items off himself.
   Counted items are owner items, adopted suggestions, and Worker evidence that
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
+- Linked goal decomposition reads the exact source and Coordinator cohort
+  before requesting suggestions. The response projects current Worker evidence
+  with the saved suggestions.
 - The My Day request picker walks the owner's Coordinator bindings and reads
   each project's newest assignment history page. SQLite restricts the binding
   list and its cursors to that owner. A storage failure produces an API error

@@ -37,21 +37,36 @@ impl ProxyVault for NativeProxyVault {
 
 struct HttpRouteProbe(Handle);
 
+impl HttpRouteProbe {
+    fn run_on_owner(
+        &self,
+        operation: impl std::future::Future<Output = Option<u16>> + Send + 'static,
+    ) -> Option<u16> {
+        // The route authority waits on a plain OS thread. Run reqwest I/O on
+        // the owner's runtime so shutdown cancels it with other runtime tasks.
+        self.0.block_on(self.0.spawn(operation)).ok().flatten()
+    }
+}
+
 impl RouteProbe for HttpRouteProbe {
     fn probe(&self, request: ProbeRequest) -> Option<u16> {
         if request.cancelled() {
             return None;
         }
-        // The authority's worker is a plain OS thread. Use the owning
-        // runtime for network I/O without a second runtime or a blocking pool.
-        let status = self.0.block_on(probe_once(
-            request.url.as_str(),
-            request.proxy_url.as_ref().map(|url| url.as_str()),
-            request.method,
-            request.connect_timeout,
-            request.read_timeout,
-        ));
-        status.filter(|_| !request.cancelled())
+        self.run_on_owner(async move {
+            if request.cancelled() {
+                return None;
+            }
+            let status = probe_once(
+                request.url.as_str(),
+                request.proxy_url.as_ref().map(|url| url.as_str()),
+                request.method,
+                request.connect_timeout,
+                request.read_timeout,
+            )
+            .await;
+            status.filter(|_| !request.cancelled())
+        })
     }
 }
 
@@ -212,6 +227,24 @@ fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_probe_cancels_when_its_owner_runtime_has_stopped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let probe = HttpRouteProbe(runtime.handle().clone());
+        drop(runtime);
+
+        assert_eq!(
+            probe.run_on_owner(async {
+                tokio::time::sleep(Duration::ZERO).await;
+                Some(200)
+            }),
+            None
+        );
+    }
 
     #[test]
     fn native_proxy_vault_opens_only_non_reserved_exact_entries() {

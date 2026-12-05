@@ -84,6 +84,8 @@ mod swarm_dependency;
 mod router_reads;
 #[path = "support/coordinator_report_publication.rs"]
 mod coordinator_report_publication;
+#[path = "support/coordinator_due_witness.rs"]
+mod coordinator_due_witness;
 #[path = "support/coordinator_report_relay.rs"]
 mod coordinator_report_relay;
 #[path = "support/coordinator_attempts.rs"]

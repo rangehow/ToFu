@@ -650,6 +650,10 @@ fn exercise(
     let conversation_tasks = reopened.request("GET", &conversation_tasks_path, TOKEN, None, 200);
     assert_eq!(conversation_task_request_count(&conversation_tasks, task_id), Some(1));
     let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
+    assert_eq!(
+        conversation_task_request_count(&conversation_tasks, successor_task_id),
+        Some(0),
+    );
     let successor_list = reopened.request(
         "GET",
         &format!("/api/v4/tasks/{successor_task_id}/requests"),

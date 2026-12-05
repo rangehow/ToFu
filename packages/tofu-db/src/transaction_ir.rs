@@ -934,7 +934,6 @@ pub enum TransactionIrStep {
         conversation_id: String,
         before_created_at: Option<u64>,
         limit: usize,
-        #[serde(default)]
         include_request_counts: bool,
         slot: usize,
     },

@@ -29,35 +29,6 @@
       "featured": true
     },
     {
-      "id": "github-batch",
-      "name": "GitHub Batch Commit",
-      "description": "Batch-commit many files (incl. large files via Git LFS) in O(1) API calls.",
-      "icon": "<img src=\"static/icons/mcp/github.svg\" alt=\"GitHub\">",
-      "category": "Development",
-      "command": "uvx",
-      "args": [
-        "--from",
-        "/mnt/rangehow/github-recovery-2026-11/ToFu/.tofu/worktrees/rust-cutover-w9-phase5-rust-routes-wave5-and-writes/tools/github-batch-mcp",
-        "github-batch-mcp"
-      ],
-      "env_specs": [
-        {
-          "key": "GITHUB_PERSONAL_ACCESS_TOKEN",
-          "label": "Personal Access Token",
-          "hint": "ghp_xxxxxxxxxxxx (repo scope, or contents:write)",
-          "required": true
-        }
-      ],
-      "url": "https://github.com/github/github-mcp-server",
-      "tags": [
-        "git",
-        "commit",
-        "batch",
-        "lfs",
-        "bulk"
-      ]
-    },
-    {
       "id": "gitlab",
       "name": "GitLab",
       "description": "GitLab project management, issues, and MRs",

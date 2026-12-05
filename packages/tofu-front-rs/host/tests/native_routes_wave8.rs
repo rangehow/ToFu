@@ -209,6 +209,7 @@ impl ApiStoragePort for Wave8MockStore {
                 }
                 Ok(artifact)
             }
+            "project.dispatch.get" if payload["collection"] == "head" => Ok(Value::Null),
             "conversation.get" => {
                 if owner == 1 && payload["conv_id"] == "wave8-artifact-conversation" {
                     Ok(json!({"id": "wave8-artifact-conversation"}))
@@ -575,6 +576,7 @@ struct ChatExchange {
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
     calls: AtomicUsize,
+    request: Mutex<Option<Value>>,
 }
 
 async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Option<Arc<ChatExchange>>) -> SocketAddr {
@@ -629,6 +631,17 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                     s.write_all(response.as_bytes()).await.unwrap();
                 } else if target.starts_with("/chat/completions") {
                     if let Some(exchange) = exchange.as_ref() {
+                        let length = req_text.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                        }).unwrap();
+                        let mut body = body_part.as_bytes().to_vec();
+                        if body.len() < length {
+                            let offset = body.len();
+                            body.resize(length, 0);
+                            s.read_exact(&mut body[offset..]).await.unwrap();
+                        }
+                        *exchange.request.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
                         let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
                         if previous == 0 {
                             exchange.started.notify_one();
@@ -1085,15 +1098,20 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
 
 #[tokio::test]
 async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
-    verify_myday_decomposition("local").await;
+    verify_myday_decomposition("local", false).await;
 }
 
 #[tokio::test]
 async fn myday_decomposition_accepts_responses_provider() {
-    verify_myday_decomposition("openai_responses").await;
+    verify_myday_decomposition("openai_responses", false).await;
 }
 
-async fn verify_myday_decomposition(protocol: &str) {
+#[tokio::test]
+async fn myday_decomposition_keeps_the_exact_linked_worker_history() {
+    verify_myday_decomposition("local", true).await;
+}
+
+async fn verify_myday_decomposition(protocol: &str, linked: bool) {
     use http_body_util::BodyExt;
 
     let tmp = new_temp_dir("myday-decompose");
@@ -1129,6 +1147,35 @@ async fn verify_myday_decomposition(protocol: &str) {
     assert_eq!(created.status(), StatusCode::OK);
     let created: Value = serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let id = created["data"]["goal"]["id"].as_str().unwrap();
+    if linked {
+        let project = "/test/workspace";
+        let mut records = store.records.lock().unwrap();
+        let (goal, _) = records.get_mut(&("myday.goal.v1".into(), format!("1:{id}"))).unwrap();
+        goal["link"] = json!({
+            "projectPath":project,"sourceAttemptId":"source-old",
+            "coordinatorId":"owned-coordinator","requestTurnId":"owned-turn",
+        });
+        let worker = |id: &str, source: &str, coordinator: &str, brief: &str| json!({
+            "id":id,
+            "request":{"delegation":{"attemptId":source},"coordinatorId":coordinator,
+                "recipientId":format!("conversation-{id}"),"brief":brief},
+            "grant":{"createdAt":1,"revoked":false},
+            "execution":{"attemptId":"attempt-worker"},
+            "review":{"decision":"accept"},
+        });
+        let mut assignments = vec![
+            worker("linked-old", "source-old", "owned-coordinator", "Verified earlier worker"),
+            worker("other-coordinator", "source-old", "different-coordinator", "Unrelated coordinator work"),
+        ];
+        for index in 0..tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS {
+            assignments.push(worker(&format!("new-{index}"), "source-new", "owned-coordinator", "Unrelated new work"));
+        }
+        let key = tofu_project::dispatch_repo_ext::seg_key(project);
+        records.insert(("project.dispatch.v1".into(), format!("1:{key}")), (json!({
+            "assignments":assignments,
+            "coordinatorSettlements":[{"sourceAttemptId":"source-old"}],
+        }), 1));
+    }
     let route = format!("/api/v4/myday/goals/{id}/decompose");
     let foreign = make_principal(2, "other-owner", &["admin"]);
     let refused = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&foreign), "foreign-decompose").await.unwrap();
@@ -1172,6 +1219,17 @@ async fn verify_myday_decomposition(protocol: &str) {
     assert_eq!(item["text"], "Draft the release checklist");
     assert_eq!(item["proposal"], "pending");
     assert!(items.iter().any(|item| item["text"] == "Confirm rollout owner"));
+    if linked {
+        let request = exchange.request.lock().unwrap();
+        let prompt = request.as_ref().unwrap()["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("Verified earlier worker"), "{prompt}");
+        assert!(!prompt.contains("Unrelated coordinator work"), "{prompt}");
+        assert!(!prompt.contains("Unrelated new work"), "{prompt}");
+        let view = &body["data"]["goal"];
+        assert_eq!(view["request"], json!({"available":true,"settled":true,"workers":1,"reason":null}));
+        assert!(items.iter().any(|item| item["origin"] == "evidence" && item["text"] == "Verified earlier worker"));
+        assert_eq!(view["progress"]["percent"], 50);
+    }
     let key = ("myday.goal.v1".to_owned(), format!("1:{id}"));
     let before = store.records.lock().unwrap()[&key].clone();
     assert!(before.0["items"].as_array().unwrap().iter().any(|stored| stored["id"] == item["id"]));

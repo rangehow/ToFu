@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::coordinator_board as board;
-use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, Recovery, JOB_KIND};
+use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, DueWitness, Job, Recovery, JOB_KIND};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::utc::format_utc_iso8601;
 
@@ -22,6 +22,17 @@ fn digest(input: &str) -> String {
 
 fn invalid() -> StorageError {
     StorageError::new("database_conflict", "The Coordinator deadline differs from its owned board or schedule")
+}
+
+pub(crate) fn require_current_due_items(session: &Session<'_>, witness: &DueWitness) -> OpResult<bool> {
+    let scope = &witness.scope;
+    if !scope_is_current(session, scope)? {
+        return Ok(false);
+    }
+    let key = board::head_key(scope, digest);
+    let head = locked_record(session, board::namespace(), &key)?;
+    let Some(version) = head["version"].as_u64() else { return Ok(false) };
+    Ok(witness.matches_board(&head["value"], version, super::core::now_ms() as u64))
 }
 
 pub(crate) fn reserve(

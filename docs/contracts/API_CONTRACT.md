@@ -1456,7 +1456,10 @@ dependent rechecks the archive and the original caller before model entry. A
 confirmed model failure or individual Stop becomes prerequisite evidence. An
 unconfirmed outcome, stopped caller, or whole-run cancellation observed during
 the prerequisite records the dependent as cancelled before any invocation. Larger dependency graphs, paid
-routes and child tool timelines remain pending.
+routes and child tool timelines remain pending. The SQLite two-member fixture
+stored 549 bytes for the frozen dependent plan and 103 bytes for its
+prerequisite digest proof. The result body remains in the prerequisite's
+archive rather than being copied into the dependent Worker.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.

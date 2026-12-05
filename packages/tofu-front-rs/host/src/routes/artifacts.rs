@@ -10,11 +10,8 @@
 //! - `POST` `/api/v4/artifacts/scan`
 //! - `DELETE` `/api/v4/artifacts/{artifact_id}`
 //!
-//! Dynamic fallthrough to Python:
-//! - Any artifact with `source == "response_file"` on metadata endpoints falls
-//!   through cleanly to Python for JSON Schema provenance validation.
-//! - Live PNG rasterization of a valid in-range `.pptx` slide on
-//!   `/api/v4/artifacts/{artifact_id}/pages/{index}` falls through to Playwright.
+//! Presentation pages share the owned response-file lookup and use the
+//! server's native slide importer and isolated Chromium renderer.
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
@@ -37,6 +34,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const ARTIFACT_REVIEW_NAMESPACE: &str = "artifact_review_v1";
+pub type PresentationPageHtml =
+    dyn Fn(&[u8], usize) -> std::io::Result<(String, u32, u32)> + Send + Sync;
 const ARTIFACT_REVIEW_COMMAND_FIELDS: &[&str] = &[
     "action",
     "requirementsRevision",
@@ -114,6 +113,47 @@ fn match_route(path: &str) -> Option<ArtifactRoute> {
         [raw_id, "review"] => Some(ArtifactRoute::Review(percent_decode_segment(raw_id)?)),
         _ => None,
     }
+}
+
+async fn render_presentation_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    path: &str,
+    request_id: &str,
+    bytes: Vec<u8>,
+    index: i64,
+    page_count: usize,
+) -> Response<BoxBody> {
+    let Some(page_html) = routes.presentation_page_html.clone() else {
+        return v4_problem_with_code(
+            method, StatusCode::CONFLICT, "preview_render_unavailable",
+            "Rendering a presentation page needs the native preview renderer", path, request_id,
+        );
+    };
+    let root = routes.project_root();
+    let (capture, _cancel) = tofu_browser::pdf_print::pdf_print();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let executable = tofu_browser::pdf_print::managed_chromium(&root)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let (html, width, height) = page_html(&bytes, index as usize)?;
+        let output = capture.capture_slide(&executable, html, width, height)?;
+        Ok::<_, std::io::Error>(json!({
+            "index": index, "page_count": page_count, "width": width,
+            "height": height, "png_b64": output.png_base64, "links": output.links,
+        }))
+    }).await;
+    if let Ok(Ok(payload)) = rendered {
+        if let Ok(page) = tofu_core_utils::artifacts::dispatch(
+            &mut tofu_core_utils::rpc::RpcState, "art_preview_page_payload", &payload,
+        ) {
+            return v4_conditional_read_response(method, headers, &page, request_id);
+        }
+    }
+    v4_problem_with_code(
+        method, StatusCode::SERVICE_UNAVAILABLE, "preview_render_failed",
+        "preview_render_failed", path, request_id,
+    )
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -536,47 +576,36 @@ fn valid_response_file_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn extract_xml_attr_i64(tag: &str, attr: &str) -> Option<i64> {
-    let needle = format!("{attr}=\"");
-    let pos = tag.find(&needle)?;
-    let rest = &tag[pos + needle.len()..];
-    let end = rest.find('"')?;
-    rest[..end].trim().parse::<i64>().ok()
-}
-
 pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64), String> {
+    use tofu_knowledge_studio::knowledge::xml_lite::{parse_xml_bytes, XmlNode};
+
     let entries = parse_zip_directory(data, 4096, 64 * 1024 * 1024)?;
     let pres_entry = entries
         .iter()
         .find(|e| e.filename == "ppt/presentation.xml")
         .ok_or_else(|| "missing ppt/presentation.xml".to_owned())?;
     let xml_bytes = extract_zip_entry(data, pres_entry, 8 * 1024 * 1024)?;
-    let xml = std::str::from_utf8(&xml_bytes).map_err(|_| "invalid utf-8 presentation.xml")?;
-
-    let mut page_count = 0usize;
-    let mut scan = xml;
-    while let Some(pos) = scan.find("sldId ") {
-        let before = &scan[..pos];
-        if before.ends_with('<') || before.ends_with(':') {
-            page_count += 1;
-        }
-        scan = &scan[pos + 6..];
+    let presentation = parse_xml_bytes(&xml_bytes)?;
+    if presentation.local_name != "presentation" {
+        return Err("invalid presentation.xml root".into());
     }
-
-    let mut cx = 9_144_000i64;
-    let mut cy = 6_858_000i64;
-    if let Some(pos) = xml.find("sldSz ") {
-        let rest = &xml[pos..];
-        if let Some(end) = rest.find('>') {
-            let tag = &rest[..end];
-            if let Some(v) = extract_xml_attr_i64(tag, "cx") {
-                cx = v;
-            }
-            if let Some(v) = extract_xml_attr_i64(tag, "cy") {
-                cy = v;
-            }
-        }
-    }
+    let mut children = presentation.children.iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        XmlNode::Text(_) => None,
+    });
+    let page_count = children
+        .clone()
+        .find(|child| child.local_name == "sldIdLst")
+        .map_or(0, |list| {
+            list.children.iter().filter(|node| {
+                matches!(node, XmlNode::Element(element) if element.local_name == "sldId")
+            }).count()
+        });
+    let size = children.find(|child| child.local_name == "sldSz");
+    let coordinate = |name, default| size.and_then(|element| element.attr(name).trim().parse::<i64>().ok())
+        .unwrap_or(default);
+    let cx = coordinate("cx", 9_144_000);
+    let cy = coordinate("cy", 6_858_000);
     let width = ((cx as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
     let height = ((cy as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
     Ok((page_count, width, height))
@@ -678,7 +707,9 @@ async fn handle_presentation_pages(
         if idx < 0 || (idx as usize) >= page_count {
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
-        return None;
+        return Some(render_presentation_page(
+            routes, method, headers, path, request_id, bytes, idx, page_count,
+        ).await);
     }
     if page_count < 1 {
         return Some(v4_problem_with_code(

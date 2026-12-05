@@ -58,26 +58,21 @@ const fetchImpl = async (url, init = {}) => {
   assert.equal(headers.get('Authorization'), 'Bearer sidecar-token');
   if (path === '/api/v4/agent/run' && body.async === true) {
     return success({
-      ok: true,
-      id: 'run-stream',
       task_id: 'task-stream',
       status: 'running',
-      model: 'managed-model',
+      location: '/api/v4/tasks/task-stream',
     }, 202);
   }
   if (path === '/api/v4/agent/run') {
     return success({
-      ok: true,
-      id: 'run-blocking',
-      object: 'agent.run',
       task_id: 'task-blocking',
       status: 'done',
       model: 'managed-model',
       finish_reason: 'stop',
       content: 'sdk-ok',
-      thinking: '',
+      output: 'sdk-ok',
       usage: {},
-      n_tool_rounds: 0,
+      trajectory: { mode: 'summary', steps: [{ round: 1, role: 'assistant' }] },
     });
   }
   if (path === '/api/v4/tasks/task-stream/stream') {
@@ -98,8 +93,13 @@ const client = new Tofu({
 
 const result = await client.agents.run({
   messages: [{ role: 'user', content: 'hello' }],
+  trajectory: 'summary',
 }, { idempotencyKey: 'stable-run-key', maxRetries: 0 });
 assert.equal(result.content, 'sdk-ok');
+assert.equal(result.output, 'sdk-ok');
+assert.equal(result.task_id, 'task-blocking');
+assert.equal(result.trajectory.mode, 'summary');
+assert.equal(requests[0].body.trajectory, 'summary');
 assert.equal(result.ok, true);
 assert.equal(requests[0].body.model, undefined);
 assert.equal(requests[0].body.stream, false);

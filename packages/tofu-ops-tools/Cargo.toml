@@ -36,6 +36,9 @@ toml = "0.9"
 url = "2"
 walkdir = "2"
 
+[dev-dependencies]
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

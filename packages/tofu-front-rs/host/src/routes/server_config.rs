@@ -62,6 +62,13 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         && matches!(path, "/api/v4/server-config" | "/api/v4/network/proxy-test")
 }
 
+/// Whether this module owns the read route. Readiness uses this instead of the
+/// generated operation table: a contract entry alone does not prove that the
+/// serving binary wired a handler.
+pub(crate) fn claims_read(method: &Method, path: &str) -> bool {
+    matches!(method, &Method::GET | &Method::HEAD) && path == "/api/v4/server-config"
+}
+
 fn read_saved_server_config(routes: &NativeRoutes) -> Map<String, Value> {
     server_config::read_saved(&routes.config_dir())
 }

@@ -6,6 +6,33 @@ use serde_json::{Map, Value};
 pub const CAPABILITY: &str = "ownerScopedHeadlessClientTools";
 pub const PAID_CONTEXT: &str = "paidHeadlessRoute";
 pub const STORAGE_TENANT_METADATA: &str = "_headlessStorageTenant";
+pub const REPLAY_PAGE_OPERATION: &str = "task_results.headless_replay_page";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayPage {
+    pub key: String,
+    pub user_id: u64,
+    pub cursor: i64,
+    pub limit: usize,
+}
+
+impl ReplayPage {
+    pub fn valid_for(&self, owner: u64) -> bool {
+        owner > 0 && self.user_id == owner && is_task_id(&self.key)
+            && self.cursor >= 0 && (1..=1000).contains(&self.limit)
+    }
+
+    pub fn after_sequence(&self, bounds: &Value) -> Option<i64> {
+        let base = bounds["base_cursor"].as_i64()?;
+        let next = bounds["next_cursor"].as_i64()?;
+        if base < 0 || next < base {
+            return None;
+        }
+        let cursor = self.cursor.min(next).max(base);
+        (cursor < next).then_some(cursor - 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,7 +67,7 @@ pub fn is_task_id(id: &str) -> bool {
     })
 }
 
-fn owns_standalone_task(record: &Value, task: &str, owner: u64) -> bool {
+pub fn owns_standalone_task(record: &Value, task: &str, owner: u64) -> bool {
     is_task_id(task)
         && record["task_id"] == task
         && record["user_id"].as_u64() == Some(owner)

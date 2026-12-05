@@ -586,6 +586,10 @@ pub enum TransactionIrStep {
         include_metadata: bool,
         slot: usize,
     },
+    HeadlessTaskReplayPage {
+        request: tofu_contracts::headless_client_sqlite::ReplayPage,
+        slot: usize,
+    },
     TaskResultSummaryList {
         requested_user_id: Option<u64>,
         status: Option<String>,
@@ -2240,6 +2244,12 @@ impl TransactionIr {
                         || *requested_user_id == 0
                     {
                         return Err(invalid_input("invalid task result identity step"));
+                    }
+                }
+                TransactionIrStep::HeadlessTaskReplayPage { request, slot } => {
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                    if !request.valid_for(self.owner_user_id) {
+                        return Err(invalid_input("invalid headless task replay page step"));
                     }
                 }
                 TransactionIrStep::TaskResultAbort {
@@ -6726,6 +6736,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TaskResultCheckpoint { .. }
                 | TransactionIrStep::TaskResultRecordGet { .. }
                 | TransactionIrStep::TaskResultReplayGet { .. }
+                | TransactionIrStep::HeadlessTaskReplayPage { .. }
                 | TransactionIrStep::TaskResultAbort { .. }
                 | TransactionIrStep::TaskResultAbortRequested { .. }
                 | TransactionIrStep::TaskResultRecoverRunning { .. }
@@ -9060,6 +9071,9 @@ fn prepare_transaction_ir_mode(
                     *include_terminal_payload,
                     *include_metadata,
                 )?);
+            }
+            TransactionIrStep::HeadlessTaskReplayPage { request, slot } => {
+                slots[*slot] = Some(crate::task_result::headless_replay_page(database, &mut transaction, request)?);
             }
             TransactionIrStep::TaskResultSummaryList {
                 requested_user_id,

@@ -325,13 +325,25 @@ private network. Its node address can change when the service moves.
 
 **Decision.** Register the exact endpoint as a named read resource. On its
 serving node, run `tofu node config share-http <id> <URL>`. In ordinary
-chat, ask Tofu to share that service by ID. The assistant can discover
-declared endpoints using `resource_query` with `http_offers` and open
-the same confirmation used for other resource changes. The confirmation
+chat, ask ToFu to share that service by ID or `tofu://service/<id>`.
+`resource_change` with `share_named_service` resolves a current offer
+and prepares the existing HTTP or TCP review in one call. Home is the
+default audience. Asking to share with the paired network also includes
+current and future paired nodes. When one ID advertises several distinct
+endpoints, choose an exact offered endpoint. Multiple providers advertising
+the same endpoint use the existing provider selection. The confirmation
 shows the exact URL, the stable `tofu://service/<id>` address, and
 whether this Home's paired nodes are included. After approval, use the
 address with `web_fetch`, `download_file`, or `tofu node fetch`.
 `resource_query` also returns addresses already approved for Home.
+
+The draft stores the original selector for chat replay and the concrete
+endpoint for approval. A retried draft returns the same review if offers
+have changed. The `reports` fixture stores a 24-byte selector value in the
+existing change record. Confirmation checks that the reviewed endpoint is still
+offered by an authorized provider. Resolving the ID again on confirmation
+could approve a replacement endpoint the owner never reviewed. Existing
+exact-endpoint HTTP and TCP operations and offer queries remain available.
 
 A provider must be currently paired, online, permitted to use egress, and
 advertising fresh reachable evidence for the precise ID and URL. The node
@@ -370,8 +382,8 @@ both directions of a connection, including cases where the service sends
 the first bytes. Locally addressed services can live on different nodes.
 
 **Decision.** Declare the exact destination on its serving node with
-`tofu node config share-tcp <id> tcp://host:port`. In ordinary chat, ask ToFu
-to share the service by ID. `resource_query` with `service_offers` discovers
+`tofu node config share-tcp <id> tcp://host:port`. Ordinary chat uses the
+same share-by-ID review as named HTTP services. `resource_query` with `service_offers` discovers
 registered HTTP and TCP offers. Review shows the exact endpoint and
 the approved audience for bidirectional access. The audience can be this
 personal Home's current and future paired nodes, Home commands, or both.
@@ -672,8 +684,26 @@ Expanding it reveals the providers, each provider’s approved uses when they
 differ, and the latest reachability state. Online means the provider is
 connected. Reachability comes from recorded evidence for that scope. A
 confirmed site or page can stay visible while waiting for a delegated node.
-Connection settings and topology open on demand. Open in Chat puts the URL
-or `tofu://service/<id>` in the existing draft for the user to send.
+Connection settings and topology open on demand. Open in Chat puts the
+logical address in the existing draft for the user to send. Registered
+workspaces supply the canonical URI for each binding and use the primary
+binding, or the sole binding, for the default chat action. Searching for
+another exact binding URI passes that binding to chat.
+
+The same catalog includes recent paired-node directory and named service
+declarations in `resource_center.discovered`. These are displayed as
+discovered until the owner approves access. Other offers for an approved
+service appear under its existing address. The browser passes the directory
+ID and node ID or the named service address into the normal conversation
+for registration. The directory selector `directory_id` disambiguates
+identical labels without putting a filesystem path into the conversation.
+The review still shows the exact destination and current permissions.
+`resource_query` with `discoveries: true` uses the same compact projection
+and can filter by resource, node or protocol. It makes no probes or grants.
+The directory and service declarations contain no physical paths, endpoints
+or credentials. Showing all declared endpoints in the default query was
+rejected because selecting one for approval only needs its logical identity.
+
 `resource_query` uses the same registration projection and omits live route
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
@@ -936,6 +966,29 @@ stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
 leave a private `.tofu-migration-*` directory beside the target.
+
+### Moving a named service to another paired node
+
+For an already approved named HTTP or TCP service, ask in ordinary chat
+to move its service ID or `tofu://service/<id>` address to a paired node by
+name. `move_service` with `destination_node` reads the destination's
+current declaration and prepares one approval. If several endpoints or
+transports match, include the exact advertised endpoint. The review shows
+the current providers and the destination. Confirmation checks the
+reviewed provider's current pairing, egress ceiling, exact offer and
+fresh reachability evidence before the existing configuration CAS
+publishes the move. The previous route stays active if the review fails.
+Consumers keep their logical address and the existing audience, task
+scope, expiry and data policy. A TCP connection tied to a replaced route
+closes and the next connection resolves the new provider.
+
+The change moves the service reference to an already running service.
+Re-sharing from scratch would replace the access policy and could include
+other nodes that advertise the same endpoint. The pinned destination and
+existing export policies let the owner review one provider change. The
+existing resource-change record keeps the approved plan for retries. The
+single-source fixture stores a 256-byte JSON plan and the same number of
+network exports before and after the move.
 
 ### Switching a prepared external service endpoint
 

@@ -8,7 +8,8 @@ use crate::engine::types::ToolRun;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
-    change_key, ChangeIntent, ChangeRecord, DraftRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
+    change_key, select_paired_node, ChangeIntent, ChangeRecord, DraftRequest, NamedServiceMoveRequest,
+    PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
     inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
@@ -17,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Set discoveries to find advertised directories and named services before approval. Use placement with a workspace name or binding address for live Home advice and run_command inputs. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. Use run_command services to map an approved TCP service address to a command environment variable on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -51,6 +52,7 @@ fn query_schema() -> Value {
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
             "placement": placement_advice::schema(),
+            "discoveries": {"type":"boolean","description":"Find directories and named services advertised by paired nodes. Returns registration identities and protocols without requiring an endpoint or granting access."},
             "service_offers": {"type":"boolean","description":"List exact HTTP and TCP endpoints offered by paired nodes, for review before sharing."},
             "http_offers": {"type":"boolean","description":"List only HTTP endpoints offered by paired nodes."},
             "shared_roots_on": {"type":"string","description":"List the current workspace shares advertised by one paired node ID."},
@@ -316,7 +318,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Include its name or exact path only if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -453,7 +455,7 @@ pub(super) fn query(
         return error;
     }
     if let Some(input) = args.get("placement").filter(|_| {
-        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true
+        args["shared_roots_on"].as_str().is_none() && args["service_offers"] != true && args["http_offers"] != true && args["discoveries"] != true
     }) {
         return live_placement(ctx.owner_user_id, input, web, cancel);
     }
@@ -489,6 +491,25 @@ pub(super) fn query(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64());
+    if args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true {
+        let manifests = match native_manifest_evidence(ctx, "resource_query", &native_credentials, now) {
+            Ok(manifests) => manifests,
+            Err(error) => return error,
+        };
+        let query = args["query"].as_str().unwrap_or_default();
+        if args["service_offers"] == true || args["http_offers"] == true {
+            return named_service_offers(&manifests, query, args["service_offers"] == true);
+        }
+        let Ok(inventory) = registered::project(config, native_nodes, manifests, now) else {
+            return invalid_registration();
+        };
+        let mut discovered = tofu_resource_fabric::summary::discovered_resources(&inventory, now);
+        discovered.filter(&inventory, query);
+        return ToolRun::Finished {
+            output: json!({"evidence":"paired_node_declarations","discovered":discovered}).to_string(),
+            is_error: false,
+        };
+    }
     let mut ssh_observations = Vec::new();
     if config.get("ssh_hosts").and_then(Value::as_array).is_some_and(|hosts| !hosts.is_empty()) {
         let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
@@ -515,12 +536,6 @@ pub(super) fn query(
                 break;
             }
         }
-    }
-    if args["service_offers"] == true || args["http_offers"] == true {
-        return match native_manifest_evidence(ctx, &native_credentials, now) {
-            Ok(manifests) => named_service_offers(&manifests, args["query"].as_str().unwrap_or_default(), args["service_offers"] == true),
-            Err(error) => error,
-        };
     }
     let inventory = match registered::project_with_ssh_observations(config, native_nodes, Vec::new(), ssh_observations, now) {
         Ok(inventory) => inventory,
@@ -625,32 +640,17 @@ pub(super) fn query(
 }
 
 fn named_service_offers(manifests: &[tofu_resource_fabric::NodeManifest], query: &str, include_tcp: bool) -> ToolRun {
-    use tofu_resource_fabric::network::{http_service::{address, HttpService}, tcp_service::{self, TcpService}, BridgeKind};
+    use tofu_resource_fabric::{changes, network::http_service::address};
 
     let needle = query.trim().to_lowercase();
     let mut offers = Vec::new();
     for manifest in manifests {
-        let Some(network) = &manifest.network else { continue };
-        for offer in &network.exported_services {
-            if offer.bridge_kind != BridgeKind::ServiceRelay {
-                continue;
-            }
-            let endpoint = if let Some(service) = HttpService::from_target(&offer.target)
-                .filter(|service| service.id() == &offer.service_id && service.protocol() == offer.protocol)
-            {
-                service.endpoint().to_owned()
-            } else if include_tcp && offer.protocol == tcp_service::PROTOCOL {
-                let Some(service) = TcpService::from_target(&offer.target)
-                    .filter(|service| service.id() == &offer.service_id) else { continue };
-                service.endpoint().to_owned()
-            } else {
-                continue;
-            };
-            if [offer.service_id.as_str(), &endpoint, manifest.node.id.as_str(), &manifest.node.name]
+        for (service_id, protocol, endpoint) in changes::named_service_offers(manifest, include_tcp) {
+            if [service_id.as_str(), &endpoint, manifest.node.id.as_str(), &manifest.node.name]
                 .iter().any(|value| value.to_lowercase().contains(&needle))
             {
-                offers.push(json!({"service_id":offer.service_id, "endpoint":endpoint, "protocol":offer.protocol,
-                    "uri": address(&offer.service_id), "node_id":manifest.node.id, "node":manifest.node.name}));
+                offers.push(json!({"service_id":service_id, "endpoint":endpoint, "protocol":protocol,
+                    "uri": address(service_id), "node_id":manifest.node.id, "node":manifest.node.name}));
             }
         }
     }
@@ -660,6 +660,7 @@ fn named_service_offers(manifests: &[tofu_resource_fabric::NodeManifest], query:
 
 fn native_manifest_evidence(
     ctx: &StorageToolContext<'_>,
+    tool: &str,
     credentials: &std::collections::BTreeMap<String, String>,
     now: f64,
 ) -> Result<Vec<tofu_resource_fabric::NodeManifest>, ToolRun> {
@@ -672,7 +673,7 @@ fn native_manifest_evidence(
     loop {
         let payload = registered::observation_page_query(registered::NATIVE_MANIFEST_NAMESPACE, owner, &after);
         let page = ctx.client.query("record.list", Some(&payload), None, None)
-            .map_err(|error| storage_err_run("resource_query", error))?;
+            .map_err(|error| storage_err_run(tool, error))?;
         let rows = page.as_array().ok_or_else(invalid_registration)?;
         for row in rows {
             let observation: registered::NativeObservation = serde_json::from_value(row["value"].clone())
@@ -744,17 +745,36 @@ fn paired_workspace_intent(
         .map_err(|error| ToolRun::Finished { output: json!(error).to_string(), is_error: true })
 }
 
+fn named_service_move(
+    ctx: &StorageToolContext<'_>,
+    config: &serde_json::Map<String, Value>,
+    request: NamedServiceMoveRequest,
+) -> Result<ChangeIntent, ToolRun> {
+    let paired = paired_resource_nodes(ctx, "resource_change", None)?;
+    let (id, name) = select_paired_node(
+        &request.destination_node,
+        paired.nodes.iter().map(|node| (node.node_id.as_str(), node.name.as_str())),
+    ).map_err(|error| draft_error(&error.to_string()))?;
+    let credential = paired.credentials.get(id).map(String::as_str).unwrap_or_default();
+    let observation = read_native_observation(ctx, id, "resource_change")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    request.resolve(config, (id, name, credential), observation.as_ref(), now)
+        .map(|plan| ChangeIntent::MoveNamedService { plan })
+        .map_err(|message| draft_error(&message))
+}
+
 fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_named_service", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
             "paired_workspace":{
                 "type":"object",
                 "description":"Register a directory advertised by a paired node. Use this or the explicit registration fields.",
                 "properties":{
                     "node":{"type":"string","description":"Active paired node name or ID."},
                     "directory":{"type":"string","description":"Advertised directory name or its exact absolute path. Omit when the node has one advertised directory."},
+                    "directory_id":{"type":"string","description":"Advertised directory ID from the resource center or resource_query discoveries. Use this or directory."},
                     "name":{"type":"string","description":"Optional workspace display name. Defaults to the directory name."},
                     "workspace_write":{"type":"boolean","description":"Grant write access only when the owner explicitly requests it for this directory."},
                     "workspace_exec":{"type":"boolean","description":"Request command execution only when explicitly requested. Requires workspace_write."}
@@ -775,7 +795,7 @@ fn change_schema() -> Value {
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
-            "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move."},
+            "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move. share_named_service also accepts its tofu://service address."},
             "deployment_id":{"type":"string","description":"The model or its deployment ID. Use a deployment ID when a model has several."},
             "target_connection_id":{"type":"string","description":"The registered destination model connection in the same provider access."},
             "catalog_endpoint":{"type":"string","description":"Optional OpenAI-compatible model list URL on the target connection origin."},
@@ -801,15 +821,16 @@ fn change_schema() -> Value {
                 "additionalProperties": false
             },
             "name": {"type": "string", "description": "Required for a service, optional for SSH."},
-            "endpoint": {"type": "string", "description": "The exact HTTP(S) page URL for sharing or revocation, or a service endpoint, without credentials or query parameters."},
+            "destination_node": {"type": "string", "description": "Destination paired node name or ID when moving a named service with move_service."},
+            "endpoint": {"type": "string", "description": "An exact public URL or service endpoint. For a named service, include it only when the destination offer or transport is ambiguous."},
             "host": {"type": "string", "description": "For register_ssh, the authorized host."},
             "user": {"type": "string", "description": "For register_ssh, the account name."},
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
             "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
-            "audience":{"type":"string","enum":["paired_nodes","home_commands","home_and_paired_nodes"],"description":"Audience of a named TCP service. Defaults to paired_nodes."},
-            "paired_nodes":{"type":"boolean","description":"For public web and named HTTP shares, allow this Home’s current and future paired nodes to use the route after confirmation."},
+            "audience":{"type":"string","enum":["paired_nodes","home_commands","home_and_paired_nodes"],"description":"Audience for share_tcp_service. Use paired_nodes for paired-only TCP access. share_named_service uses paired_nodes separately to include paired nodes alongside Home."},
+            "paired_nodes":{"type":"boolean","description":"Include this Home’s current and future paired nodes in the reviewed public web or named service share."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
             "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on its paired Linux node only when the owner explicitly asks for it. Requires workspace_write."},
             "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
@@ -883,8 +904,12 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             DraftRequest::RegisterPairedWorkspace(selection) => record.paired_workspace_review.as_ref()
                 .is_some_and(|review| review.request == *selection)
                 && matches!(recorded_intent, ChangeIntent::RegisterWorkspace { native: Some(_), .. }),
+            DraftRequest::ShareNamedService(selection) => record.named_service_request.as_ref() == Some(selection)
+                && matches!(recorded_intent, ChangeIntent::ShareHttpService { .. } | ChangeIntent::ShareTcpService { .. }),
+            DraftRequest::MoveNamedService(selection) => matches!(recorded_intent, ChangeIntent::MoveNamedService { plan } if plan.request == *selection),
             DraftRequest::Exact(intent) => record.workspace_move_review.is_none()
-                && record.paired_workspace_review.is_none() && *intent == recorded_intent,
+                && record.paired_workspace_review.is_none() && record.named_service_request.is_none()
+                && *intent == recorded_intent,
         };
         if record.owner != ctx.owner_user_id || !same_request || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
@@ -914,10 +939,38 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         };
         (revision, config)
     };
-    let (intent, workspace_move_review, paired_workspace_review) = match request {
-        DraftRequest::Exact(intent) => (intent, None, None),
+    let (intent, workspace_move_review, paired_workspace_review, named_service_request) = match request {
+        DraftRequest::Exact(intent) => (intent, None, None, None),
+        DraftRequest::MoveNamedService(selection) => {
+            let Some(config) = config["value"].as_object() else {
+                return if config.is_null() {
+                    draft_error("Share the named service before moving it.")
+                } else {
+                    invalid_registration()
+                };
+            };
+            match named_service_move(ctx, config, selection) {
+                Ok(intent) => (intent, None, None, None),
+                Err(error) => return error,
+            }
+        }
+        DraftRequest::ShareNamedService(selection) => {
+            let credentials = match paired_resource_nodes(ctx, "resource_change", None) {
+                Ok(paired) => paired.credentials,
+                Err(error) => return error,
+            };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+            let manifests = match native_manifest_evidence(ctx, "resource_change", &credentials, now) {
+                Ok(manifests) => manifests,
+                Err(error) => return error,
+            };
+            match selection.resolve(&manifests, now) {
+                Ok(intent) => (intent, None, None, Some(selection)),
+                Err(message) => return draft_error(&message),
+            }
+        }
         DraftRequest::RegisterPairedWorkspace(selection) => match paired_workspace_intent(ctx, &selection) {
-            Ok((intent, review)) => (intent, None, Some(review)),
+            Ok((intent, review)) => (intent, None, Some(review), None),
             Err(error) => return error,
         },
         DraftRequest::MoveWorkspace(selection) => {
@@ -937,7 +990,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
                 return invalid_registration();
             };
             match selection.resolve(&inventory, now) {
-                Ok((intent, review)) => (intent, Some(review), None),
+                Ok((intent, review)) => (intent, Some(review), None, None),
                 Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
             }
         }
@@ -950,6 +1003,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         intent,
         workspace_move_review,
         paired_workspace_review,
+        named_service_request,
         settlement: Settlement::AwaitingConfirmation,
     };
     let write = json!({

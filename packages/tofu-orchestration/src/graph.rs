@@ -123,10 +123,14 @@ impl GraphNavigator {
     }
 
     pub fn reachable(&self, start: &str) -> BTreeSet<String> {
+        self.reachable_before(start, None)
+    }
+
+    fn reachable_before(&self, start: &str, boundary: Option<&str>) -> BTreeSet<String> {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut stack: Vec<String> = vec![start.to_string()];
         while let Some(node_id) = stack.pop() {
-            if !seen.insert(node_id.clone()) {
+            if boundary == Some(node_id.as_str()) || !seen.insert(node_id.clone()) {
                 continue;
             }
             for succ in self.fwd_of(&node_id) {
@@ -162,11 +166,18 @@ impl GraphNavigator {
     }
 
     pub fn distance(&self, start: &str, target: &str) -> i64 {
+        self.distance_before(start, target, None)
+    }
+
+    fn distance_before(&self, start: &str, target: &str, boundary: Option<&str>) -> i64 {
         let mut queue: VecDeque<(String, i64)> = VecDeque::new();
         let mut seen: HashSet<String> = HashSet::new();
         queue.push_back((start.to_string(), 0));
         seen.insert(start.to_string());
         while let Some((node_id, dist)) = queue.pop_front() {
+            if boundary == Some(node_id.as_str()) {
+                continue;
+            }
             if node_id == target {
                 return dist;
             }
@@ -231,10 +242,19 @@ impl GraphNavigator {
     }
 
     pub fn find_common_barrier(&self, branches: &[String]) -> Option<String> {
+        self.find_common_barrier_before(branches, None)
+    }
+
+    /// Rank common nodes without following feedback into another iteration.
+    pub(crate) fn find_common_barrier_before(
+        &self,
+        branches: &[String],
+        boundary: Option<&str>,
+    ) -> Option<String> {
         if branches.is_empty() {
             return None;
         }
-        let mut iter = branches.iter().map(|b| self.reachable(b));
+        let mut iter = branches.iter().map(|branch| self.reachable_before(branch, boundary));
         let mut common = iter.next().unwrap_or_default();
         for set in iter {
             common = common.intersection(&set).cloned().collect();
@@ -268,7 +288,7 @@ impl GraphNavigator {
         let first_branch = &branches[0];
         candidates.into_iter().min_by_key(|node_id| {
             (
-                self.distance(first_branch, node_id),
+                self.distance_before(first_branch, node_id, boundary),
                 *order.get(node_id.as_str()).unwrap_or(&usize::MAX),
             )
         })

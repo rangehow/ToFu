@@ -678,7 +678,7 @@ impl PgBackend {
             deadline,
             true,
             1,
-            operation_name == "turn.context.read",
+            matches!(operation_name, "turn.context.read" | tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION),
             None,
             true,
         )?;

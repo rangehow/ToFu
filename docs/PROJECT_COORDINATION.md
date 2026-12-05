@@ -1724,7 +1724,16 @@ Preparation writes the baseline, index and manifest together in a private
 candidate. An exclusive rename publishes the complete candidate at `.git` and
 protects a concurrently created repository. A worker rechecks its current
 grant and lease before that rename and before binding a writer. Existing
-committed repositories keep their history and configuration.
+user repositories keep their history and configuration.
+
+Applying an already managed repository's policy records the current versioned
+input on its branch before the worker binds. Capture seeds a private index
+from the previous commit and selects working files under the recorded policy.
+Forced staging cannot grant access to ignored files. The native landing
+journal installs the new index and advances the
+branch by compare-and-swap. Index entries with separately staged bytes retain
+their contents, and publication writes no working files. A successful retry
+reuses the recorded commit when the current tree is identical.
 
 File grants read declared shared inputs from the canonical folder through the
 same exact path allowance and live grant checks as isolated files. The
@@ -1742,30 +1751,37 @@ phantom Stop. A first fix refused such roots early with `git init`/`git commit`
 instructions; the owner rejected that, because the people using these folders
 never run Git (decision 2026-10-25).
 
-Decision: Tofu prepares the folder itself. `workspace_delivery.isolated_workspace_refusal`
-first calls `managed_repository.prepare_managed_repository`, then checks the one
-root contract: the accepted project path resolves to the real top level of a primary
-local checkout with at least one commit. Preparation turns a plain folder, or an
-unborn repository with an empty index, into a Tofu-managed repository: one
-baseline commit by `Tofu Integration` with a matching index (the folder reads
-clean), `tofu.managedRepository=true`, and a create-only default `AGENTS.md`
-when the folder has no root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`,
-`COPILOT.md`). User files are never modified, moved or deleted. The repository
-is assembled in a `.tofu_git_init_*` directory and appears as `.git` only when
-complete; a crashed attempt is discarded by the next one; preparation that may
-create or refresh a managed repository holds the per-root
-`integration_control._repo_lock`. A primary repository with its own committed
-history is read-only: recognition and `user_repository` return never take that
-mutating-admission lock, so dispatch does not queue behind unrelated snapshots
-or publication. A managed repository's refresh still revalidates under the lock.
-Its whole-tree Git (`ls-files`,
+The Rust file-grant worker calls `tofu_project::git_lanes_engine::prepare_managed_folder`
+before creating its writer. It requires the real root of a primary local
+checkout. A plain folder or an unborn repository with an empty index gets a
+baseline commit by `Tofu Integration`, a matching index, and the managed
+repository settings. Tofu creates `AGENTS.md` exclusively when the folder has
+no existing root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`, `COPILOT.md`).
+It preserves user files. For a plain folder it builds Git metadata in a private
+staging directory and exclusively installs `.git`.
+
+For an unborn repository, Tofu keeps the existing Git directory, branch, object
+format, user configuration and ignore rules. The native publication journal
+records the exact preimages of the configuration, excludes, manifest and index.
+It installs the matching index before comparing and creating the missing
+branch ref. A retry or `tofu-project-cli recover-landing` resumes that record,
+including after the index is installed. Treating the directory as a fresh
+repository would discard the existing Git metadata. An existing stage or a
+concurrent Git writer produces a refusal without replacing their bytes.
+Creation and refresh take a per-root lease and revalidate the store's accepted
+work immediately before publication. Recognition of a primary user repository
+with committed history leaves its files and Git state alone.
+
+The previous implementation used whole-tree Git (`ls-files`,
 `add -A`, `read-tree`, `write-tree`, `check-ignore`) has no total deadline: like
 the integration snapshot it runs under the shared `GIT_STALL_SECONDS` window
 ([project integration](modules/project_integration.md)), so a large folder takes
 as long as its volume needs and only a Git tree that stopped executing for a whole
 window fails the preparation as a typed `volume_stalled` refusal. The caller
 observes each advance as its liveness (above) and its Stop ends the preparation; a
-failed or stopped preparation leaves the folder as it was. The content policy
+failed or stopped preparation leaves the folder as it was. Native discovery
+still needs the per-volume progress and restart behavior described below.
+The content policy
 lives in `.git/tofu-managed.json` and a managed section of `.git/info/exclude`,
 which linked worktrees share:
 
@@ -1821,23 +1837,23 @@ distributions, wheels, bundles and reports (192 s). Sharing `work/` and
 with 4 shared paths in about 12 s. A folder with a project manifest at its root
 and bulky data is still prepared in one pass with its data shared.
 
-`preview_preparation` and the script write only into their scratch directory;
-nothing is created, changed or removed in the folder during a dry run. The
-script applies the owner's answers without Git:
-`python3 scripts/prepare_project_folder.py <folder> --nested-projects shared
---shared-folder work --shared-folder reference --apply`.
+Native preview writes only into scratch. Apply the owner's answers using
+`tofu project prepare-folder <folder> --nested-projects shared --shared-folder
+work --shared-folder reference --apply`.
 
-Every preflight refreshes the policy, so newly added bulky data (and nested
-projects, under a recorded `shared` answer) joins the shared set, which only
-grows; then it commits what the folder holds, because Workers start from its
-branch (owner decision 2026-11-12, "Task checkouts start at once" in
-`docs/modules/project_integration.md`). Data that appears between preflights,
-a Worker's outputs in its own checkout above all, is classified by the same
-policy at every staging and withheld unread; a checkout holding such data is
-never reclaimed ("Staging withholds what the content policy never versions" in
-`docs/modules/project_integration.md`). A repository with its own history is
-changed once, at its first delegation: its working tree is committed and
-`tofu.linearCheckpoint` set, unless its owner set that to `false`. Remaining refusals carry a `code`
+Native preflight classifies untracked files using the captured HEAD index and
+the existing Git ignore rules. Newly bulky or ignored data and nested projects
+covered by a recorded `shared` answer extend the read-only shared paths. Tofu
+preserves prior shared coverage even when a path is temporarily missing.
+It uses an explicit list of new versioned files so its exclusions cannot
+override the owner's Git ignore file. One native publication record advances the
+manifest, managed exclude section, index and branch together. A policy-only
+refresh keeps the current commit. Workers start with the resulting branch and
+the manifest's shared references (owner decision 2026-11-12, "Task checkouts
+start at once" in `docs/modules/project_integration.md`). Worker staging still
+classifies new output before publication ("Staging withholds what the content
+policy never versions" in `docs/modules/project_integration.md`).
+Existing user repositories retain their own history and settings. Refusals carry a `code`
 naming the cause and a bilingual remedy without Git commands: a subdirectory of
 another repository, a linked worktree, a missing or remote root, an unwritable
 folder, an unborn repository with staged files (Tofu does not commit someone
@@ -4394,10 +4410,11 @@ clicking a deliverable only opened the lead's conversation.
 Decision: a read-time projection over the owners that already hold the
 deliverables, with no store of its own (owner direction 2026-11-16: reuse the
 existing report/delivery owners, no parallel store)
-(`lib/conversations/lead_deliverables.py`; `deliverableItem`/`deliverablePage`
+(`tofu-front-host` composes the reads, `tofu-turn-lifecycle` owns the
+projection, and `deliverableItem`/`deliverablePage` are
 in `contracts/project_coordination_v1.schema.json`). Each read of
 `GET /api/v4/project/coordination/deliverables` projects the lead's main-lane
-Turns (through the per-Turn facts below) and the conversation's artifact rows:
+Turns and the conversation's artifact rows:
 
 - reports of every kind (owner request 2026-11-17; before, deliveries only):
   the lead's own canonical `coordinator_report.*` Turns (`CoordinatorReports`);
@@ -4405,13 +4422,13 @@ Turns (through the per-Turn facts below) and the conversation's artifact rows:
   `title\n\nmessage` content, and its `files` the `reportFile`s the publishing
   `report_to_user` call's receipt names (found in the reply that made the call,
   segment result or round `toolContent`). The Global Router's relayed reports
-  are the report relay notices in its Turns: `lib/router/relay.py` owns both
+  are the report relay notices in its Turns: `tofu-channels-router` owns both
   the notice format (`render_notice`, whose `Files:` line carries the attached
   files) and its parser (`notice_references`); each named report is read from
   the Project Router's canonical Turn, so a forged or deleted reference lists
   nothing.
 - published files, decks and documents: the artifact rows
-  (`lib.artifacts.core.list_artifacts`) from `publish_response_file`, rich
+  from the selected storage authority, published by `publish_response_file`, rich
   responses and long-form reports. A `.pptx`/`.pptd` file is a deck, another
   file a file, a rich response or long-form report a document; workspace
   writes, inline images and scanner snippets are not deliverables. The source
@@ -4438,41 +4455,14 @@ and `rich_response` for a published artifact. A Worker result a finished request
 merged reaches the list through the delivery report the finish requires; the
 studio's trophy shelf opens such a result as a `merge` item it builds itself.
 
-Cost (2026-11-18, owner: "switching projects, the lead's board and each
-task's reports and files take long to load"). Problem: every read walked the
-whole main lane, one bounded `turn.sync.page` per Turn, and scanned every
-string of every projection. The tofu lead (158 Turns, 49 MB of projections)
-answered in 1-4 s on a quiet host and 8-18 s under load, once for the board's
-summary on each project switch and again for each expanded task; the scan also
-held the GIL inside the API process. Decision: the projection reads per-Turn
-facts (`lead_deliverables.turn_facts`: the report a Turn is, its
-`report_to_user` receipts, its `artifactId`s, its relay notice references),
-kept by `lib/conversations/lead_turn_facts.py`. The first read of a
-conversation in the API process walks the lane as before, but one
-`turn.sync.page` now carries the authority's own default page bound (64
-Turns, halved on a resource-bound refusal) instead of one storage round trip
-per Turn; every later read
-sends the projection revision of each Turn it holds to `turn.list_delta`
-(`turn_lifecycle.turns_changed_since`), which returns only the Turns updated
-since the previous read's watermark whose revision advanced, plus the Turns
-deleted since (tombstones), so a read costs one indexed storage read plus the
-changed Turns. Invalidation is the authority's own (projection revision,
-updated-at watermark with its overlap margin, tombstones): an entry is rebuilt
-by the walk when the delta is refused at the authority's row or response bound
-and when it was last validated longer ago than both authorities keep
-tombstones (seven days, `TURN_TOMBSTONE_RETENTION_SECONDS`). Concurrent reads
-of one conversation share one advance. Entries are reconstructible and dropped
-by memory-pressure relief (`lib.ttl_cache`); their size is a few hundred bytes
-per Turn (identity, revision, the report's title/message, receipt and
-artifact ids), never a projection. Artifact rows, task history and report
-links are still read fresh on each read; each is one storage read.
-Alternatives rejected: replaying `turn.sync.changes` after the last read
-(the change feed carries every streamed attempt event, about 60 MB in 15
-minutes of the active tofu lead, more than the walk); caching the whole page
-by the conversation's sync head (it moves with every streamed event, so an
-active lead never hits); multi-Turn walk pages (a page size or byte budget
-nothing here defines, the reason the walk reads one Turn per page); a
-derived deliverables store (rejected above).
+The Rust front host reads the owned main lane through bounded
+`turn.sync.page` calls. It folds each page into the report, receipt, artifact
+and relay facts needed by the projection. A storage frame refusal reduces the
+page size, and a changed sync sequence restarts the lane read so facts from
+different sequences do not mix. Artifact metadata, committed task history
+and report links are read from the selected authority on each request.
+A report named by a relay is resolved under the caller's ownership and checked
+against the notice's source conversation and report kind.
 
 One item model and one opener serve both modes
 (`frontend/src/features/lead-deliverables/`). Opening an item shows the
@@ -7948,13 +7938,16 @@ restore credit whose charge could still be outstanding.
 An exact occurrence replay keeps its original command, deadline and debit.
 
 Problem: filenames/model labels cannot prove shared knowledge. Decision:
-`shared_files.py` and `project_shared_files_v1.schema.json` index only declared
+`project_shared_files_v1.schema.json` defines the native shared-files index of declared
 relative file/purpose/source/revision/digest metadata. Adoption requires exact
 canonical delivery and matching immutable delivered-tree bytes; candidate is not
 adopted. No scanner, transcript/vector index or prompt injection is added.
 Content is exact-version, on-demand `untrusted_data`, never permission; consult
 gets no file tools. Changed/missing/unsafe/unavailable/oversized observations stay
-separate. Refresh keeps the old pin and may record a human-authorized replacement,
+separate. The Rust GET and HEAD list reads one owner-scoped record, validates the
+cursor against its revision, and rechecks each returned source before probing
+under the registered directory identity. It returns only entry metadata and
+observed digests. Refresh keeps the old pin and may record a human-authorized replacement,
 never substitutes bytes or writes a file. Alternative rejected: automatic
 scan/adoption grows idle work and confuses evidence with authority.
 

@@ -60,6 +60,9 @@ mod live_resource_placement_tests;
 #[path = "support/paired_workspace_selection.rs"]
 mod paired_workspace_selection_tests;
 
+#[path = "support/named_service_selection.rs"]
+mod named_service_selection_tests;
+
 #[path = "support/workspace_move_selection.rs"]
 mod workspace_move_selection_tests;
 

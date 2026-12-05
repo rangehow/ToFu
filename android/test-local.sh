@@ -4,26 +4,22 @@
 # Full ladder requires LIFECYCLE_LIBS (official AndroidX2.8.6/annotation1.8/coroutines-android1.8.1)
 # and SSH_CLASSPATH (cached MINA sshd-core/common2.20.1, eddsa0.3.0, slf4j-api jars).
 # No real tier is replaced with a stub or silently skipped. No downloads are performed.
-# --updates / --pure / --robolectric / --lifecycle / --ssh select a focused tier.
+# --updates / --pure / --robolectric / --lifecycle / --ssh / --sql select a focused tier.
 # Bare class arguments select pure-JVM regressions only. After a tier selector they
 # select that tier's classes. TEST_OUTPUT retains classes/logs/input manifests.
-# Optional PYTHON selects the interpreter for the full ladder's actual-DAO SQL gate.
+# The actual-DAO SQL tier uses the locked Rust ops-tools workspace.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$ROOT/app/src"
 MAIN="$SRC/main/java/com/tofu/client"
 TEST="$SRC/test/java/com/tofu/client"
 SESSION="$MAIN/session"
-: "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
-: "${KOTLINC:?set KOTLINC to the kotlinc launcher}"
-: "${LIBS:?set LIBS to the directory with cached runtime jars}"
-LIBS="$(cd "$LIBS" && pwd)"
 MODE=all
 if (( $# > 0 )); then
   case "$1" in
-    --updates|--pure|--robolectric|--lifecycle|--ssh) MODE="${1#--}"; shift ;;
+    --updates|--pure|--robolectric|--lifecycle|--ssh|--sql) MODE="${1#--}"; shift ;;
     --help)
-      echo 'Usage: test-local.sh [--updates|--pure|--robolectric|--lifecycle|--ssh] [JUnit classes...]'
+      echo 'Usage: test-local.sh [--updates|--pure|--robolectric|--lifecycle|--ssh|--sql] [JUnit classes...]'
       echo 'No arguments runs all genuine tiers plus the actual-DAO SQL scope gate.'
       exit 0 ;;
     --*) echo "Unknown test tier: $1" >&2; exit 2 ;;
@@ -50,6 +46,30 @@ finish() {
 }
 trap finish EXIT
 require_file() { [[ -f "$1" ]] || { echo "Missing genuine test input: $1" >&2; exit 1; }; }
+
+run_sql() {
+  local ops="$ROOT/../packages/tofu-ops-tools"
+  sha256sum "$MAIN/data/Profile.kt" "$ops/tests/android_profile_save_query.rs" "$ops/Cargo.lock" \
+    "$ROOT/app/schemas/com.tofu.client.data.ProfileDatabase/3.json" > "$OUT/sql-sources.sha256"
+  MANIFESTS+=("$OUT/sql-sources.sha256")
+  echo '== SQL: production Room query against in-memory SQLite =='
+  cargo test --locked --offline --manifest-path "$ops/Cargo.toml" \
+    --test android_profile_save_query 2>&1 | tee "$OUT/sql-tests.log"
+}
+
+if [[ "$MODE" == sql ]]; then
+  if (( ${#SELECTED_CLASSES[@]} > 0 )); then
+    echo 'The SQL tier does not take JUnit classes.' >&2
+    exit 2
+  fi
+  run_sql
+  exit 0
+fi
+
+: "${JAVA_HOME:?set JAVA_HOME to a JDK 17}"
+: "${KOTLINC:?set KOTLINC to the kotlinc launcher}"
+: "${LIBS:?set LIBS to the directory with cached runtime jars}"
+LIBS="$(cd "$LIBS" && pwd)"
 BASE_JARS=(
   "$LIBS/kotlin-stdlib-1.9.24.jar" "$LIBS/kotlinx-coroutines-core-jvm-1.8.1.jar"
   "$LIBS/kotlinx-coroutines-test-jvm-1.8.1.jar" "$LIBS/okhttp-4.12.0.jar"
@@ -219,15 +239,6 @@ run_ssh() {
   local cp; cp="$(IFS=:; echo "${jars[*]}")"
   JAVA_ARGS=()
   run_tier ssh "$cp" SSH_SOURCES SSH_CLASSES jars
-}
-run_sql() {
-  local python="${PYTHON:-$ROOT/../.venv/bin/python3}"
-  [[ -x "$python" ]] || { echo 'Actual-DAO SQL tier needs PYTHON=/path/to/python3.' >&2; exit 1; }
-  sha256sum "$MAIN/data/Profile.kt" "$ROOT/tests/test_profile_save_query.py" \
-    "$ROOT/app/schemas/com.tofu.client.data.ProfileDatabase/3.json" > "$OUT/sql-sources.sha256"
-  MANIFESTS+=("$OUT/sql-sources.sha256")
-  echo '== SQL: production Room query against in-memory SQLite (not generated bindings) =='
-  "$python" "$ROOT/tests/test_profile_save_query.py" 2>&1 | tee "$OUT/sql-tests.log"
 }
 case "$MODE" in
   updates) run_updates ;;

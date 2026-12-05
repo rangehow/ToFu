@@ -22,6 +22,11 @@ Changing questions, predicates, adapters or budgets starts a new cohort.
 Keep reference answers out of model prompts and equal tool schemas in both arms.
 Never promote these diagnostic cohorts into a search leadership claim.
 
+`live-depth-cases.md` describes the opt-in Rust live harness in
+`packages/tofu-core-rs/tests/live_search_cases.rs`. It calls the resident
+`web_search` at deep depth without a model and records exact tool receipts; it
+is a delivery inspection, not a new cohort or a ranking score.
+
 `source_corpus.py` pins external source annotations; `source_probe.py` reuses
 the disposable workers for a separate model-free coverage probe. Read
 `source-probe.md`; reference-URL hits are not answer or relevance grades.

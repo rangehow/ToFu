@@ -185,7 +185,10 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
-  bindings: Array<{ alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write' }>;
+  bindings: Array<{
+    alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
+    uri?: string; primary?: boolean;
+  }>;
 }
 
 export interface FabricServiceSummary {
@@ -222,6 +225,13 @@ export interface FabricResourceCenter {
   network_exports?: FabricSharedResource[];
   delegated_public_web?: { target: string; paired_nodes: boolean }[];
   network_resources?: FabricNetworkResource[];
+  discovered?: {
+    workspaces?: { node_id: string; directory_id: string; name: string }[];
+    services?: {
+      id: string; address: string;
+      providers: { node_id: string; protocol: FabricNetworkResourceProvider['protocol'] }[];
+    }[];
+  };
 }
 
 export interface FabricGraph {
@@ -518,6 +528,8 @@ export type ResourceChangeIntent =
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
+  | { operation: 'move_named_service'; service_id: string; sources: [string, string][];
+      destination: string; destination_node: string; endpoint: string }
   | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
   | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
   | { operation: 'rollback_model_endpoint'; change_id: string }

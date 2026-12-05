@@ -1007,3 +1007,24 @@ pub fn build_plan(payload: &Value) -> RpcResult<Value> {
         "legacy_project_brain_cutover_policy": legacy_pb_policy,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_source_table_inventory_matches_the_maintained_plan() {
+        let saved: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/generated_sqlite_import_plan_inventory_v1.json"
+        )).unwrap();
+        let plan = build_plan(&json!({"operator_session": {}})).unwrap();
+        let plan = &plan["plan"];
+        let domains: Vec<Value> = plan["domains"].as_array().unwrap().iter().map(|domain| {
+            let tables: Vec<&Value> = domain["tables"].as_array().unwrap().iter()
+                .map(|table| &table["name"]).collect();
+            json!({"name": domain["name"], "tables": tables})
+        }).collect();
+        assert_eq!(saved["planId"], plan["id"]);
+        assert_eq!(saved["domains"], json!(domains));
+    }
+}

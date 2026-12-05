@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Depth research now reads unverified discovery candidates up to the caller's
+  existing result allowance, labels them `search candidate`, and keeps section
+  context: explicit date facets, dotted section identifiers (`2.5.8`), plain
+  `Article N` / `Artículo N` labels on document-matched pages, and headings
+  contained in the query. The dossier output is bounded to whole evidence units.
+  Wayback falls back to the latest CDX `statuscode:200` capture when the
+  availability API returns a 202 challenge snapshot; EU act numbers route
+  directly to their ELI address. A model-free [live depth case
+  harness](../tofu-core-rs/tests/live_search_cases.rs) and recorded
+  [run](../../evaluations/search_quality/live-depth-cases.md) cover six
+  multilingual official-source questions.
+
 - Candidate reads now write through an owner-scoped evidence archive with
   ETag/Last-Modified revalidation, local BM25 prior-evidence search and a
   clearly labeled stale-cache fallback. `web_fetch` reuses a `304` body.

@@ -1050,6 +1050,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "task_results.abort_requested",
     "task_results.checkpoint",
     "task_results.cost_experiment_scan",
+    "task_results.headless_replay_page",
     "task_results.recover_running",
     "task_results.recovery_pending",
     "task_results.replay_get",

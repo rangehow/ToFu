@@ -56,7 +56,10 @@ facet is unknown coverage rather than a negative fact. Cached, browser-read,
 Internet Archive and Wikidata-routed official-site passages must retain their
 provenance labels; a stale cache body, a snapshot timestamp or an official URL
 does not by itself establish currency, correctness or independence. No aggregate
-or leaderboard score is inferred from these measures.
+or leaderboard score is inferred from these measures. The opt-in
+[live depth cases](../evaluations/search_quality/live-depth-cases.md) inspect
+actual tool receipts for representative questions; they are neither a cohort
+nor an answer-quality comparison.
 
 ## Quality before throughput
 

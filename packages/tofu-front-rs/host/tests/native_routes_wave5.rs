@@ -193,6 +193,7 @@ impl ApiStoragePort for Wave5MockStore {
                     .collect();
                 Ok(json!({"items": items, "total_count": items.len(), "has_more": false}))
             }
+            "turn.sync.page" => Ok(json!({"turns": [], "hasMore": false, "syncSequence": 0})),
             "turn.get" => {
                 let conv_id = payload
                     .get("conversation_id")
@@ -3506,7 +3507,7 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
         "not a report of this lead"
     );
 
-    // 6. GET deliverables (empty conversation fast-path)
+    // 6. GET deliverables (owned conversation with no deliverables)
     let deliv = send(
         server.addr,
         "GET",

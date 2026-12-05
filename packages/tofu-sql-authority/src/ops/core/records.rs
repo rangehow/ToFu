@@ -828,6 +828,10 @@ fn metadata_mapping(metadata: &Value) -> Option<Value> {
 }
 
 pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    replay_task_result(session, payload, false)
+}
+
+fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
@@ -874,6 +878,9 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     let stored_task_id = if truthy(task_id_value) { json::python_str(task_id_value) } else { key.clone() };
     if stored_task_id != key {
         return fail("database_integrity", "Stored task-result identity is invalid");
+    }
+    if headless && !tofu_contracts::headless_client_sqlite::owns_standalone_task(&value, &key, user_id as u64) {
+        return Ok(Value::Null);
     }
     let fields: &[&str] =
         if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
@@ -929,6 +936,31 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         result["thinking"] = or_empty("thinking");
     }
     Ok(result)
+}
+
+pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Ok(request) = serde_json::from_value::<tofu_contracts::headless_client_sqlite::ReplayPage>(
+        Value::Object(payload.clone()),
+    ) else {
+        return protocol("Invalid headless task replay page");
+    };
+    if !request.valid_for(request.user_id) {
+        return protocol("Invalid headless task replay page");
+    }
+    let key = &request.key;
+    let selection = json!({"key":key,"user_id":request.user_id});
+    let record = replay_task_result(session, selection.as_object().unwrap(), true)?;
+    if record.is_null() {
+        return Ok(record);
+    }
+    let bounds = super::events::event_bounds(session, json!({"task_id":key}).as_object().unwrap())?;
+    let rows = if let Some(after) = request.after_sequence(&bounds) {
+        let page = json!({"task_id":key,"after_sequence":after,"limit":request.limit});
+        super::events::event_list(session, page.as_object().unwrap())?
+    } else {
+        Value::Array(Vec::new())
+    };
+    Ok(json!({"record":record,"bounds":bounds,"events":rows}))
 }
 
 /// Optional bounded text filter: `None` when absent/null.

@@ -363,6 +363,32 @@ fn may_read_task_stream(session: &Session<'_>, payload: &Payload, task_id: &str)
     Ok(!text_role::owned_checkpoint(session, task_id, owner)?.is_null())
 }
 
+fn conversation_wire_owns_task(
+    session: &Session<'_>,
+    payload: &Payload,
+    task: &str,
+) -> OpResult<bool> {
+    let Some(conv) = payload.get("conversation_id").and_then(Value::as_str).filter(|id| char_len(id) <= 512) else {
+        return protocol("Invalid conversation wire task scope");
+    };
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let root = task.split_once("#agent:").map_or(task, |(root, _)| root);
+    if session.fetch_one(
+        "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t \
+         ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
+         WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?",
+        &params![root, conv, owner],
+    )?.is_some() {
+        return Ok(true);
+    }
+    let lookup = json!({"key": root, "user_id": owner});
+    let replay = super::records::task_results_replay_get(
+        session,
+        lookup.as_object().expect("owned task replay lookup"),
+    )?;
+    Ok(replay["conv_id"].as_str() == Some(conv))
+}
+
 pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let projection = payload.get("payload_projection").cloned().unwrap_or(Value::from("full"));
     if !eq_str(&projection, "full") && !eq_str(&projection, REQUEST_INSPECTOR_PROJECTION) {
@@ -380,7 +406,20 @@ pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     } else {
         (NATIVE_EVENTS_SCOPE, &["after_sequence", "limit"])
     };
-    if !may_read_attempt_events(session, payload, &task_id, scope, page_fields)? {
+    let allowed = if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+        if marker != true
+            || payload.get("types") != Some(&json!(tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+            || !payload.keys().all(|field| matches!(field.as_str(),
+                "task_id" | "conversation_id" | "user_id" | "after_sequence" | "limit" | "types"
+            ) || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE)
+        {
+            return protocol("Invalid native conversation wire request");
+        }
+        conversation_wire_owns_task(session, payload, &task_id)?
+    } else {
+        may_read_attempt_events(session, payload, &task_id, scope, page_fields)?
+    };
+    if !allowed {
         return Ok(json!([]));
     }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;
@@ -628,6 +667,16 @@ pub fn event_inspector_summary(session: &Session<'_>, payload: &Payload) -> OpRe
         let mut single = Map::new();
         single.insert("task_id".into(), value.clone());
         let task_id = required_text_512(&single, "task_id")?;
+        if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+            if marker != true || !payload.keys().all(|field| matches!(field.as_str(),
+                "task_ids" | "conversation_id" | "user_id"
+            ) || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+                return protocol("Invalid native conversation wire summary request");
+            }
+            if !conversation_wire_owns_task(session, payload, &task_id)? {
+                continue;
+            }
+        }
         if !task_ids.contains(&task_id) {
             task_ids.push(task_id);
         }

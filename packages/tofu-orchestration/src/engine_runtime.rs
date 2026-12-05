@@ -1013,21 +1013,23 @@ pub fn start_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    if definition["nodes"].as_array().is_some_and(|nodes| {
-        nodes
-            .iter()
-            .any(|node| node["type"] == "control" && node["kind"] == "parallel")
-    }) {
-        return start_parallel_control_flow(definition, input);
+    let has_control = |kind: &str| {
+        definition["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|node| node["type"] == "control" && node["kind"] == kind)
+        })
+    };
+    let has_loop = has_control("loop");
+    if has_control("parallel") {
+        return if has_loop {
+            start_passive_loop(definition, input)
+        } else {
+            start_parallel_control_flow(definition, input)
+        };
     }
     match run_control_flow(definition, input, true) {
-        Err(ControlFlowRunError::RequiresResidentExecutor)
-            if definition["nodes"].as_array().is_some_and(|nodes| {
-                nodes
-                    .iter()
-                    .any(|node| node["type"] == "control" && node["kind"] == "loop")
-            }) =>
-        {
+        Err(ControlFlowRunError::RequiresResidentExecutor) if has_loop => {
             start_passive_loop(definition, input)
         }
         result => result,
@@ -1069,7 +1071,22 @@ fn start_passive_loop(
         return Err(RequiresResidentExecutor);
     }
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
-    walk_passive_segment(&graph, proof.start_id, proof.loop_id, None)?;
+    let entry_end = proof
+        .entry_fork
+        .as_ref()
+        .map_or(proof.loop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.start_id, entry_end, None)?;
+    let initial_context = start["context"].as_str().unwrap_or_default();
+    let mut events = Vec::new();
+    let entry_context = proof
+        .entry_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.loop_id, initial_context, &mut events))
+        .transpose()?;
+    let mut context = entry_context.unwrap_or_else(|| initial_context.to_owned());
+    if !proof.body_context_fits(&context) {
+        return Err(RequiresResidentExecutor);
+    }
     let init = init_loop_state(
         proof.loop_id,
         None,
@@ -1079,20 +1096,25 @@ fn start_passive_loop(
     )
     .map_err(|_| RequiresResidentExecutor)?;
     let mut state = init["state"].clone();
-    let mut events = vec![init["start_event"].clone()];
+    events.push(init["start_event"].clone());
     for iteration in 1..=proof.iterations {
         state["iteration"] = json!(iteration);
         state["completed_iterations"] = json!(iteration);
         events.push(json!({
             "type":"loop_iteration","node_id":proof.loop_id,"iteration":iteration,"max":state["cap"],
         }));
-        events.extend(walk_passive_segment(
-            &graph,
-            proof.body_id,
-            proof.loop_id,
-            proof.branch.as_ref(),
-        )?);
-        // A barrier produces no evidence and there is no verifier in this topology.
+        if let Some(fork) = &proof.body_fork {
+            walk_passive_segment(&graph, proof.body_id, fork.fork_id, None)?;
+            context = walk_passive_fork(&graph, fork, proof.loop_id, &context, &mut events)?;
+        } else {
+            events.extend(walk_passive_segment(
+                &graph,
+                proof.body_id,
+                proof.loop_id,
+                proof.branch.as_ref(),
+            )?);
+        }
+        // Passive controls produce no verification evidence.
         let step = evaluate_iteration(&state, "", "", None, None, None, None, 0, 0, false, 0)
             .map_err(|_| RequiresResidentExecutor)?;
         if step["action"] != "continue" {
@@ -1104,7 +1126,16 @@ fn start_passive_loop(
     if reason != MAX_ITERATIONS_REASON {
         return Err(RequiresResidentExecutor);
     }
-    walk_passive_segment(&graph, proof.exit_id, proof.stop_id, None)?;
+    let exit_end = proof
+        .exit_fork
+        .as_ref()
+        .map_or(proof.stop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.exit_id, exit_end, None)?;
+    let merged = proof
+        .exit_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.stop_id, &context, &mut events))
+        .transpose()?;
     let receipt = json!({
         "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
     });
@@ -1112,11 +1143,27 @@ fn start_passive_loop(
         definition,
         inspection,
         start["flow_start_event"].clone(),
-        start["context"].as_str().unwrap_or_default(),
+        merged.as_deref().unwrap_or(&context),
         started,
         events,
         &[receipt],
     ))
+}
+
+fn walk_passive_fork(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    end: &str,
+    context: &str,
+    events: &mut Vec<Value>,
+) -> Result<String, ControlFlowRunError> {
+    verify_parallel_join(graph, fork, Some(end))?;
+    for entry in &fork.branches {
+        walk_passive_segment(graph, entry, fork.join_id, None)?;
+    }
+    walk_passive_segment(graph, fork.join_id, end, None)?;
+    events.push(fork.event());
+    Ok(fork.merge_context(context))
 }
 
 fn walk_passive_segment<'a>(
@@ -1183,23 +1230,45 @@ fn start_parallel_control_flow(
     };
     let proof = orchestration_parallel_control::plan(
         definition.as_object().ok_or(RequiresResidentExecutor)?,
-    ).ok_or(RequiresResidentExecutor)?;
-    let nodes = definition["nodes"].as_array().ok_or(RequiresResidentExecutor)?
-        .iter().filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+    )
+    .ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
     let graph = GraphNavigator::from_edges(
-        nodes, definition["edges"].as_array().ok_or(RequiresResidentExecutor)?,
+        nodes,
+        definition["edges"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?,
     );
-    let branches = proof.branches.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
-    if graph.find_common_barrier(&branches).as_deref() != Some(proof.join_id) {
-        return Err(RequiresResidentExecutor);
-    }
+    verify_parallel_join(&graph, &proof.fork, None)?;
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
     let context = proof.final_context(input);
     let event = proof.event();
     Ok(finish_control_flow(
-        definition, inspection, start["flow_start_event"].clone(), &context, started, vec![event], &[],
+        definition,
+        inspection,
+        start["flow_start_event"].clone(),
+        &context,
+        started,
+        vec![event],
+        &[],
     ))
+}
+
+fn verify_parallel_join(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    boundary: Option<&str>,
+) -> Result<(), ControlFlowRunError> {
+    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
+    if graph.find_common_barrier_before(&branches, boundary).as_deref() != Some(fork.join_id) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
+    Ok(())
 }
 
 fn run_control_flow(

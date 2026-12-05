@@ -1,7 +1,7 @@
 //! Input boundary for resource reviews. Selectors are resolved before storing
 //! the canonical, approval-ready intent.
 
-use super::{ChangeIntent, PairedWorkspaceRequest};
+use super::{ChangeIntent, NamedServiceMoveRequest, NamedServiceRequest, PairedWorkspaceRequest};
 use crate::migration::selection::WorkspaceMoveSelection;
 use serde_json::{Map, Value};
 
@@ -9,10 +9,29 @@ pub enum DraftRequest {
     Exact(ChangeIntent),
     MoveWorkspace(WorkspaceMoveSelection),
     RegisterPairedWorkspace(PairedWorkspaceRequest),
+    ShareNamedService(NamedServiceRequest),
+    MoveNamedService(NamedServiceMoveRequest),
 }
 
 impl DraftRequest {
     pub fn parse(input: &Value, invalid_exact: &str) -> Result<Self, String> {
+        if input["operation"] == "move_named_service" {
+            return Err(invalid_exact.to_owned());
+        }
+        if input["operation"] == "move_service" && input.get("destination_node").is_some() {
+            let mut fields = input.as_object().ok_or(invalid_exact)?.clone();
+            fields.remove("operation");
+            return serde_json::from_value(Value::Object(fields))
+                .map(Self::MoveNamedService)
+                .map_err(|_| "Specify the service ID and destination paired node, with its endpoint when needed.".into());
+        }
+        if input["operation"] == "share_named_service" {
+            let mut fields = input.as_object().ok_or(invalid_exact)?.clone();
+            fields.remove("operation");
+            return serde_json::from_value(Value::Object(fields))
+                .map(Self::ShareNamedService)
+                .map_err(|_| "Use share_named_service with a service ID or address, an optional advertised endpoint, and the requested paired-node access.".into());
+        }
         if let Some(selection) = input.get("paired_workspace") {
             if input["operation"] != "register_workspace"
                 || input.as_object().map_or(0, Map::len) != 2

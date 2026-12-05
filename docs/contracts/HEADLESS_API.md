@@ -5,40 +5,14 @@
 > SDKs, CLIs, n8n/Zapier nodes, custom backends, evaluation harnesses, and
 > scripts.
 
-There are now two headless deployment boundaries:
+Install the native application with [the workspace installer](../INSTALL.md).
+The installed server supports headless HTTP and SSE through the same v4 routes
+and selected storage authority as the browser. The examples below use that
+server. Instructions for the retired, separately packaged Python runtime are
+retained only where needed to read historical evidence.
 
-| Deployment | Contains | State |
-|---|---|---|
-| `tofu-agent` package/sidecar | Agent run, model routing, tools, MCP, network, task replay/abort, and one v2 setup page | Bounded task memory + encrypted model-routing file; no database/full Tofu frontend |
-| Full Tofu backend | Everything in this guide, including conversations, accounts, feature agents, ProviderAccess management, billing, and scheduling | Storage Sidecar |
-
-For `pip install tofu-agent`, the agent-only OCI image, provider ownership,
-authentication, and exact lightweight route list, read
-[DEVELOPER_RUNTIME.md](../DEVELOPER_RUNTIME.md). Both compositions use the same
-production agent orchestrator. The SDK can opt into Rust through trusted `NativeAgentConfiguration`; request JSON cannot select hosts or executors. Use async operations on its serving loop and join `close_async()` before closing borrowed resources; capabilities report `execution.backend`. CLI run/serve/doctor selects it through `--engine rust --native-archive ARCHIVE --native-profile PROFILE.json`; the CLI owns and joins those resources, while model routing/authentication stay with the same existing boundaries.
-
-SDK results retain their owners until worker cleanup and transient project history
-completion join. `close()` / `close_async()` reject new work and raise
-`AgentTimeoutError` if teardown exceeds their deadline, on either execution backend.
-Keep borrowed resources and retry close after outstanding work finishes.
-
-The Python SDK also accepts trusted `native_repository=NativeRepositoryConfiguration(...)`
-in `AgentRuntime` or `.local()`. It configures an external grammar directory,
-explicit stream byte limits and timeout. `NativeRepositoryConfiguration.from_launch_policy`
-accepts `grammar_directory`, an already-issued `launch_policy`, and optional
-`timeout`. Path-list, request and per-file output ceilings follow the issued
-`frame_maximum`; source reads retain the canonical source/reference admission
-bound. Invalid or insufficient capacity refuses configuration. This factory
-does no hardware probe or memory reservation and preserves explicit constructor
-overrides. The installed `tofu-repo-kernel` stream
-is loaded on first repository use. `capabilities.repository_extraction` reports
-`selection` (`native` or `reference`), `authority` (`trusted runtime composition`)
-and `default` (`reference`). This is a configuration projection, not a readiness
-or performance verdict. Model arguments, request JSON and CLI cannot select it.
-Native admission failure remains a tool error. Task cancellation joins its scan;
-SDK close waits for terminal cleanup before image disposal, raising
-`AgentTimeoutError` on an unjoined task and allowing close to be retried. See
-[Python composition](../DEVELOPER_RUNTIME.md#python-composition) for the example.
+The [TypeScript SDK](../../clients/typescript/README.md) consumes the native
+runtime envelope with the authenticated owner's credential.
 
 If you only want to drop Tofu into an OpenAI- or Anthropic-SDK app,
 skip to the [Compatibility adapters](#compatibility-adapters) section
@@ -70,13 +44,9 @@ New clients probe `/api/v4/meta` before performing operations. The canonical
 contract is in `cutover` (`activeByDefault: true`): the release assembly
 defaults `ACTIVE_API_MAJOR` to 4, `API_V4_ENABLED` is on, and the full product
 surface is served under `/api/v4` — every route carries identical behaviour
-wrapped in the `{data, meta}` envelope. The web transport adopts v4 by default
-(`v4Active()`; set `window.TOFU_API_V4=false` only against a still-transitional
-backend), and the Python/TypeScript SDKs rewrite `/api/v1`→`/api/v4` and unwrap
-the envelope internally. Old `/api/v1` and `/api/v3` calls return 426 with the
-v4 metadata URL instead of executing compatibility logic. A per-process
-`TOFU_API_MAJOR=1` opt-out keeps the legacy v1 test app serving during the
-regression window.
+wrapped in the `{data, meta}` envelope. The web and TypeScript clients
+consume v4. Old `/api/v1` and `/api/v3` calls return 426 with the v4 metadata
+URL.
 
 ---
 
@@ -808,102 +778,44 @@ an unavailable v2 route cannot fall back to process-global environment keys.
 
 #### 3.7.2 Single-call agent runtime — `POST /api/v4/agent/run`
 
-Headline endpoint for running one agent turn end-to-end. With a deployment
-route already configured, the request supplies a structured model identity,
-messages, and optional routing policy, agent configuration, and trajectory
-format.
+Submit a headless request against a configured provider. Omit `model` to use
+the owner's configured default, or supply an exact model identity.
 
-```jsonc
-POST /api/v4/agent/run
-Authorization: Bearer tofu_live_…
+```json
 {
-  "messages": [{"role":"user","content":"Refactor lib/foo.py"}],
-
-  // 1. Official identity; provider preference is a separate concern.
-  "model": {"creator_id":"deepseek","model_id":"deepseek-v4-pro"},
-  "routing": {
-    "preferred_provider_id": "provider-cluster-a",
-    "required_context": 131072,
-    "price_budget": {"max_input": 1.0, "max_output": 4.0, "currency":"USD"}
-  },
-
-  // A provider-scoped pending identity uses this form instead:
-  // "model": {"provider_id":"provider-cluster-a","offering_id":"offering-v4"},
-
-  // 3. unified config — aliases + raw orchestrator keys mix freely
-  "config": {
-    "thinking":     "high",          // alias → thinkingDepth + thinkingEnabled
-    "tools":        ["search","fetch","memory","mcp"],   // or ["*"] / "*"; [] / "none" = no optional tools; an unknown tag is a 400
-    "memory":       true,             // alias → memoryEnabled
-    "project":      "/abs/path/to/repo",  // alias → projectPath
-    "max_tokens":   4096,             // alias → maxTokens
-    "thinkingDepth": "max"            // raw key — wins on conflict
-  },
-
-  // 4. optional trajectory shaping
-  "trajectory": "sharegpt",   // sharegpt | openai-finetune | anthropic | tofu-native
-  "stream":     false,
-  "timeout_s":  600
+  "messages": [{"role": "user", "content": "Summarize these notes"}],
+  "model": {"provider_id": "example-provider", "offering_id": "example-offering"},
+  "routing": {"preferred_provider_id": "example-provider"},
+  "trajectory": "summary",
+  "stream": false
 }
 ```
 
-In the native server, headless routing and credential redaction resolve key
-material through the same configured `data_dir/config` directory as the HTTP
-model-routing owner. Static asset placement and the execution workspace do
-not select the key directory.
+A structured selection resolves the exact owner-scoped model. The direct
+headless route supports `preferred_provider_id` for routing. TofuDB and
+SQLite support standalone text requests against explicitly free local
+inference. The catalog must contain the selected deployment with a
+loopback connection, local identity and explicit zero rates for input,
+output, cache reads and cache writes. An unavailable selection enters the
+normal request or task error path.
 
-TofuDB and SQLite support standalone blocking text requests for explicitly free
-local inference. The structured model selection must resolve in the owner's catalog
-to a loopback connection with a local identity and explicit zero USD rates for
-input, output, cache reads, and cache writes. The request accepts text messages,
-optional generation settings, and an empty or absent tools array. The task uses
-the same durable checkpoints and cold event replay as blocking chat.
+Blocking success carries `task_id`, `status`, `content`, `output`, `model`,
+`provider_id`, `finish_reason`, and `usage`. Use `none`, `summary` or `full`
+for `trajectory`. When requested, the blocking response includes a
+`trajectory` object with `mode` and `steps`. Provider credentials come from
+the configured owner catalog.
 
-The owner routing aggregate resolves eligible Deployments, credentials, and
-failover candidates. Each request gets a bounded route group whose slots are
-disposed on terminal completion, including async and disconnected streaming
-requests. Successful responses and stream chunks expose the selected
-`provider_id`; plaintext secrets never cross the HTTP boundary. Opaque,
-owner-scoped `secret_reference` values remain visible so clients can perform
-lossless aggregate CAS edits without retrieving the encrypted value.
-
-Native requests deliberately reject plain model strings, `model@provider`,
-and inline `provider` blocks. Compatibility `/v1` endpoints retain their
-upstream string model field and translate it into the same v2 authority.
-
-> **Header allowlist**: Connection and encrypted-credential `extra_headers`
-> reject `Authorization`,
-> `x-api-key`, `Cookie`, `Host`, `Content-Length`,
-> `Transfer-Encoding`, `Proxy-Authorization` — names that would
-> impersonate Tofu's own outbound auth. Up to 16 entries, 2048 chars
-> per value.
-
-The `config` field accepts both **curated aliases** and **raw
-orchestrator keys**. Aliases translate first; raw keys flow through
-unchanged and override the alias when both are present (last write
-wins). Unknown keys pass through (forward-compat extension point).
-The legacy `capabilities` field name is still accepted and merged
-into `config`.
-
-The response always carries `task_id` so callers can switch to
-`/api/v4/tasks/{id}/*` for streaming, replay, or abort. When
-`trajectory` is set, the response carries top-level
-`trajectory_format` + `trajectory` fields (no nested envelope).
-
-Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202 with
-`Location` and `X-Tofu-Task-Id` instead of waiting for the terminal result. The
-asynchronous direct Agent uses the same terminal evidence as blocking requests.
-An accepted task records an error event if the provider responds without a
-terminal completion.
-SDK streaming uses that handle and reconnects to the existing task stream; it
-does not resubmit the agent request after a transport loss.
+Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202
+with `task_id`, `status` and `location`. The response also sets `Location`
+and `X-Tofu-Task-Id`. Follow the task's v4 stream and replay cursor. An
+accepted task records an error if the provider fails to return terminal
+completion evidence.
 
 With an authenticated wallet and enabled billing, standalone asynchronous
-text requests with a structured selection and empty or absent `tools` use the
-same native session, storage scope and exact-price model admission as
-client-tool requests. An `Idempotency-Key` reopens the original task, and its
-terminal event remains readable after restart. The wallet confirms the model
-round's settlement before the task reports success.
+text requests with a structured selection and empty or absent `tools` use
+the native metered session. In scoped session paths, an identical request
+with the same `Idempotency-Key` reopens its task. The wallet confirms
+settlement before the task reports success.
 
 Requests with a top-level catalog of explicit `custom__` client tools require
 streaming or asynchronous admission. Streaming returns `X-Tofu-Task-Id` and
@@ -932,16 +844,10 @@ cannot be established, the task reports `billing_pending_usage` and the
 wallet retains that round’s hold. Reusing the same `Idempotency-Key` with the
 same request returns the existing task and sets `Idempotency-Replay: true`.
 A changed request with the same key returns 409. Terminal results and ordered events
-remain available after restart. Pending client interactions require their
-live execution process on both authorities.
-
-| `trajectory` value | `trajectory` field shape                     |
-|--------------------|----------------------------------------------|
-| `sharegpt`         | `[{from:"human"\|"gpt"\|"tool", value:"…"}]` |
-| `openai-finetune`  | `{messages:[{role,content,tool_calls?}]}`    |
-| `anthropic`        | `{system?, messages:[{role,content:[…]}]}`   |
-| `tofu-native`      | Full event log + final state (lossless)      |
-| `atif`             | ATIF-v1.3 `{agent, steps, final_metrics}`    |
+remain available after restart. Each replay page for a scoped standalone Headless
+task reads the task status, event bounds and events in one storage snapshot.
+Any full terminal payload is read from the task version recorded in that snapshot.
+Pending client interactions require their live execution process on both authorities.
 
 ATIF uses the ordered working message history when tool exchanges are present:
 assistant messages remain agent steps and tool results become observations on

@@ -587,6 +587,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let id = ServiceId::parse("files").unwrap();
     let service = HttpService::parse(&id, &format!("{proxy_url}/data.bin")).unwrap();
+    let replacement_service = HttpService::parse(&id, &format!("{proxy_url}/replacement.bin")).unwrap();
     let url = if named { address(&id) } else { public_file.to_owned() };
     let proxy_bytes = bytes.clone();
     let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -609,13 +610,15 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 }
             }
             let head_target = if named { "/data.bin" } else { site };
-            if first == format!("HEAD {head_target} HTTP/1.1\r\n") {
+            if first == format!("HEAD {head_target} HTTP/1.1\r\n")
+                || (named && first == "HEAD /replacement.bin HTTP/1.1\r\n")
+            {
                 origin_heads.fetch_add(1, Ordering::SeqCst);
                 proxy_io.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ).await.unwrap();
             } else {
-                let get_target = if named { "/data.bin" } else { public_file };
+                let get_target = if named { "/replacement.bin" } else { public_file };
                 assert_eq!(first, format!("GET {get_target} HTTP/1.1\r\n"));
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -629,7 +632,11 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         }
     });
     let store = Wave7MockStore::new();
-    for (node, key) in [("file-provider", "provider-key"), ("file-consumer", "consumer-key")] {
+    for (node, key) in [
+        ("file-provider", "provider-key"),
+        ("file-consumer", "consumer-key"),
+        ("file-replacement", "replacement-key"),
+    ] {
         store.records.lock().unwrap().insert(
             ("desktop.node.v1".into(), format!("1:{node}")),
             (json!({"version":1,"owner":1,"nodeId":node,"state":"active","credentialId":key,"name":node}), 1),
@@ -639,7 +646,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         ("desktop.device_policy.v1".into(), "1".into()),
         (json!({
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
-            "ceilings":{"file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}}
+            "ceilings":{
+                "file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false},
+                "file-replacement":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}
+            }
         }), 1),
     );
     let principal = |id, scopes: &[&str]| {
@@ -665,6 +675,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             ("owner-token".into(), principal("owner", &["admin"])),
             ("file-provider-token".into(), principal("provider-key", &["agents:bridge"])),
             ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
+            ("file-replacement-token".into(), principal("replacement-key", &["agents:bridge"])),
         ]) }),
         AuthMode::MultiUser, false,
     ))).with_native_routes(routes);
@@ -735,10 +746,17 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
     let mut request = if named {
+        let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(status, 200, "{catalog}");
+        let center = &catalog["data"]["resource_center"];
+        assert!(center["network_resources"].is_null());
+        assert_eq!(center["discovered"]["services"], json!([{
+            "id":"files", "address":url, "providers":[{"node_id":"file-provider","protocol":"http"}]
+        }]));
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
-        json!({"operation":"share_http_service","service_id":id,"endpoint":service.endpoint(),"paired_nodes":true})
+        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true})
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };
@@ -751,7 +769,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         assert_eq!(heads.load(Ordering::SeqCst), 0);
     }
-    if named { assert_eq!(draft["data"]["preview"]["address"], url); }
+    if named {
+        let preview = &draft["data"]["preview"];
+        assert_eq!(preview["address"], url);
+        assert_eq!(preview["intent"]["operation"], "share_http_service");
+        assert_eq!(preview["intent"]["endpoint"], service.endpoint());
+        assert_eq!(preview["intent"]["paired_nodes"], true);
+    }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
     let approval = if follows_delegation {
         assert_eq!(draft["data"]["preview"]["intent"]["follow_delegated_providers"], true);
@@ -782,6 +806,42 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         provider = Some(start_provider());
         wait_for_provider().await;
+    }
+
+    let mut replacement = None;
+    if named {
+        let config = directory.0.join("replacement.json");
+        std::fs::write(&config, json!({
+            "agent_id":"file-replacement",
+            "resource_fabric":{"exported_services":[{
+                "service_id":id, "target":replacement_service.target(),
+                "protocol":"http", "bridge_kind":"service_relay"
+            }]}
+        }).to_string()).unwrap();
+        replacement = Some(Command::new(&binary)
+            .args(["--server", &home, "--bridge-token", "file-replacement-token", "--allow-egress"])
+            .env("TOFU_DESKTOP_CONFIG", &config)
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().unwrap());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if store.records.lock().unwrap().contains_key(
+                    &("desktop.resource_manifest.v1".into(), "1:file-replacement".into())
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let selection = json!({"operation":"move_service","service_id":url,"destination_node":"file-replacement"});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, selection.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], replacement_service.endpoint());
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
     }
 
     let consumer_config = directory.0.join("consumer.json");
@@ -857,6 +917,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }
     origin.await.unwrap();
     provider.unwrap().kill().await.unwrap();
+    if let Some(mut replacement) = replacement {
+        replacement.kill().await.unwrap();
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
 }

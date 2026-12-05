@@ -39,10 +39,14 @@
 #                              services (the HTTP worker is tofu-server)
 #    TOFU_SUPERVISOR_OWNER_PID optional ephemeral owner; unset for durable use
 #    TOFU_MANAGER_BINARY       Optional explicit path to a compiled Rust
-#                              tofu-manager binary. Unset auto-discovers
+#                              tofu-manager binary. Unset auto-discovers the
+#                              published data/releases/manager-current,
 #                              target/release/tofu-manager, crate-local
 #                              release output, or PATH and fails closed when
 #                              absent (Phase 2 retirement of Python supervisor).
+#    TOFU_SERVER_BINARY        Optional serving binary pin. Unset defaults to
+#                              data/releases/current/tofu-server when a release
+#                              is published, then manager discovery.
 
 set -euo pipefail
 umask 077  # manager/worker logs are owner-only by logging contract
@@ -51,6 +55,12 @@ umask 077  # manager/worker logs are owner-only by logging contract
 # uses a symlink alias. Launch argv, PID-file checks and control commands must
 # all use the same physical path.
 BASE_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+
+# A published release is the serving authority. Pin it for every manager child
+# so a supervisor restart cannot fall back to a mutable checkout build output.
+if [[ -z "${TOFU_SERVER_BINARY:-}" && -x "$BASE_DIR/data/releases/current/tofu-server" ]]; then
+    export TOFU_SERVER_BINARY="$BASE_DIR/data/releases/current/tofu-server"
+fi
 
 # Resolve the sole Rust lifecycle manager binary, failing closed if absent.
 # Called only by launch actions so status/stop/uninstall remain usable without
@@ -68,6 +78,8 @@ _resolve_manager() {
             exit 1
         fi
         manager_bin="$TOFU_MANAGER_BINARY"
+    elif [[ -f "$BASE_DIR/data/releases/manager-current/tofu-manager" && -x "$BASE_DIR/data/releases/manager-current/tofu-manager" ]]; then
+        manager_bin="$BASE_DIR/data/releases/manager-current/tofu-manager"
     elif [[ -f "$BASE_DIR/target/release/tofu-manager" && -x "$BASE_DIR/target/release/tofu-manager" ]]; then
         manager_bin="$BASE_DIR/target/release/tofu-manager"
     elif [[ -f "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" && -x "$BASE_DIR/packages/tofu-manager/target/release/tofu-manager" ]]; then

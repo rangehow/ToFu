@@ -6,7 +6,7 @@ use crate::{
     discovery::RootAccess,
     error::{codes, FabricError, Result},
     registered::{declared_workspace_roots, NativeObservation},
-    NodeId,
+    NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -17,6 +17,8 @@ pub struct PairedWorkspaceRequest {
     pub node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<ResourceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "super::is_false")]
@@ -38,33 +40,42 @@ impl PairedWorkspaceRequest {
         &self,
         candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<(&'a str, &'a str)> {
-        let reference = self.node.trim();
-        let folded = reference.to_lowercase();
-        let mut matches = Vec::new();
-        for (id, name) in candidates {
-            if id == reference {
-                return Ok((id, name));
-            }
-            if name.to_lowercase() == folded {
-                matches.push((id, name));
-            }
+        select_paired_node(&self.node, candidates)
+    }
+}
+
+pub fn select_paired_node<'a>(
+    reference: &str,
+    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(&'a str, &'a str)> {
+    let reference = reference.trim();
+    let folded = reference.to_lowercase();
+    let mut matches = Vec::new();
+    for (id, name) in candidates {
+        if id == reference {
+            return Ok((id, name));
         }
-        match matches.as_slice() {
-            [node] => Ok(*node),
-            [] => Err(FabricError::new(
-                codes::UNKNOWN_NODE,
-                "Choose an active paired node.",
-            )),
-            _ => {
-                matches.sort_unstable();
-                Err(FabricError::invalid(
-                    "Several paired nodes have that name. Choose the node ID.",
-                )
-                .with_reasons(matches.into_iter().map(|(id, _)| id)))
-            }
+        if name.to_lowercase() == folded {
+            matches.push((id, name));
         }
     }
+    match matches.as_slice() {
+        [node] => Ok(*node),
+        [] => Err(FabricError::new(
+            codes::UNKNOWN_NODE,
+            "Choose an active paired node.",
+        )),
+        _ => {
+            matches.sort_unstable();
+            Err(
+                FabricError::invalid("Several paired nodes have that name. Choose the node ID.")
+                    .with_reasons(matches.into_iter().map(|(id, _)| id)),
+            )
+        }
+    }
+}
 
+impl PairedWorkspaceRequest {
     pub fn resolve(
         &self,
         node: &str,
@@ -73,6 +84,11 @@ impl PairedWorkspaceRequest {
         observation: Option<&NativeObservation>,
         now: f64,
     ) -> Result<(ChangeIntent, PairedWorkspaceReview)> {
+        if self.directory.is_some() && self.directory_id.is_some() {
+            return Err(FabricError::invalid(
+                "Choose a directory name or an advertised directory ID.",
+            ));
+        }
         let roots = observation
             .and_then(|observation| observation.manifest_for(node, credential))
             .map_or(&[][..], |manifest| declared_workspace_roots(manifest, now));
@@ -88,6 +104,9 @@ impl PairedWorkspaceRequest {
         let matches: Vec<_> = roots
             .iter()
             .filter(|root| {
+                if let Some(id) = &self.directory_id {
+                    return &root.id == id;
+                }
                 if exact_path {
                     return Some(root.path.as_str()) == reference;
                 }
@@ -190,6 +209,7 @@ mod tests {
         let mut request = PairedWorkspaceRequest {
             node: "build server".into(),
             directory: None,
+            directory_id: None,
             name: None,
             workspace_write: false,
             workspace_exec: false,
@@ -208,6 +228,31 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(ambiguity.reasons, ["/srv/reports", "/srv/scratch"]);
+        request.directory_id = Some(ResourceId::parse("read-root").unwrap());
+        let (by_identity, _) = request
+            .resolve(
+                "paired",
+                "Build Server",
+                "current-pair",
+                Some(&observed),
+                2.0,
+            )
+            .unwrap();
+        assert_eq!(
+            by_identity.preview().unwrap()["intent"]["workspace_root"],
+            "/srv/reports"
+        );
+        request.directory = Some("Scratch".into());
+        assert!(request
+            .resolve(
+                "paired",
+                "Build Server",
+                "current-pair",
+                Some(&observed),
+                2.0
+            )
+            .is_err());
+        request.directory_id = None;
         let mut aliases = observation();
         aliases.manifest.storage.as_mut().unwrap().roots[0].name = Some("/unadvertised".into());
         request.directory = Some("/unadvertised".into());

@@ -574,15 +574,15 @@ fn commits_text(commits: Option<&[String]>, base: &str) -> String {
 fn next_steps(root: &str, deployed_commit: &str) -> String {
     let mut steps = vec![
         format!("Next steps (from {root}):"),
-        "  certify HEAD, then retry: .venv/bin/python3 scripts/engine_certify.py --fixture <settled TofuDB authority snapshot>".to_owned(),
+        "  certify HEAD with the storage engine gate, then retry (see docs/NATIVE_STORAGE_LIFECYCLE.md)".to_owned(),
     ];
     if !deployed_commit.is_empty() {
         steps.push(format!(
-            "  or certify the deployed engine's source so it can be kept: .venv/bin/python3 scripts/engine_certify.py --commit {deployed_commit} --fixture <settled TofuDB authority snapshot>"
+            "  or certify the deployed engine's source so it can be kept: certify commit {deployed_commit} with the same storage engine gate"
         ));
     }
     steps.push(
-        "  or deploy HEAD's engine uncertified (interactive terminal, audited): .venv/bin/python3 serverctl.py restart --deploy-uncertified-engine \"<reason>\"".to_owned(),
+        "  or deploy HEAD's engine uncertified (interactive terminal, audited): tofu ctl restart --deploy-uncertified-engine \"<reason>\"".to_owned(),
     );
     steps.join("\n")
 }
@@ -662,7 +662,7 @@ fn uncertified_head_decision(payload: &Value) -> OpsResult<Value> {
             decision.insert(
                 "message".into(),
                 Value::String(format!(
-                    "{head}; kept {id12}. Its storage contract {con12} is unchanged; the kept engine is {cert_str}. Certify HEAD (scripts/engine_certify.py) to deploy its engine."
+                    "{head}; kept {id12}. Its storage contract {con12} is unchanged; the kept engine is {cert_str}. Certify HEAD with the storage engine gate to deploy its engine."
                 )),
             );
             return Ok(Value::Object(decision));
@@ -1505,12 +1505,12 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 "Cannot certify HEAD's storage engine automatically, so nothing was stopped: ";
             let msg = if !in_use {
                 format!(
-                    "{refused}{} is no TofuDB store and no earlier certification fixture is intact; run scripts/engine_certify.py --fixture <settled TofuDB authority>, then start again.",
+                    "{refused}{} is no TofuDB store and no earlier certification fixture is intact; certify it with the storage engine gate (docs/NATIVE_STORAGE_LIFECYCLE.md), then start again.",
                     authority.display()
                 )
             } else {
                 format!(
-                    "{refused}{} is served by a running storage engine and no earlier certification fixture is intact; stop Tofu (serverctl.py stop) and start it again, which certifies against the stopped store.",
+                    "{refused}{} is served by a running storage engine and no earlier certification fixture is intact; stop Tofu (`tofu ctl stop`) and start it again, which certifies against the stopped store.",
                     authority.display()
                 )
             };

@@ -209,8 +209,6 @@ pub struct Inner {
     monitor_error_count: u64,
     last_log_maintenance: Option<Instant>,
     last_scratch_maintenance: Option<Instant>,
-    head_reflog: Option<PathBuf>,
-    head_reflog_seen: Option<(u64, i64)>,
     /// Replica generation and bytecode namespace leases of the current worker.
     worker_leases: Vec<crate::runtime::FlockLease>,
     /// `(root, pythons)` to build once the worker is ready.
@@ -244,7 +242,6 @@ pub struct LifecycleManager {
     /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
     /// before the manager exits (matching Python `server_manager.LifecycleManager.close`).
     monitor_sync: (Mutex<(bool, bool)>, Condvar),
-    precertifying: Arc<AtomicBool>,
 }
 
 impl LifecycleManager {
@@ -297,8 +294,6 @@ impl LifecycleManager {
                 monitor_error_count: 0,
                 last_log_maintenance: None,
                 last_scratch_maintenance: None,
-                head_reflog: None,
-                head_reflog_seen: None,
                 worker_leases: Vec::new(),
                 pending_runtime_build: None,
                 last_bytecode_sweep_request: None,
@@ -306,7 +301,6 @@ impl LifecycleManager {
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),
-            precertifying: Arc::new(AtomicBool::new(false)),
             project,
         };
         {
@@ -4329,70 +4323,6 @@ impl LifecycleManager {
         }
     }
 
-    /// Certify HEAD's storage engine in the background once HEAD moves.
-    fn precertify_engine_after_head_moves(&self) {
-        let reflog = {
-            let mut s = self.lock();
-            if s.head_reflog.is_none() {
-                let path = std::process::Command::new("git")
-                    .args([
-                        "-C",
-                        &self.project.to_string_lossy(),
-                        "rev-parse",
-                        "--git-path",
-                        "logs/HEAD",
-                    ])
-                    .output()
-                    .ok()
-                    .filter(|output| output.status.success())
-                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                    .unwrap_or_default();
-                s.head_reflog = Some(if path.is_empty() {
-                    PathBuf::new()
-                } else {
-                    self.project.join(path)
-                });
-            }
-            let reflog = s.head_reflog.clone().unwrap_or_default();
-            if reflog.as_os_str().is_empty() {
-                return;
-            }
-            let Ok(metadata) = std::fs::metadata(&reflog) else {
-                return;
-            };
-            use std::os::unix::fs::MetadataExt;
-            let observed = (
-                metadata.size(),
-                metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
-            );
-            if s.head_reflog_seen == Some(observed) || self.precertifying.load(Ordering::SeqCst) {
-                return;
-            }
-            s.head_reflog_seen = Some(observed);
-            reflog
-        };
-        let _ = reflog;
-        self.precertifying.store(true, Ordering::SeqCst);
-        let flag = self.precertifying.clone();
-        let (project, python) = (self.project.clone(), self.python.clone());
-        std::thread::Builder::new()
-            .name("tofu-engine-precertify".into())
-            .spawn(move || {
-                let result = native_engine::start_background_precertify(&project, &python);
-                if result.truthy("started") {
-                    mlog!(
-                        Info,
-                        "background storage engine certification started pid={}: {}; log {}",
-                        value_text(result.get("pid").unwrap_or(&Value::Null)),
-                        value_text(result.get("reason").unwrap_or(&Value::Null)),
-                        value_text(result.get("log").unwrap_or(&Value::Null))
-                    );
-                }
-                flag.store(false, Ordering::SeqCst);
-            })
-            .ok();
-    }
-
     /// One monitor thread per project; it reconciles every interval.
     pub fn monitor_loop(self: Arc<Self>) {
         struct RunningGuard<'a>(&'a LifecycleManager);
@@ -4472,7 +4402,6 @@ impl LifecycleManager {
                     }
                 }
             }
-            self.precertify_engine_after_head_moves();
         }
     }
 

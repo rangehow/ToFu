@@ -3,8 +3,8 @@
 //!
 //! Responsibility: own one project's desired/observed server state exactly
 //! like `server_manager.LifecycleManager` behind the supervisor HTTP
-//! protocol, so `serverctl.py`, the application's restart door and the
-//! Android shell talk to it unchanged.
+//! protocol, so `tofu ctl`, the application's restart door and the Android
+//! shell talk to it unchanged.
 //!
 //! Entry points: [`http::serve`] (the `tofu-manager manager` subcommand) and
 //! [`manager::LifecycleManager`]. Dependencies: the standard library, libc,

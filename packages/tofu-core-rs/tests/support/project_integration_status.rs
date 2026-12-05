@@ -194,6 +194,37 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             discarded["data"]
         );
         http.request(register, register_path, token, Some(writer_body), 409);
+        let missing = root.join("missing");
+        let locked = root.join("locked");
+        for directory in [&missing, &locked] {
+            git(&[
+                "worktree",
+                "add",
+                "--detach",
+                directory.to_str().unwrap(),
+                &head,
+            ]);
+        }
+        git(&["worktree", "lock", locked.to_str().unwrap()]);
+        for directory in [&missing, &locked] {
+            fs::remove_dir_all(directory).unwrap();
+        }
+        let inventory = git(&["worktree", "list", "--porcelain"]);
+        assert!(inventory.contains(missing.to_str().unwrap()));
+        assert!(inventory.contains(locked.to_str().unwrap()));
+        for _ in 0..2 {
+            http.request(
+                "POST",
+                "/api/v4/project/integration/prune",
+                token,
+                Some(json!({"path":checkout})),
+                200,
+            );
+        }
+        let inventory = git(&["worktree", "list", "--porcelain"]);
+        assert!(!inventory.contains(missing.to_str().unwrap()));
+        assert!(inventory.contains(locked.to_str().unwrap()));
+        assert_eq!(git(&["rev-parse", "HEAD"]), candidate);
         assert_eq!(
             fs::read_to_string(writer.join("writer-note.txt")).unwrap(),
             "untracked writer work"

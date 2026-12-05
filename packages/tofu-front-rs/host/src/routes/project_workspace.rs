@@ -427,13 +427,15 @@ pub(crate) async fn handle(
         (&Method::POST, "/api/v4/project/integration/create" | "/api/v4/project/integration/register" | "/api/v4/project/integration/discard" | "/api/v4/project/integration/checkpoint") => {
             Some(integration::writer::mutate(routes, method, path, headers, body, principal, request_id).await)
         }
+        (&Method::POST, "/api/v4/project/integration/prune") => {
+            Some(integration::repository::prune(method, path, headers, body, principal, request_id).await)
+        }
         (
             &Method::POST,
             "/api/v4/project/integration/submit"
             | "/api/v4/project/integration/retry"
             | "/api/v4/project/integration/promote"
-            | "/api/v4/project/integration/reconcile-head"
-            | "/api/v4/project/integration/prune",
+            | "/api/v4/project/integration/reconcile-head",
         ) => handle_integration_post(method, path, headers, body, principal, request_id),
         (&Method::POST, "/api/v4/project/brain/checkers/run") => {
             handle_checker_run(routes, method, path, headers, body, principal, request_id).await
@@ -1725,9 +1727,7 @@ fn handle_integration_post(
         | "/api/v4/project/integration/retry"
         | "/api/v4/project/integration/discard" => &["path", "workId"],
         "/api/v4/project/integration/promote" => &["acknowledgeHeadDivergence", "path"],
-        "/api/v4/project/integration/reconcile-head" | "/api/v4/project/integration/prune" => {
-            &["path"]
-        }
+        "/api/v4/project/integration/reconcile-head" => &["path"],
         _ => return None,
     };
     let parsed = match parse_json_body(body, headers, false, false, Some(exact)) {

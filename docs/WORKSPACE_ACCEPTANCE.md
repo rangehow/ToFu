@@ -47,6 +47,9 @@ same Git repository. The selected authority reserves the work ID and checkout
 ownership together. A repeat of the same registration returns its current
 state, including any later checkpoint. Discard parks the existing work item
 in storage and preserves its Git and workspace evidence.
+The explicit Prune action delegates stale worktree metadata cleanup to Git.
+Existing and locked checkouts retain their registrations, and stored workspace
+receipts stay available.
 Managed creation places the writer under the server's data directory and
 records the exact checkout and starting commit before Git materializes it.
 A retry can adopt an already materialized checkout with the same intent.

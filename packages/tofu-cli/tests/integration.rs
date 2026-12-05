@@ -2091,3 +2091,81 @@ fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
     );
     assert!(String::from_utf8_lossy(&fresh.stdout).contains("Frontend artifact is ready."));
 }
+
+#[test]
+fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
+    let dir = TempDir::new("inspect-api");
+    init_fake_project(dir.path());
+    // Legacy short-id and full-id log lines both count as matching evidence.
+    fs::write(
+        dir.path().join("logs/app.log"),
+        "INFO conv=mt18xr3w unrelated\nINFO conversation=mt18xr3wfs0rbq active\n",
+    )
+    .unwrap();
+    let server = MockHttpServer::start(|request| match request.path.as_str() {
+        "/api/v4/conversations/mt18xr3wfs0rbq" => (
+            200,
+            json!({
+                "data": {
+                    "metadata": {"id": "mt18xr3wfs0rbq", "title": "Owned inspection"},
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "hello"},
+                    ],
+                },
+                "meta": {"requestId": "r1"},
+            }),
+        ),
+        "/api/v4/conversations/mt18xr3wfs0rbq/compactions" => {
+            (200, json!({"data": {"archives": [{"id": "archive-1"}]}}))
+        }
+        _ => (404, json!({"detail": "not found"})),
+    });
+    let api = format!("http://127.0.0.1:{}", server.port);
+
+    // The documented top-level alias and the `tofu ctl` form share one owner.
+    for argv in [vec!["inspect-conversation"], vec!["ctl", "inspect-conversation"]] {
+        let mut command = Command::new(tofu_bin());
+        command.args(&argv);
+        command.args([
+            "mt18xr3wfs0rbq",
+            "--api-url",
+            &api,
+            "--project",
+            dir.path().to_str().unwrap(),
+            "--json",
+            "--lines",
+            "10",
+        ]);
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(payload["source"], json!("authenticated-application-api"));
+        assert_eq!(payload["conversation"]["data"]["metadata"]["title"], json!("Owned inspection"));
+        assert_eq!(payload["compactions"]["data"]["archives"][0]["id"], json!("archive-1"));
+        let logs = payload["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert!(logs.iter().all(|row| row["file"] == json!("app.log")));
+    }
+
+    // A non-loopback target is refused before any request is made.
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "inspect-conversation",
+            "mt18xr3wfs0rbq",
+            "--api-url",
+            "http://example.com:80",
+            "--project",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+    assert!(server.requests().iter().all(|request| request.path.starts_with("/api/v4/conversations/")));
+}

@@ -216,7 +216,8 @@ Usage: tofu <COMMAND> [ARGS...]
 
 Core commands:
   manager              Run the Rust lifecycle manager in-process
-  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle)
+  ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation)
+  inspect-conversation Read one conversation and its matching log evidence (alias of `tofu ctl inspect-conversation`)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
   healthcheck          Project checkout audit or live `--runtime` health probe
   bootstrap            Smart server launcher with SIGKILL watchdog & bounded dependency repair
@@ -254,6 +255,7 @@ pub fn run(args: &[String]) -> i32 {
         "-V" | "--version" | "version" => cmd_version(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
+        "inspect-conversation" => ctl::run(&args[1..]),
         "doctor" => run_top_level_doctor(rest),
         "healthcheck" => healthcheck::run(rest),
         "bootstrap" => bootstrap::run(rest),

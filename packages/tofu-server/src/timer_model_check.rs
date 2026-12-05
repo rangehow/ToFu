@@ -113,7 +113,6 @@ pub(crate) fn check(
             "output_tokens":output,"margin":request.billing.margin},
     });
     let worker = format!("timer-check:{}", uuid::Uuid::new_v4());
-    let identity = |phase| format!("{worker}:{phase}");
     let update = |update: Value, phase: &str| {
         let mut body = json!({"timer_id":request.timer,"user_id":request.owner});
         body.as_object_mut()
@@ -122,7 +121,7 @@ pub(crate) fn check(
         client.command(
             "timer.update",
             body.as_object(),
-            Some(&identity(phase)),
+            Some(&format!("{worker}:{phase}")),
             None,
         )
     };

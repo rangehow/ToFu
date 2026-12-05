@@ -21,7 +21,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -43,6 +43,7 @@ use crate::engine::types::ToolRun;
 
 use super::command::scrubbed_child_environment;
 use super::mcp::McpHostClient;
+use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
 pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
@@ -97,8 +98,22 @@ pub fn advertise_search(specs: &mut Vec<Value>) {
     if !specs.iter().any(is_search_spec) {
         specs.push(json!({"type":"function","function":{
             "name":"web_search",
-            "description":"Discover sources across public search engines. Use independent queries for different parts of the question. Read promising original pages with an available page tool before relying on their claims. Use coverage diagnostics to identify missing sources.",
+            "description":"Discover sources across public search engines. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Verify promising results in original pages. Missing or partial search coverage does not establish absence.",
             "parameters":search_parameters()
+        }}));
+    }
+}
+
+pub fn advertise_fetch(specs: &mut Vec<Value>) {
+    if !specs.iter().any(|spec| {
+        ["web_fetch", "fetch_url"]
+            .iter()
+            .any(|name| spec["name"] == *name || spec["function"]["name"] == *name)
+    }) {
+        specs.push(json!({"type":"function","function":{
+            "name":"web_fetch",
+            "description":"Read original public pages. Batch distinct URLs and focus query on missing evidence. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
+            "parameters":fetch_parameters()
         }}));
     }
 }
@@ -1488,13 +1503,76 @@ fn format_search_results_fallback(
 
 // ── Built-in tool entry points ───────────────────────────────────────────────
 
+type PublicFeed = OnceLock<Option<Value>>;
+
+fn read_public_feed(config: &WebToolConfig, url: &str, cancel: &CancelToken) -> Option<Value> {
+    let response = http_fetch(config, "GET", url, &[], None, false, cancel).ok()?;
+    if response.status != 200 || response.truncated || response.final_url != url {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok()
+}
+
+fn project_published_posting(
+    url: &str,
+    source: &str,
+    posting: PublishedPosting,
+    query: Option<&str>,
+    max_chars: usize,
+) -> ToolRun {
+    let (metadata, clipped) = truncate_chars(&posting.metadata, max_chars);
+    let available = max_chars.saturating_sub(metadata.chars().count() + 2);
+    let is_excerpt = clipped || posting.description.chars().count() > available;
+    let description =
+        if let Some(query) = query.filter(|query| !query.trim().is_empty() && is_excerpt) {
+            select_relevant_passages(
+                &posting.description,
+                query,
+                available as i64,
+                1_200,
+                true,
+                false,
+            )
+        } else {
+            truncate_chars(&posting.description, available).0
+        };
+    let extent = if is_excerpt {
+        "focused description excerpt"
+    } else {
+        "published description"
+    };
+    ToolRun::Finished {
+        output: format!(
+            "URL: {url}\nSource: {source}\nEvidence: exact public posting record, {extent}.\n\n{metadata}\n\n{description}"
+        ),
+        is_error: false,
+    }
+}
+
 fn fetch_single_url(
     config: &WebToolConfig,
     url: &str,
     query: Option<&str>,
     max_chars: usize,
     cancel: &CancelToken,
+    feeds: Option<&HashMap<String, PublicFeed>>,
 ) -> ToolRun {
+    if let Some(posting) = AshbyPosting::from_url(url) {
+        let local = PublicFeed::new();
+        let feed = feeds
+            .and_then(|feeds| feeds.get(&posting.feed))
+            .unwrap_or(&local);
+        if let Some(evidence) = feed
+            .get_or_init(|| read_public_feed(config, &posting.feed, cancel))
+            .as_ref()
+            .and_then(|document| posting.evidence(document))
+        {
+            if cancel.is_cancelled() {
+                return ToolRun::Cancelled { entered: true };
+            }
+            return project_published_posting(url, &posting.feed, evidence, query, max_chars);
+        }
+    }
     let resp = match http_fetch(config, "GET", url, &[], None, false, cancel) {
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
@@ -1506,6 +1584,25 @@ fn fetch_single_url(
             };
         }
     };
+    project_web_response(resp, query, max_chars, cancel)
+}
+
+fn project_web_response(
+    resp: HttpResponse,
+    query: Option<&str>,
+    max_chars: usize,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    let content_type = resp
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     if resp.status >= 400 {
         let preview = String::from_utf8_lossy(&resp.body);
         let (short, _) = truncate_chars(&preview, 500);
@@ -1517,7 +1614,33 @@ fn fetch_single_url(
             is_error: true,
         };
     }
+    if !resp.truncated && resp.status == 200 && content_type == "application/json" {
+        if let Some(posting) = greenhouse_posting(&resp.final_url, &resp.body) {
+            return project_published_posting(
+                &resp.final_url,
+                &resp.final_url,
+                posting,
+                query,
+                max_chars,
+            );
+        }
+    }
 
+    if resp.body.starts_with(b"%PDF-")
+        || matches!(content_type.as_str(), "application/pdf" | "application/zip")
+        || (content_type != "image/svg+xml"
+            && ["image/", "audio/", "video/"]
+                .iter()
+                .any(|prefix| content_type.starts_with(prefix)))
+    {
+        return ToolRun::Finished {
+            output: format!(
+                "URL: {}\nStatus: {}\nContent-Type: {}\nNo text was extracted from this binary response. Use a document reader or find an original text or HTML edition.",
+                resp.final_url, resp.status, resp.content_type
+            ),
+            is_error: true,
+        };
+    }
     let charset = parse_charset_from_ct(&resp.content_type);
     let (raw_text, _) = decode_html_bytes(&resp.body, charset.as_deref());
     let is_html = resp.content_type.to_ascii_lowercase().contains("html")
@@ -1557,13 +1680,25 @@ fn fetch_single_url(
         return ToolRun::Cancelled { entered: true };
     }
 
+    let mut excerpted = false;
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-        if extracted.chars().count() > max_chars {
+        let source_text = if is_html {
+            extracted
+                .rsplit_once("\n--- Page Links ---\n")
+                .map_or(extracted.as_str(), |(body, _)| body.trim_end())
+        } else {
+            extracted.as_str()
+        };
+        if source_text.chars().count() > max_chars {
             let passages =
-                select_relevant_passages(&extracted, q, max_chars as i64, 1_200, false, false);
+                select_relevant_passages(source_text, q, max_chars as i64, 1_200, false, false);
             if !passages.trim().is_empty() {
+                excerpted = passages != source_text;
                 extracted = passages;
             }
+        } else {
+            let source_len = source_text.len();
+            extracted.truncate(source_len);
         }
     }
 
@@ -1575,6 +1710,11 @@ fn fetch_single_url(
     if !resp.content_type.is_empty() {
         header.push_str(&format!("Content-Type: {}\n", resp.content_type));
     }
+    if excerpted {
+        header.push_str(
+            "Evidence: query-focused excerpts from the source. Other passages were omitted.\n",
+        );
+    }
     header.push('\n');
     header.push_str(&bounded);
     if resp.truncated || clipped {
@@ -1583,6 +1723,54 @@ fn fetch_single_url(
     ToolRun::Finished {
         output: header,
         is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    fn response(content_type: &str, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            final_url: "https://example.test/original".into(),
+            status: 200,
+            content_type: content_type.into(),
+            body: body.to_vec(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn binary_pdf_bytes_are_not_presented_as_original_text() {
+        let result = project_web_response(
+            response("application/pdf", b"%PDF-1.7\nunreadable-stream"),
+            Some("translation results"),
+            20_000,
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(result, ToolRun::Finished { is_error: true, output }
+            if output.contains("No text was extracted") && !output.contains("unreadable-stream"))
+        );
+    }
+
+    #[test]
+    fn focused_excerpts_disclose_that_original_passages_were_omitted() {
+        let body = format!(
+            "{}\n\nThe controlling evidence is Article 113 in the original journal.\n\n{}",
+            "Unrelated publication details. ".repeat(100),
+            "Additional unrelated text. ".repeat(100),
+        );
+        let result = project_web_response(
+            response("text/plain", body.as_bytes()),
+            Some("Article 113 original journal"),
+            350,
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(result, ToolRun::Finished { is_error: false, output }
+            if output.contains("query-focused excerpts") && output.contains("Article 113"))
+        );
     }
 }
 
@@ -1625,12 +1813,26 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
             };
         }
         let per_budget = (max_chars / targets.len()).max(512);
+        // All same-board reads in this batch share one fresh public response.
+        let feeds: HashMap<_, _> = targets
+            .iter()
+            .filter_map(|target| AshbyPosting::from_url(target))
+            .map(|posting| (posting.feed, PublicFeed::new()))
+            .collect();
         let results: Vec<(String, ToolRun)> = thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .iter()
                 .map(|target| {
+                    let feeds = &feeds;
                     scope.spawn(move || {
-                        let run = fetch_single_url(config, target, query, per_budget, cancel);
+                        let run = fetch_single_url(
+                            config,
+                            target,
+                            query,
+                            per_budget,
+                            cancel,
+                            Some(feeds),
+                        );
                         (target.clone(), run)
                     })
                 })
@@ -1691,7 +1893,7 @@ pub fn tool_web_fetch(config: &WebToolConfig, args: &Value, cancel: &CancelToken
             is_error: true,
         };
     };
-    fetch_single_url(config, url, query, max_chars, cancel)
+    fetch_single_url(config, url, query, max_chars, cancel, None)
 }
 
 #[derive(Debug, Clone)]

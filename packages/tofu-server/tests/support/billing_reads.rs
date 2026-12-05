@@ -54,7 +54,8 @@ fn tofudb_billing_reads_keep_account_and_admin_scope() {
 
 fn verify_sqlite_scope(connection: &Path) {
     use tofu_db::account_read::{
-        BILLING_SCOPE_FIELD as SCOPE_FIELD, PAYMENT_LIST, REDEEM_CODE_LIST,
+        BILLING_SCOPE_FIELD as SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST,
+        WALLET_GET,
     };
     let client = tofu_front_host::storage_auth::open_storage_client(connection, OWNER).unwrap();
     let mut foreign = json!({
@@ -67,6 +68,22 @@ fn verify_sqlite_scope(connection: &Path) {
             .unwrap_err()
             .code
     };
+    let wallet = json!({
+        "user_id":OTHER,
+        (SCOPE_FIELD):{"owner_user_id":OWNER,"access":"own_account"},
+    });
+    assert_eq!(query(WALLET_GET, &wallet), "database_forbidden");
+    let mut ledger = wallet;
+    ledger["limit"] = json!(1);
+    ledger["offset"] = json!(0);
+    ledger["kinds"] = json!(["topup"]);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
+    ledger["user_id"] = json!(ACCOUNT);
+    ledger[SCOPE_FIELD]["owner_user_id"] = json!(OWNER + 1);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
+    ledger[SCOPE_FIELD]["owner_user_id"] = json!(OWNER);
+    ledger["unexpected"] = json!(true);
+    assert_eq!(query(LEDGER_LIST, &ledger), "database_forbidden");
     assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");
     foreign[SCOPE_FIELD]["owner_user_id"] = json!(OWNER + 1);
     assert_eq!(query(PAYMENT_LIST, &foreign), "database_forbidden");

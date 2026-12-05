@@ -8466,18 +8466,6 @@ async fn handle_chat_flow_trace(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    // If an active durable worker job matches this task_id, fall through to Python's live registry.
-    let mut active_payload = Map::new();
-    active_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    active_payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
-    if let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", active_payload).await {
-        if rows.iter().any(|row| {
-            row.get("taskId").and_then(Value::as_str) == Some(task_id)
-                || row.get("jobId").and_then(Value::as_str) == Some(task_id)
-        }) {
-            return None;
-        }
-    }
     let mut get_payload = Map::new();
     get_payload.insert(
         "namespace".to_owned(),

@@ -1,0 +1,289 @@
+//! Exercise bound Coordinator Attempt admission through the public route and real storage.
+#![cfg(target_os = "linux")]
+
+use super::knowledge_batch_upload::json_response;
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{connect, connect_authority, launch_server, MODEL};
+use super::*;
+use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
+use tofu_core_rs::engine::events::Emitter;
+use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::serve::LiveProjection;
+use tofu_core_rs::engine::storage_v2::{
+    claim_next_worker_job, complete_worker_job, read_attempt, read_checkpoint_archive,
+    read_turn_record, retire_attempt_interrupted, start_attempt, CheckpointArchive, SteerRequeue,
+    StorageIdentity, StorageV2DurableStore, WorkerClaim,
+};
+use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
+
+const CONVERSATION: &str = "coordinator-native-attempts";
+const MESSAGE: &str = "Continue with the checked project result.";
+const TOOL_RESULT: &str = "The owned project result was already recorded.";
+const EFFECT: &str = "coordinator-fixture-read";
+
+#[test]
+fn sqlite_bound_coordinator_continue() {
+    verify_attempt(true, "continue");
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_bound_coordinator_continue() {
+    verify_attempt(false, "continue");
+}
+
+#[test]
+fn sqlite_bound_coordinator_regenerate() {
+    verify_attempt(true, "regenerate");
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_bound_coordinator_regenerate() {
+    verify_attempt(false, "regenerate");
+}
+
+fn verify_attempt(sqlite: bool, operation: &str) {
+    let root = scratch("bound-coordinator-attempt");
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let config = json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1});
+        (config.clone(), connect_authority(&root, &config))
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let client = Arc::new(client);
+    let seed = |operation, payload: Value, command| {
+        if let Some(sql) = &sql {
+            sql.seed(operation, payload, command)
+        } else {
+            client
+                .command(operation, payload.as_object(), Some(command), None)
+                .unwrap()
+        }
+    };
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.to_str().unwrap();
+    seed(
+        "conversation.create",
+        json!({
+            "conv_id":CONVERSATION,"user_id":1,"settings":{"projectPath":project},
+        }),
+        "coordinator-attempt-conversation",
+    );
+    let binding = tofu_project::dispatch_repo_ext::seg_key(project);
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","key":format!("1:{binding}"),
+            "user_id":1,"expected_version":0,"value":{
+                "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+            },
+        }),
+        "coordinator-attempt-binding",
+    );
+
+    let server = launch_server(&root, &connection, false);
+    let turns = format!("/api/v4/conversations/{CONVERSATION}/turns");
+    let source = json_response(&request_with_body(
+        server.address, "POST", &turns, None, &json!({
+            "commandId":"coordinator-source","message":MESSAGE,
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]},
+        }).to_string(),
+    ), 200);
+    let identity = StorageIdentity {
+        owner_user_id: 1,
+        conversation_id: CONVERSATION.into(),
+        turn_id: source["data"]["turn"]["turnId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        attempt_id: source["data"]["attempt"]["attemptId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        task_id: source["data"]["attempt"]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    let scope = json!({
+        "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
+    });
+    let source = read_attempt(&client, 1, &identity.attempt_id, true).unwrap();
+    assert_eq!(source["config"]["_coordinatorReportScope"], scope);
+    let revision = interrupt_with_checkpoint(&client, &identity);
+    let route = format!("{turns}/{}/attempts", identity.turn_id);
+    let mut body = json!({
+        "commandId":format!("coordinator-{operation}"),"operation":operation,
+        "expectedProjectionRevision":revision,"config":{"model":MODEL},
+    });
+    if operation == "continue" {
+        body["resumeAnchor"] = json!({});
+    }
+    let accepted = json_response(
+        &request_with_body(server.address, "POST", &route, None, &body.to_string()),
+        200,
+    );
+    assert_eq!(accepted["data"]["attempt"]["operation"], operation);
+    assert_eq!(accepted["data"]["attempt"]["turnId"], identity.turn_id);
+    let next = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    assert_ne!(next, identity.attempt_id);
+    let successor = read_attempt(&client, 1, next, true).unwrap();
+    assert_eq!(successor["config"]["_coordinatorReportScope"], scope);
+    if operation == "continue" {
+        assert_eq!(
+            successor["config"]["_resumeSource"]["attemptId"],
+            identity.attempt_id
+        );
+        assert_eq!(
+            successor["config"]["_checkpointArchiveId"],
+            format!("ckpt-{}", identity.attempt_id)
+        );
+    }
+}
+
+fn interrupt_with_checkpoint(
+    client: &Arc<tofu_storage_client::StorageV2Client>,
+    id: &StorageIdentity,
+) -> u64 {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let job = claim_next_worker_job(
+        client,
+        "coordinator-source-fixture",
+        &["conversation-attempt"],
+        now(),
+        60_000,
+        "claim-coordinator-source",
+    )
+    .unwrap();
+    assert_eq!(job["taskId"], id.task_id);
+    let claim = WorkerClaim::from_job_document(&job, "coordinator-source-fixture").unwrap();
+    start_attempt(
+        client,
+        1,
+        &id.attempt_id,
+        &id.task_id,
+        &claim,
+        None,
+        "start-coordinator-source",
+    )
+    .unwrap();
+    let initial = read_turn_record(client, 1, CONVERSATION, &id.turn_id).unwrap();
+    let archive_id = format!("ckpt-{}", id.attempt_id);
+    let durable = StorageV2DurableStore::new(
+        Arc::clone(client),
+        id.clone(),
+        CheckpointArchive {
+            archive_id: archive_id.clone(),
+            created_at_ms: now(),
+        },
+        Arc::new(LiveProjection::new(
+            initial["projectionRevision"].as_u64().unwrap(),
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        )),
+        Arc::new(Requeue),
+    )
+    .unwrap()
+    .with_publication_fence(claim.to_json(), None);
+    let mut emitter = Emitter::new(&id.task_id, &id.attempt_id);
+    durable
+        .record_events(&[emitter.emit("round_start", json!({"roundNum":1})).unwrap()])
+        .unwrap();
+    let mut effect = json!({"type":"tool_effect","roundNum":1,"toolCallId":"retained",
+        "toolName":"read_file","executionEffect":{"operationId":EFFECT,"state":"entered",
+        "recovery":"reconcile","scope":"attempt"}});
+    durable.commit_tool_intent(&effect).unwrap();
+    effect["executionEffect"]["state"] = json!("returned");
+    effect["toolContent"] = json!(TOOL_RESULT);
+    durable.commit_tool_settlement(&effect).unwrap();
+    durable
+        .record_events(&[emitter
+            .emit("round_end", json!({"roundNum":1,"reason":"tool_calls"}))
+            .unwrap()])
+        .unwrap();
+    let mut assistant = ModelMessage::text(Role::Assistant, "");
+    assistant.tool_calls.push(ToolCall {
+        id: "retained".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    let messages = [
+        ModelMessage::text(Role::User, MESSAGE),
+        assistant,
+        ModelMessage::tool_result("retained", TOOL_RESULT),
+    ];
+    let checkpoint = build_checkpoint(
+        &CheckpointInput {
+            turn_id: &id.turn_id,
+            attempt_id: &id.attempt_id,
+            messages: &messages,
+            includes_current_run: true,
+            unverified_inbox_delivery: false,
+            repeatable_cut_call_ids: &[],
+            content: "",
+            thinking: "",
+        },
+        None,
+    )
+    .unwrap();
+    durable.save_checkpoint(&checkpoint).unwrap();
+    assert!(
+        !read_checkpoint_archive(client, 1, CONVERSATION, &archive_id)
+            .unwrap()
+            .is_null()
+    );
+    let events = durable.read_task_events(0, 20).unwrap();
+    let next_sequence = events.as_array().unwrap().last().unwrap()["sequence"]
+        .as_u64()
+        .unwrap()
+        + 1;
+    let state = durable.read_turn().unwrap();
+    retire_attempt_interrupted(
+        client,
+        id,
+        state["projectionRevision"].as_u64().unwrap(),
+        state["projection"].as_object().unwrap().clone(),
+        next_sequence,
+        "server_restart",
+        now(),
+        Some(&claim),
+        "retire-coordinator-source",
+    )
+    .unwrap();
+    complete_worker_job(
+        client,
+        &id.task_id,
+        &claim,
+        "cancelled",
+        &id.task_id,
+        json!({}),
+        now(),
+        "close-coordinator-source",
+    )
+    .unwrap();
+    let state = read_turn_record(client, 1, CONVERSATION, &id.turn_id).unwrap();
+    assert_eq!(state["status"], "interrupted");
+    state["projectionRevision"].as_u64().unwrap()
+}
+
+struct Requeue;
+impl SteerRequeue for Requeue {
+    fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn requeue(&self, _: &StorageIdentity, _: &Value, _: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}

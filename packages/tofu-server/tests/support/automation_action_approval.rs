@@ -237,6 +237,8 @@ fn verify(root: PathBuf, connection: Value) {
             &format!("waiting-{request_id}"),
         );
         assert_eq!(waiting["version"], 2);
+        let waiting = read_run();
+        assert_eq!(waiting["version"], 2);
         assert_eq!(read_job()["wakeSequence"], 0);
 
         let approve = |token, id: &str, status| {

@@ -2879,6 +2879,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-business-domains",
  "tofu-contracts",
  "tofu-process-identity",
  "uuid",

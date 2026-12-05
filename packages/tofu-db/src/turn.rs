@@ -16010,17 +16010,17 @@ fn event_record_with_projection(
             None
         };
         // The only later readers of the pre-event projection: a normalization
-        // repair's replay diff, settlement's replay diff, guidance
+        // repair's replay diff, settlement's replay diff, receipt
         // preservation, and store_event_projection closing a text tail or
         // writing an inline head. Otherwise the patch consumes the stored
-        // projection instead of a copy of the whole Turn; guidance
-        // preservation then sees no receipts, exactly as on the original.
+        // projection instead of a copy of the whole Turn.
         let previous_needed = request.terminal
             || loaded_turn
                 .projection_head
                 .as_ref()
                 .is_none_or(|head| head.text_tail.is_some())
-            || !guidance_receipts(&previous_projection).is_empty();
+            || !guidance_receipts(&previous_projection).is_empty()
+            || tofu_contracts::turn_steer::has_committed_records(&previous_projection);
         // normalize_for_patch already compared these exact old trees; reuse
         // that result as well as its no-op proof instead of walking them twice.
         let replay_is_patch =
@@ -16081,7 +16081,12 @@ fn event_record_with_projection(
         (next, patch)
     };
 
-    if preserve_guidance_answers(&previous_projection, &mut next_projection) {
+    let preserved_guidance = preserve_guidance_answers(&previous_projection, &mut next_projection);
+    let preserved_steers = tofu_contracts::turn_steer::preserve_omitted_records(
+        &previous_projection,
+        &mut next_projection,
+    );
+    if preserved_guidance || preserved_steers {
         patched_projection_bytes = None;
         replay_patch = crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
@@ -16089,7 +16094,7 @@ fn event_record_with_projection(
             previous_revision,
             next_revision,
         )
-        .map_err(|_| invalid_data("Guidance preservation patch exceeds its bound"))?;
+        .map_err(|_| invalid_data("Turn receipt preservation patch exceeds its bound"))?;
     }
 
     drop(_projection_stage);

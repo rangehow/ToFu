@@ -1,12 +1,16 @@
 //! Read-only placement advice from the same live Home that admits resource use.
 
-use super::{build_inventory, load_config, now_millis, NativeRoutes};
+use super::public_page::resolve_command_http;
 use super::workspace_file::WorkspaceCommandTarget;
-use serde_json::Value;
+use super::{build_inventory, load_config, now_millis, NativeRoutes};
+use crate::routes::devices::registered_resource_node_link;
+use serde_json::{json, Map, Value};
 use std::io;
 use tofu_resource_fabric::{
     error::{codes, FabricError, Result},
-    placement_advice::{self, AdviceRequest},
+    network::{http_service, tcp_service, NetworkPlacementMode},
+    placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
+    NodeId,
 };
 
 impl NativeRoutes {
@@ -59,8 +63,75 @@ impl NativeRoutes {
             }
             advice.summary["execution"]["run_command"] = command.arguments();
         }
+        if let Some(route) = advice.shared_route {
+            advice.summary["network"] = self
+                .advise_shared_route(owner, &inventory.home.node_id, &config, route)
+                .await?;
+        }
         Ok(advice.summary)
     }
+
+    async fn advise_shared_route(
+        &self,
+        owner: i64,
+        home: &NodeId,
+        config: &Map<String, Value>,
+        route: SharedRouteAdvice,
+    ) -> Result<Value> {
+        let SharedRouteAdvice { consumer, target } = route;
+        let link = if consumer == *home {
+            None
+        } else {
+            let link = registered_resource_node_link(self, owner, "", consumer.as_str())
+                .await
+                .map_err(|_| network_unavailable("The workspace node's pairing is unavailable."))?
+                .ok_or_else(|| {
+                    network_unavailable(format!("{consumer} has no active pairing with Home."))
+                })?;
+            Some(link)
+        };
+        let source = link.as_ref().map(|link| (&consumer, link.credential.as_str()));
+        let route_error = |error: io::Error| network_unavailable(error.to_string());
+        let (address, provider, protocol) = match target {
+            SharedRouteTarget::PublicPage(page) => {
+                let provider = self.command_web_provider(owner, source, &page)
+                    .await.map_err(route_error)?;
+                (page.target().to_owned(), provider, page.protocol().to_owned())
+            }
+            SharedRouteTarget::NamedService(id) => {
+                let address = http_service::address(&id);
+                let http = resolve_command_http(config, &consumer, &[id.clone()].into())
+                    .map_err(command_refusal)?;
+                if http.contains(&id) {
+                    let (provider, service) = self.command_http_provider(owner, source, &id)
+                        .await.map_err(route_error)?;
+                    (address, provider, service.protocol().to_owned())
+                } else {
+                    let current = self.live_tcp_inventory(owner, link.as_ref(), &consumer, config, |candidate| {
+                        candidate == &id
+                    }).await.map_err(|_| network_unavailable("The TCP service inventory is unavailable."))?;
+                    let now = now_millis() as f64 / 1000.0;
+                    let (provider, _, _) = current.as_ref()
+                        .and_then(|(inventory, _)| tcp_service::place_tcp_service(inventory, &consumer, &id, now))
+                        .ok_or_else(|| {
+                            network_unavailable(format!("No currently eligible route from {consumer} to {address}."))
+                        })?;
+                    (address, provider, "tcp".to_owned())
+                }
+            }
+        };
+        Ok(json!({
+            "mode": NetworkPlacementMode::ServiceRelay,
+            "consumer": consumer,
+            "provider": provider,
+            "target": address,
+            "protocol": protocol,
+        }))
+    }
+}
+
+fn network_unavailable(message: impl Into<String>) -> FabricError {
+    FabricError::new(codes::NETWORK_UNAVAILABLE, message)
 }
 
 fn command_refusal(error: io::Error) -> FabricError {

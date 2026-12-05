@@ -5065,23 +5065,6 @@ async fn read_progress_head(
     Ok(head)
 }
 
-fn task_history_is_indexed(row: Option<&Value>, committed: &Value) -> bool {
-    let Some(row) = row.filter(|v| !v.is_null()) else {
-        return false;
-    };
-    let row_rev = row.get("changedRevision").and_then(is_strict_int);
-    let com_rev = committed.get("changedRevision").and_then(is_strict_int);
-    if row_rev != com_rev {
-        return row_rev > com_rev;
-    }
-    let strip = |v: &Value| {
-        let mut m = v.as_object().cloned().unwrap_or_default();
-        m.remove("translation");
-        m
-    };
-    strip(row) == strip(committed)
-}
-
 fn build_task_history_entry(
     record: &Value,
     board: Option<&Value>,
@@ -5198,25 +5181,10 @@ async fn load_committed_history_entries(
     let Some(board) = head.get("board") else {
         return Ok(Some((state.binding, state.head, Vec::new())));
     };
-    let legacy_keys: Vec<Value>;
     let is_legacy = head.get("taskKeys").and_then(Value::as_array).is_none();
-    let task_keys = if let Some(keys) = head.get("taskKeys").and_then(Value::as_array) {
-        keys
-    } else if conversation_filter.is_some() {
-        legacy_keys = tofu_turn_lifecycle::task_history::plan_transition_in_memory(
-            &Value::Null,
-            &[],
-            board,
-            &Map::new(),
-            false,
-        )
-        .into_iter()
-        .map(Value::String)
-        .collect();
-        &legacy_keys
-    } else {
+    if is_legacy && conversation_filter.is_none() {
         return Ok(None);
-    };
+    }
     // If any board task has `due` without precomputed `dueAt` on record, fall through for ISO parser.
     if conversation_filter.is_none()
         && board
@@ -5233,7 +5201,8 @@ async fn load_committed_history_entries(
         &state.binding.conversation_id,
         state.binding.revision,
     );
-    let mut shown: HashMap<String, Value> = HashMap::new();
+    use tofu_turn_lifecycle::task_history::{committed_history_records, HISTORY_RECORD_PAGE_SIZE};
+    let mut shown = std::collections::BTreeMap::new();
     if !is_legacy {
         let mut after = String::new();
         loop {
@@ -5244,7 +5213,7 @@ async fn load_committed_history_entries(
             );
             lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
             lp.insert("user_id".to_owned(), Value::from(owner));
-            lp.insert("limit".to_owned(), Value::from(1000));
+            lp.insert("limit".to_owned(), Value::from(HISTORY_RECORD_PAGE_SIZE));
             if !after.is_empty() {
                 lp.insert("after_key".to_owned(), Value::String(after.clone()));
             }
@@ -5259,7 +5228,7 @@ async fn load_committed_history_entries(
                 let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey).to_owned();
                 shown.insert(short_key, val.clone());
             }
-            if count < 1000 {
+            if count < HISTORY_RECORD_PAGE_SIZE {
                 break;
             }
             after = arr
@@ -5274,57 +5243,11 @@ async fn load_committed_history_entries(
         }
     }
 
-    let board_rev = board.get("revision").and_then(is_strict_int).unwrap_or(0);
-    shown.retain(|_, rec| {
-        rec.get("changedRevision")
-            .and_then(is_strict_int)
-            .unwrap_or(0)
-            <= board_rev
-    });
-    if let Some(deltas) = head.get("historyDelta").and_then(Value::as_array) {
-        for rec in deltas {
-            if let Some(k) = rec.get("key").and_then(Value::as_str) {
-                if !task_history_is_indexed(shown.get(k), rec) {
-                    shown.insert(k.to_owned(), rec.clone());
-                }
-            }
-        }
-    }
-    let board_tasks = board
-        .get("tasks")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut on_board: HashMap<String, Value> = HashMap::new();
-    for (kval, tval) in task_keys.iter().zip(board_tasks.iter()) {
-        if let Some(k) = kval.as_str() {
-            on_board.insert(k.to_owned(), tval.clone());
-        }
-    }
     let now = now_millis();
-    let updated_at = board.get("updatedAt").and_then(is_strict_int).unwrap_or(0);
-    let mut entries: Vec<Value> = shown
-        .iter()
-        .map(|(k, rec)| build_task_history_entry(rec, Some(board), on_board.get(k), now))
+    let entries = committed_history_records(head, shown)
+        .into_iter()
+        .map(|(record, task)| build_task_history_entry(&record, Some(board), task, now))
         .collect();
-    for (k, task) in &on_board {
-        if !shown.contains_key(k) {
-            let synth = json!({
-                "key": k,
-                "title": task.get("title").cloned().unwrap_or(Value::Null),
-                "status": task.get("status").cloned().unwrap_or(Value::Null),
-                "firstSeenAt": updated_at,
-                "lastSeenAt": updated_at,
-                "changedAt": updated_at,
-            });
-            entries.push(build_task_history_entry(
-                &synth,
-                Some(board),
-                Some(task),
-                now,
-            ));
-        }
-    }
     Ok(Some((state.binding, state.head, entries)))
 }
 
@@ -5573,77 +5496,6 @@ async fn handle_coordination_progress_history(
 
 // ── Wave 5.6: POST /api/v4/project/coordination/report-links ─────────
 
-fn resolve_report_tasks_pure(known: &[Value], titles: &[String]) -> (Vec<Value>, Vec<String>) {
-    let mut wanted = Vec::new();
-    let mut seen_w = HashSet::new();
-    for t in titles {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() && seen_w.insert(trimmed.to_owned()) {
-            wanted.push(trimmed.to_owned());
-        }
-    }
-    if wanted.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut sorted: Vec<&Value> = known.iter().collect();
-    sorted.sort_by_key(|entry| {
-        let on_board = py_val_truthy(entry.get("onBoard"));
-        let changed = entry.get("changedAt").and_then(is_strict_int).unwrap_or(0);
-        (!on_board, -changed)
-    });
-    let norm = |s: &str| collapse_ws(s).to_lowercase();
-    let mut found_keys = Vec::new();
-    let mut found_map: HashMap<String, Value> = HashMap::new();
-    let mut missing = Vec::new();
-    for title in wanted {
-        let exact = sorted.iter().copied().find(|entry| {
-            entry.get("title").and_then(Value::as_str) == Some(title.as_str())
-                || entry
-                    .get("formerTitles")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|f| f.as_str() == Some(title.as_str())))
-        });
-        let matched = exact.or_else(|| {
-            let nt = norm(&title);
-            sorted.iter().copied().find(|entry| {
-                let t0 = entry.get("title").and_then(Value::as_str).unwrap_or("");
-                if norm(t0) == nt {
-                    return true;
-                }
-                entry
-                    .get("formerTitles")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|f| norm(f) == nt))
-            })
-        });
-        match matched {
-            None => missing.push(title),
-            Some(entry) => {
-                let k = entry
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if !found_map.contains_key(&k) {
-                    found_keys.push(k.clone());
-                    found_map.insert(
-                        k.clone(),
-                        json!({
-                            "key": k,
-                            "title": entry.get("title").cloned().unwrap_or(Value::Null),
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    let found = found_keys
-        .into_iter()
-        .filter_map(|k| found_map.remove(&k))
-        .collect();
-    (found, missing)
-}
-
 async fn handle_coordination_report_links(
     routes: &NativeRoutes,
     method: &Method,
@@ -5654,6 +5506,7 @@ async fn handle_coordination_report_links(
     request_id: &str,
 ) -> Response<BoxBody> {
     use tofu_contracts::coordinator_report;
+    use tofu_turn_lifecycle::task_history::resolve_report_tasks_pure;
 
     let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
         Ok(id) => id,

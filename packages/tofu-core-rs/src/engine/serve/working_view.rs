@@ -16,6 +16,7 @@ pub(super) struct WorkingView {
     proof: Value,
     model: String,
     inherited: bool,
+    scheduled_request_id: Option<String>,
 }
 
 impl WorkingView {
@@ -168,9 +169,35 @@ impl WorkingView {
                 proof: proof.clone(),
                 inherited,
                 model: model.to_owned(),
+                scheduled_request_id: inherited.then(|| previous["scheduledRequestId"].as_str())
+                    .flatten().map(str::to_owned),
             },
             messages,
         ))
+    }
+
+    pub(super) fn carries_scheduled_request(&self, request_id: &str) -> bool {
+        self.scheduled_request_id.as_deref() == Some(request_id)
+    }
+
+    pub(super) fn stored_scheduled_request(
+        client: &StorageV2Client,
+        identity: &StorageIdentity,
+        request_id: &str,
+    ) -> bool {
+        let stored = client.query(
+            "model_continuation.get",
+            json!({
+                "user_id":identity.owner_user_id,"conversation_id":identity.conversation_id,"lane_id":"main",
+            }).as_object(),
+            None,
+            None,
+        );
+        stored.is_ok_and(|stored| {
+            stored["publisher"] == PUBLISHER
+                && stored["turns"][0][0] == identity.turn_id
+                && stored["scheduledRequestId"] == request_id
+        })
     }
 
     pub(super) fn candidate(
@@ -178,6 +205,7 @@ impl WorkingView {
         messages: &[Message],
         model: &str,
         compacted: bool,
+        applied_scheduled_request: Option<&str>,
         turn_id: &str,
         content: &str,
     ) -> Option<Value> {
@@ -191,14 +219,19 @@ impl WorkingView {
         {
             return None;
         }
-        Some(json!({
+        let mut candidate = json!({
             "content": content,
             "projection": {
                 "publisher": PUBLISHER, "model": model, "historyProof": self.proof,
                 "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
                 "turns": [[turn_id, "0".repeat(64)]],
             },
-        }))
+        });
+        let scheduled = applied_scheduled_request.or(self.scheduled_request_id.as_deref());
+        if let Some(request_id) = scheduled {
+            candidate["projection"]["scheduledRequestId"] = json!(request_id);
+        }
+        Some(candidate)
     }
 }
 

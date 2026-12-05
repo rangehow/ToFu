@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tofu_compaction::{
     anchor::MAX_PRESERVE_TURNS,
     common::{estimate_total_tokens, is_request_message},
-    manual::{assemble_manual_plan_indices, raw_turn_boundary_from_costs},
+    manual::{assemble_manual_plan_indices, manual_preserve_budget, raw_turn_boundary_from_costs},
     pipeline_resume::manual_stamp_summary_stats,
     receipt::build_compaction_receipt,
     wave2_compact::manual_apply_plan,
@@ -182,14 +182,12 @@ fn plan(messages: &[Value], context: u64, output: u64) -> Result<TextPlan, TaskE
             ) as i64
         })
         .collect();
-    // The existing manual compaction policy reserves 30 percent for recent turns.
     let input_window = context.saturating_sub(output);
-    let retain_budget = (input_window.saturating_mul(3) / 10) as i64;
     let boundary = raw_turn_boundary_from_costs(
         &requests,
         &costs,
         messages.len(),
-        retain_budget.max(1),
+        manual_preserve_budget(input_window),
         MAX_PRESERVE_TURNS,
     );
     let indices = assemble_manual_plan_indices(messages, boundary, &HashSet::new());

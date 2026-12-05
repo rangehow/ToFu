@@ -946,6 +946,13 @@ impl SessionTransport for SqlSession {
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
+            "orchestration.run.create"
+                if payload.len() == 8 && payload.get("completed_control_flow").is_some_and(Value::is_object)
+                    && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                    && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
+                    && ["run_id", "orch_id", "name", "input", "created_by"]
+                        .iter()
+                        .all(|field| payload.get(*field).is_some_and(Value::is_string)) => Some("command"),
             "record.get" if role_record => Some("query"),
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),

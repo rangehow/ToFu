@@ -664,7 +664,7 @@ fn http_error_kind(status: u16) -> &'static str {
 
 /// `_retry._flag_empty_stop_for_retry`: a bare empty/whitespace `stop` with no
 /// tool payload. `length`/`max_tokens` truncation is a different lane.
-fn is_empty_stop(text: &str, no_tool_calls: bool, finish_reason: &str) -> bool {
+pub(super) fn is_empty_stop(text: &str, no_tool_calls: bool, finish_reason: &str) -> bool {
     finish_reason == "stop" && no_tool_calls && text.trim().is_empty()
 }
 

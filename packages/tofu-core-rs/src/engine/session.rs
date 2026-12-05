@@ -33,7 +33,8 @@ use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
 use super::context::{
     enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
-    ContextBudgetConfig, ContextEnforcement, ScheduledSummarySource, DEFAULT_MAX_INLINE_TOOL_CHARS,
+    ContextBudgetConfig, ContextEnforcement, ScheduledSummary, ScheduledSummarySource,
+    DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
@@ -310,37 +311,9 @@ impl Loop<'_> {
             ];
             for (budget_cfg, scheduled) in budgets.into_iter().flatten() {
                 let active_model = self.fallback.model_for_request(false).to_owned();
-                let mut summary_usage = None;
-                let enforcement = enforce_context_before_round(
-                    budget_cfg,
-                    &active_model,
-                    round,
-                    &mut self.trace.messages,
-                    self.ports.provider,
-                    self.ports.store,
-                    self.cancel,
-                    &mut summary_usage,
-                    scheduled,
-                );
-                if let Some(usage) = summary_usage {
-                    let fields = self.trace.usage_totals.record_round(
-                        round,
-                        &active_model,
-                        "SUMMARY",
-                        &usage,
-                    );
-                    self.trace.usage_rounds.push(usage);
-                    if self.runtime.emit_round_usage {
-                        self.emit("round_usage", fields);
-                    }
-                }
-                match enforcement {
-                    ContextEnforcement::Admitted { compacted: adopted, events } => {
+                match self.enforce_reply_context(budget_cfg, &active_model, round, scheduled) {
+                    ContextEnforcement::Admitted { compacted: adopted, .. } => {
                         compacted = adopted;
-                        for (ev_type, fields) in events {
-                            self.emit(ev_type, fields);
-                        }
-                        self.flush_events();
                         if adopted {
                             if let Some(summary) = scheduled {
                                 applied_scheduled_request = Some(summary.request_id.clone());
@@ -362,7 +335,7 @@ impl Loop<'_> {
                 }
             }
             self.emit("round_start", json!({"roundNum": round}));
-            match self.request_round(round) {
+            match self.request_round(round, canonical_text_retry, &mut applied_scheduled_request) {
                 RoundEnd::Stopped { partial } => {
                     self.trace.content = format!("{}{partial}", self.live_text);
                     return self.settle_stopped("");
@@ -488,7 +461,47 @@ impl Loop<'_> {
         Ok(steered)
     }
 
-    fn request_round(&mut self, round: u32) -> RoundEnd {
+    fn enforce_reply_context(
+        &mut self,
+        budget: &ContextBudgetConfig,
+        model: &str,
+        round: u32,
+        scheduled: Option<&ScheduledSummary<'_>>,
+    ) -> ContextEnforcement {
+        let mut summary_usage = None;
+        let mut outcome = enforce_context_before_round(
+            budget,
+            model,
+            round,
+            &mut self.trace.messages,
+            self.ports.provider,
+            self.ports.store,
+            self.cancel,
+            &mut summary_usage,
+            scheduled,
+        );
+        if let Some(usage) = summary_usage {
+            let fields = self.trace.usage_totals.record_round(round, model, "SUMMARY", &usage);
+            self.trace.usage_rounds.push(usage);
+            if self.runtime.emit_round_usage {
+                self.emit("round_usage", fields);
+            }
+        }
+        if let ContextEnforcement::Admitted { events, .. } = &mut outcome {
+            for (event, fields) in std::mem::take(events) {
+                self.emit(event, fields);
+            }
+            self.flush_events();
+        }
+        outcome
+    }
+
+    fn request_round(
+        &mut self,
+        round: u32,
+        mut canonical_text_retry: bool,
+        applied_scheduled_request: &mut Option<String>,
+    ) -> RoundEnd {
         let python_round = round - 1;
         // The refusal handler resends the refused request on the fallback
         // itself; only a later request probes the primary.
@@ -611,10 +624,10 @@ impl Loop<'_> {
                     let mut observation = WorkingFactWireInput {
                         position, content: &input.message.content, admit: &mut admit, returned: false,
                     };
-                    let outcome = provider.stream_with_working_fact_input(&request, &mut observation, &mut on_item, cancel);
+                    let outcome = provider.stream_reply(&request, Some(&mut observation), &mut on_item, cancel);
                     (outcome, observation.returned)
                 } else {
-                    (provider.stream(&request, &mut on_item, cancel), false)
+                    (provider.stream_reply(&request, None, &mut on_item, cancel), false)
                 };
                 let keep_spec =
                     matches!(outcome, ProviderOutcome::Completed { .. }) && !cancel.is_cancelled();
@@ -635,13 +648,11 @@ impl Loop<'_> {
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
                 return RoundEnd::Stopped { partial: streamed };
             }
+            let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
             if let ProviderOutcome::Dropped { .. } = outcome {
                 self.reset_live_text(round, &streamed);
                 return RoundEnd::Resend {
-                    text_only: attempt == 0
-                        && announced.is_empty()
-                        && !streamed_thinking
-                        && fact_input.is_none(),
+                    text_only: canonical_text_retry && attempt == 0 && text_only,
                 };
             }
             match self.fallback.on_outcome(python_round, &outcome) {
@@ -692,12 +703,37 @@ impl Loop<'_> {
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.reset_live_text(round, &streamed);
                     (self.ports.pause)(backoff_s);
+                    canonical_text_retry &= text_only && matches!(
+                        &outcome,
+                        ProviderOutcome::Completed { text, tool_calls, finish_reason, .. }
+                            if super::fallback::is_empty_stop(text, tool_calls.is_empty(), finish_reason)
+                    );
+                    if canonical_text_retry && applied_scheduled_request.is_none()
+                        && !self.cancel.is_cancelled()
+                    {
+                        let scheduled = self.runtime.scheduled_summary.and_then(ScheduledSummarySource::claim);
+                        if let Some(summary) = scheduled.as_ref() {
+                            match self.enforce_reply_context(&summary.budget, &request.model, round, Some(summary)) {
+                                ContextEnforcement::Admitted { compacted: true, .. } => {
+                                    *applied_scheduled_request = Some(summary.request_id.clone());
+                                }
+                                ContextEnforcement::Admitted { .. } => {}
+                                ContextEnforcement::Cancelled => return RoundEnd::Stopped { partial: streamed },
+                                ContextEnforcement::Refused(refusal) => return RoundEnd::Failed {
+                                    finish_reason: "context_limit".to_owned(),
+                                    kind: "context_limit".to_owned(),
+                                    detail: format!("{refusal:?}"),
+                                },
+                            }
+                        }
+                    }
                 }
                 FallbackDecision::RetryOnFallback {
                     event,
                     billing_label,
                     discard_partial,
                 } => {
+                    canonical_text_retry = false;
                     if discard_partial {
                         self.reset_live_text(round, &streamed);
                     }

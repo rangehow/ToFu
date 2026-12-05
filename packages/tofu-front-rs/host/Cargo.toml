@@ -44,6 +44,7 @@ tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-llm = { path = "../../tofu-llm" }
 tofu-oauth = { path = "../../tofu-oauth" }
 tofu-model-routing = { path = "../../tofu-model-routing", default-features = false }
+tofu-mcp-and-tooling = { path = "../../tofu-mcp-and-tooling" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tofu-memory = { path = "../../tofu-memory" }
 tempfile = "3"

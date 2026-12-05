@@ -5958,6 +5958,7 @@
   "tool.noContent": "Содержимое не возвращено.",
   "tool.notStarted": "Не запущен",
   "tool.resourcesRequireApproval": "Для ресурсов требуется одобрение.",
+  "tool.namedServiceShareApprovalRequired": "Для общего доступа к этому сервису требуется подтверждение.",
   "tool.publicWebShareApprovalRequired": "Для общего доступа к этой публичной странице требуется одобрение.",
   "tool.publicWebAudienceApprovalRequired": "Подключённой сети требуется разрешение на использование этой публичной страницы.",
   "tool.workspaceExecutionApprovalRequired": "Для выполнения команд в этой рабочей области требуется одобрение.",

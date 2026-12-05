@@ -9,15 +9,14 @@ use serde_json::{Map, Value};
 use std::{collections::BTreeSet, io, os::fd::{AsRawFd, OwnedFd}, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
-    command_services::CommandServices,
     joint_placement::check_runtime_requirements,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
-    network::relay_socket::{CommandNetworkRequest, HomeWorkspaceCommand, WorkspaceDispatch},
+    network::relay_socket::{HomeWorkspaceCommand, WorkspaceDispatch},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     placement_advice::WorkspaceCandidates,
     registered::config_list,
     workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
-    workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
+    workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
     AccessKind, Inventory, WorkspaceId,
@@ -28,7 +27,6 @@ pub(super) enum WorkspaceCommandTarget {
     Paired {
         path: ResolvedPath,
         link: desktop_workspace::Link,
-        http: std::collections::BTreeSet<tofu_resource_fabric::ServiceId>,
     },
 }
 
@@ -152,8 +150,7 @@ impl NativeRoutes {
     }
 
     pub(super) async fn workspace_command_target(
-        &self, owner: i64, inventory: &Inventory, config: &serde_json::Map<String, serde_json::Value>,
-        uri: &str, services: &CommandServices, now: f64, home_only: bool,
+        &self, owner: i64, inventory: &Inventory, uri: &str, now: f64, home_only: bool,
     ) -> io::Result<(WorkspaceCommandTarget, Option<WorkspaceExecutionApproval>)> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let (path, approval) = match resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now) {
@@ -197,26 +194,7 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
             .ok_or_else(unavailable_node)?;
-        let http = super::public_page::resolve_command_http(config, &node, &services.service_ids())?;
-        if !services.is_empty() {
-            let has_web = services.web().next().is_some();
-            let minimum = if !http.is_empty() {
-                tofu_resource_fabric::native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION
-            } else if has_web {
-                tofu_resource_fabric::native_workspace::EXEC_SERVICES_WEB_VERSION
-            } else {
-                1
-            };
-            if !self.desktop_commands.workspace_command_services_available(&link, minimum) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    if !http.is_empty() { "Update the paired workspace node to use named HTTP services in commands." }
-                    else if has_web { "The paired workspace node needs the command web service feature." }
-                    else { "The paired workspace node needs the command TCP service feature." },
-                ));
-            }
-        }
-        Ok((WorkspaceCommandTarget::Paired { path, link, http }, approval))
+        Ok((WorkspaceCommandTarget::Paired { path, link }, approval))
     }
 
     pub(crate) async fn execute_workspace(
@@ -319,8 +297,7 @@ impl NativeRoutes {
         let WorkspaceCommandInventory { config, inventory, .. } = view;
         let now = now_millis() as f64 / 1000.0;
         let (target, approval) = self.workspace_command_target(
-            owner, inventory, config, &leased.uri, &request.services, now,
-            request.home_only,
+            owner, inventory, &leased.uri, now, request.home_only,
         ).await?;
         let directory = match &target {
             WorkspaceCommandTarget::Local(path) => {
@@ -328,59 +305,39 @@ impl NativeRoutes {
             }
             WorkspaceCommandTarget::Paired { .. } => None,
         };
-        let service_reviews = if flexible {
-            match (&target, &directory) {
-                (WorkspaceCommandTarget::Local(_), Some(directory)) => {
-                    let directory_path = format!("/proc/self/fd/{}", directory.as_raw_fd());
-                    tofu_resource_fabric::toolchain_discovery::check_home(
-                        &request.runtimes, Path::new(&directory_path), request.home_runtime_path.as_deref(),
-                    ).map_err(io::Error::other)?;
-                }
-                (WorkspaceCommandTarget::Paired { path, .. }, _) => {
-                    check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now).map_err(io::Error::other)?;
-                }
-                _ => unreachable!("a Home candidate already has an open directory"),
+        match (&target, &directory) {
+            (WorkspaceCommandTarget::Local(_), Some(directory)) if flexible => {
+                let directory_path = format!("/proc/self/fd/{}", directory.as_raw_fd());
+                tofu_resource_fabric::toolchain_discovery::check_home(
+                    &request.runtimes, Path::new(&directory_path), request.home_runtime_path.as_deref(),
+                ).map_err(io::Error::other)?;
             }
-            self.command_service_reviews(owner, inventory, config, &target, &request.services)
-                .await.map_err(io::Error::other)?
-        } else {
-            match &target {
-                WorkspaceCommandTarget::Local(_) if approval.is_none() => Vec::new(),
-                WorkspaceCommandTarget::Local(_) => {
-                    let network = CommandNetworkRequest::from_services(&request.services);
-                    match self.admit_home_command_network(owner, &network).await {
-                        Ok(_) => Vec::new(),
-                        Err(error) => error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>())
-                            .map(|reviews| reviews.0.clone()).ok_or(error)?,
-                    }
-                }
-                WorkspaceCommandTarget::Paired { path, link, http } => {
-                    let consumer = Some((&path.node_id, link.credential.as_str()));
-                    self.check_command_http(owner, consumer, http.clone()).await?;
-                    check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now).map_err(io::Error::other)?;
-                    let pages = request.services.web().map(|(_, page)| page.clone()).collect();
-                    let reviews = self.command_web_reviews(owner, consumer, pages, config, Some(inventory)).await?;
-                    if check_tcp || approval.is_some() || !reviews.is_empty() {
-                        let tcp: BTreeSet<_> = request.services.service_ids().difference(http).cloned().collect();
-                        if !tcp.is_empty() {
-                            self.check_tcp_service_placement(owner, Some(link), &path.node_id, config, &tcp)
-                                .await.map_err(io::Error::other)?;
-                        }
-                    }
-                    reviews
-                }
+            (WorkspaceCommandTarget::Paired { path, .. }, _) => {
+                check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now)
+                    .map_err(io::Error::other)?;
             }
-        };
-        if approval.is_some() || !service_reviews.is_empty() {
-            return Ok(CommandAdmission::Review(WorkspaceExecReply::refused_for_reviews(approval, service_reviews)));
+            _ => {}
         }
+        let http = if matches!(&target, WorkspaceCommandTarget::Local(_)) && !flexible && approval.is_none() {
+            // The resident admits network services before starting a Home command.
+            BTreeSet::new()
+        } else {
+            let network = self.workspace_command_network(
+                owner, inventory, config, &target, &request.services,
+                flexible || check_tcp || approval.is_some(),
+            ).await?;
+            if approval.is_some() || !network.reviews.is_empty() {
+                return Ok(CommandAdmission::Review(WorkspaceExecReply::refused_for_reviews(approval, network.reviews)));
+            }
+            network.http
+        };
         let accepted = match target {
             WorkspaceCommandTarget::Local(_) => {
                 let directory = directory.expect("a Home command already has an open directory");
                 let command = HomeWorkspaceCommand::new(directory, leased.lease);
                 PreparedWorkspaceCommand::Local(if flexible { command.with_workspace_address(leased.uri) } else { command })
             }
-            WorkspaceCommandTarget::Paired { path, link, http } => {
+            WorkspaceCommandTarget::Paired { path, link } => {
                 let root = inventory.resource(&path.resource_id).and_then(|(_, resource)| resource.workspace_root())
                     .ok_or_else(workspace_inventory_unavailable)?.root.path.clone();
                 PreparedWorkspaceCommand::Paired { workspace: leased, path, root, link, http }

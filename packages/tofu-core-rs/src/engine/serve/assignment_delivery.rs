@@ -2,11 +2,12 @@
 
 use super::*;
 use tofu_contracts::assignment_publication::{
-    AssignmentPublication, Progress, WorktreeReceipt, PROGRESS_FIELD, WORKSPACE_PUBLICATION_FIELD,
+    AssignmentPublication, DeliveryMode, Progress, WorktreeReceipt, PROGRESS_FIELD,
+    WORKSPACE_PUBLICATION_FIELD,
 };
 use tofu_contracts::integration_execution::IntegrationLease;
 use tofu_project::dispatch_core::scope_relative_allowed;
-use tofu_project::git_landing_engine::publication::deliver_worktree_delta;
+use tofu_project::git_landing_engine::publication::{deliver_assignment_delta, AssignmentDelta};
 use tofu_project::git_lanes_engine::integration_project_root;
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) {
@@ -127,11 +128,14 @@ fn execute_effect(
         .split_once(':')
         .ok_or("Invalid file publication identity")?
         .1;
-    let git = deliver_worktree_delta(
+    let git = deliver_assignment_delta(
         root,
-        &execution.base_sha,
-        &execution.checkpoint_sha,
-        reference,
+        AssignmentDelta {
+            base: &execution.base_sha,
+            checkpoint: &execution.checkpoint_sha,
+            delivery_id: reference,
+            workspace: &workspace,
+        },
         |path| scope_relative_allowed(&json!(path), &prefixes, false),
         &HashMap::new(),
     )
@@ -153,6 +157,8 @@ fn execute_effect(
         commit: string("commit")?,
         head: string("previous_head")?,
         checkpoint: string("source")?,
+        mode: serde_json::from_value::<DeliveryMode>(git["mode"].clone())
+            .map_err(|_| "Incomplete Git delivery receipt")?,
     };
     let saved = advance("commit", Some(receipt))?;
     if saved["origin"][WORKSPACE_PUBLICATION_FIELD]["phase"] != "delivered" {

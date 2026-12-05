@@ -4570,6 +4570,7 @@ async fn handle_cancel_scheduled_compaction(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     let mut cancelled = false;
+    let mut applying = false;
     if let Some(obj) = row.as_object() {
         let ver = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
         if let Some(val) = obj.get("value").and_then(Value::as_object) {
@@ -4581,13 +4582,25 @@ async fn handle_cancel_scheduled_compaction(
                 let mut del_payload = get_payload;
                 del_payload.insert("expected_version".to_owned(), Value::from(ver));
                 del_payload.insert("expected_value".to_owned(), Value::Object(val.clone()));
-                let cmd_id = format!("working-view-compaction-clear:{compaction_req_id}");
+                let cmd_id = if val.contains_key("claim") {
+                    // A later cancellation can observe the same marker after
+                    // its worker settles. Give that request its own receipt.
+                    let Ok(nonce) = random_hex(16) else {
+                        return Some(crate::routes::v4_internal_error(
+                            method, "Cannot assign a compaction cancellation identity", path, request_id,
+                        ));
+                    };
+                    format!("working-view-compaction-clear:{compaction_req_id}:{nonce}")
+                } else {
+                    format!("working-view-compaction-clear:{compaction_req_id}")
+                };
                 match routes
                     .command("record.delete", del_payload, Some(cmd_id))
                     .await
                 {
                     Ok(res) => {
                         cancelled = res.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+                        applying = res["applying"] == true;
                     }
                     Err(err) if err.code == "database_conflict" => {
                         cancelled = false;
@@ -4604,7 +4617,7 @@ async fn handle_cancel_scheduled_compaction(
         StatusCode::OK,
         &json!({
             "cancelled": cancelled,
-            "applying": false,
+            "applying": applying,
         }),
         request_id,
     ))

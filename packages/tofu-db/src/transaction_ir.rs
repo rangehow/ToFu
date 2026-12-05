@@ -1142,6 +1142,16 @@ pub enum TransactionIrStep {
         task: String,
         evidence: tofu_contracts::research_discovery::PublicationEvidence,
     },
+    ScheduledCompactionAdmission {
+        key: EntityKey,
+        logical_key: String,
+        conversation: String,
+        turn: String,
+        attempt: String,
+        version: u64,
+        expected: serde_json::Value,
+        worker: crate::worker_job::PublicationClaim,
+    },
     WorkingFactWorkerGuard {
         conversation: String,
         api_tenant: Option<String>,
@@ -2055,6 +2065,7 @@ impl TransactionIr {
                 | TransactionIrStep::EntityPut { key, .. }
                 | TransactionIrStep::EntityDelete { key, .. }
                 | TransactionIrStep::DeviceNodeWitness { key, .. }
+                | TransactionIrStep::ScheduledCompactionAdmission { key, .. }
                 | TransactionIrStep::VersionedDocumentGet { key, .. }
                 | TransactionIrStep::VersionedDocumentRequireVersion { key, .. }
                 | TransactionIrStep::VersionedDocumentPut { key, .. }
@@ -3532,6 +3543,12 @@ impl TransactionIr {
                     {
                         return Err(invalid_input("Invalid Discovery publication guard"));
                     }
+                }
+                TransactionIrStep::ScheduledCompactionAdmission { worker, .. } => {
+                    if self.operation != "record.put" {
+                        return Err(invalid_input("Invalid scheduled compaction admission"));
+                    }
+                    worker.validate()?;
                 }
                 TransactionIrStep::WorkingFactWorkerGuard { conversation, admission, .. } => {
                     if self.operation != "record.put"
@@ -5770,6 +5787,13 @@ impl TransactionIr {
                 TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                     task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
                 }
+                TransactionIrStep::ScheduledCompactionAdmission {
+                    logical_key, conversation, turn, attempt, expected, worker, ..
+                } => {
+                    logical_key.len() + conversation.len() + turn.len() + attempt.len()
+                        + serde_json::to_vec(expected).map_err(io::Error::other)?.len()
+                        + worker.worker_id.len()
+                }
                 TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
                     conversation.len()
                         + api_tenant.as_ref().map_or(0, String::len)
@@ -6755,6 +6779,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::WorkerJobClaimState { .. }
                 | TransactionIrStep::WorkerJobRequestCancel { .. }
                 | TransactionIrStep::WorkerJobComplete { .. }
+                | TransactionIrStep::ScheduledCompactionAdmission { .. }
                 | TransactionIrStep::TaskResultCheckpoint { .. }
                 | TransactionIrStep::TaskResultRecordGet { .. }
                 | TransactionIrStep::TaskResultReplayGet { .. }
@@ -6816,6 +6841,10 @@ fn prepare_transaction_ir_mode(
             background_command_retirement_json,
             ..
         } => human_guidance_answer_json.is_some() || background_command_retirement_json.is_some(),
+        TransactionIrStep::VersionedDocumentDelete { namespace, expected_value_json, .. } => {
+            namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+                && expected_value_json.is_some()
+        }
         // Every stream resolves immutable task ancestry before deciding whether
         // it is fenced. Omitting a caller claim cannot select a weaker scope.
         TransactionIrStep::IndexedStreamAppend { .. }
@@ -8864,6 +8893,38 @@ fn prepare_transaction_ir_mode(
             }
             TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
                 crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;
+            }
+            TransactionIrStep::ScheduledCompactionAdmission {
+                key, logical_key, conversation, turn, attempt, version, expected, worker,
+            } => {
+                let task = format!("conversation-attempt:{attempt}");
+                crate::worker_job::require_conversation_publication_claim(
+                    database, &mut transaction, attempt, &task, Some(worker), false, false,
+                )?;
+                if crate::turn::current_main_attempt_config(
+                    database, &mut transaction, conversation, turn, attempt, &task, None,
+                )?.is_none() {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Scheduled compaction needs the current running Turn",
+                    ));
+                }
+                let current = crate::versioned_document::get(
+                    database, &mut transaction, key, tofu_contracts::scheduled_compaction::NAMESPACE, logical_key,
+                )?
+                    .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other))
+                    .transpose()?;
+                if current.as_ref().is_none_or(|row| {
+                    row["version"].as_u64() != Some(*version) || row.get("value") != Some(expected)
+                }) {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Scheduled compaction marker changed",
+                    ));
+                }
+                if crate::versioned_document::scheduled_compaction_applying(database, &mut transaction, expected)? {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Scheduled compaction is already applying",
+                    ));
+                }
             }
             TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
                 let task = admission.task_id();

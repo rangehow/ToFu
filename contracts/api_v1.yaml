@@ -76868,6 +76868,104 @@ paths:
         owner: packages/tofu-front-rs/host/src/routes/trading_cash.rs
         handler: handle
   /api/v4/trading/holdings:
+    post:
+      operationId: addTradingHolding
+      tags: [trading]
+      summary: Add an owned holding to the trading book
+      description: Atomically records the holding and its associated purchase journal entry.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema: { type: string }
+        description: Reuse this key to recover an accepted command after a lost acknowledgement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingHoldingCreate'
+      responses:
+        '200':
+          description: The accepted holding identity.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [holding_id]
+                    properties:
+                      holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/holdings
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Add an owned holding to the trading book
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs
+        handler: handle
     get:
       operationId: getTradingHoldings
       tags: [trading]
@@ -95906,6 +96004,17 @@ components:
             $ref: '#/components/schemas/TradingHolding'
         available_cash: { type: number }
         cash_version: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+    TradingHoldingCreate:
+      type: object
+      additionalProperties: false
+      required: [symbol]
+      properties:
+        symbol: { type: string, minLength: 1 }
+        asset_name: { type: string }
+        shares: { type: number, minimum: 0 }
+        buy_price: { type: number, minimum: 0 }
+        buy_date: { type: string }
+        note: { type: string }
     TradingHolding:
       type: object
       additionalProperties: false

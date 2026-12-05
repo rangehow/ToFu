@@ -375,6 +375,24 @@ impl McpHostClient {
         )
     }
 
+    pub(crate) fn settings_snapshot(&self, owner: u64, budget: Duration) -> Result<Value, McpCallError> {
+        if !self.has_native_network(owner) {
+            return Err(McpCallError::new("unavailable", "Owner MCP host is unavailable"));
+        }
+        let deadline = Instant::now() + budget;
+        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(process) = process else {
+            return Ok(json!({"servers":{}}));
+        };
+        self.request_on_process(
+            &process,
+            "catalog.settings_snapshot",
+            json!({"owner_user_id":owner}),
+            None,
+            Some(deadline),
+        )
+    }
+
     pub(crate) fn connect_configured(
         &self,
         owner: u64,

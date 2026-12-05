@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
-use tofu_contracts::headless_completion_sqlite;
+use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
@@ -12,6 +12,7 @@ pub(super) enum SqliteChatMode {
     Blocking,
     Streaming,
     FreeAgent,
+    ClientTools,
 }
 
 pub(crate) struct TaskJournal {
@@ -53,6 +54,9 @@ impl TaskJournal {
             SqliteChatMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
+            SqliteChatMode::ClientTools => {
+                self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
+            }
             SqliteChatMode::FreeAgent => {
                 self.record[headless_completion_sqlite::FREE_AGENT_RECORD_SCOPE] = json!(true);
             }
@@ -92,7 +96,10 @@ impl TaskJournal {
             "guard_contract": "tofu.task-results.checkpoint.guard/v1",
             "value": record, "headless_event": event,
         });
-        if record[headless_completion_sqlite::RECORD_SCOPE] == true {
+        if record[headless_client_sqlite::RECORD_SCOPE] == true {
+            payload[headless_client_sqlite::CHECKPOINT_SCOPE] = json!(true);
+            payload["tenant_id"] = json!("");
+        } else if record[headless_completion_sqlite::RECORD_SCOPE] == true {
             payload[headless_completion_sqlite::CHECKPOINT_SCOPE] = json!(true);
         }
         let command_id = format!("headless-task:{}:{event_type}", self.task_id);

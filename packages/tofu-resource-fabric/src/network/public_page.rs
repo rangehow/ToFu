@@ -18,6 +18,8 @@ pub const SERVICE_SCOPE: &str = "public_web_read";
 pub const SITE_FEATURE: &str = "fabric_public_site";
 pub const STREAM_FEATURE: &str = "fabric_public_stream";
 pub const STREAM_COMMAND: &str = "resource_public_page_stream";
+pub const DELEGATION_FEATURE: &str = "fabric_public_web_delegation";
+pub const PROBE_COMMAND: &str = "resource_public_web_probe";
 pub const STREAM_MEDIA_TYPE: &str = "application/vnd.tofu.public-page-stream";
 const SITE_SERVICE_SCOPE: &str = "public_site_read";
 const SITE_TARGET_PREFIX: &str = "public-site:";
@@ -90,6 +92,13 @@ impl PublicWebScope {
             Self::Site => SITE_SERVICE_SCOPE,
         }
     }
+
+    pub fn delegated_service_scope(self) -> &'static str {
+        match self {
+            Self::Page => "delegated_public_web_read",
+            Self::Site => "delegated_public_site_read",
+        }
+    }
 }
 
 /// The declared target is also the observation key. A site probes its root
@@ -143,9 +152,14 @@ impl PublicWebShare {
 
     pub fn matches_export(&self, export: &NetworkServiceExport) -> bool {
         export.bridge_kind == BridgeKind::ServiceRelay
-            && export.service_scope == self.scope.service_scope()
+            && (export.service_scope == self.scope.service_scope()
+                || self.delegates_export(export))
             && export.target == self.target
             && export.protocol == self.probe_page.protocol()
+    }
+
+    pub fn delegates_export(&self, export: &NetworkServiceExport) -> bool {
+        export.service_scope == self.scope.delegated_service_scope()
     }
 
     pub fn is_declared_by(&self, manifest: &NodeManifest, now: f64) -> bool {
@@ -219,18 +233,18 @@ pub fn place_public_page(
         inventory,
         &inventory.home.node_id,
         page,
-        provider_supports_scope,
+        |node, scope, delegated| !delegated && provider_supports_scope(node, scope),
         now,
-    )
+    ).map(|(decision, scope, _)| (decision, scope))
 }
 
 pub fn place_public_page_for(
     inventory: &Inventory,
     consumer: &NodeId,
     page: &PublicPage,
-    provider_supports_scope: impl Fn(&NodeId, PublicWebScope) -> bool,
+    provider_supports_scope: impl Fn(&NodeId, PublicWebScope, bool) -> bool,
     now: f64,
-) -> Result<(NetworkPlacementDecision, PublicWebScope)> {
+) -> Result<(NetworkPlacementDecision, PublicWebScope, bool)> {
     let request = NetworkPlacementRequest {
         task_id: None,
         task_scope: None,
@@ -246,29 +260,31 @@ pub fn place_public_page_for(
         excluded_provider_nodes: [consumer.clone()].into(),
     };
     let shares: Vec<_> = public_web_shares(page).collect();
-    let decision = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary, |export| {
+    let decision = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary,
+        |export| shares.iter().any(|share| share.delegates_export(export)), |export| {
         export.data_policy.allowed_environments.is_empty()
             && shares.iter().any(|share| {
+                let delegated = share.delegates_export(export);
                 share.matches_export(export)
-                    && provider_supports_scope(&export.provider_node_id, share.scope())
-                    && inventory
+                    && provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
+                    && (delegated || inventory
                         .manifest(&export.provider_node_id)
-                        .is_some_and(|manifest| share.is_declared_by(manifest, now))
+                        .is_some_and(|manifest| share.is_declared_by(manifest, now)))
             })
     })?;
-    let scope = inventory
+    let (scope, delegated) = inventory
         .network_exports
         .iter()
         .find_map(|export| {
             (decision.export_id.as_deref() == Some(export.id.as_str()))
                 .then(|| shares.iter().find(|share| share.matches_export(export)))
                 .flatten()
-                .map(PublicWebShare::scope)
+                .map(|share| (share.scope(), share.delegates_export(export)))
         })
         .ok_or_else(|| {
             FabricError::new(codes::INVALID, "web placement requires an approved export")
         })?;
-    Ok((decision, scope))
+    Ok((decision, scope, delegated))
 }
 
 pub const PEER_PAGE_PATH: &str = "/api/desktop/public-page";

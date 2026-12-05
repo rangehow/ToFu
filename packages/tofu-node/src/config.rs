@@ -458,6 +458,60 @@ fn route_list(row: &Map<String, Value>) -> Vec<String> {
     routes
 }
 
+const PUBLIC_WEB_DELEGATION: &str = "public_web_delegation";
+
+/// Consent belongs to this node's exact saved Home credential. Routes within
+/// that pairing may change while a different pairing receives no authority.
+pub(crate) fn delegates_public_web(
+    cfg: &Config,
+    node: &str,
+    base: &str,
+    credential: &str,
+) -> bool {
+    let rows = if cfg.get("agent_id").and_then(Value::as_str) == Some(node) {
+        cfg.get("attachments")
+    } else {
+        let key = host_identity::host_key();
+        if cfg.get("agent_ids").and_then(|ids| ids.get(&key)).and_then(Value::as_str)
+            != Some(node)
+        {
+            return false;
+        }
+        cfg.get("host_attachments").and_then(|slots| slots.get(&key))
+    };
+    if credential.is_empty() {
+        return false;
+    }
+    rows.and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_object)
+        .any(|row| {
+            row.get("state").and_then(Value::as_str) == Some("active")
+                && row.get("secret").and_then(Value::as_str) == Some(credential)
+                && row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true)
+                && route_list(row).iter().any(|route| route.trim_end_matches('/') == base)
+        })
+}
+
+pub(crate) fn set_public_web_delegation(attachment_id: &str, allowed: bool) -> Result<bool, String> {
+    attachment_transaction(|rows| {
+        let row = rows.iter_mut().filter_map(Value::as_object_mut).find(|row| {
+            row.get("id").and_then(Value::as_str) == Some(attachment_id)
+                && row.get("state").and_then(Value::as_str) == Some("active")
+                && row.get("secret").and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
+        });
+        let Some(row) = row else {
+            return (Err("Choose an active paired Home's attachment ID.".into()), false);
+        };
+        let previous = row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true);
+        if allowed {
+            row.insert(PUBLIC_WEB_DELEGATION.into(), true.into());
+        } else {
+            row.remove(PUBLIC_WEB_DELEGATION);
+        }
+        (Ok(allowed != previous), allowed != previous)
+    })?
+}
+
 /// Insert or replace one attachment, optionally renewing an existing attachment
 /// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
 pub fn save_attachment_renew(
@@ -539,6 +593,9 @@ pub fn update_attachment_checked(
                             }
                             obj.insert("candidates".into(), json!(merged));
                         }
+                    }
+                    if fields.get("secret").is_some_and(|secret| obj.get("secret") != Some(secret)) {
+                        obj.remove(PUBLIC_WEB_DELEGATION);
                     }
                     obj.extend(fields);
                     return (Some(obj.clone()), true);
@@ -662,8 +719,11 @@ pub fn merge_cli_roots(existing: &Value, specs: &[String]) -> Result<Vec<Value>,
 }
 
 pub fn share_roots() -> Vec<Value> {
-    load()
-        .get("share_roots")
+    share_roots_from(&load())
+}
+
+pub(crate) fn share_roots_from(cfg: &Config) -> Vec<Value> {
+    cfg.get("share_roots")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
@@ -672,6 +732,23 @@ pub fn share_roots() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_web_delegation_is_bound_to_the_saved_pairing() {
+        let config = json!({
+            "agent_id": "node",
+            "attachments": [
+                {"url":"https://first.example/", "candidates":["https://alternate.example"],
+                    "secret":"first-secret", "state":"active", "public_web_delegation":true},
+                {"url":"https://second.example", "secret":"second-secret", "state":"active"}
+            ]
+        }).as_object().unwrap().clone();
+        assert!(delegates_public_web(&config, "node", "https://first.example", "first-secret"));
+        assert!(delegates_public_web(&config, "node", "https://alternate.example", "first-secret"));
+        assert!(!delegates_public_web(&config, "node", "https://second.example", "second-secret"));
+        assert!(!delegates_public_web(&config, "node", "https://first.example", "second-secret"));
+        assert!(!delegates_public_web(&config, "other-node", "https://first.example", "first-secret"));
+    }
 
     fn host(key: &str, machine: &str, hostname: &str, container: &str) -> Host {
         let mut facts = Map::new();

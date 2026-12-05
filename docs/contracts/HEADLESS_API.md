@@ -907,9 +907,15 @@ location and the same events via its `/stream` endpoint. Send the
 The session resumes the provider using the result and writes the terminal
 record and event together. Structured model and provider-offering selections
 use the owner's model-routing authority. A plain model ID or an omitted model
-uses the existing direct route selector. The client-tool path currently
-requires routing without context or price constraints. A pending client
-interaction requires its live execution process.
+uses the existing direct route selector on TofuDB. On SQLite, client tools
+require the sidecar's owner-scoped client-tool capability and a standalone
+request with no tenant or conversation label. SQLite requires a structured
+selection that resolves to a local identity on a loopback provider with
+explicit zero USD rates for input, output, cache reads, and cache writes. The
+session keeps that exact provider deployment for subsequent rounds. Paid or
+unpriced routes are refused before dispatch. The stored terminal result and
+ordered events remain replayable after the API restarts. A pending client
+interaction requires its live execution process on both authorities.
 
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|

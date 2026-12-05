@@ -98,6 +98,10 @@ and paired identity between attempts. An HTTP response or streamed bytes
 settle placement. The provider uses its existing outbound proxy policy.
 Paired-node clients can also borrow an explicitly shared route from their
 Home after a DNS or TCP failure.
+The node operator can delegate public web reads to a specific saved pairing.
+Confirmation of an exact public page or site uses the existing node-local
+route to probe the target and admits reachable delegated providers. Reads
+check the current delegation and the Home grant on every request.
 The default `tofu node fetch` streams the full public response to stdout.
 Home uses the same placement and authorization check for previews and
 streams. The paired data plane carries transfer bytes and the desktop

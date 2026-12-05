@@ -51,6 +51,7 @@ tempfile = "=3.27.0"
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+tofu-contracts = { path = "../tofu-contracts" }
 bytes = "1"
 http-body-util = "0.1"
 tofu-research = { path = "../tofu-research" }

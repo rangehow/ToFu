@@ -57,6 +57,8 @@ pub mod control_ops;
 mod conversation_header;
 pub use tofu_contracts::coordinator_board as coordinator_board_contract;
 mod coordinator_board;
+mod coordinator_deadline;
+pub use tofu_contracts::coordinator_deadline as coordinator_deadline_contract;
 mod coordinator_report_publication;
 #[path = "router_report_notice.rs"]
 mod router_report_delivery;

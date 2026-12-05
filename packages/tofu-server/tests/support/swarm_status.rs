@@ -1,5 +1,6 @@
 //! Public Swarm recovery against the real resident registry and control socket.
 
+use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
 use tofu_core_rs::engine::cancel::CancelToken;

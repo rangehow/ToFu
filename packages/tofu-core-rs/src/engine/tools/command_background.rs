@@ -251,6 +251,17 @@ pub(in crate::engine) struct Completion {
 }
 
 impl Completion {
+    pub(in crate::engine) fn started_at_ms(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(self.record.started_at_ms())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub(in crate::engine) fn exit_code(&self, status: Option<ExitStatus>) -> Option<i32> {
         #[cfg(target_os = "linux")]
         {

@@ -34,11 +34,21 @@ fn native_pptx_selected_page_on_tofudb() {
 
 fn preview_deck(root: &Path) -> Vec<u8> {
     let path = root.join("preview.pptx");
+    let pages = [0, 1].map(|tone| {
+        let source = format!("tone-{tone}.png");
+        let image = tofu_core_lib::vault_api_utils::qr_matrix_to_png_data_uri(&[vec![tone]], 16, 0);
+        let bytes = STANDARD
+            .decode(image.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        std::fs::write(root.join(&source), bytes).unwrap();
+        json!({"elements":[
+            {"elementId":"selected","elementType":"text","bounds":[100,80,400,80],
+             "content":{"text":"<a href='https://example.org/selected'>Selected slide</a>"}},
+            {"elementId":"tone","elementType":"image","bounds":[500,300,160,160],"src":source}
+        ]})
+    });
     write_pptx_package(&json!({
-        "out_path":path,"deck":{"width":960,"height":540,"pages":[{}, {
-            "elements":[{"elementId":"selected","elementType":"text","bounds":[100,80,400,80],
-              "content":{"text":"<a href='https://example.org/selected'>Selected slide</a>"}}]
-        }]},
+        "out_path":path,"deck":{"root":root,"width":960,"height":540,"pages":pages},
     }))
     .unwrap();
     let original = std::fs::read(path).unwrap();
@@ -141,7 +151,18 @@ fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert!(head.split_once("\r\n\r\n").unwrap().1.is_empty(), "{head}");
     if selected_page {
-        let page = json_response(&get(server.address, &format!("{uri}/1")), 200);
+        let capture = |index| {
+            let response = request_with_body_bytes_timeout(
+                server.address,
+                "GET",
+                &format!("{uri}/{index}"),
+                None,
+                "",
+                tofu_browser::pdf_print::PRINT_TIMEOUT + HTTP_RESPONSE_TIMEOUT,
+            );
+            json_response(std::str::from_utf8(&response).unwrap(), 200)
+        };
+        let page = capture(1);
         let data = &page["data"];
         assert_eq!(data["index"], 1);
         assert_eq!(data["pageCount"], 2);
@@ -161,6 +182,13 @@ fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1440);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 810);
+        let first = capture(0);
+        assert_eq!(first["data"]["index"], 0);
+        assert_eq!(first["data"]["links"], data["links"]);
+        assert!(
+            first["data"]["image"] != data["image"],
+            "only the embedded bitmap differs"
+        );
         json_response(&get(server.address, &format!("{uri}/2")), 404);
     }
     let other =
